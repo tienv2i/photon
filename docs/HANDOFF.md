@@ -4,13 +4,13 @@
 
 ## 1. Trạng thái & Git hiện tại
 
-- **Mục tiêu hiện tại**: Tạm dừng triển khai tính năng mới để bàn giao sạch bộ **3 ứng dụng L3 (`photon-image-viewer`, `photon-image-manager`, `photon-image-editor`)** sau khi tách khỏi `photon-framework` và hoàn tất Phase 10 (`0.1.7-dev`).
+- **Mục tiêu hiện tại**: Tiếp tục hoàn thiện UX/UI bộ **3 ứng dụng L3 (`photon-image-viewer`, `photon-image-manager`, `photon-image-editor`)** trên nền `photon-framework` (`0.1.7-dev`); Phase 10.2 đã chuẩn hóa panel nhiều tab & sidebar full-height cho Editor.
 - **Repository chính**: `/home/huynhat/Projects/photon` (`origin`: `git@github.com:tienv2i/photon`)
-  - `main`: `0.1.7-dev` (đã đồng bộ `Cargo.lock` tới `photon-framework#6a437ade`, bổ sung `.github/workflows/ci.yml`, `Application-Driven Parallel Development`, kiểm thử đệ qui Phase 3–9 + X11/KDE/GNOME sim)
+  - `main`: `0.1.7-dev` (đồng bộ `Cargo.lock` tới `photon-framework#ee90e2b`, CI, `Application-Driven Parallel Development`, kiểm thử đệ qui Phase 3–9 + X11/KDE/GNOME sim)
   - `legacy`: **`8422969`** (pushed lên `origin/legacy` — bảo toàn mã nguồn `iced`/`wgpu` cũ)
   - `wip-legacy`: **`db98bf6`** (nhánh local bảo toàn dirty edits cũ trước khi tách)
-- **Repository nền tảng (sibling)**: `/home/huynhat/Projects/photon-framework` (`main` `6a437ad`, `0.1.7-dev`, thuần 8 L1 + 5 L2 crates + CI Linux/Windows).
-- **Working tree**: Đang chỉ chỉnh sửa tài liệu & `opencode.json` (không chạm application code).
+- **Repository nền tảng (sibling)**: `/home/huynhat/Projects/photon-framework` (`main` `ee90e2b`, `0.1.7-dev`, thuần 8 L1 + 5 L2 crates + CI Linux/Windows).
+- **Working tree**: Sạch sau commit Phase 10.2 (Editor right dock nhiều tab + full-height).
 
 ## 2. Việc đã hoàn thành
 

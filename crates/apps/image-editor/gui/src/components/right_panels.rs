@@ -6,14 +6,15 @@ use std::collections::HashMap;
 use comp_egui_kit::sidebar::MIN_SIDEBAR_PANEL_HEIGHT;
 use comp_egui_kit::{
     DesignTokens, FloatingPanelPlacement, Icon, ScrubberSpec, SidebarPanelOutcome,
-    SidebarPanelSpec, SidebarSide, active_palette, floating_panel, labeled_scrubber,
-    paint_alpha_checkerboard, paint_icon, sidebar_container_side, sidebar_panel, sidebar_splitter,
+    SidebarPanelSpec, SidebarPanelTab, SidebarSide, active_palette, floating_panel,
+    floating_panel_tabbed, labeled_scrubber, paint_alpha_checkerboard, paint_icon,
+    sidebar_container_side, sidebar_panel, sidebar_panel_tabbed, sidebar_splitter,
     toolbar_icon_button, truncated_label,
 };
 use comp_egui_viewport::SemanticCollector;
 use editor_core::{SharedDocumentStore, fetch_layer_thumbnail};
 use editor_protocol::{
-    BlendMode, DocumentId, DocumentSummary, EditorCommand, EditorState, LayerId,
+    BlendMode, DocumentId, DocumentSummary, EditorCommand, EditorState, EditorTool, LayerId,
 };
 use egui::{
     ColorImage, ComboBox, CornerRadius, Frame, Margin, Pos2, Rect, Sense, Stroke, TextureHandle,
@@ -44,6 +45,7 @@ pub fn render_right_panels(
     default_width: f32,
     top_inset_pt: f32,
     bottom_inset_pt: f32,
+    zoom: f32,
     semantics: &mut SemanticCollector,
 ) -> (Option<f32>, Vec<EditorUiIntent>) {
     let mut intents = Vec::new();
@@ -63,6 +65,25 @@ pub fn render_right_panels(
     let docked = prefs.right_dock.docked_visible_ids(&active);
     let floating = prefs.right_dock.floating_visible_ids(&active);
 
+    // The utility panel hosts the context-sensitive Tool Options and the undo History as tabs;
+    // its first tab label follows the active tool ("Move Options", "Zoom Options", ...).
+    let tool_tab_label = format!("{} Options", state.active_tool.short_name());
+    let utility_tabs = [
+        SidebarPanelTab {
+            id: "tool_options",
+            label: tool_tab_label.as_str(),
+        },
+        SidebarPanelTab {
+            id: "history",
+            label: "History",
+        },
+    ];
+
+    // The outer sidebar dock wraps its content in a ScrollArea; `ui.available_height()` inside
+    // that closure follows the *content* height and would feed back into our panel sizing. Use
+    // the height available to the dock itself (minus its frame insets) as the stable budget.
+    let dock_h = (ui.available_height() - top_inset_pt - bottom_inset_pt - 4.0).max(180.0);
+
     let docked_w = if !docked.is_empty() {
         let panel_resp = sidebar_container_side(
             ui,
@@ -76,6 +97,15 @@ pub fn render_right_panels(
                 let mut dock = std::mem::take(&mut prefs.right_dock);
                 let ordered = dock.docked_visible_ids(&active);
                 let total = ordered.len();
+                let collapsed_count = ordered.iter().filter(|&&id| dock.is_collapsed(id)).count();
+                let expanded_count = total.saturating_sub(collapsed_count).max(1);
+                let gap_total = total.saturating_sub(1) as f32 * 8.0;
+                let header_total = collapsed_count as f32 * (MIN_SIDEBAR_PANEL_HEIGHT + 10.0);
+                let body_total = (dock_h - gap_total - header_total).max(160.0);
+                let share = body_total / expanded_count as f32;
+                let mut allocated = 0.0_f32;
+                let mut expanded_left = expanded_count;
+                let mut active_tab = prefs.active_utility_tab;
                 let mut close_id: Option<String> = None;
                 let mut pin_id: Option<(String, bool)> = None;
                 let mut float_id: Option<(String, bool)> = None;
@@ -88,15 +118,10 @@ pub fn render_right_panels(
                         if reset {
                             dock.clear_split_height(prev_id);
                         } else if dy.abs() > 0.25 {
-                            let base_h = dock
-                                .split_height(prev_id)
-                                .or_else(|| dock.natural_height(prev_id))
-                                .unwrap_or(260.0);
-                            let max_h = dock
-                                .natural_height(prev_id)
-                                .unwrap_or(560.0)
-                                .max(MIN_SIDEBAR_PANEL_HEIGHT);
-                            let next_h = (base_h + dy).clamp(MIN_SIDEBAR_PANEL_HEIGHT, max_h);
+                            let base_h = dock.split_height(prev_id).unwrap_or(share);
+                            let min_h = MIN_SIDEBAR_PANEL_HEIGHT + 24.0;
+                            let max_h = (body_total - min_h).max(min_h);
+                            let next_h = (base_h + dy).clamp(min_h, max_h);
                             if (next_h - max_h).abs() < 1.0 && dy > 0.0 {
                                 dock.clear_split_height(prev_id);
                             } else {
@@ -107,24 +132,77 @@ pub fn render_right_panels(
 
                     let mut collapsed = dock.is_collapsed(id);
                     let pinned = dock.is_pinned(id);
-                    let has_below = idx + 1 < total;
-                    let split_h = if has_below && !collapsed {
-                        dock.split_height(id)
-                    } else {
-                        None
-                    };
-
-                    let spec = make_panel_spec(id, pinned, false, split_h);
                     let can_up = idx > 0;
                     let can_down = idx + 1 < total;
-                    let out: SidebarPanelOutcome =
-                        sidebar_panel(ui, spec, &mut collapsed, can_up, can_down, |ui| match id {
-                            "layers" => {
-                                render_layers_body(ui, state, layers_ui, &mut intents, semantics)
-                            }
-                            _ => render_history_body(ui, state, &mut intents, semantics),
-                        });
+
+                    // Panels expand to fill the dock; an explicit splitter drag only rebalances
+                    // the share between the panels above/below it.
+                    let panel_h = if collapsed {
+                        None
+                    } else {
+                        expanded_left = expanded_left.saturating_sub(1);
+                        let min_h = MIN_SIDEBAR_PANEL_HEIGHT + 24.0;
+                        let h = if expanded_left == 0 {
+                            (body_total - allocated).max(min_h)
+                        } else {
+                            let want = dock.split_height(id).unwrap_or(share);
+                            let reserve = expanded_left as f32 * 72.0;
+                            want.clamp(min_h, (body_total - allocated - reserve).max(min_h))
+                        };
+                        allocated += h;
+                        Some(h)
+                    };
+
+                    let spec = make_panel_spec(id, pinned, false, panel_h, panel_h, &utility_tabs);
+                    let out: SidebarPanelOutcome = if id == "history" {
+                        sidebar_panel_tabbed(
+                            ui,
+                            spec,
+                            &mut active_tab,
+                            &mut collapsed,
+                            can_up,
+                            can_down,
+                            |ui, tab| {
+                                if tab == 0 {
+                                    render_tool_options_body(ui, state, zoom, &mut intents);
+                                } else {
+                                    render_history_body(ui, state, &mut intents, semantics);
+                                }
+                            },
+                        )
+                    } else {
+                        sidebar_panel(ui, spec, &mut collapsed, can_up, can_down, |ui| {
+                            render_layers_body(ui, state, layers_ui, &mut intents, semantics)
+                        })
+                    };
+                    prefs.active_utility_tab = active_tab;
+                    push_semantic(
+                        semantics,
+                        format!("panel-{id}"),
+                        "panel",
+                        if id == "history" {
+                            "Tool Options / History"
+                        } else {
+                            "Layers"
+                        },
+                        out.response.rect,
+                        false,
+                    );
                     dock.set_collapsed(id, collapsed);
+                    if id == "history" {
+                        for (i, rect) in out.tab_rects.iter().enumerate() {
+                            if let Some(tab) = utility_tabs.get(i) {
+                                push_semantic(
+                                    semantics,
+                                    format!("utility-tab-{i}"),
+                                    "tab",
+                                    tab.label,
+                                    *rect,
+                                    prefs.active_utility_tab == i,
+                                );
+                            }
+                        }
+                    }
                     if out.natural_height_pt > 0.0 {
                         dock.record_natural_height(id, out.natural_height_pt);
                     }
@@ -178,10 +256,11 @@ pub fn render_right_panels(
             ),
         );
         let mut dock = std::mem::take(&mut prefs.right_dock);
+        let mut active_tab = prefs.active_utility_tab;
         for (idx, &id) in floating.iter().enumerate() {
             let mut collapsed = dock.is_collapsed(id);
             let pinned = dock.is_pinned(id);
-            let spec = make_panel_spec(id, pinned, true, None);
+            let spec = make_panel_spec(id, pinned, true, None, None, &utility_tabs);
             let placement = FloatingPanelPlacement {
                 default_pos: egui::pos2(
                     (constrain.right() - 310.0 - idx as f32 * 18.0).max(constrain.left()),
@@ -193,21 +272,51 @@ pub fn render_right_panels(
                 constrain_rect: constrain,
             };
             let mut saved = dock.floating_rect(id);
-            let out = floating_panel(
-                &ctx,
-                spec,
-                placement,
-                saved.as_mut(),
-                &mut collapsed,
-                |ui| match id {
-                    "layers" => render_layers_body(ui, state, layers_ui, &mut intents, semantics),
-                    _ => render_history_body(ui, state, &mut intents, semantics),
-                },
-            );
+            let out = if id == "history" {
+                floating_panel_tabbed(
+                    &ctx,
+                    spec,
+                    &mut active_tab,
+                    placement,
+                    saved.as_mut(),
+                    &mut collapsed,
+                    |ui, tab| {
+                        if tab == 0 {
+                            render_tool_options_body(ui, state, zoom, &mut intents);
+                        } else {
+                            render_history_body(ui, state, &mut intents, semantics);
+                        }
+                    },
+                )
+            } else {
+                floating_panel(
+                    &ctx,
+                    spec,
+                    placement,
+                    saved.as_mut(),
+                    &mut collapsed,
+                    |ui| render_layers_body(ui, state, layers_ui, &mut intents, semantics),
+                )
+            };
+            prefs.active_utility_tab = active_tab;
             if let Some(r) = saved {
                 dock.set_floating_rect(id, r);
             }
             dock.set_collapsed(id, collapsed);
+            if id == "history" {
+                for (i, rect) in out.tab_rects.iter().enumerate() {
+                    if let Some(tab) = utility_tabs.get(i) {
+                        push_semantic(
+                            semantics,
+                            format!("utility-tab-{i}"),
+                            "tab",
+                            tab.label,
+                            *rect,
+                            prefs.active_utility_tab == i,
+                        );
+                    }
+                }
+            }
             if out.close_clicked {
                 match id {
                     "layers" => prefs.show_layers_panel = false,
@@ -225,12 +334,14 @@ pub fn render_right_panels(
     (docked_w, intents)
 }
 
-fn make_panel_spec(
+fn make_panel_spec<'a>(
     id: &'static str,
     pinned: bool,
     floating: bool,
+    min_height_pt: Option<f32>,
     max_height_pt: Option<f32>,
-) -> SidebarPanelSpec<'static> {
+    tabs: &'a [SidebarPanelTab<'a>],
+) -> SidebarPanelSpec<'a> {
     match id {
         "layers" => SidebarPanelSpec {
             id,
@@ -239,6 +350,7 @@ fn make_panel_spec(
             pinned,
             allow_floating: true,
             floating,
+            min_height_pt,
             max_height_pt,
             ..Default::default()
         },
@@ -246,12 +358,118 @@ fn make_panel_spec(
             id,
             title: "History",
             icon: Some(Icon::History),
+            tabs,
             pinned,
             allow_floating: true,
             floating,
+            min_height_pt,
             max_height_pt,
             ..Default::default()
         },
+    }
+}
+
+/// Body of the context-sensitive Tool Options tab in the right sidebar.
+fn render_tool_options_body(
+    ui: &mut Ui,
+    state: &EditorState,
+    zoom: f32,
+    intents: &mut Vec<EditorUiIntent>,
+) {
+    let pal = active_palette(ui.ctx());
+    ui.spacing_mut().item_spacing.y = 6.0;
+
+    match state.active_tool {
+        EditorTool::Move => {
+            if let Some(doc) = state.active_document()
+                && let Some(active_id) = doc.active_layer_id
+                && let Some(layer) = doc.layers.iter().find(|l| l.id == active_id)
+            {
+                ui.label(
+                    egui::RichText::new(format!("Layer: {}", layer.name))
+                        .size(DesignTokens::TEXT_CAPTION)
+                        .color(pal.text_secondary),
+                );
+                ui.label(
+                    egui::RichText::new(format!(
+                        "Offset: ({}, {}) px",
+                        layer.offset_x, layer.offset_y
+                    ))
+                    .size(DesignTokens::TEXT_CAPTION)
+                    .color(pal.text_secondary),
+                );
+                if ui
+                    .add_enabled(!layer.locked, egui::Button::new("Reset Offset"))
+                    .clicked()
+                {
+                    intents.push(EditorUiIntent::Command(EditorCommand::MoveLayer {
+                        layer_id: layer.id,
+                        offset_x: 0,
+                        offset_y: 0,
+                        gesture_id: None,
+                    }));
+                }
+            } else {
+                ui.label(
+                    egui::RichText::new("No active layer")
+                        .size(DesignTokens::TEXT_CAPTION)
+                        .color(pal.text_muted),
+                );
+            }
+        }
+        EditorTool::Hand => {
+            ui.label(
+                egui::RichText::new("Drag canvas to pan")
+                    .size(DesignTokens::TEXT_CAPTION)
+                    .color(pal.text_secondary),
+            );
+            ui.label(
+                egui::RichText::new("Spacebar = temporary hand")
+                    .size(DesignTokens::TEXT_CAPTION)
+                    .color(pal.text_muted),
+            );
+            ui.horizontal(|ui| {
+                if ui.button("Fit").clicked() {
+                    intents.push(EditorUiIntent::ZoomFit);
+                }
+                if ui.button("100%").clicked() {
+                    intents.push(EditorUiIntent::ZoomActualSize);
+                }
+            });
+        }
+        EditorTool::Zoom => {
+            ui.label(
+                egui::RichText::new(format!("Scale: {:.0}%", zoom * 100.0))
+                    .size(DesignTokens::TEXT_CAPTION)
+                    .color(pal.text_secondary),
+            );
+            ui.horizontal(|ui| {
+                if ui.button("-").clicked() {
+                    intents.push(EditorUiIntent::ZoomOut);
+                }
+                if ui.button("+").clicked() {
+                    intents.push(EditorUiIntent::ZoomIn);
+                }
+            });
+            ui.horizontal(|ui| {
+                if ui.button("Fit").clicked() {
+                    intents.push(EditorUiIntent::ZoomFit);
+                }
+                if ui.button("100%").clicked() {
+                    intents.push(EditorUiIntent::ZoomActualSize);
+                }
+            });
+        }
+        other => {
+            ui.label(
+                egui::RichText::new(format!(
+                    "{} is disabled (deferred to post-Phase 9)",
+                    other.short_name()
+                ))
+                .size(DesignTokens::TEXT_CAPTION)
+                .color(pal.text_muted),
+            );
+        }
     }
 }
 
@@ -339,7 +557,7 @@ fn render_layers_body(
 
     egui::ScrollArea::vertical()
         .id_salt("editor_layers_scroll")
-        .max_height(260.0)
+        .max_height(ui.available_height().max(120.0))
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 3.0;
             let total_layers = doc.layers.len();
@@ -799,7 +1017,7 @@ fn render_history_body(
 
     egui::ScrollArea::vertical()
         .id_salt("editor_history_scroll")
-        .max_height(180.0)
+        .max_height(ui.available_height().max(120.0))
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
             for entry in &doc.history {

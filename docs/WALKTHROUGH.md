@@ -131,3 +131,12 @@ Tài liệu tóm tắt các kết quả kiến trúc và kiểm chứng qua từ
   - **Dialog Footer & Deferred Staged Draft (`viewer-gui`, `manager-gui`, `editor-gui`)**: Tất cả 3 hộp thoại Settings áp dụng `DialogFooterSpec::restore_ok_cancel_apply`, thao tác widget chỉ cập nhật bản nháp cho đến khi bấm `Apply` hoặc `OK`; các hộp thoại phụ dùng `ok_cancel` / `close_only` phù hợp.
   - **Refactor `Photon Image Manager`**: Đổi tên trọn vẹn `crates/apps/image-manager/*`, `manager-{protocol,core,host,headless,cli,gui}`, packaging `io.github.tienv2i.Photon.ImageManager*`, config `~/.config/photon-image-manager[-dev]/config.json`, và `ToolbarAction::BackToManager` (`Back to Photon Manager`, giữ `#[serde(alias = "back_to_browser")]` tương thích ngược ở `viewer-protocol`).
   - **Tách Repository & Kiểm chứng Trực tiếp trong `tienv2i/photon`**: Tạo nhánh `wip-legacy` + `legacy` (`8422969`), đưa bộ suite L3 lên `main`, trỏ `fw-*`/`comp-*` sang `https://github.com/tienv2i/photon-framework.git` (kèm `[patch]` mẫu trong `.cargo/config.toml`), pass toàn bộ `just check` + build + 5 script E2E trực tiếp tại `/home/huynhat/Projects/photon`.
+
+## Phase 10.2 — Editor Panel nhiều tab & sidebar full-height (`0.1.7-dev`)
+
+- **Mục tiêu**: Cho phép một panel right sidebar mang nhiều tab trên title, chuyển Tool Options thành panel tab `<Tên công cụ> Options` đứng chung `History`, và chỉnh sidebar ưu tiên mở rộng hết chiều cao, không tự float.
+- **Kết quả chính**:
+  - **`comp-egui-kit::sidebar` (L2)**: `SidebarPanelTab` + `SidebarPanelSpec::tabs` + `sidebar_panel_tabbed` / `floating_panel_tabbed`; tab hover + gạch chân accent, `active_tab` tự kẹp, `tab_rects` trong `SidebarPanelOutcome` cho automation; close/pin/float/collapse/kéo title giữ nguyên (`31/31` unit tests).
+  - **Editor**: Bỏ Tool Options bar dưới document tabs; right dock gom tab động **`Move Options` / `Hand Options` / ... + `History`** (nội dung dời sang `right_panels.rs`), persist `active_utility_tab` tương thích `ui_state.json` cũ. Chiều cao panel tính từ dock thật nên 2 panel chia đều & lấp đầy dock; floating cũ được hạ về dock khi nạp, floating chỉ còn là thao tác chủ động qua nút header.
+  - **Kiểm chứng**: GUI thật XWayland `1.25×` qua IPC `debug screenshot`/`ui-tree`/`ui-action`: click tab History đổi body, chọn Hand đổi nhãn `Hand Options`, full-height ở 1920×988 và 1024×620, Dark + Light; `just check` PASS cả `photon-framework` và `photon`, `Cargo.lock` pin `photon-framework#ee90e2b`.
+

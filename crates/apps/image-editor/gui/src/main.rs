@@ -56,7 +56,7 @@ use tokio::sync::{oneshot, watch};
 use components::canvas_stage::{
     CanvasPipelineState, MoveLayerDragState, parse_hex_rgb, render_canvas_stage,
 };
-use components::doc_tabs::render_doc_tabs_and_tool_options;
+use components::doc_tabs::render_doc_tabs;
 use components::right_panels::{LayerThumbTextureMap, LayersPanelUiState, render_right_panels};
 use components::settings_dialog::render_editor_settings_dialog;
 use components::status_bar::render_status_bar;
@@ -991,8 +991,7 @@ impl eframe::App for EditorEguiApp {
                 if changed {
                     prefs_changed = true;
                 }
-                let tab_intents =
-                    render_doc_tabs_and_tool_options(ui, &state, self.zoom, &mut semantics);
+                let tab_intents = render_doc_tabs(ui, &state, &mut semantics);
                 all_intents.extend(tab_intents);
             })
             .response
@@ -1049,6 +1048,7 @@ impl eframe::App for EditorEguiApp {
                 f32::from(self.config.workspace.right_sidebar_width),
                 top_h,
                 bot_h,
+                self.zoom,
                 &mut semantics,
             )
         };

@@ -13,6 +13,9 @@ use editor_protocol::{ConfigAntiAliasingMode, ConfigFontChoice, ConfigThemeMode,
 use fw_storage::{load_json_or_recover, write_json_atomically};
 use serde::{Deserialize, Serialize};
 
+/// Panel ids hosted by the Editor right dock (see `components::right_panels::RIGHT_IDS`).
+const RIGHT_DOCK_PANEL_IDS: [&str; 2] = ["layers", "history"];
+
 #[derive(Debug, Clone)]
 pub struct EditorUiPrefs {
     pub theme_mode: ThemeMode,
@@ -25,6 +28,8 @@ pub struct EditorUiPrefs {
     pub anti_aliasing: AntiAliasingMode,
     pub show_layers_panel: bool,
     pub show_history_panel: bool,
+    /// Active tab inside the right utility panel: `0` = Tool Options, `1` = History.
+    pub active_utility_tab: usize,
     pub right_dock: SidebarDockState,
     pub show_settings_dialog: bool,
     pub settings_tab: usize,
@@ -43,6 +48,7 @@ impl Default for EditorUiPrefs {
             anti_aliasing: AntiAliasingMode::Smooth,
             show_layers_panel: true,
             show_history_panel: true,
+            active_utility_tab: 0,
             right_dock: SidebarDockState::new(&["layers", "history"]),
             show_settings_dialog: false,
             settings_tab: 0,
@@ -58,6 +64,7 @@ pub struct EditorPersistedUiState {
     pub right_sidebar_width: u16,
     pub show_layers_panel: bool,
     pub show_history_panel: bool,
+    pub active_utility_tab: usize,
     pub right_dock: SidebarDockState,
 }
 
@@ -69,6 +76,7 @@ impl Default for EditorPersistedUiState {
             right_sidebar_width: 288,
             show_layers_panel: true,
             show_history_panel: true,
+            active_utility_tab: 0,
             right_dock: SidebarDockState::new(&["layers", "history"]),
         }
     }
@@ -133,7 +141,14 @@ impl EditorUiPrefs {
     pub fn apply_ui_state(&mut self, saved: &EditorPersistedUiState) {
         self.show_layers_panel = saved.show_layers_panel;
         self.show_history_panel = saved.show_history_panel;
+        self.active_utility_tab = saved.active_utility_tab;
         self.right_dock = saved.right_dock.clone();
+        // The right dock always starts docked and full-height. Floating stays available as an
+        // explicit per-panel header action, but a stale floating layout from an earlier session
+        // must never resurface as a surprise window.
+        for id in RIGHT_DOCK_PANEL_IDS {
+            self.right_dock.set_floating(id, false);
+        }
     }
 
     pub fn to_persisted_ui_state(
@@ -148,6 +163,7 @@ impl EditorUiPrefs {
             right_sidebar_width: cfg.workspace.right_sidebar_width.clamp(220, 560),
             show_layers_panel: self.show_layers_panel,
             show_history_panel: self.show_history_panel,
+            active_utility_tab: self.active_utility_tab,
             right_dock: self.right_dock.clone(),
         }
     }

@@ -603,6 +603,15 @@ fn render_desktop_menu(
     let mut is_open = true;
     let doc = state.active_document();
     let has_doc = doc.is_some();
+    let has_doc_path = doc
+        .and_then(|d| d.save_path.as_deref().or(d.path.as_deref()))
+        .is_some();
+    let has_raster_layer = doc
+        .and_then(|d| {
+            d.active_layer_id
+                .and_then(|aid| d.layers.iter().find(|l| l.id == aid))
+        })
+        .is_some_and(|l| l.kind == editor_protocol::LayerKind::Raster && l.pixel_tile_count > 0);
     let can_undo = doc.map(|d| d.can_undo).unwrap_or(false);
     let can_redo = doc.map(|d| d.can_redo).unwrap_or(false);
     let active_layer = doc.and_then(|d| {
@@ -669,6 +678,25 @@ fn render_desktop_menu(
             }),
             PopupMenuEntry::Separator,
             PopupMenuEntry::Item(PopupMenuItem {
+                id: "open-viewer",
+                label: "Open in Image Viewer",
+                shortcut: "",
+                icon: Some(Icon::Viewer),
+                enabled: has_doc_path,
+                active: false,
+                danger: false,
+            }),
+            PopupMenuEntry::Item(PopupMenuItem {
+                id: "reveal-manager",
+                label: "Reveal in File Manager",
+                shortcut: "",
+                icon: Some(Icon::FolderOpen),
+                enabled: has_doc_path,
+                active: false,
+                danger: false,
+            }),
+            PopupMenuEntry::Separator,
+            PopupMenuEntry::Item(PopupMenuItem {
                 id: "quit",
                 label: "Quit",
                 shortcut: "Ctrl+Q",
@@ -694,6 +722,43 @@ fn render_desktop_menu(
                 shortcut: "Ctrl+Shift+Z",
                 icon: Some(Icon::Redo),
                 enabled: can_redo,
+                active: false,
+                danger: false,
+            }),
+            PopupMenuEntry::Separator,
+            PopupMenuEntry::Item(PopupMenuItem {
+                id: "copy-layer",
+                label: "Copy Layer",
+                shortcut: "Ctrl+C",
+                icon: Some(Icon::Copy),
+                enabled: has_raster_layer,
+                active: false,
+                danger: false,
+            }),
+            PopupMenuEntry::Item(PopupMenuItem {
+                id: "copy-merged",
+                label: "Copy Merged",
+                shortcut: "Ctrl+Shift+C",
+                icon: Some(Icon::Duplicate),
+                enabled: has_doc,
+                active: false,
+                danger: false,
+            }),
+            PopupMenuEntry::Item(PopupMenuItem {
+                id: "cut-layer",
+                label: "Cut Layer",
+                shortcut: "Ctrl+X",
+                icon: Some(Icon::Crop),
+                enabled: has_raster_layer && active_layer.is_some_and(|l| !l.locked),
+                active: false,
+                danger: false,
+            }),
+            PopupMenuEntry::Item(PopupMenuItem {
+                id: "paste",
+                label: "Paste",
+                shortcut: "Ctrl+V",
+                icon: Some(Icon::Paste),
+                enabled: true,
                 active: false,
                 danger: false,
             }),
@@ -903,9 +968,15 @@ fn render_desktop_menu(
             "save" => intents.push(EditorUiIntent::SaveDialog),
             "save-as" => intents.push(EditorUiIntent::SaveAsDialog),
             "export" => intents.push(EditorUiIntent::ExportDialog),
+            "open-viewer" => intents.push(EditorUiIntent::OpenInViewerRequested),
+            "reveal-manager" => intents.push(EditorUiIntent::RevealInManagerRequested),
             "quit" => intents.push(EditorUiIntent::QuitApp),
             "undo" => intents.push(EditorUiIntent::Command(EditorCommand::Undo)),
             "redo" => intents.push(EditorUiIntent::Command(EditorCommand::Redo)),
+            "copy-layer" => intents.push(EditorUiIntent::CopyLayerRequested),
+            "copy-merged" => intents.push(EditorUiIntent::CopyMergedRequested),
+            "cut-layer" => intents.push(EditorUiIntent::CutLayerRequested),
+            "paste" => intents.push(EditorUiIntent::PasteClipboardRequested { at_doc_pos: None }),
             "settings" => intents.push(EditorUiIntent::OpenSettingsDialog),
             "add-layer" => intents.push(EditorUiIntent::Command(EditorCommand::AddEmptyLayer {
                 name: None,

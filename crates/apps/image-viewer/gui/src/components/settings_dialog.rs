@@ -8,11 +8,12 @@ use comp_egui_kit::{
     FONT_SCALE_PCT_MAX, FONT_SCALE_PCT_MIN, FontChoice, Icon, OrganizerItem, ScrubberSpec,
     SegmentOption, ThemeMode, UI_SCALE_PCT_MAX, UI_SCALE_PCT_MIN, active_palette,
     color_picker_dialog, dual_list_organizer_with_priority, labeled_scrubber,
-    preset_color_dropdown, section_heading, segmented_control_sized, setting_dimensions_row,
-    setting_row, setting_toggle_row, settings_dialog,
+    preset_color_dropdown, section_heading, segmented_control_sized, setting_companion_app_row,
+    setting_dimensions_row, setting_row, setting_toggle_row, settings_dialog,
 };
 use comp_egui_viewport::{SemanticCollector, ViewportSemanticNode};
 use egui::{ComboBox, Context, Id};
+use fw_protocol::CompanionAppMode;
 use viewer_protocol::{
     IoModeSetting, QuickToolbarAlign, StartupWindowFitMode, ViewerConfig, ViewerQuickActionId,
     ViewportBackground, WindowInstanceMode,
@@ -72,9 +73,36 @@ fn commit_viewer_draft(
     *config = normalized_viewer_cfg(&draft.prefs, &draft.config);
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewerCompanionRole {
+    Editor,
+    Manager,
+}
+
+/// Apply an executable chosen via the OS file picker into the open Viewer Settings draft.
+pub fn apply_picked_companion_command_to_draft(
+    ctx: &Context,
+    role: ViewerCompanionRole,
+    command: String,
+) {
+    let draft_id = Id::unique("viewer_settings_draft_state");
+    ctx.data_mut(|d| {
+        if let Some(mut draft) = d.get_temp::<ViewerSettingsDraft>(draft_id) {
+            let slot = match role {
+                ViewerCompanionRole::Editor => &mut draft.config.apps.editor,
+                ViewerCompanionRole::Manager => &mut draft.config.apps.manager,
+            };
+            slot.mode = CompanionAppMode::Custom;
+            slot.custom_command = Some(command);
+            d.insert_temp(draft_id, draft);
+        }
+    });
+}
+
 pub struct SettingsRenderOutcome {
     pub config_changed: bool,
     pub io_mode_changed: bool,
+    pub browse_companion_role: Option<ViewerCompanionRole>,
 }
 
 const SETTINGS_TABS: [(&str, &str); 4] = [
@@ -99,14 +127,15 @@ fn viewer_quick_icon(id: ViewerQuickActionId) -> Icon {
         ViewerQuickActionId::OpenFile => Icon::OpenFile,
         ViewerQuickActionId::OpenFolder => Icon::FolderOpen,
         ViewerQuickActionId::Refresh => Icon::Refresh,
-        ViewerQuickActionId::ZoomIn => Icon::ZoomIn,
+        ViewerQuickActionId::ZoomGroup | ViewerQuickActionId::ZoomIn => Icon::ZoomIn,
         ViewerQuickActionId::ZoomOut => Icon::ZoomOut,
         ViewerQuickActionId::ActualSize => Icon::ActualSize,
         ViewerQuickActionId::FitWindow => Icon::FitView,
+        ViewerQuickActionId::ActionGroup => Icon::RotateRight,
         ViewerQuickActionId::FlipH => Icon::FlipHorizontal,
         ViewerQuickActionId::FlipV => Icon::FlipVertical,
+        ViewerQuickActionId::NavGroup | ViewerQuickActionId::Fullscreen => Icon::Fullscreen,
         ViewerQuickActionId::Prev => Icon::ChevronLeft,
-        ViewerQuickActionId::Fullscreen => Icon::Fullscreen,
         ViewerQuickActionId::Next => Icon::ChevronRight,
         ViewerQuickActionId::RotateLeft => Icon::RotateLeft,
         ViewerQuickActionId::RotateRight => Icon::RotateRight,
@@ -118,6 +147,7 @@ fn viewer_quick_icon(id: ViewerQuickActionId) -> Icon {
         ViewerQuickActionId::Filmstrip => Icon::Filmstrip,
         ViewerQuickActionId::ColorAdjust => Icon::ColorTune,
         ViewerQuickActionId::Inspector => Icon::Info,
+        ViewerQuickActionId::Edit => Icon::Edit,
         ViewerQuickActionId::BackToManager => Icon::ArrowLeft,
     }
 }
@@ -141,6 +171,7 @@ pub fn render_settings_dialog(
         return SettingsRenderOutcome {
             config_changed: false,
             io_mode_changed: false,
+            browse_companion_role: None,
         };
     }
 
@@ -155,6 +186,7 @@ pub fn render_settings_dialog(
 
     let mut open = prefs.show_settings_dialog;
     let mut tab_idx = prefs.settings_tab;
+    let mut browse_companion_role: Option<ViewerCompanionRole> = None;
     let pal = active_palette(ctx);
     let mut custom_picker_open = ctx
         .data(|d| d.get_temp::<bool>(picker_open_id))
@@ -503,6 +535,37 @@ pub fn render_settings_dialog(
                         },
                     );
                     config.window.max_screen_pct = pct.round().clamp(50.0, 96.0) as u8;
+
+                    ui.add_space(10.0);
+                    section_heading(ui, "Companion Applications");
+                    ui.add_space(4.0);
+                    let mut ed_idx = config.apps.editor.mode.as_index();
+                    if setting_companion_app_row(
+                        ui,
+                        "viewer_app_editor",
+                        "Image Editor",
+                        "Editor Command",
+                        "/usr/bin/gimp or command",
+                        &mut ed_idx,
+                        &mut config.apps.editor.custom_command,
+                    ) {
+                        browse_companion_role = Some(ViewerCompanionRole::Editor);
+                    }
+                    config.apps.editor.mode = CompanionAppMode::from_index(ed_idx);
+
+                    let mut mgr_idx = config.apps.manager.mode.as_index();
+                    if setting_companion_app_row(
+                        ui,
+                        "viewer_app_manager",
+                        "File / Image Manager",
+                        "Manager Command",
+                        "dolphin --select {path}",
+                        &mut mgr_idx,
+                        &mut config.apps.manager.custom_command,
+                    ) {
+                        browse_companion_role = Some(ViewerCompanionRole::Manager);
+                    }
+                    config.apps.manager.mode = CompanionAppMode::from_index(mgr_idx);
                 }
                 2 => {
                     section_heading(ui, "Toolbar Layout & Quick Actions");
@@ -558,12 +621,15 @@ pub fn render_settings_dialog(
                                 ViewerQuickActionId::OpenFile => "qa-open-file",
                                 ViewerQuickActionId::OpenFolder => "qa-open-folder",
                                 ViewerQuickActionId::Refresh => "qa-refresh",
+                                ViewerQuickActionId::ZoomGroup => "qa-zoom-group",
                                 ViewerQuickActionId::ZoomIn => "qa-zoom-in",
                                 ViewerQuickActionId::ZoomOut => "qa-zoom-out",
                                 ViewerQuickActionId::ActualSize => "qa-actual-size",
                                 ViewerQuickActionId::FitWindow => "qa-fit-window",
+                                ViewerQuickActionId::ActionGroup => "qa-action-group",
                                 ViewerQuickActionId::FlipH => "qa-flip-h",
                                 ViewerQuickActionId::FlipV => "qa-flip-v",
+                                ViewerQuickActionId::NavGroup => "qa-nav-group",
                                 ViewerQuickActionId::Prev => "qa-prev",
                                 ViewerQuickActionId::Fullscreen => "qa-fullscreen",
                                 ViewerQuickActionId::Next => "qa-next",
@@ -577,6 +643,7 @@ pub fn render_settings_dialog(
                                 ViewerQuickActionId::Filmstrip => "qa-filmstrip",
                                 ViewerQuickActionId::ColorAdjust => "qa-color",
                                 ViewerQuickActionId::Inspector => "qa-inspector",
+                                ViewerQuickActionId::Edit => "qa-edit",
                                 ViewerQuickActionId::BackToManager => "qa-back-manager",
                             },
                             label: id.short_label(),
@@ -823,6 +890,7 @@ pub fn render_settings_dialog(
     SettingsRenderOutcome {
         config_changed,
         io_mode_changed,
+        browse_companion_role,
     }
 }
 
@@ -851,6 +919,7 @@ mod tests {
             let mut out_res = SettingsRenderOutcome {
                 config_changed: false,
                 io_mode_changed: false,
+                browse_companion_role: None,
             };
             let mut raw = ctx.run_ui(
                 egui::RawInput {

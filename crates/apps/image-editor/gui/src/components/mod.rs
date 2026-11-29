@@ -9,7 +9,7 @@ pub mod tool_rail;
 pub mod top_bar;
 
 use comp_egui_viewport::{SemanticCollector, ViewportSemanticNode};
-use editor_protocol::{EditorCommand, LayerId};
+use editor_protocol::{DocumentId, EditorCommand, LayerId};
 use egui::Rect;
 
 pub const TOOLBAR_BTN_SIZE: f32 = 24.0;
@@ -53,6 +53,16 @@ pub enum ColorPickerTarget {
 }
 
 #[derive(Debug, Clone)]
+pub struct PasteOptionsState {
+    pub doc_id: DocumentId,
+    pub layer_id: LayerId,
+    pub layer_name: String,
+    pub width: u32,
+    pub height: u32,
+    pub paste_cursor_offset: Option<[i32; 2]>,
+}
+
+#[derive(Debug, Clone)]
 pub enum EditorUiIntent {
     Command(EditorCommand),
     OpenNewDocModal,
@@ -68,6 +78,14 @@ pub enum EditorUiIntent {
     ZoomOut,
     ZoomFit,
     ZoomActualSize,
+    CopyLayerRequested,
+    CopyMergedRequested,
+    CutLayerRequested,
+    PasteClipboardRequested { at_doc_pos: Option<[i32; 2]> },
+    NewDocumentFromClipboardRequested,
+    DismissPasteOptions,
+    OpenInViewerRequested,
+    RevealInManagerRequested,
     OpenColorPicker(ColorPickerTarget),
     StartRenameLayer(LayerId, String),
     QuitApp,

@@ -44,6 +44,7 @@ pub enum ManagerUiIntent {
     TrashRequested(Vec<String>),
     DeletePermanentlyPrompt(Vec<String>),
     OpenInViewerRequested(String),
+    EditInEditorRequested(String),
     OpenExternallyRequested(String),
     OpenWithRequested(String),
     ToggleFolderExpand(String),

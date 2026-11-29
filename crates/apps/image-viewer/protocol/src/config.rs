@@ -5,6 +5,7 @@
 
 use std::collections::BTreeMap;
 
+use fw_protocol::CompanionAppSpec;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -465,12 +466,15 @@ pub enum ViewerQuickActionId {
     OpenFile,
     OpenFolder,
     Refresh,
+    ZoomGroup,
     ZoomIn,
     ZoomOut,
     ActualSize,
     FitWindow,
+    ActionGroup,
     FlipH,
     FlipV,
+    NavGroup,
     Prev,
     Fullscreen,
     Next,
@@ -484,22 +488,26 @@ pub enum ViewerQuickActionId {
     Filmstrip,
     ColorAdjust,
     Inspector,
+    Edit,
     #[serde(alias = "back_to_browser")]
     BackToManager,
 }
 
 impl ViewerQuickActionId {
-    pub const ALL: [Self; 24] = [
+    pub const ALL: [Self; 28] = [
         Self::Separator,
         Self::OpenFile,
         Self::OpenFolder,
         Self::Refresh,
+        Self::ZoomGroup,
         Self::ZoomIn,
         Self::ZoomOut,
         Self::ActualSize,
         Self::FitWindow,
+        Self::ActionGroup,
         Self::FlipH,
         Self::FlipV,
+        Self::NavGroup,
         Self::Prev,
         Self::Fullscreen,
         Self::Next,
@@ -513,6 +521,7 @@ impl ViewerQuickActionId {
         Self::Filmstrip,
         Self::ColorAdjust,
         Self::Inspector,
+        Self::Edit,
         Self::BackToManager,
     ];
 
@@ -522,12 +531,15 @@ impl ViewerQuickActionId {
             Self::OpenFile => "Open File (Ctrl+O)",
             Self::OpenFolder => "Open Folder (Ctrl+Shift+O)",
             Self::Refresh => "Refresh (F5)",
+            Self::ZoomGroup => "Zoom Group (In / Out / 1:1 / Fit)",
             Self::ZoomIn => "Zoom In (+)",
             Self::ZoomOut => "Zoom Out (-)",
             Self::ActualSize => "Actual Size (1:1 / Ctrl+0)",
             Self::FitWindow => "Fit Window (0)",
+            Self::ActionGroup => "Action Group (Flip & Rotate)",
             Self::FlipH => "Flip Horizontal (H)",
             Self::FlipV => "Flip Vertical (Shift+H)",
+            Self::NavGroup => "Back / Fullscreen / Next",
             Self::Prev => "Previous Image (Left)",
             Self::Fullscreen => "Fullscreen (F11)",
             Self::Next => "Next Image (Right)",
@@ -541,6 +553,7 @@ impl ViewerQuickActionId {
             Self::Filmstrip => "Filmstrip Toggle (F)",
             Self::ColorAdjust => "Color & Light (A)",
             Self::Inspector => "Image Inspector (I)",
+            Self::Edit => "Edit Image (E)",
             Self::BackToManager => "Back to Manager",
         }
     }
@@ -553,12 +566,15 @@ impl ViewerQuickActionId {
             Self::OpenFile => "Open File",
             Self::OpenFolder => "Open Folder",
             Self::Refresh => "Refresh",
+            Self::ZoomGroup => "Zoom Group",
             Self::ZoomIn => "Zoom In",
             Self::ZoomOut => "Zoom Out",
             Self::ActualSize => "Actual Size 1:1",
             Self::FitWindow => "Fit Window",
+            Self::ActionGroup => "Action Group",
             Self::FlipH => "Flip Horizontal",
             Self::FlipV => "Flip Vertical",
+            Self::NavGroup => "Back / Full / Next",
             Self::Prev => "Previous Image",
             Self::Fullscreen => "Fullscreen",
             Self::Next => "Next Image",
@@ -572,6 +588,7 @@ impl ViewerQuickActionId {
             Self::Filmstrip => "Filmstrip Toggle",
             Self::ColorAdjust => "Color & Light",
             Self::Inspector => "Image Inspector",
+            Self::Edit => "Edit Image",
             Self::BackToManager => "Back to Manager",
         }
     }
@@ -581,21 +598,11 @@ fn default_viewer_quick_order() -> Vec<ViewerQuickActionId> {
     vec![
         ViewerQuickActionId::Refresh,
         ViewerQuickActionId::Separator,
-        ViewerQuickActionId::ZoomIn,
-        ViewerQuickActionId::ZoomOut,
-        ViewerQuickActionId::ActualSize,
-        ViewerQuickActionId::FitWindow,
+        ViewerQuickActionId::ZoomGroup,
         ViewerQuickActionId::Separator,
-        ViewerQuickActionId::FlipH,
-        ViewerQuickActionId::FlipV,
+        ViewerQuickActionId::ActionGroup,
         ViewerQuickActionId::Separator,
-        ViewerQuickActionId::Prev,
-        ViewerQuickActionId::Fullscreen,
-        ViewerQuickActionId::Next,
-        ViewerQuickActionId::Separator,
-        ViewerQuickActionId::RotateLeft,
-        ViewerQuickActionId::RotateRight,
-        ViewerQuickActionId::ResetRotate,
+        ViewerQuickActionId::NavGroup,
         ViewerQuickActionId::Separator,
         ViewerQuickActionId::ViewSingle,
         ViewerQuickActionId::ViewDual,
@@ -606,15 +613,15 @@ fn default_viewer_quick_order() -> Vec<ViewerQuickActionId> {
         ViewerQuickActionId::ColorAdjust,
         ViewerQuickActionId::Inspector,
         ViewerQuickActionId::Separator,
+        ViewerQuickActionId::Edit,
         ViewerQuickActionId::BackToManager,
     ]
 }
 
 fn default_viewer_quick_pinned() -> Vec<ViewerQuickActionId> {
     vec![
-        ViewerQuickActionId::Prev,
-        ViewerQuickActionId::Fullscreen,
-        ViewerQuickActionId::Next,
+        ViewerQuickActionId::NavGroup,
+        ViewerQuickActionId::Edit,
         ViewerQuickActionId::BackToManager,
     ]
 }
@@ -742,6 +749,35 @@ impl ViewerQuickActionConfig {
     pub fn is_pinned(&self, id: ViewerQuickActionId) -> bool {
         id != ViewerQuickActionId::Separator && self.pinned.contains(&id)
     }
+
+    pub fn is_effectively_pinned(&self, id: ViewerQuickActionId) -> bool {
+        if self.is_pinned(id) {
+            return true;
+        }
+        let parent_group = match id {
+            ViewerQuickActionId::ZoomIn
+            | ViewerQuickActionId::ZoomOut
+            | ViewerQuickActionId::ActualSize
+            | ViewerQuickActionId::FitWindow => Some(ViewerQuickActionId::ZoomGroup),
+            ViewerQuickActionId::FlipH
+            | ViewerQuickActionId::FlipV
+            | ViewerQuickActionId::RotateLeft
+            | ViewerQuickActionId::RotateRight
+            | ViewerQuickActionId::ResetRotate => Some(ViewerQuickActionId::ActionGroup),
+            ViewerQuickActionId::Prev
+            | ViewerQuickActionId::Fullscreen
+            | ViewerQuickActionId::Next => Some(ViewerQuickActionId::NavGroup),
+            _ => None,
+        };
+        parent_group.is_some_and(|g| self.pinned.contains(&g))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct ViewerCompanionAppsConfig {
+    pub editor: CompanionAppSpec,
+    pub manager: CompanionAppSpec,
 }
 
 /// Durable user & policy configuration specific to `photon-image-viewer` (`config.json`).
@@ -765,6 +801,8 @@ pub struct ViewerConfig {
     pub reader: ReaderConfig,
     #[serde(default)]
     pub quick_actions: ViewerQuickActionConfig,
+    #[serde(default)]
+    pub apps: ViewerCompanionAppsConfig,
 }
 
 impl Default for ViewerConfig {
@@ -779,6 +817,7 @@ impl Default for ViewerConfig {
             window: WindowConfig::default(),
             reader: ReaderConfig::default(),
             quick_actions: ViewerQuickActionConfig::default(),
+            apps: ViewerCompanionAppsConfig::default(),
         }
     }
 }
@@ -814,6 +853,8 @@ impl ViewerConfig {
             .clamp(self.window.min_height_pt, 4320);
         self.reader.manga_page_gap_pt = self.reader.manga_page_gap_pt.clamp(0, 64);
         self.quick_actions = self.quick_actions.sanitized();
+        self.apps.editor = self.apps.editor.sanitized();
+        self.apps.manager = self.apps.manager.sanitized();
         self
     }
 }
@@ -983,8 +1024,16 @@ mod tests {
         assert!(sanitized.contains(ViewerQuickActionId::Prev));
         assert!(sanitized.contains(ViewerQuickActionId::Fullscreen));
         assert!(sanitized.contains(ViewerQuickActionId::Next));
-        assert!(sanitized.is_pinned(ViewerQuickActionId::Prev));
-        assert!(sanitized.is_pinned(ViewerQuickActionId::Fullscreen));
-        assert!(sanitized.is_pinned(ViewerQuickActionId::Next));
+        assert!(sanitized.is_effectively_pinned(ViewerQuickActionId::Prev));
+        assert!(sanitized.is_effectively_pinned(ViewerQuickActionId::Fullscreen));
+        assert!(sanitized.is_effectively_pinned(ViewerQuickActionId::Next));
+
+        let def_cfg = ViewerQuickActionConfig::default();
+        assert!(def_cfg.contains(ViewerQuickActionId::ZoomGroup));
+        assert!(def_cfg.contains(ViewerQuickActionId::ActionGroup));
+        assert!(def_cfg.contains(ViewerQuickActionId::NavGroup));
+        assert!(def_cfg.contains(ViewerQuickActionId::Edit));
+        assert!(def_cfg.is_pinned(ViewerQuickActionId::Edit));
+        assert!(def_cfg.is_pinned(ViewerQuickActionId::NavGroup));
     }
 }

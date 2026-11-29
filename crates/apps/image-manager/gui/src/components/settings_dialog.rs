@@ -6,11 +6,12 @@ use comp_egui_kit::{
     AntiAliasingMode, DesignTokens, DialogAction, DialogFooterSpec, FONT_SCALE_PCT_MAX,
     FONT_SCALE_PCT_MIN, FontChoice, Icon, OrganizerItem, ScrubberSpec, SegmentOption, ThemeMode,
     UI_SCALE_PCT_MAX, UI_SCALE_PCT_MIN, active_palette, dual_list_organizer, labeled_scrubber,
-    section_heading, segmented_control_sized, setting_dimensions_row, setting_row,
-    setting_toggle_row, settings_dialog, sized_button,
+    section_heading, segmented_control_sized, setting_companion_app_row, setting_dimensions_row,
+    setting_row, setting_toggle_row, settings_dialog, sized_button,
 };
 use comp_egui_viewport::{SemanticCollector, ViewportSemanticNode};
 use egui::{ComboBox, Context, Id, TextEdit};
+use fw_protocol::CompanionAppMode;
 use manager_protocol::{
     IoModeSetting, ManagerConfig, ManagerQuickActionId, ManagerSortField, ManagerSortOrder,
     ManagerThumbSize, ManagerViewMode, StartupFolderMode,
@@ -87,10 +88,39 @@ const SETTINGS_TABS: [(&str, &str); 4] = [
     ("cache", "Cache & I/O"),
 ];
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManagerCompanionRole {
+    Viewer,
+    Editor,
+    Manager,
+}
+
+/// Apply an executable chosen via the OS file picker into the open Manager Settings draft.
+pub fn apply_picked_companion_command_to_draft(
+    ctx: &Context,
+    role: ManagerCompanionRole,
+    command: String,
+) {
+    let draft_id = manager_draft_id();
+    ctx.data_mut(|d| {
+        if let Some(mut draft) = d.get_temp::<ManagerSettingsDraft>(draft_id) {
+            let slot = match role {
+                ManagerCompanionRole::Viewer => &mut draft.config.apps.viewer,
+                ManagerCompanionRole::Editor => &mut draft.config.apps.editor,
+                ManagerCompanionRole::Manager => &mut draft.config.apps.manager,
+            };
+            slot.mode = CompanionAppMode::Custom;
+            slot.custom_command = Some(command);
+            d.insert_temp(draft_id, draft);
+        }
+    });
+}
+
 pub struct ManagerSettingsOutcome {
     pub config_changed: bool,
     pub io_mode_changed: bool,
     pub browse_custom_folder_requested: bool,
+    pub browse_companion_role: Option<ManagerCompanionRole>,
 }
 
 fn thumb_size_label(s: ManagerThumbSize) -> &'static str {
@@ -148,6 +178,7 @@ pub fn render_manager_settings_dialog(
             config_changed: false,
             io_mode_changed: false,
             browse_custom_folder_requested: false,
+            browse_companion_role: None,
         };
     }
 
@@ -163,6 +194,7 @@ pub fn render_manager_settings_dialog(
     let mut open = prefs.show_settings_dialog;
     let mut tab_idx = prefs.settings_tab;
     let mut browse_custom_folder_requested = false;
+    let mut browse_companion_role: Option<ManagerCompanionRole> = None;
     let pal = active_palette(ctx);
     let is_dirty = manager_draft_differs_from_live(&draft, &before_prefs, &before_cfg);
     let footer_spec = DialogFooterSpec::restore_ok_cancel_apply(is_dirty);
@@ -519,6 +551,51 @@ pub fn render_manager_settings_dialog(
                         &mut config.manager.show_hidden,
                         "Show dot-files by default",
                     );
+
+                    ui.add_space(10.0);
+                    section_heading(ui, "Companion Applications");
+                    ui.add_space(4.0);
+                    let mut vw_idx = config.apps.viewer.mode.as_index();
+                    if setting_companion_app_row(
+                        ui,
+                        "manager_app_viewer",
+                        "Image Viewer",
+                        "Viewer Command",
+                        "feh or command",
+                        &mut vw_idx,
+                        &mut config.apps.viewer.custom_command,
+                    ) {
+                        browse_companion_role = Some(ManagerCompanionRole::Viewer);
+                    }
+                    config.apps.viewer.mode = CompanionAppMode::from_index(vw_idx);
+
+                    let mut ed_idx = config.apps.editor.mode.as_index();
+                    if setting_companion_app_row(
+                        ui,
+                        "manager_app_editor",
+                        "Image Editor",
+                        "Editor Command",
+                        "/usr/bin/gimp or command",
+                        &mut ed_idx,
+                        &mut config.apps.editor.custom_command,
+                    ) {
+                        browse_companion_role = Some(ManagerCompanionRole::Editor);
+                    }
+                    config.apps.editor.mode = CompanionAppMode::from_index(ed_idx);
+
+                    let mut mgr_idx = config.apps.manager.mode.as_index();
+                    if setting_companion_app_row(
+                        ui,
+                        "manager_app_manager",
+                        "File Manager",
+                        "Manager Command",
+                        "dolphin --select {path}",
+                        &mut mgr_idx,
+                        &mut config.apps.manager.custom_command,
+                    ) {
+                        browse_companion_role = Some(ManagerCompanionRole::Manager);
+                    }
+                    config.apps.manager.mode = CompanionAppMode::from_index(mgr_idx);
                 }
                 2 => {
                     section_heading(ui, "Customize Quick Actions");
@@ -783,5 +860,6 @@ pub fn render_manager_settings_dialog(
         config_changed,
         io_mode_changed,
         browse_custom_folder_requested,
+        browse_companion_role,
     }
 }

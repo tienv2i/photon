@@ -43,9 +43,9 @@
 
 ## 5. Trạng thái Build/Test & Lệnh Kiểm chứng
 
-- **Kết quả thực tế (`0.1.7-dev`, `Cargo.lock` khóa `photon-framework#e898bae`, bản `dev`)**:
-  - `just check` + `cargo check --locked --workspace --all-targets`: **PASS** (`18` L3 crates, `0` warnings).
-  - `just build viewer --with-headless`, `just build manager --with-headless`, `just build editor --with-headless`: **PASS**.
+- **Kết quả thực tế (`0.1.7-dev`, `Cargo.lock` khóa `photon-framework#8b4546fd`, bản `dev`)**:
+  - `just check` + `cargo check --locked --workspace --all-targets`: **PASS** (`18` L3 crates, `55` unit tests, `0` warnings).
+  - `just build viewer`, `just build manager`, `just build editor`: **PASS** + live GUI smoke verification (Viewer `Edit` + `ZoomGroup`/`ActionGroup`/`NavGroup`, 3-app Companion Apps settings, Editor File/Edit menus) PASS.
   - Đủ **8 script kiểm thử & benchmark đệ qui**: `bench_phase3_storage.py`, `verify_phase4_open_and_formats.py`, `verify_phase5_glow_tiled_lod.py`, `verify_phase6_ux_reader_modes.py`, `verify_phase7_manager.py`, `verify_phase8_containers_and_streaming.py`, `verify_phase9_editor.py`, `verify_e2e_and_bench.py`: **ALL PASS**.
   - Kiểm chứng live backend: **KDE Plasma Wayland**, **X11 via Xwayland** (Viewer/Manager/Editor), **GNOME X11/Wayland `GDK_SCALE=2` sim** (**0** double scaling); **Windows** có CI `windows-latest` cho 9 crates `*-{protocol,core,cli}`.
 - **Lệnh kiểm chứng chuẩn**:

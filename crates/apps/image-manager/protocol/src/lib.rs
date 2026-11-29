@@ -13,9 +13,9 @@ use serde::{Deserialize, Serialize};
 
 pub use config::{
     AppearanceConfig, ConfigAntiAliasingMode, ConfigFontChoice, ConfigThemeMode, IoModeSetting,
-    MANAGER_CONFIG_VERSION, ManagerBehaviorConfig, ManagerCacheConfig, ManagerConfig,
-    ManagerQuickActionConfig, ManagerQuickActionId, ManagerSortField, ManagerSortOrder,
-    ManagerThumbSize, ManagerViewMode, StartupFolderMode, ThumbDiagnostics,
+    MANAGER_CONFIG_VERSION, ManagerBehaviorConfig, ManagerCacheConfig, ManagerCompanionAppsConfig,
+    ManagerConfig, ManagerQuickActionConfig, ManagerQuickActionId, ManagerSortField,
+    ManagerSortOrder, ManagerThumbSize, ManagerViewMode, StartupFolderMode, ThumbDiagnostics,
 };
 
 pub const MANAGER_APP_SLUG: &str = "photon-image-manager";

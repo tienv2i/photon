@@ -2129,3 +2129,63 @@ fn fractional_zoom_510px_tile_seam_guard_borders_match() {
         assert_eq!(px(&t0.rgba8, 511, y + 1), px(&t1.rgba8, 1, y + 1));
     }
 }
+
+#[test]
+fn clipboard_copy_layer_copy_merged_and_paste_undo_redo_work() {
+    let doc_store = crate::new_shared_document_store();
+    let clip_slot = crate::new_shared_clipboard_slot();
+    let mut core = EditorCore::with_options(crate::EditorCoreOptions {
+        doc_store: doc_store.clone(),
+        clipboard_slot: clip_slot.clone(),
+        ..Default::default()
+    });
+    assert!(
+        core.dispatch_inner(env(
+            "1",
+            EditorCommand::NewDocument {
+                title: Some("Clip".to_owned()),
+                width: 200,
+                height: 120,
+            },
+        ))
+        .ok
+    );
+    let doc_id = core.state().active_doc_id.unwrap();
+    {
+        let mut guard = doc_store.write().unwrap();
+        let doc = guard.get_mut(doc_id).unwrap();
+        doc.layers[0]
+            .raster_surface_mut()
+            .unwrap()
+            .fill_rect(10, 20, 40, 30, [20, 180, 240, 255]);
+    }
+
+    let (copied, _) =
+        crate::copy_active_layer_to_clipboard(&doc_store, &clip_slot, doc_id).unwrap();
+    assert_eq!((copied.width, copied.height), (40, 30));
+
+    let paste_resp = core.dispatch_inner(env(
+        "2",
+        EditorCommand::PasteClipboardLayer {
+            name: Some("FromClip".to_owned()),
+            offset_x: 0,
+            offset_y: 0,
+            center_in_canvas: true,
+        },
+    ));
+    assert!(paste_resp.ok, "paste failed: {:?}", paste_resp.error);
+    let doc_sum = core.state().active_document().unwrap();
+    assert_eq!(doc_sum.layers.len(), 2);
+    let pasted = &doc_sum.layers[1];
+    assert_eq!(pasted.name, "FromClip");
+    assert_eq!(pasted.offset_x, (200 - 40) / 2);
+    assert_eq!(pasted.offset_y, (120 - 30) / 2);
+
+    assert!(core.dispatch_inner(env("u", EditorCommand::Undo)).ok);
+    assert_eq!(core.state().active_document().unwrap().layers.len(), 1);
+    assert!(core.dispatch_inner(env("r", EditorCommand::Redo)).ok);
+    assert_eq!(core.state().active_document().unwrap().layers.len(), 2);
+
+    let merged = crate::copy_merged_document_to_clipboard(&doc_store, &clip_slot, doc_id).unwrap();
+    assert_eq!((merged.width, merged.height), (200, 120));
+}

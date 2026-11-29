@@ -15,9 +15,9 @@ pub use config::{
     AppearanceConfig, CacheConfig, ConfigAntiAliasingMode, ConfigFontChoice, ConfigThemeMode,
     DecodeConfig, FilmstripConfig, FilmstripDiagnostics, IoDiagnostics, IoModeSetting,
     IoPolicyConfig, ManhwaFitMode, QuickToolbarAlign, ReaderConfig, StartupWindowFitMode,
-    VIEWER_CONFIG_VERSION, ViewerConfig, ViewerQuickActionConfig, ViewerQuickActionId,
-    ViewerUiState, ViewerViewMode, ViewportBackground, ViewportDiagnostics, WindowConfig,
-    WindowInstanceMode,
+    VIEWER_CONFIG_VERSION, ViewerCompanionAppsConfig, ViewerConfig, ViewerQuickActionConfig,
+    ViewerQuickActionId, ViewerUiState, ViewerViewMode, ViewportBackground, ViewportDiagnostics,
+    WindowConfig, WindowInstanceMode,
 };
 
 pub const VIEWER_APP_SLUG: &str = "photon-image-viewer";

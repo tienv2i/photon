@@ -9,8 +9,8 @@ use std::time::Duration;
 
 use comp_open::decode_uri_or_path;
 use editor_core::{
-    DiagnosticsSlot, EditorCore, EditorCoreOptions, RepaintHook, SharedDocumentStore,
-    WindowFocusHook, new_shared_document_store,
+    DiagnosticsSlot, EditorCore, EditorCoreOptions, RepaintHook, SharedClipboardSlot,
+    SharedDocumentStore, WindowFocusHook, new_shared_clipboard_slot, new_shared_document_store,
 };
 use editor_protocol::{
     EDITOR_APP_ID_BASE, EDITOR_APP_SLUG, EDITOR_DISPLAY_NAME, EDITOR_ENV_PREFIX, EditorCommand,
@@ -188,6 +188,7 @@ pub struct HostLaunchConfig {
     pub create_default_doc: bool,
     pub with_stderr_log: bool,
     pub doc_store: SharedDocumentStore,
+    pub clipboard_slot: SharedClipboardSlot,
     pub diagnostics: DiagnosticsSlot,
     pub repaint_hook: Option<RepaintHook>,
     pub focus_hook: Option<WindowFocusHook>,
@@ -205,6 +206,7 @@ impl Default for HostLaunchConfig {
             create_default_doc: true,
             with_stderr_log: false,
             doc_store: new_shared_document_store(),
+            clipboard_slot: new_shared_clipboard_slot(),
             diagnostics: Arc::new(std::sync::Mutex::new(EditorDiagnostics::default())),
             repaint_hook: None,
             focus_hook: None,
@@ -218,6 +220,7 @@ pub struct StartedEditorHost {
     pub config_file_path: PathBuf,
     pub config: EditorConfig,
     pub doc_store: SharedDocumentStore,
+    pub clipboard_slot: SharedClipboardSlot,
     pub core: CoreHandle<EditorCore>,
     pub milestones: MilestoneTracker,
     pub journal: Arc<Journal>,
@@ -281,9 +284,11 @@ impl StartedEditorHost {
         );
 
         let doc_store = cfg.doc_store.clone();
+        let clipboard_slot = cfg.clipboard_slot.clone();
         let editor_core = EditorCore::with_options(EditorCoreOptions {
             config: editor_cfg.clone(),
             doc_store: doc_store.clone(),
+            clipboard_slot: clipboard_slot.clone(),
             diagnostics: cfg.diagnostics,
             repaint_hook: cfg.repaint_hook,
             focus_hook: cfg.focus_hook,
@@ -448,6 +453,7 @@ impl StartedEditorHost {
             config_file_path,
             config: editor_cfg,
             doc_store,
+            clipboard_slot,
             core,
             milestones,
             journal,

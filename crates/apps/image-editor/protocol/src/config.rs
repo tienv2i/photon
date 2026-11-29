@@ -2,6 +2,7 @@
 //! (`~/.config/photon-image-editor[-dev]/config.json`), cleanly isolated from Viewer/Manager
 //! and separate from session-only GUI panel geometry (`ui_state.json`).
 
+use fw_protocol::CompanionAppSpec;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -318,6 +319,13 @@ impl Default for EditorPerformanceConfig {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct EditorCompanionAppsConfig {
+    pub viewer: CompanionAppSpec,
+    pub manager: CompanionAppSpec,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct EditorConfig {
@@ -326,6 +334,7 @@ pub struct EditorConfig {
     pub workspace: EditorWorkspaceConfig,
     pub performance: EditorPerformanceConfig,
     pub quick_actions: EditorQuickActionConfig,
+    pub apps: EditorCompanionAppsConfig,
 }
 
 impl Default for EditorConfig {
@@ -336,6 +345,7 @@ impl Default for EditorConfig {
             workspace: EditorWorkspaceConfig::default(),
             performance: EditorPerformanceConfig::default(),
             quick_actions: EditorQuickActionConfig::default(),
+            apps: EditorCompanionAppsConfig::default(),
         }
     }
 }
@@ -378,6 +388,8 @@ impl EditorConfig {
         self.performance.thumb_cache_mib = self.performance.thumb_cache_mib.clamp(4, 256);
 
         self.quick_actions = self.quick_actions.sanitized();
+        self.apps.viewer = self.apps.viewer.sanitized();
+        self.apps.manager = self.apps.manager.sanitized();
         self
     }
 }

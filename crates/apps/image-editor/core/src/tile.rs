@@ -347,6 +347,67 @@ impl TiledSurface {
         }
         out
     }
+
+    /// Exports the non-empty layer-local pixel bounding rectangle as tight straight RGBA8
+    /// `(origin_x, origin_y, width, height, rgba8)` for OS/internal clipboard copy.
+    pub fn to_bounded_rgba8(&self) -> Option<(i32, i32, u32, u32, Vec<u8>)> {
+        let mut min_x = i32::MAX;
+        let mut min_y = i32::MAX;
+        let mut max_x = i32::MIN;
+        let mut max_y = i32::MIN;
+        let tile_side = CPU_TILE_SIZE as usize;
+        for (&coord, entry) in &self.tiles {
+            let tx0 = i64::from(coord.tx) * CPU_TILE_SIZE_I64;
+            let ty0 = i64::from(coord.ty) * CPU_TILE_SIZE_I64;
+            for py_local in 0..tile_side {
+                let row_off = py_local * tile_side * 4;
+                for px_local in 0..tile_side {
+                    if entry.data[row_off + px_local * 4 + 3] != 0 {
+                        let gx = i32::try_from(tx0 + px_local as i64).ok()?;
+                        let gy = i32::try_from(ty0 + py_local as i64).ok()?;
+                        min_x = min_x.min(gx);
+                        min_y = min_y.min(gy);
+                        max_x = max_x.max(gx.saturating_add(1));
+                        max_y = max_y.max(gy.saturating_add(1));
+                    }
+                }
+            }
+        }
+        if min_x >= max_x || min_y >= max_y {
+            return None;
+        }
+        let (bx0, by0, bx1, by1) = (min_x, min_y, max_x, max_y);
+        let w = u32::try_from(bx1.saturating_sub(bx0)).ok()?;
+        let h = u32::try_from(by1.saturating_sub(by0)).ok()?;
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let byte_len = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+        let mut out = vec![0u8; byte_len];
+        for (&coord, entry) in &self.tiles {
+            let tx0 = i64::from(coord.tx) * CPU_TILE_SIZE_I64;
+            let ty0 = i64::from(coord.ty) * CPU_TILE_SIZE_I64;
+            let rx0 = tx0.max(i64::from(bx0));
+            let rx1 = (tx0 + CPU_TILE_SIZE_I64).min(i64::from(bx1));
+            let ry0 = ty0.max(i64::from(by0));
+            let ry1 = (ty0 + CPU_TILE_SIZE_I64).min(i64::from(by1));
+            if rx0 >= rx1 || ry0 >= ry1 {
+                continue;
+            }
+            let copy_w = (rx1 - rx0) as usize;
+            for py in ry0..ry1 {
+                let src_row = (py - ty0) as usize;
+                let src_col = (rx0 - tx0) as usize;
+                let dst_row = (py - i64::from(by0)) as usize;
+                let dst_col = (rx0 - i64::from(bx0)) as usize;
+                let src_off = (src_row * (CPU_TILE_SIZE as usize) + src_col) * 4;
+                let dst_off = (dst_row * (w as usize) + dst_col) * 4;
+                out[dst_off..dst_off + copy_w * 4]
+                    .copy_from_slice(&entry.data[src_off..src_off + copy_w * 4]);
+            }
+        }
+        Some((bx0, by0, w, h, out))
+    }
 }
 
 #[derive(Debug, Clone)]

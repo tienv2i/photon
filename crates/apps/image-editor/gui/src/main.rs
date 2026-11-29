@@ -14,11 +14,12 @@ use std::time::{Duration, Instant};
 
 use clap::Parser;
 use comp_egui_kit::{
-    ActiveFontInfo, ButtonVariant, DesignTokens, DialogAction, DialogFooterButton,
-    DialogFooterSpec, DpiController, FileFilterSpec, FontChoice, FontManager, FontSourcePolicy,
-    PendingDialog, ScaleState, ThemeController, apply_anti_aliasing, color_picker_dialog,
-    modal_dialog_with_footer, paint_drop_overlay, paint_modal_lock_scrim, poll_file_drop,
-    set_use_svg_icons, setting_dimensions_row, setting_row,
+    ActiveFontInfo, ButtonVariant, ClipboardService, CompanionAppLaunchSpec, CompanionLaunchMode,
+    DesignTokens, DialogAction, DialogFooterButton, DialogFooterSpec, DpiController,
+    FileFilterSpec, FontChoice, FontManager, FontSourcePolicy, Icon, PendingDialog, PopupMenuEntry,
+    PopupMenuItem, ScaleState, ThemeController, apply_anti_aliasing, color_picker_dialog,
+    launch_companion_app, modal_dialog_with_footer, paint_drop_overlay, paint_modal_lock_scrim,
+    poll_file_drop, popup_menu, set_use_svg_icons, setting_dimensions_row, setting_row,
 };
 use comp_egui_viewport::{
     SemanticCollector, ViewportSemanticNode, WindowCommandController, WindowCommandOutcome,
@@ -31,14 +32,17 @@ use comp_open::{
     editor_save_extensions,
 };
 use editor_core::{
-    DiagnosticsSlot, SharedDocumentStore, WindowFocusHook, new_shared_document_store,
+    DiagnosticsSlot, SharedClipboardSlot, SharedDocumentStore, WindowFocusHook,
+    copy_active_layer_to_clipboard, copy_merged_document_to_clipboard, new_shared_clipboard_slot,
+    new_shared_document_store, set_shared_clipboard_rgba8,
 };
 use editor_host::{
     HostLaunchConfig, StartedEditorHost, load_editor_config, resolve_editor_config_path,
     resolve_editor_identity, save_editor_config, try_forward_open_to_default_instance,
 };
 use editor_protocol::{
-    EditorCommand, EditorConfig, EditorDiagnostics, EditorState, EditorTool, LayerId,
+    DocumentId, EditorCommand, EditorConfig, EditorDiagnostics, EditorState, EditorTool, LayerId,
+    LayerKind,
 };
 use eframe::egui;
 use egui::{Key, PointerButton, Pos2, Rect, TextEdit, Vec2};
@@ -60,11 +64,13 @@ use components::canvas_stage::{
 };
 use components::doc_tabs::render_doc_tabs;
 use components::right_panels::{LayerThumbTextureMap, LayersPanelUiState, render_right_panels};
-use components::settings_dialog::render_editor_settings_dialog;
+use components::settings_dialog::{
+    EditorCompanionRole, apply_picked_companion_command_to_draft, render_editor_settings_dialog,
+};
 use components::status_bar::render_status_bar;
 use components::tool_rail::render_tool_rail;
 use components::top_bar::render_top_bar;
-use components::{ColorPickerTarget, EditorMenuKind, EditorUiIntent};
+use components::{ColorPickerTarget, EditorMenuKind, EditorUiIntent, PasteOptionsState};
 use ui_prefs::{EditorUiPrefs, load_editor_ui_state, save_editor_ui_state};
 
 const MAX_SCREENSHOT_ARTIFACT_BYTES: usize = 32 * 1024 * 1024;
@@ -147,10 +153,20 @@ struct PendingFlattenModal {
     quality: Option<u8>,
 }
 
+struct PendingPasteMeta {
+    doc_id: DocumentId,
+    layer_name: String,
+    width: u32,
+    height: u32,
+    cursor_offset: Option<[i32; 2]>,
+}
+
 struct EditorEguiApp {
     rt_handle: tokio::runtime::Handle,
     core: CoreHandle<editor_core::EditorCore>,
     doc_store: SharedDocumentStore,
+    clipboard_slot: SharedClipboardSlot,
+    clipboard: ClipboardService,
     state_rx: watch::Receiver<Arc<EditorState>>,
     quit_rx: watch::Receiver<bool>,
     quit_tx: watch::Sender<bool>,
@@ -179,6 +195,14 @@ struct EditorEguiApp {
     import_layer_dialog: PendingDialog<Vec<PathBuf>>,
     save_file_dialog: PendingDialog<Option<PathBuf>>,
     export_file_dialog: PendingDialog<Option<PathBuf>>,
+    companion_app_dialog: PendingDialog<Option<PathBuf>>,
+    pending_companion_role: Option<EditorCompanionRole>,
+    paste_options: Option<PasteOptionsState>,
+    pending_paste_meta: Option<PendingPasteMeta>,
+    pending_paste_after_new_doc: Option<(String, u32, u32)>,
+    canvas_ctx_open: bool,
+    canvas_ctx_anchor: Pos2,
+    canvas_ctx_doc_px: Option<[i32; 2]>,
     pending_io_path: Option<(String, bool, Option<u8>)>,
     flatten_confirm_modal: Option<PendingFlattenModal>,
     active_menu: Option<EditorMenuKind>,
@@ -450,6 +474,172 @@ impl EditorEguiApp {
                     self.zoom = 1.0;
                     self.pan = Vec2::ZERO;
                 }
+                EditorUiIntent::CopyLayerRequested => {
+                    if let Some(doc_id) = state.active_doc_id {
+                        match copy_active_layer_to_clipboard(
+                            &self.doc_store,
+                            &self.clipboard_slot,
+                            doc_id,
+                        ) {
+                            Ok((payload, layer_name)) => {
+                                let _ = self.clipboard.copy_rgba_image(
+                                    payload.width,
+                                    payload.height,
+                                    &payload.rgba8,
+                                );
+                                self.status_is_error = false;
+                                self.status_notice = Some(format!(
+                                    "Copied layer '{}' ({}×{})",
+                                    layer_name, payload.width, payload.height
+                                ));
+                            }
+                            Err(e) => {
+                                self.status_is_error = true;
+                                self.status_notice = Some(e);
+                            }
+                        }
+                    }
+                }
+                EditorUiIntent::CopyMergedRequested => {
+                    if let Some(doc_id) = state.active_doc_id {
+                        match copy_merged_document_to_clipboard(
+                            &self.doc_store,
+                            &self.clipboard_slot,
+                            doc_id,
+                        ) {
+                            Ok(payload) => {
+                                let _ = self.clipboard.copy_rgba_image(
+                                    payload.width,
+                                    payload.height,
+                                    &payload.rgba8,
+                                );
+                                self.status_is_error = false;
+                                self.status_notice = Some(format!(
+                                    "Copied merged ({}×{})",
+                                    payload.width, payload.height
+                                ));
+                            }
+                            Err(e) => {
+                                self.status_is_error = true;
+                                self.status_notice = Some(e);
+                            }
+                        }
+                    }
+                }
+                EditorUiIntent::CutLayerRequested => {
+                    if let Some(doc) = state.active_document()
+                        && let Some(layer_id) = doc.active_layer_id
+                    {
+                        if doc
+                            .layers
+                            .iter()
+                            .find(|l| l.id == layer_id)
+                            .is_some_and(|l| l.locked)
+                        {
+                            self.status_is_error = true;
+                            self.status_notice = Some("Cannot cut a locked layer".to_owned());
+                            continue;
+                        }
+                        match copy_active_layer_to_clipboard(
+                            &self.doc_store,
+                            &self.clipboard_slot,
+                            doc.id,
+                        ) {
+                            Ok((payload, layer_name)) => {
+                                let _ = self.clipboard.copy_rgba_image(
+                                    payload.width,
+                                    payload.height,
+                                    &payload.rgba8,
+                                );
+                                self.dispatch_cmd(EditorCommand::DeleteLayer { layer_id });
+                                self.status_is_error = false;
+                                self.status_notice = Some(format!("Cut layer '{}'", layer_name));
+                            }
+                            Err(e) => {
+                                self.status_is_error = true;
+                                self.status_notice = Some(e);
+                            }
+                        }
+                    }
+                }
+                EditorUiIntent::PasteClipboardRequested { at_doc_pos } => {
+                    let Some((w, h)) = self.sync_os_clipboard_into_slot() else {
+                        self.status_is_error = true;
+                        self.status_notice = Some("Clipboard does not contain an image".to_owned());
+                        continue;
+                    };
+                    let layer_name = "Pasted Layer".to_owned();
+                    if let Some(doc_id) = state.active_doc_id {
+                        let (ox, oy, center) = if let Some([cx, cy]) = at_doc_pos {
+                            (cx - (w as i32) / 2, cy - (h as i32) / 2, false)
+                        } else {
+                            (0, 0, true)
+                        };
+                        self.pending_paste_meta = Some(PendingPasteMeta {
+                            doc_id,
+                            layer_name: layer_name.clone(),
+                            width: w,
+                            height: h,
+                            cursor_offset: at_doc_pos,
+                        });
+                        self.dispatch_cmd(EditorCommand::PasteClipboardLayer {
+                            name: Some(layer_name),
+                            offset_x: ox,
+                            offset_y: oy,
+                            center_in_canvas: center,
+                        });
+                    } else {
+                        self.pending_paste_after_new_doc = Some((layer_name, w, h));
+                        self.dispatch_cmd(EditorCommand::NewDocument {
+                            title: Some("Clipboard".to_owned()),
+                            width: w.clamp(16, 16_384),
+                            height: h.clamp(16, 16_384),
+                        });
+                        self.fit_requested = true;
+                    }
+                }
+                EditorUiIntent::NewDocumentFromClipboardRequested => {
+                    let Some((w, h)) = self.sync_os_clipboard_into_slot() else {
+                        self.status_is_error = true;
+                        self.status_notice = Some("Clipboard does not contain an image".to_owned());
+                        continue;
+                    };
+                    self.pending_paste_after_new_doc = Some(("Pasted Layer".to_owned(), w, h));
+                    self.dispatch_cmd(EditorCommand::NewDocument {
+                        title: Some("Clipboard".to_owned()),
+                        width: w.clamp(16, 16_384),
+                        height: h.clamp(16, 16_384),
+                    });
+                    self.fit_requested = true;
+                }
+                EditorUiIntent::DismissPasteOptions => {
+                    self.paste_options = None;
+                }
+                EditorUiIntent::OpenInViewerRequested => {
+                    let target = state
+                        .active_document()
+                        .and_then(|d| d.save_path.as_deref().or(d.path.as_deref()))
+                        .map(PathBuf::from);
+                    if let Err(e) =
+                        launch_editor_companion_viewer(&self.config.apps.viewer, target.as_deref())
+                    {
+                        self.status_is_error = true;
+                        self.status_notice = Some(e);
+                    }
+                }
+                EditorUiIntent::RevealInManagerRequested => {
+                    let target = state
+                        .active_document()
+                        .and_then(|d| d.save_path.as_deref().or(d.path.as_deref()))
+                        .map(PathBuf::from);
+                    if let Err(e) = launch_editor_companion_manager(
+                        &self.config.apps.manager,
+                        target.as_deref(),
+                    ) {
+                        self.status_is_error = true;
+                        self.status_notice = Some(e);
+                    }
+                }
                 EditorUiIntent::OpenColorPicker(target) => {
                     self.color_picker_target = target;
                     self.color_picker_rgb = match target {
@@ -510,6 +700,14 @@ impl EditorEguiApp {
                 intents.push(EditorUiIntent::Command(EditorCommand::Redo));
             } else if ctrl && i.key_pressed(Key::Z) {
                 intents.push(EditorUiIntent::Command(EditorCommand::Undo));
+            } else if ctrl && shift && i.key_pressed(Key::C) {
+                intents.push(EditorUiIntent::CopyMergedRequested);
+            } else if ctrl && i.key_pressed(Key::C) {
+                intents.push(EditorUiIntent::CopyLayerRequested);
+            } else if ctrl && i.key_pressed(Key::X) {
+                intents.push(EditorUiIntent::CutLayerRequested);
+            } else if ctrl && i.key_pressed(Key::V) {
+                intents.push(EditorUiIntent::PasteClipboardRequested { at_doc_pos: None });
             } else if ctrl && i.key_pressed(Key::J) {
                 if let Some(doc) = state.active_document()
                     && let Some(layer_id) = doc.active_layer_id
@@ -569,6 +767,19 @@ impl EditorEguiApp {
             || self.import_layer_dialog.is_open()
             || self.save_file_dialog.is_open()
             || self.export_file_dialog.is_open()
+            || self.companion_app_dialog.is_open()
+    }
+
+    fn sync_os_clipboard_into_slot(&mut self) -> Option<(u32, u32)> {
+        if let Ok((w, h, rgba8)) = self.clipboard.read_rgba_image()
+            && set_shared_clipboard_rgba8(&self.clipboard_slot, w, h, rgba8)
+        {
+            return Some((w, h));
+        }
+        self.clipboard_slot
+            .read()
+            .ok()
+            .and_then(|g| g.as_ref().map(|p| (p.width, p.height)))
     }
 
     fn drain_debug_commands(&mut self, ctx: &egui::Context) {
@@ -1111,6 +1322,46 @@ impl eframe::App for EditorEguiApp {
             }
         }
 
+        if let Some((layer_name, w, h)) = self.pending_paste_after_new_doc.take() {
+            if let Some(doc_id) = state.active_doc_id {
+                self.pending_paste_meta = Some(PendingPasteMeta {
+                    doc_id,
+                    layer_name: layer_name.clone(),
+                    width: w,
+                    height: h,
+                    cursor_offset: None,
+                });
+                self.dispatch_cmd(EditorCommand::PasteClipboardLayer {
+                    name: Some(layer_name),
+                    offset_x: 0,
+                    offset_y: 0,
+                    center_in_canvas: true,
+                });
+            } else {
+                self.pending_paste_after_new_doc = Some((layer_name, w, h));
+            }
+        }
+        if let Some(meta) = self.pending_paste_meta.take() {
+            if let Some(doc) = state.active_document()
+                && doc.id == meta.doc_id
+                && let Some(layer_id) = doc.active_layer_id
+                && doc.layers.iter().any(|l| l.id == layer_id)
+            {
+                self.paste_options = Some(PasteOptionsState {
+                    doc_id: meta.doc_id,
+                    layer_id,
+                    layer_name: meta.layer_name,
+                    width: meta.width,
+                    height: meta.height,
+                    paste_cursor_offset: meta.cursor_offset,
+                });
+                self.prefs.show_history_panel = true;
+                self.prefs.active_utility_tab = 0;
+            } else {
+                self.pending_paste_meta = Some(meta);
+            }
+        }
+
         self.handle_shortcuts(&ctx, &state);
 
         // Prune thumbnail textures & compositor cache for closed documents
@@ -1151,6 +1402,17 @@ impl eframe::App for EditorEguiApp {
                 confirm_flatten: false,
                 quality: None,
             });
+        }
+        if let Some(cmd_opt) = self.companion_app_dialog.poll()
+            && let (Some(role), Some(cmd_path)) = (self.pending_companion_role.take(), cmd_opt)
+        {
+            apply_picked_companion_command_to_draft(
+                &ctx,
+                role,
+                cmd_path.to_string_lossy().into_owned(),
+            );
+        } else if !self.companion_app_dialog.is_open() {
+            self.pending_companion_role = None;
         }
 
         let drop_poll = poll_file_drop(&ctx);
@@ -1244,6 +1506,7 @@ impl eframe::App for EditorEguiApp {
                 &state,
                 &mut self.prefs,
                 &mut layers_ui,
+                &mut self.paste_options,
                 f32::from(self.config.workspace.right_sidebar_width),
                 0.0,
                 0.0,
@@ -1274,6 +1537,12 @@ impl eframe::App for EditorEguiApp {
                     &mut semantics,
                 );
                 self.cursor_doc_px = stage_out.cursor_doc_px;
+                if let Some((pos, doc_px)) = stage_out.context_menu_click {
+                    self.active_menu = None;
+                    self.canvas_ctx_anchor = pos;
+                    self.canvas_ctx_doc_px = doc_px;
+                    self.canvas_ctx_open = true;
+                }
                 all_intents.extend(stage_out.intents);
             });
 
@@ -1286,6 +1555,14 @@ impl eframe::App for EditorEguiApp {
             all_intents.push(EditorUiIntent::OpenColorPicker(
                 ColorPickerTarget::CanvasBgCustom,
             ));
+        }
+        if let Some(role) = settings_out.browse_companion_role {
+            self.pending_companion_role = Some(role);
+            let title = match role {
+                EditorCompanionRole::Viewer => "Choose Image Viewer Executable",
+                EditorCompanionRole::Manager => "Choose File / Image Manager Executable",
+            };
+            let _ = self.companion_app_dialog.pick_executable(&ctx, title, None);
         }
 
         if self.new_doc_modal_open {
@@ -1471,10 +1748,173 @@ impl eframe::App for EditorEguiApp {
             }
         }
 
+        if self.canvas_ctx_open && !self.has_modal_open() {
+            let doc = state.active_document();
+            let has_doc = doc.is_some();
+            let active_layer = doc.and_then(|d| {
+                d.active_layer_id
+                    .and_then(|aid| d.layers.iter().find(|l| l.id == aid))
+            });
+            let has_raster =
+                active_layer.is_some_and(|l| l.kind == LayerKind::Raster && l.pixel_tile_count > 0);
+            let layer_unlocked = active_layer.is_some_and(|l| !l.locked);
+            let has_cursor_pos = self.canvas_ctx_doc_px.is_some();
+            let entries = [
+                PopupMenuEntry::Item(PopupMenuItem {
+                    id: "cctx-paste",
+                    label: "Paste",
+                    shortcut: "Ctrl+V",
+                    icon: Some(Icon::Paste),
+                    enabled: true,
+                    danger: false,
+                    active: false,
+                }),
+                PopupMenuEntry::Item(PopupMenuItem {
+                    id: "cctx-paste-here",
+                    label: "Paste Here",
+                    shortcut: "",
+                    icon: Some(Icon::Paste),
+                    enabled: has_doc && has_cursor_pos,
+                    danger: false,
+                    active: false,
+                }),
+                PopupMenuEntry::Item(PopupMenuItem {
+                    id: "cctx-paste-new-doc",
+                    label: "Paste as New Document",
+                    shortcut: "",
+                    icon: Some(Icon::NewFile),
+                    enabled: true,
+                    danger: false,
+                    active: false,
+                }),
+                PopupMenuEntry::Separator,
+                PopupMenuEntry::Item(PopupMenuItem {
+                    id: "cctx-copy",
+                    label: "Copy Layer",
+                    shortcut: "Ctrl+C",
+                    icon: Some(Icon::Copy),
+                    enabled: has_raster,
+                    danger: false,
+                    active: false,
+                }),
+                PopupMenuEntry::Item(PopupMenuItem {
+                    id: "cctx-copy-merged",
+                    label: "Copy Merged",
+                    shortcut: "Ctrl+Shift+C",
+                    icon: Some(Icon::Duplicate),
+                    enabled: has_doc,
+                    danger: false,
+                    active: false,
+                }),
+                PopupMenuEntry::Item(PopupMenuItem {
+                    id: "cctx-cut",
+                    label: "Cut Layer",
+                    shortcut: "Ctrl+X",
+                    icon: Some(Icon::Crop),
+                    enabled: has_raster && layer_unlocked,
+                    danger: false,
+                    active: false,
+                }),
+                PopupMenuEntry::Separator,
+                PopupMenuEntry::Item(PopupMenuItem {
+                    id: "cctx-dup-layer",
+                    label: "Duplicate Layer",
+                    shortcut: "Ctrl+J",
+                    icon: Some(Icon::Duplicate),
+                    enabled: active_layer.is_some(),
+                    danger: false,
+                    active: false,
+                }),
+                PopupMenuEntry::Item(PopupMenuItem {
+                    id: "cctx-new-layer",
+                    label: "New Empty Layer",
+                    shortcut: "Ctrl+Shift+N",
+                    icon: Some(Icon::Plus),
+                    enabled: has_doc,
+                    danger: false,
+                    active: false,
+                }),
+                PopupMenuEntry::Item(PopupMenuItem {
+                    id: "cctx-del-layer",
+                    label: "Delete Layer",
+                    shortcut: "",
+                    icon: Some(Icon::Trash),
+                    enabled: active_layer.is_some() && doc.is_some_and(|d| d.layers.len() > 1),
+                    danger: true,
+                    active: false,
+                }),
+                PopupMenuEntry::Separator,
+                PopupMenuEntry::Item(PopupMenuItem {
+                    id: "cctx-fit",
+                    label: "Fit to View",
+                    shortcut: "0",
+                    icon: Some(Icon::FitView),
+                    enabled: has_doc,
+                    danger: false,
+                    active: false,
+                }),
+                PopupMenuEntry::Item(PopupMenuItem {
+                    id: "cctx-actual",
+                    label: "Actual Size 100%",
+                    shortcut: "1",
+                    icon: Some(Icon::ActualSize),
+                    enabled: has_doc,
+                    danger: false,
+                    active: false,
+                }),
+            ];
+            if let Some(clicked) = popup_menu(
+                &ctx,
+                "editor_canvas_context_menu",
+                self.canvas_ctx_anchor,
+                &entries,
+                &mut self.canvas_ctx_open,
+            ) {
+                match clicked.as_str() {
+                    "cctx-paste" => all_intents
+                        .push(EditorUiIntent::PasteClipboardRequested { at_doc_pos: None }),
+                    "cctx-paste-here" => {
+                        all_intents.push(EditorUiIntent::PasteClipboardRequested {
+                            at_doc_pos: self.canvas_ctx_doc_px,
+                        })
+                    }
+                    "cctx-paste-new-doc" => {
+                        all_intents.push(EditorUiIntent::NewDocumentFromClipboardRequested)
+                    }
+                    "cctx-copy" => all_intents.push(EditorUiIntent::CopyLayerRequested),
+                    "cctx-copy-merged" => all_intents.push(EditorUiIntent::CopyMergedRequested),
+                    "cctx-cut" => all_intents.push(EditorUiIntent::CutLayerRequested),
+                    "cctx-dup-layer" => {
+                        if let Some(l) = active_layer {
+                            all_intents.push(EditorUiIntent::Command(
+                                EditorCommand::DuplicateLayer { layer_id: l.id },
+                            ));
+                        }
+                    }
+                    "cctx-new-layer" => {
+                        all_intents.push(EditorUiIntent::Command(EditorCommand::AddEmptyLayer {
+                            name: None,
+                        }))
+                    }
+                    "cctx-del-layer" => {
+                        if let Some(l) = active_layer {
+                            all_intents.push(EditorUiIntent::Command(EditorCommand::DeleteLayer {
+                                layer_id: l.id,
+                            }));
+                        }
+                    }
+                    "cctx-fit" => all_intents.push(EditorUiIntent::ZoomFit),
+                    "cctx-actual" => all_intents.push(EditorUiIntent::ZoomActualSize),
+                    _ => {}
+                }
+            }
+        }
+
         if self.open_file_dialog.is_open()
             || self.import_layer_dialog.is_open()
             || self.save_file_dialog.is_open()
             || self.export_file_dialog.is_open()
+            || self.companion_app_dialog.is_open()
         {
             paint_modal_lock_scrim(&ctx, "Waiting for file dialog…");
         }
@@ -1605,6 +2045,7 @@ fn main() -> ExitCode {
             create_default_doc: !cli.no_default_doc,
             with_stderr_log: !cli.quiet_stderr,
             doc_store: new_shared_document_store(),
+            clipboard_slot: new_shared_clipboard_slot(),
             diagnostics: diag_slot.clone(),
             repaint_hook: Some(repaint_hook),
             focus_hook: Some(focus_hook),
@@ -1633,6 +2074,7 @@ fn main() -> ExitCode {
     let rt_handle = rt.handle().clone();
     let core = host.core.clone();
     let doc_store = host.doc_store.clone();
+    let clipboard_slot = host.clipboard_slot.clone();
     let state_rx = host.core.subscribe_state();
     let quit_rx = host.quit_rx.clone();
     let quit_tx = host.quit_tx.clone();
@@ -1687,6 +2129,8 @@ fn main() -> ExitCode {
                 rt_handle,
                 core,
                 doc_store,
+                clipboard_slot,
+                clipboard: ClipboardService::new(),
                 state_rx,
                 quit_rx,
                 quit_tx,
@@ -1715,6 +2159,14 @@ fn main() -> ExitCode {
                 import_layer_dialog: PendingDialog::new(),
                 save_file_dialog: PendingDialog::new(),
                 export_file_dialog: PendingDialog::new(),
+                companion_app_dialog: PendingDialog::new(),
+                pending_companion_role: None,
+                paste_options: None,
+                pending_paste_meta: None,
+                pending_paste_after_new_doc: None,
+                canvas_ctx_open: false,
+                canvas_ctx_anchor: Pos2::ZERO,
+                canvas_ctx_doc_px: None,
                 pending_io_path: None,
                 flatten_confirm_modal: None,
                 active_menu: None,
@@ -1767,4 +2219,66 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn to_kit_launch_mode(mode: fw_protocol::CompanionAppMode) -> CompanionLaunchMode {
+    match mode {
+        fw_protocol::CompanionAppMode::PhotonBuiltIn => CompanionLaunchMode::BuiltInSibling,
+        fw_protocol::CompanionAppMode::SystemDefault => CompanionLaunchMode::SystemDefault,
+        fw_protocol::CompanionAppMode::Custom => CompanionLaunchMode::Custom,
+    }
+}
+
+fn editor_profile_is_dev() -> bool {
+    std::env::var("PHOTON_EDITOR_PROFILE")
+        .map(|p| p.eq_ignore_ascii_case("dev"))
+        .unwrap_or(false)
+}
+
+fn launch_editor_companion_viewer(
+    spec: &fw_protocol::CompanionAppSpec,
+    target: Option<&Path>,
+) -> Result<(), String> {
+    let dev = editor_profile_is_dev();
+    let candidates: [&str; 2] = if dev {
+        ["photon-image-viewer-dev", "photon-image-viewer"]
+    } else {
+        ["photon-image-viewer", "photon-image-viewer-dev"]
+    };
+    launch_companion_app(
+        &CompanionAppLaunchSpec {
+            role_label: "Image Viewer",
+            mode: to_kit_launch_mode(spec.mode),
+            custom_command: spec.custom_command.as_deref(),
+            sibling_candidates: &candidates,
+            sibling_profile_env: dev.then_some(("PHOTON_VIEWER_PROFILE", "dev")),
+            sibling_file_prefix_arg: None,
+            system_reveal_parent: false,
+        },
+        target,
+    )
+}
+
+fn launch_editor_companion_manager(
+    spec: &fw_protocol::CompanionAppSpec,
+    target: Option<&Path>,
+) -> Result<(), String> {
+    let dev = editor_profile_is_dev();
+    let candidates: [&str; 2] = if dev {
+        ["photon-image-manager-dev", "photon-image-manager"]
+    } else {
+        ["photon-image-manager", "photon-image-manager-dev"]
+    };
+    launch_companion_app(
+        &CompanionAppLaunchSpec {
+            role_label: "File / Image Manager",
+            mode: to_kit_launch_mode(spec.mode),
+            custom_command: spec.custom_command.as_deref(),
+            sibling_candidates: &candidates,
+            sibling_profile_env: dev.then_some(("PHOTON_MANAGER_PROFILE", "dev")),
+            sibling_file_prefix_arg: Some("--reveal"),
+            system_reveal_parent: true,
+        },
+        target,
+    )
 }

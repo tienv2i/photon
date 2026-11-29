@@ -15,7 +15,7 @@ pub mod tile;
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use comp_image::{DecodeBudget, DecodeLimits, ImageCodecError, decode_image_with_budget};
 use comp_open::{
@@ -53,6 +53,109 @@ pub type WindowFocusHook = Arc<dyn Fn(Option<String>) + Send + Sync>;
 pub type DiagnosticsSlot = Arc<Mutex<EditorDiagnostics>>;
 
 #[derive(Debug, Clone)]
+pub struct ClipboardRasterPayload {
+    pub width: u32,
+    pub height: u32,
+    pub rgba8: Vec<u8>,
+}
+
+pub type SharedClipboardSlot = Arc<RwLock<Option<ClipboardRasterPayload>>>;
+
+pub fn new_shared_clipboard_slot() -> SharedClipboardSlot {
+    Arc::new(RwLock::new(None))
+}
+
+pub fn set_shared_clipboard_rgba8(
+    slot: &SharedClipboardSlot,
+    width: u32,
+    height: u32,
+    rgba8: Vec<u8>,
+) -> bool {
+    let expected = (width as usize)
+        .saturating_mul(height as usize)
+        .saturating_mul(4);
+    if width == 0 || height == 0 || rgba8.len() < expected {
+        return false;
+    }
+    if let Ok(mut guard) = slot.write() {
+        *guard = Some(ClipboardRasterPayload {
+            width,
+            height,
+            rgba8,
+        });
+        true
+    } else {
+        false
+    }
+}
+
+pub fn copy_active_layer_to_clipboard(
+    doc_store: &SharedDocumentStore,
+    clipboard_slot: &SharedClipboardSlot,
+    doc_id: DocumentId,
+) -> Result<(ClipboardRasterPayload, String), String> {
+    let guard = doc_store
+        .read()
+        .map_err(|_| "document store lock poisoned".to_owned())?;
+    let doc = guard
+        .get(doc_id)
+        .ok_or_else(|| "no active document".to_owned())?;
+    let layer_id = doc
+        .active_layer_id
+        .ok_or_else(|| "no active layer selected".to_owned())?;
+    let layer = doc
+        .layers
+        .iter()
+        .find(|l| l.meta.id == layer_id)
+        .ok_or_else(|| "active layer not found".to_owned())?;
+    let surface = layer
+        .raster_surface()
+        .ok_or_else(|| "active layer is not a raster layer".to_owned())?;
+    let Some((_, _, width, height, rgba8)) = surface.to_bounded_rgba8() else {
+        return Err("active layer has no non-transparent pixels to copy".to_owned());
+    };
+    let payload = ClipboardRasterPayload {
+        width,
+        height,
+        rgba8,
+    };
+    if let Ok(mut cb) = clipboard_slot.write() {
+        *cb = Some(payload.clone());
+    }
+    Ok((payload, layer.meta.name.clone()))
+}
+
+pub fn copy_merged_document_to_clipboard(
+    doc_store: &SharedDocumentStore,
+    clipboard_slot: &SharedClipboardSlot,
+    doc_id: DocumentId,
+) -> Result<ClipboardRasterPayload, String> {
+    let guard = doc_store
+        .read()
+        .map_err(|_| "document store lock poisoned".to_owned())?;
+    let doc = guard
+        .get(doc_id)
+        .ok_or_else(|| "no active document".to_owned())?;
+    let w = doc.canvas_width.max(1);
+    let h = doc.canvas_height.max(1);
+    let byte_len = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| "document too large to copy merged".to_owned())?;
+    let mut out = vec![0u8; byte_len];
+    doc.composite_rect(0, 0, w, h, &mut out);
+    let payload = ClipboardRasterPayload {
+        width: w,
+        height: h,
+        rgba8: out,
+    };
+    if let Ok(mut cb) = clipboard_slot.write() {
+        *cb = Some(payload.clone());
+    }
+    Ok(payload)
+}
+
+#[derive(Debug, Clone)]
 pub enum EditorCoreCustom {
     UiActionComplete,
 }
@@ -61,6 +164,7 @@ pub enum EditorCoreCustom {
 pub struct EditorCoreOptions {
     pub config: EditorConfig,
     pub doc_store: SharedDocumentStore,
+    pub clipboard_slot: SharedClipboardSlot,
     pub diagnostics: DiagnosticsSlot,
     pub repaint_hook: Option<RepaintHook>,
     pub focus_hook: Option<WindowFocusHook>,
@@ -71,6 +175,7 @@ impl Default for EditorCoreOptions {
         Self {
             config: EditorConfig::default(),
             doc_store: new_shared_document_store(),
+            clipboard_slot: new_shared_clipboard_slot(),
             diagnostics: Arc::new(Mutex::new(EditorDiagnostics::default())),
             repaint_hook: None,
             focus_hook: None,
@@ -82,6 +187,7 @@ pub struct EditorCore {
     config: EditorConfig,
     state: EditorState,
     doc_store: SharedDocumentStore,
+    clipboard_slot: SharedClipboardSlot,
     diagnostics: DiagnosticsSlot,
     repaint_hook: Option<RepaintHook>,
     focus_hook: Option<WindowFocusHook>,
@@ -113,6 +219,7 @@ impl EditorCore {
             config: cfg,
             state,
             doc_store: opts.doc_store,
+            clipboard_slot: opts.clipboard_slot,
             diagnostics: opts.diagnostics,
             repaint_hook: opts.repaint_hook,
             focus_hook: opts.focus_hook,
@@ -574,6 +681,86 @@ impl EditorCore {
                         doc.apply_history_op(&op, true);
                         doc.push_history(HistoryRecord::new(label, op, None));
                     }
+                    Ok(())
+                });
+                match res {
+                    Ok(()) => self.ok_response(&env),
+                    Err((c, m)) => self.err_response(&env, c, m),
+                }
+            }
+            EditorCommand::PasteClipboardLayer {
+                name,
+                offset_x,
+                offset_y,
+                center_in_canvas,
+            } => {
+                if self.state.active_doc_id.is_none() {
+                    return self.err_response(&env, "no_active_document", "no active document");
+                }
+                let payload = match self.clipboard_slot.read() {
+                    Ok(g) => g.clone(),
+                    Err(_) => None,
+                };
+                let Some(clip) = payload else {
+                    return self.err_response(
+                        &env,
+                        "clipboard_empty",
+                        "clipboard does not contain an image",
+                    );
+                };
+                if clip.width == 0 || clip.height == 0 {
+                    return self.err_response(&env, "clipboard_empty", "clipboard image is empty");
+                }
+                let current_bytes = self
+                    .doc_store
+                    .read()
+                    .map(|s| s.compute_ram_metrics().layer_tile_bytes)
+                    .unwrap_or(0);
+                let surface = TiledSurface::from_rgba8(clip.width, clip.height, &clip.rgba8);
+                let new_bytes = (surface.tile_count() as u64) * (CPU_TILE_RGBA_BYTES as u64);
+                let ram_budget = self.layer_ram_budget_bytes();
+                if current_bytes.saturating_add(new_bytes) > ram_budget {
+                    return self.err_response(
+                        &env,
+                        "ram_budget_exceeded",
+                        format!(
+                            "pasted layer ({} MiB) would exceed layer RAM budget ({} MiB)",
+                            new_bytes.div_ceil(1024 * 1024),
+                            ram_budget / (1024 * 1024)
+                        ),
+                    );
+                }
+                let layer_name = name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Pasted Layer")
+                    .to_owned();
+                let layer_id = self.alloc_layer_id();
+                let mut layer = Layer::new_raster_with_surface(layer_id, layer_name, surface);
+                let res = self.with_active_doc_mut(|doc| {
+                    if center_in_canvas {
+                        layer.meta.offset_x = (doc.canvas_width as i32 - clip.width as i32) / 2;
+                        layer.meta.offset_y = (doc.canvas_height as i32 - clip.height as i32) / 2;
+                    } else {
+                        layer.meta.offset_x = offset_x;
+                        layer.meta.offset_y = offset_y;
+                    }
+                    let prev_active = doc.active_layer_id;
+                    let prev_selected = doc.selected_layer_ids.clone();
+                    let insert_idx = prev_active
+                        .and_then(|aid| doc.layers.iter().position(|l| l.meta.id == aid))
+                        .map(|i| i + 1)
+                        .unwrap_or(doc.layers.len());
+                    let label = format!("Paste '{}'", layer.meta.name);
+                    let op = HistoryOp::AddLayer {
+                        index: insert_idx,
+                        layer,
+                        prev_active,
+                        prev_selected,
+                    };
+                    doc.apply_history_op(&op, true);
+                    doc.push_history(HistoryRecord::new(label, op, None));
                     Ok(())
                 });
                 match res {

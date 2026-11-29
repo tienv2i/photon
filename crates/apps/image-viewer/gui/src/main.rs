@@ -19,13 +19,14 @@ use std::time::{Duration, Instant};
 
 use clap::{Parser, ValueEnum};
 use comp_egui_kit::{
-    ActiveFontInfo, ClipboardService, DesignTokens, DpiController, FileFilterSpec,
-    FloatingPanelPlacement, FontManager, Icon, PendingDialog, PopupMenuEntry, PopupMenuItem,
-    PopupMenuOptions, SegmentOption, SidebarDockState, SidebarDockStyle, SidebarPanelOutcome,
-    SidebarPanelSpec, SidebarSide, ThemeController, ThemeMode, confirm_dialog, copy_file_to_dir,
-    delete_file_permanently, floating_panel, move_file_to_dir, move_to_trash,
-    paint_modal_lock_scrim, poll_file_drop, popup_menu, popup_menu_with_options,
-    sidebar_container_side_styled, sidebar_panel, sidebar_splitter_styled,
+    ActiveFontInfo, ClipboardService, CompanionAppLaunchSpec, CompanionLaunchMode, DesignTokens,
+    DpiController, FileFilterSpec, FloatingPanelPlacement, FontManager, Icon, PendingDialog,
+    PopupMenuEntry, PopupMenuItem, PopupMenuOptions, SegmentOption, SidebarDockState,
+    SidebarDockStyle, SidebarPanelOutcome, SidebarPanelSpec, SidebarSide, ThemeController,
+    ThemeMode, confirm_dialog, copy_file_to_dir, delete_file_permanently, floating_panel,
+    launch_companion_app, move_file_to_dir, move_to_trash, paint_modal_lock_scrim, poll_file_drop,
+    popup_menu, popup_menu_with_options, sidebar_container_side_styled, sidebar_panel,
+    sidebar_splitter_styled,
 };
 use comp_egui_viewport::{
     GenerationTextureCache, SemanticCollector, StartupWindowFitInput, TiledViewportPool,
@@ -45,7 +46,9 @@ use components::{
         FilmstripRenderCtx, FilmstripViewState, filmstrip_overlay_rect, render_filmstrip_panel,
     },
     inspector_panel::{InspectorPanelCtx, render_inspector_body},
-    settings_dialog::render_settings_dialog,
+    settings_dialog::{
+        ViewerCompanionRole, apply_picked_companion_command_to_draft, render_settings_dialog,
+    },
     status_bar::render_status_bar,
     top_bar::render_top_bar,
 };
@@ -211,6 +214,8 @@ struct ViewerEguiApp {
     open_with_dialog: PendingDialog<Result<(), String>>,
     copy_to_dialog: PendingDialog<Option<PathBuf>>,
     move_to_dialog: PendingDialog<Option<PathBuf>>,
+    companion_app_dialog: PendingDialog<Option<PathBuf>>,
+    pending_companion_role: Option<ViewerCompanionRole>,
     pending_copy_src: Option<PathBuf>,
     pending_move_src: Option<PathBuf>,
     pending_confirm: Option<PendingConfirmOp>,
@@ -587,13 +592,26 @@ impl ViewerEguiApp {
                         &["inspector", "color_adjust"],
                     );
                 }
+                ViewerUiIntent::EditImageRequested => {
+                    let target = self
+                        .current_active_path()
+                        .map(|p| Self::resolve_backing_fs_path(&p));
+                    if let Err(e) =
+                        launch_viewer_companion_editor(&self.config.apps.editor, target.as_deref())
+                    {
+                        self.set_notice(e);
+                    }
+                }
                 ViewerUiIntent::BackToManagerRequested => {
-                    let target = self.current_active_path().map(|p| {
-                        Self::resolve_backing_fs_path(&p)
-                            .to_string_lossy()
-                            .into_owned()
-                    });
-                    launch_manager_sibling(target.as_deref());
+                    let target = self
+                        .current_active_path()
+                        .map(|p| Self::resolve_backing_fs_path(&p));
+                    if let Err(e) = launch_viewer_companion_manager(
+                        &self.config.apps.manager,
+                        target.as_deref(),
+                    ) {
+                        self.set_notice(e);
+                    }
                 }
                 ViewerUiIntent::QuitRequested => {
                     self.thumb_coord.shutdown();
@@ -1182,6 +1200,18 @@ impl eframe::App for ViewerEguiApp {
             }
         }
 
+        if let Some(cmd_opt) = self.companion_app_dialog.poll()
+            && let (Some(role), Some(cmd_path)) = (self.pending_companion_role.take(), cmd_opt)
+        {
+            apply_picked_companion_command_to_draft(
+                &ctx,
+                role,
+                cmd_path.to_string_lossy().into_owned(),
+            );
+        } else if !self.companion_app_dialog.is_open() {
+            self.pending_companion_role = None;
+        }
+
         if let Some((_, expires)) = &self.status_notice
             && Instant::now() >= *expires
         {
@@ -1193,7 +1223,8 @@ impl eframe::App for ViewerEguiApp {
             || self.open_folder_dialog.is_open()
             || self.open_with_dialog.is_open()
             || self.copy_to_dialog.is_open()
-            || self.move_to_dialog.is_open();
+            || self.move_to_dialog.is_open()
+            || self.companion_app_dialog.is_open();
         let ui_locked = system_dialog_open || self.prefs.show_settings_dialog || self.confirm_open;
 
         if !ui_locked && !drop_poll.dropped_paths.is_empty() {
@@ -1315,6 +1346,8 @@ impl eframe::App for ViewerEguiApp {
                     intents.push(ViewerUiIntent::Domain(ViewerCommand::FlipVertical));
                 } else if input.key_pressed(Key::A) && !input.modifiers.command {
                     intents.push(ViewerUiIntent::ToggleColorPanel);
+                } else if input.key_pressed(Key::E) && !input.modifiers.command {
+                    intents.push(ViewerUiIntent::EditImageRequested);
                 } else if input.key_pressed(Key::F) && !input.modifiers.command {
                     intents.push(ViewerUiIntent::ToggleFilmstrip);
                 } else if input.key_pressed(Key::I) && !input.modifiers.command {
@@ -2623,6 +2656,15 @@ impl eframe::App for ViewerEguiApp {
                     active: false,
                 }),
                 PopupMenuEntry::Item(PopupMenuItem {
+                    id: "ctx-edit",
+                    label: "Edit Image",
+                    shortcut: "E",
+                    icon: Some(Icon::Edit),
+                    enabled: has_path,
+                    danger: false,
+                    active: false,
+                }),
+                PopupMenuEntry::Item(PopupMenuItem {
                     id: "ctx-open-with",
                     label: "Open With...",
                     shortcut: "",
@@ -2698,6 +2740,7 @@ impl eframe::App for ViewerEguiApp {
             ) {
                 match clicked.as_str() {
                     "ctx-open" => intents.push(ViewerUiIntent::OpenDialogRequested),
+                    "ctx-edit" => intents.push(ViewerUiIntent::EditImageRequested),
                     "ctx-open-with" => intents.push(ViewerUiIntent::OpenWithDialogRequested),
                     "ctx-copy-image" => intents.push(ViewerUiIntent::CopyImageContentRequested),
                     "ctx-copy-path" => intents.push(ViewerUiIntent::CopyPathRequested),
@@ -2848,6 +2891,14 @@ impl eframe::App for ViewerEguiApp {
                 self.submit_command(ViewerCommand::SetIoMode {
                     mode: self.config.io.mode,
                 });
+            }
+            if let Some(role) = outcome.browse_companion_role {
+                self.pending_companion_role = Some(role);
+                let title = match role {
+                    ViewerCompanionRole::Editor => "Choose Image Editor Executable",
+                    ViewerCompanionRole::Manager => "Choose File / Image Manager Executable",
+                };
+                let _ = self.companion_app_dialog.pick_executable(&ctx, title, None);
             }
         }
 
@@ -3251,6 +3302,8 @@ fn main() -> ExitCode {
                 open_with_dialog: PendingDialog::new(),
                 copy_to_dialog: PendingDialog::new(),
                 move_to_dialog: PendingDialog::new(),
+                companion_app_dialog: PendingDialog::new(),
+                pending_companion_role: None,
                 pending_copy_src: None,
                 pending_move_src: None,
                 pending_confirm: None,
@@ -3332,48 +3385,64 @@ fn main() -> ExitCode {
     }
 }
 
-fn launch_manager_sibling(target: Option<&str>) {
+fn to_kit_launch_mode(mode: fw_protocol::CompanionAppMode) -> CompanionLaunchMode {
+    match mode {
+        fw_protocol::CompanionAppMode::PhotonBuiltIn => CompanionLaunchMode::BuiltInSibling,
+        fw_protocol::CompanionAppMode::SystemDefault => CompanionLaunchMode::SystemDefault,
+        fw_protocol::CompanionAppMode::Custom => CompanionLaunchMode::Custom,
+    }
+}
+
+fn launch_viewer_companion_editor(
+    spec: &fw_protocol::CompanionAppSpec,
+    target: Option<&Path>,
+) -> Result<(), String> {
     let profile_is_dev = std::env::var("PHOTON_VIEWER_PROFILE")
         .map(|p| p.eq_ignore_ascii_case("dev"))
         .unwrap_or(false);
-    let candidates = if profile_is_dev {
+    let candidates: [&str; 2] = if profile_is_dev {
+        ["photon-image-editor-dev", "photon-image-editor"]
+    } else {
+        ["photon-image-editor", "photon-image-editor-dev"]
+    };
+    launch_companion_app(
+        &CompanionAppLaunchSpec {
+            role_label: "Image Editor",
+            mode: to_kit_launch_mode(spec.mode),
+            custom_command: spec.custom_command.as_deref(),
+            sibling_candidates: &candidates,
+            sibling_profile_env: profile_is_dev.then_some(("PHOTON_EDITOR_PROFILE", "dev")),
+            sibling_file_prefix_arg: None,
+            system_reveal_parent: false,
+        },
+        target,
+    )
+}
+
+fn launch_viewer_companion_manager(
+    spec: &fw_protocol::CompanionAppSpec,
+    target: Option<&Path>,
+) -> Result<(), String> {
+    let profile_is_dev = std::env::var("PHOTON_VIEWER_PROFILE")
+        .map(|p| p.eq_ignore_ascii_case("dev"))
+        .unwrap_or(false);
+    let candidates: [&str; 2] = if profile_is_dev {
         ["photon-image-manager-dev", "photon-image-manager"]
     } else {
         ["photon-image-manager", "photon-image-manager-dev"]
     };
-    let configure_cmd = |cmd: &mut std::process::Command| {
-        if profile_is_dev {
-            cmd.env("PHOTON_MANAGER_PROFILE", "dev");
-        }
-        if let Some(t) = target
-            && !t.trim().is_empty()
-        {
-            if Path::new(t).is_dir() {
-                cmd.arg(t);
-            } else {
-                cmd.arg("--reveal").arg(t);
-            }
-        }
-        cmd.stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
-    };
-    if let Ok(cur) = std::env::current_exe()
-        && let Some(dir) = cur.parent()
-    {
-        for name in candidates {
-            let p = dir.join(name);
-            if p.is_file() {
-                let mut cmd = std::process::Command::new(p);
-                configure_cmd(&mut cmd);
-                let _ = cmd.spawn();
-                return;
-            }
-        }
-    }
-    let mut cmd = std::process::Command::new(candidates[0]);
-    configure_cmd(&mut cmd);
-    let _ = cmd.spawn();
+    launch_companion_app(
+        &CompanionAppLaunchSpec {
+            role_label: "File / Image Manager",
+            mode: to_kit_launch_mode(spec.mode),
+            custom_command: spec.custom_command.as_deref(),
+            sibling_candidates: &candidates,
+            sibling_profile_env: profile_is_dev.then_some(("PHOTON_MANAGER_PROFILE", "dev")),
+            sibling_file_prefix_arg: Some("--reveal"),
+            system_reveal_parent: true,
+        },
+        target,
+    )
 }
 
 const VIEWER_DEFAULT_SIDEBAR_WIDTH_PT: f32 = 276.0;

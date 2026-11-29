@@ -2,6 +2,7 @@
 //! (`~/.config/photon-image-manager[-dev]/config.json`), cleanly isolated from Viewer/Editor
 //! and separate from session-only GUI panel visibility.
 
+use fw_protocol::{CompanionAppMode, CompanionAppSpec};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -369,6 +370,27 @@ impl Default for ManagerCacheConfig {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct ManagerCompanionAppsConfig {
+    pub viewer: CompanionAppSpec,
+    pub editor: CompanionAppSpec,
+    pub manager: CompanionAppSpec,
+}
+
+impl Default for ManagerCompanionAppsConfig {
+    fn default() -> Self {
+        Self {
+            viewer: CompanionAppSpec::default(),
+            editor: CompanionAppSpec::default(),
+            manager: CompanionAppSpec {
+                mode: CompanionAppMode::SystemDefault,
+                custom_command: None,
+            },
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct ManagerConfig {
@@ -378,6 +400,7 @@ pub struct ManagerConfig {
     pub manager: ManagerBehaviorConfig,
     pub cache: ManagerCacheConfig,
     pub quick_actions: ManagerQuickActionConfig,
+    pub apps: ManagerCompanionAppsConfig,
 }
 
 impl Default for ManagerConfig {
@@ -388,6 +411,7 @@ impl Default for ManagerConfig {
             manager: ManagerBehaviorConfig::default(),
             cache: ManagerCacheConfig::default(),
             quick_actions: ManagerQuickActionConfig::default(),
+            apps: ManagerCompanionAppsConfig::default(),
         }
     }
 }
@@ -422,6 +446,9 @@ impl ManagerConfig {
         self.cache.thumb_disk_budget_mib = self.cache.thumb_disk_budget_mib.clamp(16, 4096);
         self.cache.worker_threads = self.cache.worker_threads.clamp(1, 8);
         self.quick_actions = self.quick_actions.sanitized();
+        self.apps.viewer = self.apps.viewer.sanitized();
+        self.apps.editor = self.apps.editor.sanitized();
+        self.apps.manager = self.apps.manager.sanitized();
         self
     }
 }

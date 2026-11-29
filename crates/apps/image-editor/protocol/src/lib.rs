@@ -13,8 +13,8 @@ use serde::{Deserialize, Serialize};
 
 pub use config::{
     AppearanceConfig, CanvasBackgroundMode, ConfigAntiAliasingMode, ConfigFontChoice,
-    ConfigThemeMode, EDITOR_CONFIG_VERSION, EditorConfig, EditorPerformanceConfig,
-    EditorQuickActionConfig, EditorQuickActionId, EditorWorkspaceConfig,
+    ConfigThemeMode, EDITOR_CONFIG_VERSION, EditorCompanionAppsConfig, EditorConfig,
+    EditorPerformanceConfig, EditorQuickActionConfig, EditorQuickActionId, EditorWorkspaceConfig,
 };
 
 pub const EDITOR_APP_SLUG: &str = "photon-image-editor";
@@ -336,6 +336,13 @@ pub enum EditorCommand {
     ImportLayer {
         path: String,
     },
+    PasteClipboardLayer {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        offset_x: i32,
+        offset_y: i32,
+        center_in_canvas: bool,
+    },
     SaveDocument {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         path: Option<String>,
@@ -462,6 +469,7 @@ impl ProtocolCommand for EditorCommand {
             Self::SelectDocument { .. } => "select_document",
             Self::OpenFile { .. } => "open_file",
             Self::ImportLayer { .. } => "import_layer",
+            Self::PasteClipboardLayer { .. } => "paste_clipboard_layer",
             Self::SaveDocument { .. } => "save_document",
             Self::ExportDocument { .. } => "export_document",
             Self::SetActiveTool { .. } => "set_active_tool",
@@ -514,7 +522,10 @@ impl ProtocolCommand for EditorCommand {
     fn is_replayable(&self) -> bool {
         !matches!(
             self,
-            Self::DebugUiAction { .. } | Self::FocusWindow | Self::ActivateWindow { .. }
+            Self::PasteClipboardLayer { .. }
+                | Self::DebugUiAction { .. }
+                | Self::FocusWindow
+                | Self::ActivateWindow { .. }
         )
     }
 }

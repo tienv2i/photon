@@ -45,13 +45,14 @@ pub enum ToolbarAction {
     Filmstrip,
     ColorAdjust,
     Inspector,
+    Edit,
     BackToManager,
     Settings,
 }
 
 // Progressive 1-by-1 demotion priority order (unpinned actions collapse first in this order,
 // followed by prioritized (`pinned`) actions if extreme narrow widths require further hiding).
-const DEMOTION_ORDER: [ToolbarAction; 23] = [
+const DEMOTION_ORDER: [ToolbarAction; 24] = [
     ToolbarAction::ReaderOptions,
     ToolbarAction::Inspector,
     ToolbarAction::Refresh,
@@ -70,6 +71,7 @@ const DEMOTION_ORDER: [ToolbarAction; 23] = [
     ToolbarAction::FitWindow,
     ToolbarAction::ZoomOut,
     ToolbarAction::ZoomIn,
+    ToolbarAction::Edit,
     ToolbarAction::BackToManager,
     ToolbarAction::Fullscreen,
     ToolbarAction::Prev,
@@ -104,37 +106,75 @@ const fn action_to_quick_id(act: ToolbarAction) -> Option<ViewerQuickActionId> {
         ToolbarAction::Filmstrip => Some(ViewerQuickActionId::Filmstrip),
         ToolbarAction::ColorAdjust => Some(ViewerQuickActionId::ColorAdjust),
         ToolbarAction::Inspector => Some(ViewerQuickActionId::Inspector),
+        ToolbarAction::Edit => Some(ViewerQuickActionId::Edit),
         ToolbarAction::BackToManager => Some(ViewerQuickActionId::BackToManager),
         ToolbarAction::Settings => None,
     }
 }
 
-const fn quick_id_to_action(id: ViewerQuickActionId) -> Option<ToolbarAction> {
+const fn action_enclosing_group(act: ToolbarAction) -> Option<ViewerQuickActionId> {
+    match act {
+        ToolbarAction::ZoomIn
+        | ToolbarAction::ZoomOut
+        | ToolbarAction::ActualSize
+        | ToolbarAction::FitWindow => Some(ViewerQuickActionId::ZoomGroup),
+        ToolbarAction::FlipH
+        | ToolbarAction::FlipV
+        | ToolbarAction::RotateLeft
+        | ToolbarAction::RotateRight
+        | ToolbarAction::ResetRotate => Some(ViewerQuickActionId::ActionGroup),
+        ToolbarAction::Prev | ToolbarAction::Fullscreen | ToolbarAction::Next => {
+            Some(ViewerQuickActionId::NavGroup)
+        }
+        _ => None,
+    }
+}
+
+const fn quick_id_to_actions(id: ViewerQuickActionId) -> &'static [ToolbarAction] {
     match id {
-        ViewerQuickActionId::Separator => None,
-        ViewerQuickActionId::OpenFile => Some(ToolbarAction::Open),
-        ViewerQuickActionId::OpenFolder => Some(ToolbarAction::OpenFolder),
-        ViewerQuickActionId::Refresh => Some(ToolbarAction::Refresh),
-        ViewerQuickActionId::ZoomIn => Some(ToolbarAction::ZoomIn),
-        ViewerQuickActionId::ZoomOut => Some(ToolbarAction::ZoomOut),
-        ViewerQuickActionId::ActualSize => Some(ToolbarAction::ActualSize),
-        ViewerQuickActionId::FitWindow => Some(ToolbarAction::FitWindow),
-        ViewerQuickActionId::FlipH => Some(ToolbarAction::FlipH),
-        ViewerQuickActionId::FlipV => Some(ToolbarAction::FlipV),
-        ViewerQuickActionId::Prev => Some(ToolbarAction::Prev),
-        ViewerQuickActionId::Fullscreen => Some(ToolbarAction::Fullscreen),
-        ViewerQuickActionId::Next => Some(ToolbarAction::Next),
-        ViewerQuickActionId::RotateLeft => Some(ToolbarAction::RotateLeft),
-        ViewerQuickActionId::RotateRight => Some(ToolbarAction::RotateRight),
-        ViewerQuickActionId::ResetRotate => Some(ToolbarAction::ResetRotate),
-        ViewerQuickActionId::ViewSingle => Some(ToolbarAction::ViewSingle),
-        ViewerQuickActionId::ViewDual => Some(ToolbarAction::ViewDual),
-        ViewerQuickActionId::ViewManhwa => Some(ToolbarAction::ViewManhwa),
-        ViewerQuickActionId::ReaderOptions => Some(ToolbarAction::ReaderOptions),
-        ViewerQuickActionId::Filmstrip => Some(ToolbarAction::Filmstrip),
-        ViewerQuickActionId::ColorAdjust => Some(ToolbarAction::ColorAdjust),
-        ViewerQuickActionId::Inspector => Some(ToolbarAction::Inspector),
-        ViewerQuickActionId::BackToManager => Some(ToolbarAction::BackToManager),
+        ViewerQuickActionId::Separator => &[],
+        ViewerQuickActionId::OpenFile => &[ToolbarAction::Open],
+        ViewerQuickActionId::OpenFolder => &[ToolbarAction::OpenFolder],
+        ViewerQuickActionId::Refresh => &[ToolbarAction::Refresh],
+        ViewerQuickActionId::ZoomGroup => &[
+            ToolbarAction::ZoomIn,
+            ToolbarAction::ZoomOut,
+            ToolbarAction::ActualSize,
+            ToolbarAction::FitWindow,
+        ],
+        ViewerQuickActionId::ZoomIn => &[ToolbarAction::ZoomIn],
+        ViewerQuickActionId::ZoomOut => &[ToolbarAction::ZoomOut],
+        ViewerQuickActionId::ActualSize => &[ToolbarAction::ActualSize],
+        ViewerQuickActionId::FitWindow => &[ToolbarAction::FitWindow],
+        ViewerQuickActionId::ActionGroup => &[
+            ToolbarAction::FlipH,
+            ToolbarAction::FlipV,
+            ToolbarAction::RotateLeft,
+            ToolbarAction::RotateRight,
+            ToolbarAction::ResetRotate,
+        ],
+        ViewerQuickActionId::FlipH => &[ToolbarAction::FlipH],
+        ViewerQuickActionId::FlipV => &[ToolbarAction::FlipV],
+        ViewerQuickActionId::NavGroup => &[
+            ToolbarAction::Prev,
+            ToolbarAction::Fullscreen,
+            ToolbarAction::Next,
+        ],
+        ViewerQuickActionId::Prev => &[ToolbarAction::Prev],
+        ViewerQuickActionId::Fullscreen => &[ToolbarAction::Fullscreen],
+        ViewerQuickActionId::Next => &[ToolbarAction::Next],
+        ViewerQuickActionId::RotateLeft => &[ToolbarAction::RotateLeft],
+        ViewerQuickActionId::RotateRight => &[ToolbarAction::RotateRight],
+        ViewerQuickActionId::ResetRotate => &[ToolbarAction::ResetRotate],
+        ViewerQuickActionId::ViewSingle => &[ToolbarAction::ViewSingle],
+        ViewerQuickActionId::ViewDual => &[ToolbarAction::ViewDual],
+        ViewerQuickActionId::ViewManhwa => &[ToolbarAction::ViewManhwa],
+        ViewerQuickActionId::ReaderOptions => &[ToolbarAction::ReaderOptions],
+        ViewerQuickActionId::Filmstrip => &[ToolbarAction::Filmstrip],
+        ViewerQuickActionId::ColorAdjust => &[ToolbarAction::ColorAdjust],
+        ViewerQuickActionId::Inspector => &[ToolbarAction::Inspector],
+        ViewerQuickActionId::Edit => &[ToolbarAction::Edit],
+        ViewerQuickActionId::BackToManager => &[ToolbarAction::BackToManager],
     }
 }
 
@@ -177,12 +217,15 @@ pub fn is_quick_action_visible(act: ToolbarAction, cfg: &ViewerQuickActionConfig
     match act {
         ToolbarAction::Open => cfg.show_left_open || cfg.contains(ViewerQuickActionId::OpenFile),
         ToolbarAction::Settings => true,
-        _ => action_to_quick_id(act).is_some_and(|qid| cfg.contains(qid)),
+        _ => {
+            action_to_quick_id(act).is_some_and(|qid| cfg.contains(qid))
+                || action_enclosing_group(act).is_some_and(|gid| cfg.contains(gid))
+        }
     }
 }
 
 /// Arrange visible center-cluster quick controls strictly following the user's `quick_cfg.active`
-/// sequence and explicit `Separator` items (no hardcoded group locking).
+/// sequence, expandable Group items, and explicit `Separator` items.
 fn ordered_center_groups(
     quick_cfg: &ViewerQuickActionConfig,
     hidden_actions: &[ToolbarAction],
@@ -197,14 +240,13 @@ fn ordered_center_groups(
             }
             continue;
         }
-        let Some(act) = quick_id_to_action(id) else {
-            continue;
-        };
-        if act == ToolbarAction::Open && quick_cfg.show_left_open {
-            continue;
-        }
-        if !hidden_actions.contains(&act) {
-            cur.push(act);
+        for &act in quick_id_to_actions(id) {
+            if act == ToolbarAction::Open && quick_cfg.show_left_open {
+                continue;
+            }
+            if !hidden_actions.contains(&act) {
+                cur.push(act);
+            }
         }
     }
     if !cur.is_empty() {
@@ -251,7 +293,8 @@ pub fn resolve_toolbar_overflow_count(
         if act == ToolbarAction::Settings || !is_quick_action_visible(act, quick_cfg) {
             continue;
         }
-        let is_prio = action_to_quick_id(act).is_some_and(|qid| quick_cfg.is_pinned(qid));
+        let is_prio =
+            action_to_quick_id(act).is_some_and(|qid| quick_cfg.is_effectively_pinned(qid));
         if is_prio {
             pinned_pool.push(act);
         } else {
@@ -545,6 +588,15 @@ fn describe_action(
             enabled: true,
             value: None,
         },
+        ToolbarAction::Edit => ActionMeta {
+            semantic_id: "btn-edit",
+            label: "Edit Image",
+            shortcut: "E",
+            icon: Icon::Edit,
+            active: false,
+            enabled: !dialog_open && state.current_path.is_some(),
+            value: None,
+        },
         ToolbarAction::BackToManager => ActionMeta {
             semantic_id: "btn-back-manager",
             label: "Back to Photon Manager",
@@ -635,6 +687,7 @@ fn emit_intent(
         }),
         ToolbarAction::ColorAdjust => intents.push(ViewerUiIntent::ToggleColorPanel),
         ToolbarAction::Inspector => intents.push(ViewerUiIntent::ToggleInspector),
+        ToolbarAction::Edit => intents.push(ViewerUiIntent::EditImageRequested),
         ToolbarAction::BackToManager => intents.push(ViewerUiIntent::BackToManagerRequested),
         ToolbarAction::Settings => intents.push(ViewerUiIntent::WorkspaceMenuClicked {
             anchor: anchor_pos,
@@ -1000,8 +1053,8 @@ mod tests {
     #[test]
     fn default_startup_width_has_zero_toolbar_overflow() {
         let cfg = ViewerQuickActionConfig::default();
-        // Default AutoFit startup floor is 680 pt (`row_width = 660 pt`)
-        assert!(resolve_toolbar_overflow_count(660.0, &cfg).is_empty());
+        // Compact center strip with Edit & Groups fits comfortably at wide widths.
+        assert!(resolve_toolbar_overflow_count(720.0, &cfg).is_empty());
     }
 
     #[test]

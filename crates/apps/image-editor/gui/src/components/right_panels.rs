@@ -21,7 +21,7 @@ use egui::{
     TextureOptions, Ui, Vec2,
 };
 
-use super::{EditorUiIntent, TOOLBAR_BTN_SIZE, push_semantic};
+use super::{EditorUiIntent, PasteOptionsState, TOOLBAR_BTN_SIZE, push_semantic};
 use crate::ui_prefs::EditorUiPrefs;
 
 const RIGHT_IDS: [&str; 2] = ["layers", "history"];
@@ -42,6 +42,7 @@ pub fn render_right_panels(
     state: &EditorState,
     prefs: &mut EditorUiPrefs,
     layers_ui: &mut LayersPanelUiState<'_>,
+    paste_opts: &mut Option<PasteOptionsState>,
     default_width: f32,
     top_inset_pt: f32,
     bottom_inset_pt: f32,
@@ -153,7 +154,13 @@ pub fn render_right_panels(
                             can_down,
                             |ui, tab| {
                                 if tab == 0 {
-                                    render_tool_options_body(ui, state, zoom, &mut intents);
+                                    render_tool_options_body(
+                                        ui,
+                                        state,
+                                        zoom,
+                                        paste_opts,
+                                        &mut intents,
+                                    );
                                 } else {
                                     render_history_body(ui, state, &mut intents, semantics);
                                 }
@@ -295,7 +302,7 @@ pub fn render_right_panels(
                     &mut collapsed,
                     |ui, tab| {
                         if tab == 0 {
-                            render_tool_options_body(ui, state, zoom, &mut intents);
+                            render_tool_options_body(ui, state, zoom, paste_opts, &mut intents);
                         } else {
                             render_history_body(ui, state, &mut intents, semantics);
                         }
@@ -394,10 +401,113 @@ fn render_tool_options_body(
     ui: &mut Ui,
     state: &EditorState,
     zoom: f32,
+    paste_opts: &mut Option<PasteOptionsState>,
     intents: &mut Vec<EditorUiIntent>,
 ) {
     let pal = active_palette(ui.ctx());
     ui.spacing_mut().item_spacing.y = 6.0;
+
+    if let Some(po) = paste_opts.as_ref() {
+        let valid = state
+            .active_document()
+            .is_some_and(|d| d.id == po.doc_id && d.layers.iter().any(|l| l.id == po.layer_id));
+        if !valid {
+            *paste_opts = None;
+        }
+    }
+
+    if let (Some(po), Some(doc)) = (paste_opts.clone(), state.active_document()) {
+        let layer_locked = doc
+            .layers
+            .iter()
+            .find(|l| l.id == po.layer_id)
+            .is_some_and(|l| l.locked);
+        Frame::NONE
+            .fill(pal.bg_elevated)
+            .corner_radius(CornerRadius::same(DesignTokens::RADIUS_SM))
+            .stroke(Stroke::new(1.0, pal.border))
+            .inner_margin(Margin::same(8))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("Paste Options")
+                            .strong()
+                            .size(DesignTokens::TEXT_BODY)
+                            .color(pal.text_primary),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if toolbar_icon_button(
+                            ui,
+                            Icon::Close,
+                            false,
+                            true,
+                            "Dismiss paste options",
+                            18.0,
+                        )
+                        .clicked()
+                        {
+                            intents.push(EditorUiIntent::DismissPasteOptions);
+                        }
+                    });
+                });
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{} · {} × {} px",
+                        po.layer_name, po.width, po.height
+                    ))
+                    .size(DesignTokens::TEXT_CAPTION)
+                    .color(pal.text_secondary),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add_enabled(!layer_locked, egui::Button::new("Center"))
+                        .clicked()
+                    {
+                        intents.push(EditorUiIntent::Command(EditorCommand::MoveLayer {
+                            layer_id: po.layer_id,
+                            offset_x: (doc.width as i32 - po.width as i32) / 2,
+                            offset_y: (doc.height as i32 - po.height as i32) / 2,
+                            gesture_id: None,
+                        }));
+                    }
+                    if ui
+                        .add_enabled(!layer_locked, egui::Button::new("Origin (0, 0)"))
+                        .clicked()
+                    {
+                        intents.push(EditorUiIntent::Command(EditorCommand::MoveLayer {
+                            layer_id: po.layer_id,
+                            offset_x: 0,
+                            offset_y: 0,
+                            gesture_id: None,
+                        }));
+                    }
+                    if let Some([cx, cy]) = po.paste_cursor_offset
+                        && ui
+                            .add_enabled(!layer_locked, egui::Button::new("At Cursor"))
+                            .clicked()
+                    {
+                        intents.push(EditorUiIntent::Command(EditorCommand::MoveLayer {
+                            layer_id: po.layer_id,
+                            offset_x: cx - (po.width as i32) / 2,
+                            offset_y: cy - (po.height as i32) / 2,
+                            gesture_id: None,
+                        }));
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    if state.active_tool != EditorTool::Move && ui.button("Move Tool").clicked() {
+                        intents.push(EditorUiIntent::Command(EditorCommand::SetActiveTool {
+                            tool: EditorTool::Move,
+                        }));
+                    }
+                    if ui.button("New Doc from Paste").clicked() {
+                        intents.push(EditorUiIntent::NewDocumentFromClipboardRequested);
+                    }
+                });
+            });
+        ui.separator();
+    }
 
     match state.active_tool {
         EditorTool::Move => {

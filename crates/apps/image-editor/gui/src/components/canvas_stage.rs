@@ -47,6 +47,7 @@ pub struct MoveLayerDragState {
 pub struct CanvasInteractionOutput {
     pub intents: Vec<EditorUiIntent>,
     pub cursor_doc_px: Option<(i32, i32)>,
+    pub context_menu_click: Option<(Pos2, Option<[i32; 2]>)>,
 }
 
 /// Long-lived per-window canvas rendering & async compositor state owned by `EditorEguiApp`.
@@ -250,13 +251,21 @@ pub fn render_canvas_stage(
         painter.text(
             avail.center(),
             Align2::CENTER_CENTER,
-            "No document open — Press Ctrl+N to create a new document",
+            "No document open — Press Ctrl+N to create or Ctrl+V to paste",
             FontId::proportional(DesignTokens::TEXT_BODY),
             pal.text_muted,
         );
+        let context_menu_click = if resp.secondary_clicked() {
+            resp.interact_pointer_pos()
+                .or_else(|| ui.input(|i| i.pointer.hover_pos()))
+                .map(|pos| (pos, None))
+        } else {
+            None
+        };
         return CanvasInteractionOutput {
             intents: Vec::new(),
             cursor_doc_px: None,
+            context_menu_click,
         };
     };
 
@@ -337,11 +346,28 @@ pub fn render_canvas_stage(
         }
     });
 
+    let context_menu_click = if resp.secondary_clicked() {
+        resp.interact_pointer_pos()
+            .or_else(|| ui.input(|i| i.pointer.hover_pos()))
+            .map(|pos| {
+                let doc_pt = if canvas_area.contains(pos) {
+                    let img_pt = tf.screen_to_image_px(pos);
+                    Some([img_pt.x.floor() as i32, img_pt.y.floor() as i32])
+                } else {
+                    None
+                };
+                (pos, doc_pt)
+            })
+    } else {
+        None
+    };
+
     sync_diagnostics_slot(diag_slot, pipeline, (p50, p95, p99));
 
     CanvasInteractionOutput {
         intents,
         cursor_doc_px,
+        context_menu_click,
     }
 }
 

@@ -17,12 +17,12 @@ use std::time::{Duration, Instant};
 use clap::{Parser, ValueEnum};
 use comp_dir_scan::browser::{ThumbSize, list_subdirectories, step_thumb_size};
 use comp_egui_kit::{
-    ActiveFontInfo, ButtonVariant, ClipboardService, DesignTokens, DialogAction,
-    DialogFooterButton, DialogFooterSpec, DpiController, FontChoice, FontManager, FontSourcePolicy,
-    Icon, PendingDialog, PopupMenuEntry, PopupMenuItem, ScaleState, ThemeController,
-    active_palette, confirm_dialog, copy_file_to_dir, modal_dialog_with_footer,
-    open_externally_system, paint_drop_overlay, paint_modal_lock_scrim, poll_file_drop, popup_menu,
-    reveal_in_file_manager,
+    ActiveFontInfo, ButtonVariant, ClipboardService, CompanionAppLaunchSpec, CompanionLaunchMode,
+    DesignTokens, DialogAction, DialogFooterButton, DialogFooterSpec, DpiController, FontChoice,
+    FontManager, FontSourcePolicy, Icon, PendingDialog, PopupMenuEntry, PopupMenuItem, ScaleState,
+    ThemeController, active_palette, confirm_dialog, copy_file_to_dir, launch_companion_app,
+    modal_dialog_with_footer, open_externally_system, paint_drop_overlay, paint_modal_lock_scrim,
+    poll_file_drop, popup_menu,
 };
 use comp_egui_viewport::{
     SemanticCollector, ThumbnailTexturePool, ViewportSemanticNode, WindowCommandController,
@@ -62,7 +62,10 @@ use window_focus::{PendingActivationTokenSlot, WindowFocusHelper};
 use components::{
     ManagerMenuKind, ManagerUiIntent,
     nav_and_filter_bar::render_nav_and_filter_bar,
-    settings_dialog::{apply_picked_startup_folder_to_draft, render_manager_settings_dialog},
+    settings_dialog::{
+        ManagerCompanionRole, apply_picked_companion_command_to_draft,
+        apply_picked_startup_folder_to_draft, render_manager_settings_dialog,
+    },
     sidebars::{render_left_sidebar, render_right_sidebar},
     status_bar::render_status_bar,
     top_bar::render_top_bar,
@@ -188,6 +191,8 @@ struct ManagerEguiApp {
     copy_to_dialog: PendingDialog<Option<PathBuf>>,
     move_to_dialog: PendingDialog<Option<PathBuf>>,
     custom_startup_folder_dialog: PendingDialog<Option<PathBuf>>,
+    companion_app_dialog: PendingDialog<Option<PathBuf>>,
+    pending_companion_role: Option<ManagerCompanionRole>,
     pending_copy_paths: Option<Vec<String>>,
     pending_move_paths: Option<Vec<String>>,
     clipboard: ClipboardService,
@@ -438,6 +443,17 @@ impl ManagerEguiApp {
                 self.config.manager.startup_folder_mode = StartupFolderMode::CustomFolder;
                 self.apply_config_if_dirty(ctx);
             }
+        }
+        if let Some(cmd_opt) = self.companion_app_dialog.poll()
+            && let (Some(role), Some(cmd_path)) = (self.pending_companion_role.take(), cmd_opt)
+        {
+            apply_picked_companion_command_to_draft(
+                ctx,
+                role,
+                cmd_path.to_string_lossy().into_owned(),
+            );
+        } else if !self.companion_app_dialog.is_open() {
+            self.pending_companion_role = None;
         }
 
         // Poll OS file/folder drops cleanly via comp-egui-kit::drop_target
@@ -700,7 +716,10 @@ impl ManagerEguiApp {
                     self.status_notice = Some(format!("Copied path: {path}"));
                 }
                 ManagerUiIntent::RevealInFolderRequested(path) => {
-                    if let Err(e) = reveal_in_file_manager(Path::new(&path)) {
+                    if let Err(e) = launch_manager_companion_manager(
+                        &self.config.apps.manager,
+                        Path::new(&path),
+                    ) {
                         self.status_notice = Some(format!("Reveal failed: {e}"));
                     }
                 }
@@ -749,8 +768,26 @@ impl ManagerEguiApp {
                     self.delete_confirm_open = !self.delete_confirm_paths.is_empty();
                 }
                 ManagerUiIntent::OpenInViewerRequested(path) => {
-                    launch_viewer_sibling(&path);
-                    self.status_notice = Some(format!("Opened in Image Viewer: {path}"));
+                    match launch_manager_companion_viewer(
+                        &self.config.apps.viewer,
+                        Path::new(&path),
+                    ) {
+                        Ok(()) => {
+                            self.status_notice = Some(format!("Opened in Image Viewer: {path}"))
+                        }
+                        Err(e) => self.status_notice = Some(e),
+                    }
+                }
+                ManagerUiIntent::EditInEditorRequested(path) => {
+                    match launch_manager_companion_editor(
+                        &self.config.apps.editor,
+                        Path::new(&path),
+                    ) {
+                        Ok(()) => {
+                            self.status_notice = Some(format!("Opened in Image Editor: {path}"))
+                        }
+                        Err(e) => self.status_notice = Some(e),
+                    }
                 }
                 ManagerUiIntent::OpenExternallyRequested(path) => {
                     if let Err(e) = open_externally_system(Path::new(&path)) {
@@ -799,7 +836,12 @@ impl ManagerEguiApp {
                     if is_dir {
                         self.dispatch_cmd(ManagerCommand::OpenFolder { path });
                     } else if is_image {
-                        launch_viewer_sibling(&path);
+                        if let Err(e) = launch_manager_companion_viewer(
+                            &self.config.apps.viewer,
+                            Path::new(&path),
+                        ) {
+                            self.status_notice = Some(e);
+                        }
                     } else if let Err(e) = open_externally_system(Path::new(&path)) {
                         self.status_notice = Some(format!("Open failed: {e}"));
                     }
@@ -1626,6 +1668,15 @@ impl eframe::App for ManagerEguiApp {
                         danger: false,
                         active: false,
                     }));
+                    menu_items.push(PopupMenuEntry::Item(PopupMenuItem {
+                        id: "ctx-edit",
+                        label: "Edit Image",
+                        shortcut: "",
+                        icon: Some(Icon::Edit),
+                        enabled: true,
+                        danger: false,
+                        active: false,
+                    }));
                 } else {
                     menu_items.push(PopupMenuEntry::Item(PopupMenuItem {
                         id: "ctx-open-ext",
@@ -1773,6 +1824,7 @@ impl eframe::App for ManagerEguiApp {
                         }));
                     }
                     "ctx-view" => intents.push(ManagerUiIntent::OpenInViewerRequested(target_path)),
+                    "ctx-edit" => intents.push(ManagerUiIntent::EditInEditorRequested(target_path)),
                     "ctx-open-ext" => {
                         intents.push(ManagerUiIntent::OpenExternallyRequested(target_path));
                     }
@@ -1902,7 +1954,8 @@ impl eframe::App for ManagerEguiApp {
             || self.open_with_dialog.is_open()
             || self.copy_to_dialog.is_open()
             || self.move_to_dialog.is_open()
-            || self.custom_startup_folder_dialog.is_open();
+            || self.custom_startup_folder_dialog.is_open()
+            || self.companion_app_dialog.is_open();
         if sys_open {
             paint_modal_lock_scrim(&ctx, "Waiting for OS file dialog...");
         } else {
@@ -1934,6 +1987,15 @@ impl eframe::App for ManagerEguiApp {
                     self.dispatch_cmd(ManagerCommand::SetIoMode {
                         mode: self.config.cache.io_mode,
                     });
+                }
+                if let Some(role) = out.browse_companion_role {
+                    self.pending_companion_role = Some(role);
+                    let title = match role {
+                        ManagerCompanionRole::Viewer => "Choose Image Viewer Executable",
+                        ManagerCompanionRole::Editor => "Choose Image Editor Executable",
+                        ManagerCompanionRole::Manager => "Choose File Manager Executable",
+                    };
+                    let _ = self.companion_app_dialog.pick_executable(&ctx, title, None);
                 }
             }
 
@@ -2165,39 +2227,90 @@ impl eframe::App for ManagerEguiApp {
     }
 }
 
-fn launch_viewer_sibling(path: &str) {
-    let profile_is_dev = std::env::var("PHOTON_MANAGER_PROFILE")
+fn to_kit_launch_mode(mode: fw_protocol::CompanionAppMode) -> CompanionLaunchMode {
+    match mode {
+        fw_protocol::CompanionAppMode::PhotonBuiltIn => CompanionLaunchMode::BuiltInSibling,
+        fw_protocol::CompanionAppMode::SystemDefault => CompanionLaunchMode::SystemDefault,
+        fw_protocol::CompanionAppMode::Custom => CompanionLaunchMode::Custom,
+    }
+}
+
+fn manager_profile_is_dev() -> bool {
+    std::env::var("PHOTON_MANAGER_PROFILE")
         .map(|p| p.eq_ignore_ascii_case("dev"))
-        .unwrap_or(false);
-    let mut candidates = if profile_is_dev {
-        vec!["photon-image-viewer-dev", "photon-image-viewer"]
+        .unwrap_or(false)
+}
+
+fn launch_manager_companion_viewer(
+    spec: &fw_protocol::CompanionAppSpec,
+    target: &Path,
+) -> Result<(), String> {
+    let dev = manager_profile_is_dev();
+    let candidates: [&str; 2] = if dev {
+        ["photon-image-viewer-dev", "photon-image-viewer"]
     } else {
-        vec!["photon-image-viewer", "photon-image-viewer-dev"]
+        ["photon-image-viewer", "photon-image-viewer-dev"]
     };
-    if let Ok(cur) = std::env::current_exe()
-        && let Some(dir) = cur.parent()
-    {
-        for name in &candidates {
-            let p = dir.join(name);
-            if p.is_file() {
-                let _ = std::process::Command::new(p)
-                    .arg(path)
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .spawn();
-                return;
-            }
-        }
-    }
-    if let Some(bin) = candidates.drain(..).next() {
-        let _ = std::process::Command::new(bin)
-            .arg(path)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn();
-    }
+    launch_companion_app(
+        &CompanionAppLaunchSpec {
+            role_label: "Image Viewer",
+            mode: to_kit_launch_mode(spec.mode),
+            custom_command: spec.custom_command.as_deref(),
+            sibling_candidates: &candidates,
+            sibling_profile_env: dev.then_some(("PHOTON_VIEWER_PROFILE", "dev")),
+            sibling_file_prefix_arg: None,
+            system_reveal_parent: false,
+        },
+        Some(target),
+    )
+}
+
+fn launch_manager_companion_editor(
+    spec: &fw_protocol::CompanionAppSpec,
+    target: &Path,
+) -> Result<(), String> {
+    let dev = manager_profile_is_dev();
+    let candidates: [&str; 2] = if dev {
+        ["photon-image-editor-dev", "photon-image-editor"]
+    } else {
+        ["photon-image-editor", "photon-image-editor-dev"]
+    };
+    launch_companion_app(
+        &CompanionAppLaunchSpec {
+            role_label: "Image Editor",
+            mode: to_kit_launch_mode(spec.mode),
+            custom_command: spec.custom_command.as_deref(),
+            sibling_candidates: &candidates,
+            sibling_profile_env: dev.then_some(("PHOTON_EDITOR_PROFILE", "dev")),
+            sibling_file_prefix_arg: None,
+            system_reveal_parent: false,
+        },
+        Some(target),
+    )
+}
+
+fn launch_manager_companion_manager(
+    spec: &fw_protocol::CompanionAppSpec,
+    target: &Path,
+) -> Result<(), String> {
+    let dev = manager_profile_is_dev();
+    let candidates: [&str; 2] = if dev {
+        ["photon-image-manager-dev", "photon-image-manager"]
+    } else {
+        ["photon-image-manager", "photon-image-manager-dev"]
+    };
+    launch_companion_app(
+        &CompanionAppLaunchSpec {
+            role_label: "File Manager",
+            mode: to_kit_launch_mode(spec.mode),
+            custom_command: spec.custom_command.as_deref(),
+            sibling_candidates: &candidates,
+            sibling_profile_env: dev.then_some(("PHOTON_MANAGER_PROFILE", "dev")),
+            sibling_file_prefix_arg: Some("--reveal"),
+            system_reveal_parent: true,
+        },
+        Some(target),
+    )
 }
 
 fn main() -> ExitCode {
@@ -2465,6 +2578,8 @@ fn main() -> ExitCode {
                 copy_to_dialog: PendingDialog::new(),
                 move_to_dialog: PendingDialog::new(),
                 custom_startup_folder_dialog: PendingDialog::new(),
+                companion_app_dialog: PendingDialog::new(),
+                pending_companion_role: None,
                 pending_copy_paths: None,
                 pending_move_paths: None,
                 clipboard: ClipboardService::new(),

@@ -10,12 +10,13 @@ use comp_egui_kit::{
     FONT_SCALE_PCT_MAX, FONT_SCALE_PCT_MIN, FontChoice, OrganizerItem, ScrubberSpec, SegmentOption,
     ThemeMode, UI_SCALE_PCT_MAX, UI_SCALE_PCT_MIN, color_picker_dialog,
     dual_list_organizer_with_priority, labeled_scrubber, preset_color_dropdown, section_heading,
-    segmented_control_sized, setting_dimensions_row, setting_row, setting_toggle_row,
-    settings_dialog,
+    segmented_control_sized, setting_companion_app_row, setting_dimensions_row, setting_row,
+    setting_toggle_row, settings_dialog,
 };
 use comp_egui_viewport::{SemanticCollector, ViewportSemanticNode};
 use editor_protocol::{CanvasBackgroundMode, EditorConfig, EditorQuickActionId};
 use egui::{ComboBox, Context, Id};
+use fw_protocol::CompanionAppMode;
 
 use super::canvas_stage::parse_hex_rgb;
 use super::push_semantic;
@@ -76,9 +77,36 @@ const SETTINGS_TABS: [(&str, &str); 4] = [
     ("performance", "Performance"),
 ];
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditorCompanionRole {
+    Viewer,
+    Manager,
+}
+
+/// Apply an executable chosen via the OS file picker into the open Editor Settings draft.
+pub fn apply_picked_companion_command_to_draft(
+    ctx: &Context,
+    role: EditorCompanionRole,
+    command: String,
+) {
+    let draft_id = Id::unique("editor_settings_draft_state");
+    ctx.data_mut(|d| {
+        if let Some(mut draft) = d.get_temp::<EditorSettingsDraft>(draft_id) {
+            let slot = match role {
+                EditorCompanionRole::Viewer => &mut draft.config.apps.viewer,
+                EditorCompanionRole::Manager => &mut draft.config.apps.manager,
+            };
+            slot.mode = CompanionAppMode::Custom;
+            slot.custom_command = Some(command);
+            d.insert_temp(draft_id, draft);
+        }
+    });
+}
+
 pub struct EditorSettingsOutcome {
     pub config_changed: bool,
     pub open_canvas_bg_picker: bool,
+    pub browse_companion_role: Option<EditorCompanionRole>,
 }
 
 pub fn render_editor_settings_dialog(
@@ -97,6 +125,7 @@ pub fn render_editor_settings_dialog(
         return EditorSettingsOutcome {
             config_changed: false,
             open_canvas_bg_picker: false,
+            browse_companion_role: None,
         };
     }
 
@@ -112,6 +141,7 @@ pub fn render_editor_settings_dialog(
 
     let mut open = prefs.show_settings_dialog;
     let mut tab_idx = prefs.settings_tab;
+    let mut browse_companion_role: Option<EditorCompanionRole> = None;
     let mut custom_picker_open = ctx
         .data(|d| d.get_temp::<bool>(picker_open_id))
         .unwrap_or(false);
@@ -393,6 +423,37 @@ pub fn render_editor_settings_dialog(
                         &mut config.workspace.remember_ui_state,
                         "",
                     );
+
+                    ui.add_space(10.0);
+                    section_heading(ui, "Companion Applications");
+                    ui.add_space(4.0);
+                    let mut vw_idx = config.apps.viewer.mode.as_index();
+                    if setting_companion_app_row(
+                        ui,
+                        "editor_app_viewer",
+                        "Image Viewer",
+                        "Viewer Command",
+                        "feh or command",
+                        &mut vw_idx,
+                        &mut config.apps.viewer.custom_command,
+                    ) {
+                        browse_companion_role = Some(EditorCompanionRole::Viewer);
+                    }
+                    config.apps.viewer.mode = CompanionAppMode::from_index(vw_idx);
+
+                    let mut mgr_idx = config.apps.manager.mode.as_index();
+                    if setting_companion_app_row(
+                        ui,
+                        "editor_app_manager",
+                        "File / Image Manager",
+                        "Manager Command",
+                        "dolphin --select {path}",
+                        &mut mgr_idx,
+                        &mut config.apps.manager.custom_command,
+                    ) {
+                        browse_companion_role = Some(EditorCompanionRole::Manager);
+                    }
+                    config.apps.manager.mode = CompanionAppMode::from_index(mgr_idx);
                 }
                 2 => {
                     section_heading(ui, "Quick Actions (Pin Priority & Order)");
@@ -628,5 +689,6 @@ pub fn render_editor_settings_dialog(
     EditorSettingsOutcome {
         config_changed,
         open_canvas_bg_picker,
+        browse_companion_role,
     }
 }

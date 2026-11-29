@@ -52,7 +52,9 @@ python3 scripts/verify_phase9_editor.py
 
 ## Tài liệu Dự án
 
-- [AGENTS.md](AGENTS.md) — Quy tắc bắt buộc cho AI Agent, ranh giới 6-crate L3 và 8 Luật Thiết kế UI.
+- [AGENTS.md](AGENTS.md) — Entry point cho mọi coding agent, ranh giới 6-crate L3 và 8 Luật Thiết kế UI.
+- [docs/HANDOFF.md](docs/HANDOFF.md) — Trạng thái bàn giao liên phiên, quyết định kiến trúc, backlog ưu tiên & hướng dẫn tiếp tục.
+- [opencode.json](opencode.json) — Cấu hình OpenCode tối giản cấp dự án (tái sử dụng `AGENTS.md`, `docs/HANDOFF.md` và `.agents/skills/`).
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Kiến trúc L3 Image Suite, Adaptive I/O, Filmstrip/Compositor pipeline & Build/Install-Dev.
 - [docs/CLI.md](docs/CLI.md) — Đặc tả CLI (`*ctl`), Per-App Config & MCP (`2024-11-05`) contract.
 - [docs/STATE.md](docs/STATE.md) — Trạng thái hiện tại (`Implemented / Verified / Deferred`).

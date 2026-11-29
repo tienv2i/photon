@@ -23,7 +23,7 @@
    - Thoát sạch và nhanh (`quit_to_exit < 100 ms`), huỷ tức thì mọi worker scan/thumbnail qua `AtomicBool` + generation token khi người dùng bấm `Next`/`Prev` hoặc đóng cửa sổ.
 
 4. **Phạm vi Rõ ràng (Không Biến Tướng Viewer)**:
-   - Tạm hoãn định dạng nén tài liệu (`cbz`, `zip`, `pdf`) theo chỉ đạo giai đoạn hiện tại.
+   - Hỗ trợ xem trực tiếp archive `.cbz`/`.zip` và `.pdf` (`VirtualEntryRef` qua `comp-open` + `comp-image::container`), nhưng chặn an toàn các thao tác sửa/xoá từng trang đơn bên trong container.
    - Không nhồi tính năng quản lý thư viện đệ quy/album/DB của `image-manager` hay stack chỉnh sửa ảnh nặng của `image-editor` vào Viewer.
    - Bảo toàn 100% tính độc lập của `viewer-headless` (`0%` GUI) và `viewer-cli` (`0%` GUI, `0%` decoder, `0%` `fw-runtime`).
 
@@ -32,7 +32,7 @@
 1. `just check`
 2. `just build viewer --with-headless` + `just install-dev viewer` *(chỉ build/kiểm tra `--release` khi được người dùng yêu cầu)*
 3. Đối chiếu trên bản `dev` (hoặc `--release` nếu được yêu cầu):
-   - `python3 scripts/verify_e2e_and_bench.py` (Startup latency, Peak RSS, binary sizes, 8 MCP tools, Replay 0 divergences)
-   - `python3 scripts/verify_phase4_open_and_formats.py` (`strace` 0 OS font opens, lazy `libheif`, multi-format `HEIC/WebP/SVG/AVIF/TIFF/PNG`, URI/Folder/Single-Instance Handoff + screenshot thật)
-   - `python3 scripts/verify_phase5_glow_tiled_lod.py` (Single texture / Tiled LOD / 20K panorama / 16K streaming + `0` idle frames)
-   - `python3 scripts/bench_phase3_storage.py` (khi sửa scanner, `VolumeIoGate`, cache hoặc filmstrip)
+   - `python3 scripts/verify_e2e_and_bench.py` (Startup latency, Peak RSS, binary sizes, MCP tools, Replay 0 divergences)
+   - `python3 scripts/verify_phase6_ux_reader_modes.py` (Floating Panels, Color & Light, Dual RTL/LTR, Manhwa Strip, Settings staged draft)
+   - `python3 scripts/verify_phase8_containers_and_streaming.py` (`.cbz`/`.zip`/`.pdf`, non-PNG Tier-3 streaming, `Appearance & Settings` popover, 24 ungrouped Quick Actions + Pin)
+   - (Khi sửa format/LOD/scanner/cache): `verify_phase4_open_and_formats.py`, `verify_phase5_glow_tiled_lod.py`, `bench_phase3_storage.py`

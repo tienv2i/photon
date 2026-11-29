@@ -109,27 +109,27 @@ photon-image-viewerctl quit
 
 ---
 
-## 4. CLI & MCP cho `photon-image-browserctl`
+## 4. CLI & MCP cho `photon-image-managerctl`
 
 ```bash
-# Khởi chạy Browser GUI hoặc Headless
-photon-image-browser /path/to/library
-photon-image-browser-headless --profile sandbox --sandbox-dir /tmp/sb --instance hl /path/to/library
+# Khởi chạy Manager GUI hoặc Headless
+photon-image-manager /path/to/library
+photon-image-manager-headless --profile sandbox --sandbox-dir /tmp/sb --instance hl /path/to/library
 
-# Điều hướng, hiển thị, sắp xếp & truy vấn Browser
-photon-image-browserctl status
-photon-image-browserctl query state
-photon-image-browserctl query thumb-diagnostics
-photon-image-browserctl open-folder /path/to/folder
-photon-image-browserctl select /path/to/image.png
-photon-image-browserctl view-mode grid | list | details
-photon-image-browserctl sort name|modified|size|kind --order asc|desc
-photon-image-browserctl thumb-size xs|s|m|l|xl
-photon-image-browserctl debug ui-tree
-photon-image-browserctl debug action --target-id btn-settings --action click
-photon-image-browserctl debug screenshot --output shot.png
-photon-image-browserctl mcp     # MCP 2024-11-05 tools: browser_status, browser_query, browser_dispatch, browser_screenshot, browser_ui_tree
-photon-image-browserctl quit
+# Điều hướng, hiển thị, sắp xếp & truy vấn Manager
+photon-image-managerctl status
+photon-image-managerctl query state
+photon-image-managerctl query thumb-diagnostics
+photon-image-managerctl open-folder /path/to/folder
+photon-image-managerctl select /path/to/image.png
+photon-image-managerctl view-mode grid | list | details
+photon-image-managerctl sort name|modified|size|kind --order asc|desc
+photon-image-managerctl thumb-size xs|s|m|l|xl
+photon-image-managerctl debug ui-tree
+photon-image-managerctl debug action --target-id btn-settings --action click
+photon-image-managerctl debug screenshot --output shot.png
+photon-image-managerctl mcp     # MCP 2024-11-05 tools: manager_status, manager_query, manager_dispatch, manager_screenshot, manager_ui_tree, manager_diagnostics
+photon-image-managerctl quit
 ```
 
 ---

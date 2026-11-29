@@ -18,7 +18,7 @@
 | Brush, Eraser, Paint/Gradient/Eyedropper, Selection/Crop/Free Transform, Liquify, Healing, AI Plugins | **Deferred (Post-Phase 9)** | Nằm ngoài milestone 9E; UI hiển thị rõ tooltip/placeholder |
 | Vector/Text Editing (`VectorPlaceholder`, `TextPlaceholder`), Group/Adjustment Layers, Filters | **Deferred (Post-Phase 9)** | Bảo toàn `LayerKind` trong protocol cho giai đoạn mở rộng tiếp theo |
 | L1 Child Process Supervisor & Cross-System Flow Control (Backlog #3) | **Deferred (RFC Next)** | Cần viết RFC trước khi đụng tầng L1 (`docs/plans/post-phase-9-backlog.md` #3) |
-| Refactor toàn diện `image-browser` -> `Photon Image Manager` & tách 2 repo (`photon-framework` + `photon`) | **Planned (Post-9E)** | Theo yêu cầu kiến trúc tách framework + Image Suite của người dùng |
+| Refactor toàn diện `image-browser` -> `Photon Image Manager` & tách 2 repo (`photon-framework` + `photon`) (`0.1.7-dev`) | **Implemented & Verified** | `just check` pass (`18` L3 crates phụ thuộc `photon-framework#659ce668`), build + 5 script E2E PASS trực tiếp tại `tienv2i/photon` |
 
 ## Bảng phân loại Trạng thái (`Implemented` / `Verified` / `Planned` / `Deferred`)
 

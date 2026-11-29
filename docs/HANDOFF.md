@@ -1,0 +1,59 @@
+# Development Handoff — `photon` (Photon Image Suite, L3)
+
+> **Dành cho mọi coding agent** (Antigravity, OpenCode, Codex, v.v.). Tệp này là điểm đồng bộ trạng thái chính thức giữa các phiên làm việc. Chỉ cập nhật khi trạng thái/phase/quyết định thay đổi.
+
+## 1. Trạng thái & Git hiện tại
+
+- **Mục tiêu hiện tại**: Tạm dừng triển khai tính năng mới để bàn giao sạch bộ **3 ứng dụng L3 (`photon-image-viewer`, `photon-image-manager`, `photon-image-editor`)** sau khi tách khỏi `photon-framework` và hoàn tất Phase 10 (`0.1.7-dev`).
+- **Repository chính**: `/home/huynhat/Projects/photon` (`origin`: `git@github.com:tienv2i/photon`)
+  - `main`: baseline code **`4cc209b`** (`0.1.7-dev`, chuẩn bị thêm commit docs-only cho cross-agent handoff & `opencode.json`)
+  - `legacy`: **`8422969`** (pushed lên `origin/legacy` — bảo toàn mã nguồn `iced`/`wgpu` cũ)
+  - `wip-legacy`: **`db98bf6`** (nhánh local bảo toàn dirty edits cũ trước khi tách)
+- **Repository nền tảng (sibling)**: `/home/huynhat/Projects/photon-framework` (`main` `659ce66`, `0.1.7-dev`, thuần 8 L1 + 5 L2 crates).
+- **Working tree**: Đang chỉ chỉnh sửa tài liệu & `opencode.json` (không chạm application code).
+
+## 2. Việc đã hoàn thành
+
+- **`photon-image-viewer`** (`crates/apps/image-viewer/*`):
+  - Zero-wait single-file open, `VolumeIoGate`, Filmstrip ảo hóa `O(visible)`, `512×512` `TiledViewportPool`, Tier-3 streaming ngoài PNG (TIFF/JPEG `libturbojpeg`/QOI/BMP/TGA/PNM/Farbfeld/SVG), đọc `.cbz`/`.zip`/`.pdf`, Manga Dual RTL/LTR & Manhwa Vertical Strip, Color & Light phiên, 24 ungrouped Quick Actions + Pin priority, `Appearance & Settings` popover (`trailing_check` + `stay_open_ids`), `BackToManager` (`Back to Photon Manager`, giữ `#[serde(alias = "back_to_browser")]`), Settings footer `Restore Default --- OK | Cancel | Apply` + deferred staged draft.
+- **`photon-image-manager`** (`crates/apps/image-manager/*`):
+  - Refactor hoàn chỉnh từ `image-browser` -> `image-manager` (`manager-*`, `photon-image-manager*`, `~/.config/photon-image-manager[-dev]/config.json`), `[Grid | List | Details]` `O(visible)`, QOI `.phth` disk cache, `Quick Access`, `Explorer` (`/`), `Preview`, `Info & Inspector` (dock + multi-edge floating), XDG Trash/Copy/Move/Rename, Settings staged draft.
+- **`photon-image-editor`** (`crates/apps/image-editor/*`):
+  - Hoàn tất Phase 9A–9E: đa tài liệu, `256×256` sparse CoW `TiledSurface`/`TiledMask` (`0 B` cho layer rỗng `16K`), 7 W3C Straight-RGBA8 blend modes, mask liên kết/ngắt liên kết & clipping chains, `TilePixelDelta` + `gesture_id` Undo/Redo, `CompositorWorker` + `CpuCompositeCache` + `512×512` GPU tiles (`0` idle uploads, `0` recomposite khi rename/pan/zoom), `.ora` round-trip, `.psd` stack import, Save/Export nguyên tử `.tmp`/`.bak` (chặn silent flatten & source overwrite), Settings staged draft.
+
+## 3. Quyết định Kiến trúc & Invariant Không được Vi phạm
+
+1. **Tiêu thụ L1/L2 qua Cargo Git Dependency**: [Cargo.toml](../Cargo.toml) trỏ 13 crates `fw-*`/`comp-*` về `https://github.com/tienv2i/photon-framework.git`. Khi sửa L1/L2 song song local, bật comment `[patch."https://github.com/tienv2i/photon-framework.git"]` ở [`.cargo/config.toml`](../.cargo/config.toml), sau đó push `photon-framework` và bỏ `[patch]` trước khi commit `photon`.
+2. **6-Crate Isolation cho mỗi App (`protocol`, `core`, `host`, `headless`, `cli`, `gui`)**:
+   - `*-{protocol,core,host,headless}`: `0%` GUI.
+   - `*-cli` (`*ctl`): `0%` GUI, `0%` image decoder, `0%` `fw-runtime`.
+   - Kiểm tra tự động qua `python3 scripts/check_deps.py`.
+3. **Không nhân bản L2 vào L3 & giữ `comp_dir_scan::browser`**: Các helper/widget dùng chung phải nằm tại `photon-framework` (`comp-*`); giữ tên module L2 `comp_dir_scan::browser`.
+4. **8 UI Design Rules (`AGENTS.md` §4)** & **Dev-First Verification**: kiểm chứng hằng ngày dùng bản `dev` (`target/debug`), chỉ build `--release` khi có yêu cầu.
+
+## 4. Known Debt, Deferred Scope & Các Task Tiếp theo theo Ưu tiên
+
+| Ưu tiên | Hạng mục | Crate / File liên quan | Acceptance Criteria & Ghi chú |
+|---|---|---|---|
+| **P1 (Cần chọn hướng)** | **Editor Post-9E Tools** (Brush, Eraser, Paint/Gradient/Eyedropper, Selection/Crop/Free Transform, Vector/Text, Filters) | `crates/apps/image-editor/{protocol,core,gui}`, `comp-image`, `comp-egui-kit` | Mở phase mới cho Editor; tái sử dụng `TiledSurface`, `TilePixelDelta`, `gesture_id` Undo/Redo, `CompositorWorker`; pass `just check` + `verify_phase9_editor.py` |
+| **P2** | **Image Manager Batch & Plugins** | `crates/apps/image-manager/{protocol,core,gui}`, `comp-dir-scan::fs_ops` | Tạm hoãn có chủ đích từ Phase 7; không phá cô lập `manager-headless`/`managerctl`; pass `verify_phase7_manager.py` |
+| **P3** | **L1 Child Process Supervisor & Flow Control** (Backlog #3, phối hợp với `photon-framework`) | `docs/plans/post-phase-9-backlog.md` #3, `photon-framework/crates/framework/*`, `manager <-> viewer <-> editor` | Bắt buộc viết RFC `l1-process-supervisor-rfc.md` ở `photon-framework` trước khi sửa API L1 |
+| **P4** | **Kiểm chứng Native GNOME & Windows 10/11** | `comp-egui-kit` (`photon-framework`), packaging `.desktop`/Win32 | Chạy binary trực tiếp trên GNOME Wayland/X11 & Windows thật (hiện mới test GUI trực tiếp trên KDE Plasma Wayland 125%) |
+
+## 5. Trạng thái Build/Test & Lệnh Kiểm chứng
+
+- **Kết quả thực tế tại `4cc209b` (`0.1.7-dev`, bản `dev`)**:
+  - `just check`: **PASS** (`18` L3 crates, `0` warnings; resolve `photon-framework#659ce668`).
+  - `just build viewer --with-headless`, `just build manager --with-headless`, `just build editor --with-headless`: **PASS**.
+  - `verify_phase6_ux_reader_modes.py`, `verify_phase7_manager.py`, `verify_phase8_containers_and_streaming.py`, `verify_phase9_editor.py`, `verify_e2e_and_bench.py`: **ALL PASS**.
+- **Lệnh kiểm chứng chuẩn**:
+  - `just check`
+  - `just build <viewer|manager|editor|all> --with-headless`
+  - Chạy script `scripts/verify_*.py` tương ứng với app thay đổi.
+
+## 6. Việc đang làm dở & Vấn đề chờ User quyết định
+
+- **Việc đang làm dở**: Không có code feature hay bugfix đang làm dở (`git status` sạch trước đợt cập nhật docs).
+- **Chờ user quyết định trước khi code tiếp**:
+  1. Ưu tiên phase tiếp theo là hướng nào trong 3 nhánh chính: **(A) Editor Tools (Brush/Selection/Transform/Filters)**, **(B) Manager Batch & Plugins**, hay **(C) RFC L1 Process Supervisor (#3)** tại `photon-framework`?
+  2. Có giữ quy ước `install-dev` + kiểm chứng trên Linux KDE Wayland hay mở rộng kiểm chứng sang GNOME/Windows ở bước kế tiếp?

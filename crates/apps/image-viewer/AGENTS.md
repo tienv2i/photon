@@ -1,0 +1,38 @@
+# Image Viewer App Agent — `crates/apps/image-viewer/` (`photon-image-viewer`)
+
+> Áp dụng kế thừa toàn bộ luật chung tại [`../../../AGENTS.md`](../../../AGENTS.md). Đây là bộ yêu cầu hiệu năng và kiến trúc chuyên biệt cho ứng dụng **Photon Image Viewer**.
+
+## Mục tiêu & KPI Tối cao của Image Viewer
+
+1. **Khởi động Cực nhanh (`Startup Latency & Peak RSS`)**:
+   - Đảm bảo kiến trúc khởi động gọn nhẹ để khi build `--release` (khi được yêu cầu phát hành/benchmark tối ưu) đạt ngưỡng dẫn đầu: `core_ready < 4 ms`, `content_ready < 6 ms`, `gui_frame_ready < 75 ms`, `Peak RSS` tối thiểu; trong quá trình phát triển hàng ngày luôn ưu tiên kiểm chứng nhanh trên bản `dev` (`target/debug`).
+   - **Không quét OS font cache** khi khởi động (`FontManager::new(false)`, 1 font `Noto Sans` nhúng sẵn).
+   - **Không liên kết sớm (`link-time`) thư viện codec nặng** (`libheif`, `ffmpeg`... chỉ load lười `dlopen` khi thực sự mở tệp cần tới).
+   - **Single-instance IPC handoff (`open-or-forward`)**: Khi đã có cửa sổ chạy, mở tệp từ File Manager phải chuyển tiếp qua socket trong `< 5 ms` thay vì khởi chạy thêm process OpenGL nặng nề (trừ khi truyền `--new-window`).
+   - Nếu có tệp `config.json` riêng (`~/.config/photon-image-viewer[-dev]/config.json`), đọc 1 lần lúc boot, không I/O thừa mỗi frame.
+
+2. **Mở File Tức Thì (`Zero-Wait`) & Chống Nghẽn I/O**:
+   - Mở 1 ảnh: giải mã & render ảnh chính trên **Foreground priority slot** trước tiên, **tuyệt đối không chờ** quét thư mục cha.
+   - Quét thư mục anh em chạy nền qua `comp-dir-scan` với **`0` lời gọi `stat()` lên tệp chưa mở**.
+   - Tuân thủ `VolumeIoGate`: phân biệt `Fast` (`tmpfs`/`SSD`) và `Conservative` (`HDD ROTA=1`/`NTFS`/`FUSE`/`Network`), chặn/hoãn tác vụ nền ngay khi Foreground đang đọc ảnh chính.
+
+3. **Xử lý & Hiển thị Ảnh Lớn / Zoom & Pan Mượt (`eframe` + `Glow`)**:
+   - **Repaint-on-Demand**: Đạt **`0%` CPU/GPU khi cửa sổ idle** (tuyệt đối không `request_repaint()` vô điều kiện mỗi frame).
+   - Giữ **1 texture đơn** cho ảnh thông thường (`TextureFilter::Linear` + hardware mipmap khi cần); với ảnh khổng lồ vượt ngưỡng VRAM/GPU max texture (kế hoạch Tiled/LOD Phase 5), tách tile & multi-resolution LOD, chỉ upload tile trong vùng nhìn (`viewport-aware`) với ngân sách GPU/RAM có trần.
+   - Thanh Filmstrip mặc định **OFF** (`0 B` RAM/VRAM khi ẩn), ảo hóa `O(visible)` qua `ScrollArea::show_viewport`, giới hạn RAM LRU / GPU LRU (`<= 3` texture uploads/frame) và giải phóng ngay `100%` VRAM khi ẩn strip.
+   - Thoát sạch và nhanh (`quit_to_exit < 100 ms`), huỷ tức thì mọi worker scan/thumbnail qua `AtomicBool` + generation token khi người dùng bấm `Next`/`Prev` hoặc đóng cửa sổ.
+
+4. **Phạm vi Rõ ràng (Không Biến Tướng Viewer)**:
+   - Tạm hoãn định dạng nén tài liệu (`cbz`, `zip`, `pdf`) theo chỉ đạo giai đoạn hiện tại.
+   - Không nhồi tính năng quản lý thư viện đệ quy/album/DB của `image-manager` hay stack chỉnh sửa ảnh nặng của `image-editor` vào Viewer.
+   - Bảo toàn 100% tính độc lập của `viewer-headless` (`0%` GUI) và `viewer-cli` (`0%` GUI, `0%` decoder, `0%` `fw-runtime`).
+
+## Quy trình Kiểm chứng Bắt buộc cho Image Viewer
+
+1. `just check`
+2. `just build viewer --with-headless` + `just install-dev viewer` *(chỉ build/kiểm tra `--release` khi được người dùng yêu cầu)*
+3. Đối chiếu trên bản `dev` (hoặc `--release` nếu được yêu cầu):
+   - `python3 scripts/verify_e2e_and_bench.py` (Startup latency, Peak RSS, binary sizes, 8 MCP tools, Replay 0 divergences)
+   - `python3 scripts/verify_phase4_open_and_formats.py` (`strace` 0 OS font opens, lazy `libheif`, multi-format `HEIC/WebP/SVG/AVIF/TIFF/PNG`, URI/Folder/Single-Instance Handoff + screenshot thật)
+   - `python3 scripts/verify_phase5_glow_tiled_lod.py` (Single texture / Tiled LOD / 20K panorama / 16K streaming + `0` idle frames)
+   - `python3 scripts/bench_phase3_storage.py` (khi sửa scanner, `VolumeIoGate`, cache hoặc filmstrip)

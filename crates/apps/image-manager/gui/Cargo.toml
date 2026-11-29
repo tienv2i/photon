@@ -1,0 +1,36 @@
+[package]
+name = "manager-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "photon-image-manager"
+path = "src/main.rs"
+
+[dependencies]
+manager-core = { workspace = true }
+manager-host = { workspace = true }
+manager-protocol = { workspace = true }
+clap = { workspace = true }
+comp-dir-scan = { workspace = true }
+comp-egui-kit = { workspace = true }
+comp-egui-viewport = { workspace = true }
+comp-image = { workspace = true }
+comp-open = { workspace = true }
+eframe = { workspace = true }
+egui = { workspace = true }
+fw-observe = { workspace = true, features = ["router"] }
+fw-protocol = { workspace = true }
+fw-runtime = { workspace = true }
+fw-storage = { workspace = true }
+raw-window-handle = { version = "0.6", default-features = false, features = ["std"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+
+[target.'cfg(all(unix, not(any(target_os = "macos", target_os = "android", target_os = "ios", target_os = "redox"))))'.dependencies]
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", default-features = false, features = ["client", "staging"] }

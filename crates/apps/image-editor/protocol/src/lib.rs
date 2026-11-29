@@ -1,0 +1,621 @@
+//! Typed domain protocol (commands, queries, events, per-app config, and state DTOs)
+//! for `photon-image-editor`.
+//!
+//! Zero runtime, image decoder, or GUI dependencies.
+
+pub mod config;
+
+use std::path::Path;
+
+use fw_protocol::{ProtocolCommand, ProtocolError};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+pub use config::{
+    AppearanceConfig, CanvasBackgroundMode, ConfigAntiAliasingMode, ConfigFontChoice,
+    ConfigThemeMode, EDITOR_CONFIG_VERSION, EditorConfig, EditorPerformanceConfig,
+    EditorQuickActionConfig, EditorQuickActionId, EditorWorkspaceConfig,
+};
+
+pub const EDITOR_APP_SLUG: &str = "photon-image-editor";
+pub const EDITOR_APP_ID_BASE: &str = "io.github.tienv2i.Photon.ImageEditor";
+pub const EDITOR_DISPLAY_NAME: &str = "Photon Image Editor";
+pub const EDITOR_ENV_PREFIX: &str = "PHOTON_EDITOR";
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(transparent)]
+pub struct DocumentId(pub u64);
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(transparent)]
+pub struct LayerId(pub u64);
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BlendMode {
+    #[default]
+    Normal,
+    Multiply,
+    Screen,
+    Overlay,
+    Darken,
+    Lighten,
+    Difference,
+}
+
+impl BlendMode {
+    pub const ALL: [Self; 7] = [
+        Self::Normal,
+        Self::Multiply,
+        Self::Screen,
+        Self::Overlay,
+        Self::Darken,
+        Self::Lighten,
+        Self::Difference,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Normal => "Normal",
+            Self::Multiply => "Multiply",
+            Self::Screen => "Screen",
+            Self::Overlay => "Overlay",
+            Self::Darken => "Darken",
+            Self::Lighten => "Lighten",
+            Self::Difference => "Difference",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LayerKind {
+    #[default]
+    Raster,
+    Vector,
+    Text,
+    Group,
+    Adjustment,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum EditorTool {
+    #[default]
+    Move,
+    Hand,
+    Zoom,
+    SelectRect,
+    Crop,
+    Brush,
+    Eraser,
+    Gradient,
+    Eyedropper,
+    Text,
+    Shape,
+}
+
+impl EditorTool {
+    pub const fn is_implemented_phase9(self) -> bool {
+        matches!(self, Self::Move | Self::Hand | Self::Zoom)
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Move => "Move (V)",
+            Self::Hand => "Hand / Pan (H)",
+            Self::Zoom => "Zoom (Z)",
+            Self::SelectRect => "Rectangular Marquee (M) — Post-Phase 9",
+            Self::Crop => "Crop (C) — Post-Phase 9",
+            Self::Brush => "Brush (B) — Post-Phase 9",
+            Self::Eraser => "Eraser (E) — Post-Phase 9",
+            Self::Gradient => "Gradient (G) — Post-Phase 9",
+            Self::Eyedropper => "Eyedropper (I) — Post-Phase 9",
+            Self::Text => "Text (T) — Post-Phase 9",
+            Self::Shape => "Shape (U) — Post-Phase 9",
+        }
+    }
+
+    pub const fn short_name(self) -> &'static str {
+        match self {
+            Self::Move => "Move",
+            Self::Hand => "Hand",
+            Self::Zoom => "Zoom",
+            Self::SelectRect => "Marquee",
+            Self::Crop => "Crop",
+            Self::Brush => "Brush",
+            Self::Eraser => "Eraser",
+            Self::Gradient => "Gradient",
+            Self::Eyedropper => "Eyedropper",
+            Self::Text => "Text",
+            Self::Shape => "Shape",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum GuideOrientation {
+    Horizontal,
+    Vertical,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Guide {
+    pub id: u64,
+    pub orientation: GuideOrientation,
+    pub position_px: f32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct LayerSummary {
+    pub id: LayerId,
+    pub name: String,
+    pub kind: LayerKind,
+    pub visible: bool,
+    pub locked: bool,
+    pub alpha_lock: bool,
+    pub opacity: f32,
+    pub blend_mode: BlendMode,
+    pub offset_x: i32,
+    pub offset_y: i32,
+    pub has_mask: bool,
+    pub mask_enabled: bool,
+    pub clipped_to_below: bool,
+    pub pixel_tile_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bounds_px: Option<[i32; 4]>,
+    pub thumb_revision: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct HistoryEntrySummary {
+    pub index: usize,
+    pub label: String,
+    pub approx_bytes: usize,
+    pub is_current: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct DocumentSummary {
+    pub id: DocumentId,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub save_path: Option<String>,
+    pub width: u32,
+    pub height: u32,
+    pub dirty: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_layer_id: Option<LayerId>,
+    pub selected_layer_ids: Vec<LayerId>,
+    pub layers: Vec<LayerSummary>,
+    pub history: Vec<HistoryEntrySummary>,
+    pub history_cursor: usize,
+    pub can_undo: bool,
+    pub can_redo: bool,
+    pub guides: Vec<Guide>,
+    pub doc_revision: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct EditorDiagnostics {
+    pub allocated_layer_tiles: usize,
+    pub unique_layer_tiles: usize,
+    pub layer_tile_bytes: u64,
+    pub cpu_cache_tiles: usize,
+    pub cpu_cache_bytes: u64,
+    pub gpu_tile_count: usize,
+    pub gpu_tile_bytes: u64,
+    pub undo_entries: usize,
+    pub undo_bytes: u64,
+    pub dirty_tile_count: usize,
+    pub last_composite_ms: f64,
+    pub gpu_cache_hits: u64,
+    pub gpu_cache_misses: u64,
+    pub cancelled_jobs: u64,
+    #[serde(default)]
+    pub composite_tiles_computed: u64,
+    #[serde(default)]
+    pub cpu_cache_hits: u64,
+    #[serde(default)]
+    pub cpu_cache_misses: u64,
+    #[serde(default)]
+    pub gpu_uploads: u64,
+    #[serde(default)]
+    pub gpu_uploaded_bytes: u64,
+    #[serde(default)]
+    pub pending_jobs: usize,
+    #[serde(default)]
+    pub frame_time_ms_p50: f32,
+    #[serde(default)]
+    pub frame_time_ms_p95: f32,
+    #[serde(default)]
+    pub frame_time_ms_p99: f32,
+    #[serde(default)]
+    pub gpu_uploads_last_frame: u64,
+    #[serde(default)]
+    pub idle_gpu_uploads: u64,
+    #[serde(default)]
+    pub pan: [f32; 2],
+    #[serde(default)]
+    pub zoom: f32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct EditorState {
+    pub revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_doc_id: Option<DocumentId>,
+    pub documents: Vec<DocumentSummary>,
+    pub active_tool: EditorTool,
+    pub fg_color: [u8; 4],
+    pub bg_color: [u8; 4],
+    pub show_rulers: bool,
+    pub show_guides: bool,
+    pub show_grid: bool,
+    pub grid_spacing_px: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<ProtocolError>,
+    #[serde(default)]
+    pub focus_request_seq: u64,
+}
+
+impl Default for EditorState {
+    fn default() -> Self {
+        Self {
+            revision: 0,
+            active_doc_id: None,
+            documents: Vec::new(),
+            active_tool: EditorTool::Move,
+            fg_color: [255, 255, 255, 255],
+            bg_color: [24, 24, 28, 255],
+            show_rulers: true,
+            show_guides: true,
+            show_grid: false,
+            grid_spacing_px: 32,
+            last_error: None,
+            focus_request_seq: 0,
+        }
+    }
+}
+
+impl EditorState {
+    pub fn active_document(&self) -> Option<&DocumentSummary> {
+        let id = self.active_doc_id?;
+        self.documents.iter().find(|d| d.id == id)
+    }
+
+    pub fn normalized(&self) -> Self {
+        let mut copy = self.clone();
+        copy.revision = 0;
+        copy.focus_request_seq = 0;
+        for doc in &mut copy.documents {
+            doc.doc_revision = 0;
+            doc.path = doc.path.as_deref().map(normalize_path_str);
+            doc.save_path = doc.save_path.as_deref().map(normalize_path_str);
+            for l in &mut doc.layers {
+                l.thumb_revision = 0;
+            }
+        }
+        copy
+    }
+}
+
+fn normalize_path_str(raw: &str) -> String {
+    Path::new(raw)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(|s| format!("<path>/{s}"))
+        .unwrap_or_else(|| "<path>".to_owned())
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum EditorCommand {
+    NewDocument {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        width: u32,
+        height: u32,
+    },
+    CloseDocument {
+        doc_id: DocumentId,
+    },
+    SelectDocument {
+        doc_id: DocumentId,
+    },
+    OpenFile {
+        path: String,
+    },
+    ImportLayer {
+        path: String,
+    },
+    SaveDocument {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+    },
+    ExportDocument {
+        path: String,
+        #[serde(default)]
+        confirm_flatten: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        quality: Option<u8>,
+    },
+    SetActiveTool {
+        tool: EditorTool,
+    },
+    SetForegroundColor {
+        rgba: [u8; 4],
+    },
+    SetBackgroundColor {
+        rgba: [u8; 4],
+    },
+    SwapColors,
+    ResetColors,
+    ToggleRulers,
+    ToggleGuides,
+    ToggleGrid,
+    SetGridSpacing {
+        spacing_px: u32,
+    },
+    AddGuide {
+        orientation: GuideOrientation,
+        position_px: f32,
+    },
+    RemoveGuide {
+        guide_id: u64,
+    },
+    ClearGuides,
+    AddEmptyLayer {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+    },
+    DeleteLayer {
+        layer_id: LayerId,
+    },
+    DuplicateLayer {
+        layer_id: LayerId,
+    },
+    RenameLayer {
+        layer_id: LayerId,
+        name: String,
+    },
+    ReorderLayer {
+        layer_id: LayerId,
+        new_index: usize,
+    },
+    SelectLayers {
+        layer_ids: Vec<LayerId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        active_layer_id: Option<LayerId>,
+    },
+    SetLayerVisibility {
+        layer_id: LayerId,
+        visible: bool,
+    },
+    SetLayerLocked {
+        layer_id: LayerId,
+        locked: bool,
+    },
+    SetLayerAlphaLock {
+        layer_id: LayerId,
+        alpha_lock: bool,
+    },
+    SetLayerOpacity {
+        layer_id: LayerId,
+        opacity: f32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gesture_id: Option<String>,
+    },
+    SetLayerBlendMode {
+        layer_id: LayerId,
+        blend_mode: BlendMode,
+    },
+    MoveLayer {
+        layer_id: LayerId,
+        offset_x: i32,
+        offset_y: i32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gesture_id: Option<String>,
+    },
+    AddLayerMask {
+        layer_id: LayerId,
+    },
+    RemoveLayerMask {
+        layer_id: LayerId,
+    },
+    SetLayerMaskEnabled {
+        layer_id: LayerId,
+        enabled: bool,
+    },
+    SetLayerClipped {
+        layer_id: LayerId,
+        clipped: bool,
+    },
+    Undo,
+    Redo,
+    JumpHistory {
+        index: usize,
+    },
+    FocusWindow,
+    ActivateWindow {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        activation_token: Option<String>,
+    },
+    DebugUiAction {
+        target_id: String,
+        action: String,
+    },
+}
+
+impl ProtocolCommand for EditorCommand {
+    fn command_name(&self) -> &'static str {
+        match self {
+            Self::NewDocument { .. } => "new_document",
+            Self::CloseDocument { .. } => "close_document",
+            Self::SelectDocument { .. } => "select_document",
+            Self::OpenFile { .. } => "open_file",
+            Self::ImportLayer { .. } => "import_layer",
+            Self::SaveDocument { .. } => "save_document",
+            Self::ExportDocument { .. } => "export_document",
+            Self::SetActiveTool { .. } => "set_active_tool",
+            Self::SetForegroundColor { .. } => "set_foreground_color",
+            Self::SetBackgroundColor { .. } => "set_background_color",
+            Self::SwapColors => "swap_colors",
+            Self::ResetColors => "reset_colors",
+            Self::ToggleRulers => "toggle_rulers",
+            Self::ToggleGuides => "toggle_guides",
+            Self::ToggleGrid => "toggle_grid",
+            Self::SetGridSpacing { .. } => "set_grid_spacing",
+            Self::AddGuide { .. } => "add_guide",
+            Self::RemoveGuide { .. } => "remove_guide",
+            Self::ClearGuides => "clear_guides",
+            Self::AddEmptyLayer { .. } => "add_empty_layer",
+            Self::DeleteLayer { .. } => "delete_layer",
+            Self::DuplicateLayer { .. } => "duplicate_layer",
+            Self::RenameLayer { .. } => "rename_layer",
+            Self::ReorderLayer { .. } => "reorder_layer",
+            Self::SelectLayers { .. } => "select_layers",
+            Self::SetLayerVisibility { .. } => "set_layer_visibility",
+            Self::SetLayerLocked { .. } => "set_layer_locked",
+            Self::SetLayerAlphaLock { .. } => "set_layer_alpha_lock",
+            Self::SetLayerOpacity { .. } => "set_layer_opacity",
+            Self::SetLayerBlendMode { .. } => "set_layer_blend_mode",
+            Self::MoveLayer { .. } => "move_layer",
+            Self::AddLayerMask { .. } => "add_layer_mask",
+            Self::RemoveLayerMask { .. } => "remove_layer_mask",
+            Self::SetLayerMaskEnabled { .. } => "set_layer_mask_enabled",
+            Self::SetLayerClipped { .. } => "set_layer_clipped",
+            Self::Undo => "undo",
+            Self::Redo => "redo",
+            Self::JumpHistory { .. } => "jump_history",
+            Self::FocusWindow => "focus_window",
+            Self::ActivateWindow { .. } => "activate_window",
+            Self::DebugUiAction { .. } => "debug_ui_action",
+        }
+    }
+
+    fn journal_paths(&self) -> Vec<&str> {
+        match self {
+            Self::OpenFile { path }
+            | Self::ImportLayer { path }
+            | Self::ExportDocument { path, .. } => vec![path.as_str()],
+            Self::SaveDocument { path: Some(path) } => vec![path.as_str()],
+            _ => Vec::new(),
+        }
+    }
+
+    fn is_replayable(&self) -> bool {
+        !matches!(
+            self,
+            Self::DebugUiAction { .. } | Self::FocusWindow | Self::ActivateWindow { .. }
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "query", rename_all = "snake_case")]
+pub enum EditorQuery {
+    State,
+    NormalizedState,
+    Schema,
+    Config,
+    Diagnostics,
+    SupportedFormats,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum EditorEvent {
+    StateChanged {
+        revision: u64,
+    },
+    UiActionRequested {
+        request_id: String,
+        target_id: String,
+        action: String,
+    },
+    ErrorRaised {
+        revision: u64,
+        error: ProtocolError,
+    },
+}
+
+pub fn protocol_schemas() -> serde_json::Value {
+    serde_json::json!({
+        "app": EDITOR_APP_SLUG,
+        "command": schemars::schema_for!(EditorCommand),
+        "query": schemars::schema_for!(EditorQuery),
+        "event": schemars::schema_for!(EditorEvent),
+        "state": schemars::schema_for!(EditorState),
+        "config": schemars::schema_for!(EditorConfig),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn editor_config_sanitizes_and_protocol_normalizes() {
+        let cfg = EditorConfig {
+            appearance: AppearanceConfig {
+                ui_scale_pct: 999,
+                font_scale_pct: 10,
+                canvas_bg_custom: "invalid".to_owned(),
+                ..Default::default()
+            },
+            workspace: EditorWorkspaceConfig {
+                default_doc_width: 4,
+                grid_spacing_px: 1,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+        .sanitized();
+
+        assert_eq!(cfg.appearance.ui_scale_pct, 200);
+        assert_eq!(cfg.appearance.font_scale_pct, 75);
+        assert_eq!(cfg.appearance.canvas_bg_custom, "#202024");
+        assert_eq!(cfg.workspace.default_doc_width, 16);
+        assert_eq!(cfg.workspace.grid_spacing_px, 4);
+
+        assert!(EditorTool::Move.is_implemented_phase9());
+        assert!(EditorTool::Hand.is_implemented_phase9());
+        assert!(EditorTool::Zoom.is_implemented_phase9());
+        assert!(!EditorTool::Brush.is_implemented_phase9());
+
+        let state = EditorState {
+            revision: 7,
+            active_doc_id: Some(DocumentId(1)),
+            documents: vec![DocumentSummary {
+                id: DocumentId(1),
+                title: "Untitled".to_owned(),
+                path: Some("/tmp/demo/sample.ora".to_owned()),
+                save_path: Some("/tmp/demo/sample.ora".to_owned()),
+                width: 1920,
+                height: 1080,
+                dirty: false,
+                active_layer_id: None,
+                selected_layer_ids: Vec::new(),
+                layers: Vec::new(),
+                history: Vec::new(),
+                history_cursor: 0,
+                can_undo: false,
+                can_redo: false,
+                guides: Vec::new(),
+                doc_revision: 5,
+            }],
+            ..Default::default()
+        };
+        let norm = state.normalized();
+        assert_eq!(norm.revision, 0);
+        assert_eq!(norm.documents[0].path.as_deref(), Some("<path>/sample.ora"));
+    }
+}

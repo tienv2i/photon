@@ -1,155 +1,67 @@
-# Photon Developer & Agent Task Entrypoint
+# Photon Image Suite — Per-App Build, Install, Install-Dev & Verification Entrypoint
 
 _default:
     @just --list
 
-build:
-    cargo build --workspace
+# List registered applications, selective Cargo packages, binaries, and per-app config paths
+apps:
+    python3 scripts/app.py list
 
-build-release:
-    cargo build --workspace --release
+# Build a single app in debug mode (app: viewer | manager | editor | all)
+build app="viewer" *args:
+    python3 scripts/app.py build {{app}} {{args}}
 
-test *args:
-    cargo test --workspace {{args}}
+# Build a single app in optimized release mode (app: viewer | manager | editor | all)
+build-release app="viewer" *args:
+    python3 scripts/app.py build {{app}} --release {{args}}
 
-test-core:
-    cargo test -p photon-protocol -p photon-storage -p photon-i18n -p photon-image -p photon-ipc -p photon-cli
+# Build headless + CLI only for an app (0% GUI crates compiled! Add `--release` only when requested)
+build-headless app="viewer" *args:
+    python3 scripts/app.py build {{app}} --role headless {{args}}
 
-fmt-check:
+# Build lightweight CLI controller only for an app
+build-cli app="viewer" *args:
+    python3 scripts/app.py build {{app}} --role cli {{args}}
+
+# Build release and install Prod channel for <app> into PREFIX (default: /usr/local)
+install app="viewer" *args:
+    python3 scripts/app.py install {{app}} {{args}}
+
+# Build release and install Prod channel for <app> into ~/.local (no sudo)
+install-user app="viewer" *args:
+    python3 scripts/app.py install {{app}} --user {{args}}
+
+# Fast incremental side-by-side Dev install (-dev) for <app> into ~/.local (no sudo, preserves Prod)
+install-dev app="viewer" *args:
+    python3 scripts/app.py install-dev {{app}} {{args}}
+
+# Instant re-stage of -dev wrapper & .Dev.desktop without running cargo build (~25 ms)
+relink-dev app="viewer" *args:
+    python3 scripts/app.py install-dev {{app}} --skip-build {{args}}
+
+# Uninstall Prod channel for <app> from PREFIX (default: /usr/local)
+uninstall app="viewer" *args:
+    python3 scripts/app.py uninstall {{app}} {{args}}
+
+# Uninstall Prod channel for <app> from ~/.local
+uninstall-user app="viewer" *args:
+    python3 scripts/app.py uninstall {{app}} --user {{args}}
+
+# Uninstall side-by-side Dev channel (-dev) for <app> from ~/.local
+uninstall-dev app="viewer" *args:
+    python3 scripts/app.py uninstall-dev {{app}} {{args}}
+
+# Show resolved per-app config.json and ui_state.json paths for Viewer
+config-path profile="prod":
+    cargo run -q -p viewer-cli -- --profile {{profile}} --pretty config path
+
+# Increment workspace phase version by +1 step (0.1.x-dev -> 0.2.0-dev -> ... -> 0.9.9-dev -> 0.1.0-alpha -> 0.1.0-beta; never 1.0)
+bump-phase *args:
+    python3 scripts/bump_version.py {{args}}
+
+# Run all L3 architectural dependency gates, formatting, clippy, and unit/integration tests
+check:
+    python3 scripts/check_deps.py
     cargo fmt --all -- --check
-
-clippy:
-    cargo clippy --workspace --all-targets
-
-run *args:
-    cargo run -p photon-desktop --bin photon -- {{args}}
-
-run-headless *args:
-    cargo run -p photon-desktop --bin photon -- --headless {{args}}
-
-ctl *args:
-    cargo run -p photon-cli --bin photonctl -- {{args}}
-
-logs *args:
-    cargo run -p photon-cli --bin photonctl -- debug logs {{args}}
-
-journal *args:
-    cargo run -p photon-cli --bin photonctl -- debug journal {{args}}
-
-replay *args:
-    cargo run -p photon-cli --bin photonctl -- debug replay {{args}}
-
-schema:
-    cargo run -p photon-cli --bin photonctl -- schema
-
-# Build release and install system-wide into PREFIX (default: /usr/local)
-install *args:
-    python3 scripts/install.py install {{args}}
-
-# Install into ~/.local (no sudo) with Viewer & Editor MIME types
-install-user *args:
-    python3 scripts/install.py install --user {{args}}
-
-# Install reusing the debug build (fast dev iteration, shares prod identity)
-install-dev *args:
-    python3 scripts/install.py install --dev {{args}}
-
-# Uninstall from PREFIX (default: /usr/local)
-uninstall *args:
-    python3 scripts/install.py uninstall {{args}}
-
-# Uninstall from ~/.local
-uninstall-user *args:
-    python3 scripts/install.py uninstall --user {{args}}
-
-# Build all 9 standalone plugin crates in release mode
-build-plugins:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    for dir in plugins/photon-plugin-*; do
-        echo "Building $dir..."
-        cargo build --manifest-path "$dir/Cargo.toml" --release
-    done
-
-# Build a single standalone plugin crate in release mode (name: rembg | upscale | utils | ocr | translate | ai-ocr | dewatermark | caption | ai-inpaint)
-build-plugin name:
-    cargo build --manifest-path "plugins/photon-plugin-{{name}}/Cargo.toml" --release
-
-# Install a single built plugin into the Photon plugins directory (profile: prod | dev)
-install-plugin name profile="prod": (build-plugin name)
-    #!/usr/bin/env bash
-    set -euo pipefail
-    data_home="${XDG_DATA_HOME:-$HOME/.local/share}"
-    if [ -n "${PHOTON_PLUGINS_DIR:-}" ]; then
-        plugins_root="$PHOTON_PLUGINS_DIR"
-    elif [ "{{profile}}" = "dev" ]; then
-        plugins_root="$data_home/photon-dev/plugins"
-    else
-        plugins_root="$data_home/photon/plugins"
-    fi
-    dir="plugins/photon-plugin-{{name}}"
-    manifest="$dir/manifest.json"
-    plugin_id="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["id"])' "$manifest")"
-    entry_cmd="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["entry"]["command"])' "$manifest")"
-    bin_name="$(basename "$entry_cmd")"
-    rel_dir="$dir/target/release"
-    built_bin="$rel_dir/$bin_name"
-    if [ ! -f "$built_bin" ]; then
-        echo "error: built plugin binary missing: $built_bin" >&2
-        exit 1
-    fi
-    dest="$plugins_root/$plugin_id"
-    rm -rf "$dest"
-    mkdir -p "$dest/$(dirname "$entry_cmd")"
-    cp "$manifest" "$dest/manifest.json"
-    install -m 755 "$built_bin" "$dest/$entry_cmd"
-    shopt -s nullglob
-    for lib in "$rel_dir"/libonnxruntime*.so* "$rel_dir"/onnxruntime*.dll; do
-        cp -a "$lib" "$dest/$(dirname "$entry_cmd")/"
-    done
-    shopt -u nullglob
-    if [ -d "$dir/assets" ]; then
-        cp -r "$dir/assets" "$dest/assets"
-    fi
-    echo "Installed $plugin_id -> $dest"
-
-# Build and install all 9 standalone plugins into the Photon plugins directory (profile: prod | dev)
-install-plugins profile="prod": build-plugins
-    #!/usr/bin/env bash
-    set -euo pipefail
-    data_home="${XDG_DATA_HOME:-$HOME/.local/share}"
-    if [ -n "${PHOTON_PLUGINS_DIR:-}" ]; then
-        plugins_root="$PHOTON_PLUGINS_DIR"
-    elif [ "{{profile}}" = "dev" ]; then
-        plugins_root="$data_home/photon-dev/plugins"
-    else
-        plugins_root="$data_home/photon/plugins"
-    fi
-    mkdir -p "$plugins_root"
-    for dir in plugins/photon-plugin-*; do
-        manifest="$dir/manifest.json"
-        plugin_id="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["id"])' "$manifest")"
-        entry_cmd="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["entry"]["command"])' "$manifest")"
-        bin_name="$(basename "$entry_cmd")"
-        rel_dir="$dir/target/release"
-        built_bin="$rel_dir/$bin_name"
-        if [ ! -f "$built_bin" ]; then
-            echo "error: built plugin binary missing: $built_bin" >&2
-            exit 1
-        fi
-        dest="$plugins_root/$plugin_id"
-        rm -rf "$dest"
-        mkdir -p "$dest/$(dirname "$entry_cmd")"
-        cp "$manifest" "$dest/manifest.json"
-        install -m 755 "$built_bin" "$dest/$entry_cmd"
-        shopt -s nullglob
-        for lib in "$rel_dir"/libonnxruntime*.so* "$rel_dir"/onnxruntime*.dll; do
-            cp -a "$lib" "$dest/$(dirname "$entry_cmd")/"
-        done
-        shopt -u nullglob
-        if [ -d "$dir/assets" ]; then
-            cp -r "$dir/assets" "$dest/assets"
-        fi
-        echo "Installed $plugin_id -> $dest"
-    done
-
+    cargo clippy --workspace --all-targets -- -D warnings
+    cargo test --workspace

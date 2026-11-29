@@ -1,0 +1,17 @@
+[package]
+name = "manager-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+manager-protocol = { workspace = true }
+comp-dir-scan = { workspace = true }
+comp-image = { workspace = true }
+comp-open = { workspace = true }
+fw-protocol = { workspace = true }
+fw-runtime = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }

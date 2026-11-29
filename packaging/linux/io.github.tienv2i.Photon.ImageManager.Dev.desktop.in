@@ -1,0 +1,22 @@
+[Desktop Entry]
+Type=Application
+Name=Photon Image Manager (Dev)
+Name[vi]=Photon Image Manager (Dev)
+GenericName=Image Manager (Development)
+GenericName[vi]=Trình duyệt thư viện ảnh (Bản phát triển)
+Comment=Isolated side-by-side development build of Photon Image Manager (--profile dev)
+Comment[vi]=Bản phát triển chạy song song cô lập của Photon Image Manager (--profile dev)
+Exec=@BINDIR@/photon-image-manager-dev %U
+TryExec=@BINDIR@/photon-image-manager-dev
+Icon=io.github.tienv2i.Photon.ImageManager.Dev
+Terminal=false
+Categories=Graphics;Viewer;Development;FileManager;
+Keywords=photo;image;manager;gallery;dev;photon;
+Actions=new-window;
+StartupWMClass=io.github.tienv2i.Photon.ImageManager.Dev
+StartupNotify=true
+
+[Desktop Action new-window]
+Name=Open New Window (Dev)
+Name[vi]=Mở cửa sổ mới (Dev)
+Exec=@BINDIR@/photon-image-manager-dev --new-window %U

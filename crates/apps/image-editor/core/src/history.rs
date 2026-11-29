@@ -1,0 +1,426 @@
+//! Metadata-transaction + sparse tile-delta Undo/Redo history engine with RAM & step budgets
+//! and continuous-gesture coalescing.
+
+use std::collections::HashSet;
+
+use editor_protocol::{BlendMode, HistoryEntrySummary, LayerId};
+
+use crate::document::Layer;
+use crate::tile::{CPU_TILE_MASK_BYTES, CPU_TILE_RGBA_BYTES, TileCoord, TileEntry, TiledMask};
+
+#[derive(Debug, Clone)]
+pub enum HistoryOp {
+    AddLayer {
+        index: usize,
+        layer: Layer,
+        prev_active: Option<LayerId>,
+        prev_selected: Vec<LayerId>,
+    },
+    AddLayers {
+        index: usize,
+        layers: Vec<Layer>,
+        prev_active: Option<LayerId>,
+        prev_selected: Vec<LayerId>,
+    },
+    DeleteLayer {
+        index: usize,
+        layer: Layer,
+        prev_active: Option<LayerId>,
+        prev_selected: Vec<LayerId>,
+        next_active: Option<LayerId>,
+        next_selected: Vec<LayerId>,
+    },
+    RenameLayer {
+        layer_id: LayerId,
+        old_name: String,
+        new_name: String,
+    },
+    ReorderLayer {
+        layer_id: LayerId,
+        old_index: usize,
+        new_index: usize,
+    },
+    SetVisibility {
+        layer_id: LayerId,
+        old: bool,
+        new: bool,
+    },
+    SetLocked {
+        layer_id: LayerId,
+        old: bool,
+        new: bool,
+    },
+    SetAlphaLock {
+        layer_id: LayerId,
+        old: bool,
+        new: bool,
+    },
+    SetOpacity {
+        layer_id: LayerId,
+        old: f32,
+        new: f32,
+    },
+    SetBlendMode {
+        layer_id: LayerId,
+        old: BlendMode,
+        new: BlendMode,
+    },
+    MoveLayer {
+        layer_id: LayerId,
+        old_x: i32,
+        old_y: i32,
+        new_x: i32,
+        new_y: i32,
+    },
+    SetLayerMask {
+        layer_id: LayerId,
+        old_mask: Option<TiledMask>,
+        new_mask: Option<TiledMask>,
+        old_enabled: bool,
+        new_enabled: bool,
+    },
+    SetMaskEnabled {
+        layer_id: LayerId,
+        old: bool,
+        new: bool,
+    },
+    SetClipped {
+        layer_id: LayerId,
+        old: bool,
+        new: bool,
+    },
+    TilePixelDelta {
+        layer_id: LayerId,
+        tiles: Vec<(TileCoord, Option<TileEntry>, Option<TileEntry>)>,
+    },
+}
+
+impl HistoryOp {
+    pub fn approx_bytes(&self) -> usize {
+        match self {
+            Self::AddLayer { layer, .. } | Self::DeleteLayer { layer, .. } => {
+                let rgba_b = layer.tile_count() * CPU_TILE_RGBA_BYTES;
+                let mask_b = layer
+                    .mask
+                    .as_ref()
+                    .map(|m| m.tile_count() * CPU_TILE_MASK_BYTES)
+                    .unwrap_or(0);
+                128 + rgba_b + mask_b
+            }
+            Self::AddLayers { layers, .. } => {
+                let mut total = 128usize;
+                for layer in layers {
+                    total = total.saturating_add(layer.tile_count() * CPU_TILE_RGBA_BYTES);
+                    if let Some(m) = &layer.mask {
+                        total = total.saturating_add(m.tile_count() * CPU_TILE_MASK_BYTES);
+                    }
+                }
+                total
+            }
+            Self::SetLayerMask {
+                old_mask, new_mask, ..
+            } => {
+                let a = old_mask
+                    .as_ref()
+                    .map(|m| m.tile_count() * CPU_TILE_MASK_BYTES)
+                    .unwrap_or(0);
+                let b = new_mask
+                    .as_ref()
+                    .map(|m| m.tile_count() * CPU_TILE_MASK_BYTES)
+                    .unwrap_or(0);
+                96 + a + b
+            }
+            Self::TilePixelDelta { tiles, .. } => {
+                let mut total = 64;
+                for (_, before, after) in tiles {
+                    if before.is_some() {
+                        total += CPU_TILE_RGBA_BYTES;
+                    }
+                    if after.is_some() {
+                        total += CPU_TILE_RGBA_BYTES;
+                    }
+                }
+                total
+            }
+            _ => 128,
+        }
+    }
+
+    pub fn collect_unique_tile_bytes(
+        &self,
+        seen_rgba: &mut HashSet<usize>,
+        seen_mask: &mut HashSet<usize>,
+    ) -> u64 {
+        let mut bytes = 0u64;
+        match self {
+            Self::AddLayer { layer, .. } | Self::DeleteLayer { layer, .. } => {
+                if let Some(surf) = layer.raster_surface() {
+                    for e in surf.tiles().values() {
+                        if seen_rgba.insert(e.ptr_id()) {
+                            bytes += CPU_TILE_RGBA_BYTES as u64;
+                        }
+                    }
+                }
+                if let Some(mask) = &layer.mask {
+                    let mut tmp = HashSet::new();
+                    mask.collect_unique_ptrs(&mut tmp);
+                    for p in tmp {
+                        if seen_mask.insert(p) {
+                            bytes += CPU_TILE_MASK_BYTES as u64;
+                        }
+                    }
+                }
+            }
+            Self::AddLayers { layers, .. } => {
+                for layer in layers {
+                    if let Some(surf) = layer.raster_surface() {
+                        for e in surf.tiles().values() {
+                            if seen_rgba.insert(e.ptr_id()) {
+                                bytes += CPU_TILE_RGBA_BYTES as u64;
+                            }
+                        }
+                    }
+                    if let Some(mask) = &layer.mask {
+                        let mut tmp = HashSet::new();
+                        mask.collect_unique_ptrs(&mut tmp);
+                        for p in tmp {
+                            if seen_mask.insert(p) {
+                                bytes += CPU_TILE_MASK_BYTES as u64;
+                            }
+                        }
+                    }
+                }
+            }
+            Self::SetLayerMask {
+                old_mask, new_mask, ..
+            } => {
+                for m in [old_mask.as_ref(), new_mask.as_ref()].into_iter().flatten() {
+                    let mut tmp = HashSet::new();
+                    m.collect_unique_ptrs(&mut tmp);
+                    for p in tmp {
+                        if seen_mask.insert(p) {
+                            bytes += CPU_TILE_MASK_BYTES as u64;
+                        }
+                    }
+                }
+            }
+            Self::TilePixelDelta { tiles, .. } => {
+                for (_, before, after) in tiles {
+                    for e in [before.as_ref(), after.as_ref()].into_iter().flatten() {
+                        if seen_rgba.insert(e.ptr_id()) {
+                            bytes += CPU_TILE_RGBA_BYTES as u64;
+                        }
+                    }
+                }
+            }
+            _ => {
+                bytes += 128;
+            }
+        }
+        bytes
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct HistoryRecord {
+    pub label: String,
+    pub op: HistoryOp,
+    pub approx_bytes: usize,
+    pub gesture_key: Option<String>,
+}
+
+impl HistoryRecord {
+    pub fn new(label: impl Into<String>, op: HistoryOp, gesture_key: Option<String>) -> Self {
+        let approx_bytes = op.approx_bytes();
+        Self {
+            label: label.into(),
+            op,
+            approx_bytes,
+            gesture_key,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct DocumentHistory {
+    base_label: String,
+    records: Vec<HistoryRecord>,
+    /// `0` = initial document state, `k` = `records[0..k]` applied.
+    cursor: usize,
+    max_steps: usize,
+    max_bytes: u64,
+}
+
+impl DocumentHistory {
+    pub fn new(base_label: impl Into<String>, max_steps: usize, max_bytes: u64) -> Self {
+        Self {
+            base_label: base_label.into(),
+            records: Vec::new(),
+            cursor: 0,
+            max_steps: max_steps.max(1),
+            max_bytes: max_bytes.max(1024 * 1024),
+        }
+    }
+
+    pub fn set_budgets(&mut self, max_steps: usize, max_bytes: u64) {
+        self.max_steps = max_steps.max(1);
+        self.max_bytes = max_bytes.max(1024 * 1024);
+        self.evict_over_budget(&HashSet::new(), &HashSet::new());
+    }
+
+    pub fn cursor(&self) -> usize {
+        self.cursor
+    }
+
+    pub fn entry_count(&self) -> usize {
+        self.records.len() + 1
+    }
+
+    pub fn can_undo(&self) -> bool {
+        self.cursor > 0
+    }
+
+    pub fn can_redo(&self) -> bool {
+        self.cursor < self.records.len()
+    }
+
+    /// Pushes a committed operation, coalescing consecutive operations sharing the same `gesture_key`,
+    /// then enforces `max_steps` and `max_bytes` via deterministic FIFO eviction of oldest entries.
+    pub fn push(
+        &mut self,
+        record: HistoryRecord,
+        live_rgba_ptrs: &HashSet<usize>,
+        live_mask_ptrs: &HashSet<usize>,
+    ) {
+        // Truncate redo tail when branching history
+        if self.cursor < self.records.len() {
+            self.records.truncate(self.cursor);
+        }
+
+        // Gesture coalescing: merge consecutive MoveLayer / SetOpacity with matching gesture_key
+        if let Some(ref key) = record.gesture_key
+            && let Some(last) = self.records.last_mut()
+            && last.gesture_key.as_deref() == Some(key.as_str())
+        {
+            let coalesced = match (&mut last.op, &record.op) {
+                (
+                    HistoryOp::MoveLayer {
+                        layer_id: lid_a,
+                        new_x: nx_a,
+                        new_y: ny_a,
+                        ..
+                    },
+                    HistoryOp::MoveLayer {
+                        layer_id: lid_b,
+                        new_x: nx_b,
+                        new_y: ny_b,
+                        ..
+                    },
+                ) if lid_a == lid_b => {
+                    *nx_a = *nx_b;
+                    *ny_a = *ny_b;
+                    true
+                }
+                (
+                    HistoryOp::SetOpacity {
+                        layer_id: lid_a,
+                        new: new_a,
+                        ..
+                    },
+                    HistoryOp::SetOpacity {
+                        layer_id: lid_b,
+                        new: new_b,
+                        ..
+                    },
+                ) if lid_a == lid_b => {
+                    *new_a = *new_b;
+                    true
+                }
+                _ => false,
+            };
+            if coalesced {
+                last.label = record.label;
+                return;
+            }
+        }
+
+        self.records.push(record);
+        self.cursor = self.records.len();
+        self.evict_over_budget(live_rgba_ptrs, live_mask_ptrs);
+    }
+
+    fn evict_over_budget(
+        &mut self,
+        live_rgba_ptrs: &HashSet<usize>,
+        live_mask_ptrs: &HashSet<usize>,
+    ) {
+        while self.records.len() > self.max_steps {
+            self.records.remove(0);
+            self.cursor = self.cursor.saturating_sub(1);
+        }
+        // Evict oldest records while unique history bytes exceed max_bytes (keep at least 1 record if possible)
+        while self.records.len() > 1
+            && self.unique_history_bytes(live_rgba_ptrs, live_mask_ptrs) > self.max_bytes
+        {
+            self.records.remove(0);
+            self.cursor = self.cursor.saturating_sub(1);
+        }
+    }
+
+    /// Computes unique RAM bytes held exclusively by history records (not shared with live layers).
+    pub fn unique_history_bytes(
+        &self,
+        live_rgba_ptrs: &HashSet<usize>,
+        live_mask_ptrs: &HashSet<usize>,
+    ) -> u64 {
+        let mut seen_rgba = live_rgba_ptrs.clone();
+        let mut seen_mask = live_mask_ptrs.clone();
+        let mut total = 0u64;
+        for rec in &self.records {
+            total = total.saturating_add(
+                rec.op
+                    .collect_unique_tile_bytes(&mut seen_rgba, &mut seen_mask),
+            );
+        }
+        total
+    }
+
+    /// Pops one step back and returns the record to invert.
+    pub fn step_undo(&mut self) -> Option<HistoryRecord> {
+        if self.cursor == 0 {
+            return None;
+        }
+        self.cursor -= 1;
+        self.records.get(self.cursor).cloned()
+    }
+
+    /// Steps one step forward and returns the record to re-apply.
+    pub fn step_redo(&mut self) -> Option<HistoryRecord> {
+        if self.cursor >= self.records.len() {
+            return None;
+        }
+        let rec = self.records.get(self.cursor).cloned();
+        self.cursor += 1;
+        rec
+    }
+
+    pub fn summaries(&self) -> Vec<HistoryEntrySummary> {
+        let mut out = Vec::with_capacity(self.records.len() + 1);
+        out.push(HistoryEntrySummary {
+            index: 0,
+            label: self.base_label.clone(),
+            approx_bytes: 0,
+            is_current: self.cursor == 0,
+        });
+        for (i, rec) in self.records.iter().enumerate() {
+            let idx = i + 1;
+            out.push(HistoryEntrySummary {
+                index: idx,
+                label: rec.label.clone(),
+                approx_bytes: rec.approx_bytes,
+                is_current: self.cursor == idx,
+            });
+        }
+        out
+    }
+}

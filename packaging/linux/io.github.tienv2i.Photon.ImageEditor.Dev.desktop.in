@@ -1,0 +1,22 @@
+[Desktop Entry]
+Type=Application
+Name=Photon Image Editor (Dev)
+Name[vi]=Photon Image Editor (Dev)
+GenericName=Image Editor (Development)
+GenericName[vi]=Trình chỉnh sửa ảnh (Bản phát triển)
+Comment=Isolated side-by-side development build of Photon Image Editor (--profile dev)
+Comment[vi]=Bản phát triển chạy song song cô lập của Photon Image Editor (--profile dev)
+Exec=@BINDIR@/photon-image-editor-dev %U
+TryExec=@BINDIR@/photon-image-editor-dev
+Icon=io.github.tienv2i.Photon.ImageEditor.Dev
+Terminal=false
+Categories=Graphics;2DGraphics;RasterGraphics;Development;
+Keywords=photo;image;editor;layers;ora;psd;dev;photon;
+Actions=new-window;
+StartupWMClass=io.github.tienv2i.Photon.ImageEditor.Dev
+StartupNotify=true
+
+[Desktop Action new-window]
+Name=Open New Window (Dev)
+Name[vi]=Mở cửa sổ mới (Dev)
+Exec=@BINDIR@/photon-image-editor-dev --new-window %U

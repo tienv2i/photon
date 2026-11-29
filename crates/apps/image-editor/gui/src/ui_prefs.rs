@@ -1,0 +1,183 @@
+//! Session UI preferences & persisted `ui_state.json` adapter for `photon-image-editor`.
+//!
+//! Independently persisted from `config.json`: when `config.workspace.remember_ui_state`
+//! is `true`, window size and panel dock/floating geometry are saved atomically on exit.
+
+use std::path::Path;
+
+use comp_egui_kit::{
+    AntiAliasingMode, FONT_SCALE_PCT_MAX, FONT_SCALE_PCT_MIN, FontChoice, SidebarDockState,
+    ThemeMode, UI_SCALE_PCT_MAX, UI_SCALE_PCT_MIN,
+};
+use editor_protocol::{ConfigAntiAliasingMode, ConfigFontChoice, ConfigThemeMode, EditorConfig};
+use fw_storage::{load_json_or_recover, write_json_atomically};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone)]
+pub struct EditorUiPrefs {
+    pub theme_mode: ThemeMode,
+    pub ui_scale_pct: u16,
+    pub font_scale_pct: u16,
+    pub font_choice: FontChoice,
+    pub custom_font_path: String,
+    pub use_svg_icons: bool,
+    pub hardware_acceleration: bool,
+    pub anti_aliasing: AntiAliasingMode,
+    pub show_layers_panel: bool,
+    pub show_history_panel: bool,
+    pub right_dock: SidebarDockState,
+    pub show_settings_dialog: bool,
+    pub settings_tab: usize,
+}
+
+impl Default for EditorUiPrefs {
+    fn default() -> Self {
+        Self {
+            theme_mode: ThemeMode::Dark,
+            ui_scale_pct: 100,
+            font_scale_pct: 100,
+            font_choice: FontChoice::BuiltinNoto,
+            custom_font_path: String::new(),
+            use_svg_icons: false,
+            hardware_acceleration: true,
+            anti_aliasing: AntiAliasingMode::Smooth,
+            show_layers_panel: true,
+            show_history_panel: true,
+            right_dock: SidebarDockState::new(&["layers", "history"]),
+            show_settings_dialog: false,
+            settings_tab: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EditorPersistedUiState {
+    pub window_width: u16,
+    pub window_height: u16,
+    pub right_sidebar_width: u16,
+    pub show_layers_panel: bool,
+    pub show_history_panel: bool,
+    pub right_dock: SidebarDockState,
+}
+
+impl Default for EditorPersistedUiState {
+    fn default() -> Self {
+        Self {
+            window_width: 1360,
+            window_height: 860,
+            right_sidebar_width: 288,
+            show_layers_panel: true,
+            show_history_panel: true,
+            right_dock: SidebarDockState::new(&["layers", "history"]),
+        }
+    }
+}
+
+pub fn load_editor_ui_state(path: &Path) -> Option<EditorPersistedUiState> {
+    if !path.is_file() {
+        return None;
+    }
+    let (loaded, _) = load_json_or_recover(
+        path,
+        "editor_ui_state",
+        |s: EditorPersistedUiState| (s, false),
+        EditorPersistedUiState::default,
+    );
+    Some(loaded)
+}
+
+pub fn save_editor_ui_state(state: &EditorPersistedUiState, path: &Path) -> std::io::Result<()> {
+    write_json_atomically(state, path)
+}
+
+impl EditorUiPrefs {
+    pub fn reset_layout(&mut self) {
+        self.show_layers_panel = true;
+        self.show_history_panel = true;
+        self.right_dock = SidebarDockState::new(&["layers", "history"]);
+    }
+
+    pub fn from_config(cfg: &EditorConfig) -> Self {
+        Self {
+            theme_mode: match cfg.appearance.theme {
+                ConfigThemeMode::Dark => ThemeMode::Dark,
+                ConfigThemeMode::Light => ThemeMode::Light,
+                ConfigThemeMode::System => ThemeMode::System,
+            },
+            ui_scale_pct: cfg
+                .appearance
+                .ui_scale_pct
+                .clamp(UI_SCALE_PCT_MIN, UI_SCALE_PCT_MAX),
+            font_scale_pct: cfg
+                .appearance
+                .font_scale_pct
+                .clamp(FONT_SCALE_PCT_MIN, FONT_SCALE_PCT_MAX),
+            font_choice: match cfg.appearance.font_choice {
+                ConfigFontChoice::BuiltinNotoSans => FontChoice::BuiltinNoto,
+                ConfigFontChoice::SystemDefault => FontChoice::SystemUi,
+                ConfigFontChoice::CustomFile => FontChoice::BuiltinNoto,
+            },
+            custom_font_path: cfg.appearance.custom_font_path.clone().unwrap_or_default(),
+            use_svg_icons: cfg.appearance.use_svg_icons,
+            hardware_acceleration: cfg.appearance.hardware_acceleration,
+            anti_aliasing: match cfg.appearance.anti_aliasing {
+                ConfigAntiAliasingMode::Off => AntiAliasingMode::Off,
+                ConfigAntiAliasingMode::Smooth => AntiAliasingMode::Smooth,
+                ConfigAntiAliasingMode::HighQuality => AntiAliasingMode::HighQuality,
+            },
+            ..Self::default()
+        }
+    }
+
+    pub fn apply_ui_state(&mut self, saved: &EditorPersistedUiState) {
+        self.show_layers_panel = saved.show_layers_panel;
+        self.show_history_panel = saved.show_history_panel;
+        self.right_dock = saved.right_dock.clone();
+    }
+
+    pub fn to_persisted_ui_state(
+        &self,
+        cfg: &EditorConfig,
+        window_width: u16,
+        window_height: u16,
+    ) -> EditorPersistedUiState {
+        EditorPersistedUiState {
+            window_width: window_width.clamp(720, 4096),
+            window_height: window_height.clamp(480, 4096),
+            right_sidebar_width: cfg.workspace.right_sidebar_width.clamp(220, 560),
+            show_layers_panel: self.show_layers_panel,
+            show_history_panel: self.show_history_panel,
+            right_dock: self.right_dock.clone(),
+        }
+    }
+
+    pub fn sync_to_config(&self, cfg: &mut EditorConfig) {
+        cfg.appearance.theme = match self.theme_mode {
+            ThemeMode::Dark => ConfigThemeMode::Dark,
+            ThemeMode::Light => ConfigThemeMode::Light,
+            ThemeMode::System => ConfigThemeMode::System,
+        };
+        cfg.appearance.ui_scale_pct = self.ui_scale_pct.clamp(UI_SCALE_PCT_MIN, UI_SCALE_PCT_MAX);
+        cfg.appearance.font_scale_pct = self
+            .font_scale_pct
+            .clamp(FONT_SCALE_PCT_MIN, FONT_SCALE_PCT_MAX);
+        cfg.appearance.font_choice = match self.font_choice {
+            FontChoice::BuiltinNoto => ConfigFontChoice::BuiltinNotoSans,
+            _ if !self.custom_font_path.trim().is_empty() => ConfigFontChoice::CustomFile,
+            _ => ConfigFontChoice::SystemDefault,
+        };
+        cfg.appearance.custom_font_path = if self.custom_font_path.trim().is_empty() {
+            None
+        } else {
+            Some(self.custom_font_path.trim().to_owned())
+        };
+        cfg.appearance.use_svg_icons = self.use_svg_icons;
+        cfg.appearance.hardware_acceleration = self.hardware_acceleration;
+        cfg.appearance.anti_aliasing = match self.anti_aliasing {
+            AntiAliasingMode::Off => ConfigAntiAliasingMode::Off,
+            AntiAliasingMode::Smooth => ConfigAntiAliasingMode::Smooth,
+            AntiAliasingMode::HighQuality => ConfigAntiAliasingMode::HighQuality,
+        };
+    }
+}

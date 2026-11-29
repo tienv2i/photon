@@ -1,0 +1,22 @@
+[Desktop Entry]
+Type=Application
+Name=Photon Image Editor
+Name[vi]=Photon Image Editor
+GenericName=Image Editor
+GenericName[vi]=Trình chỉnh sửa ảnh không phá huỷ
+Comment=Non-destructive layered image editor built on Photon Framework
+Comment[vi]=Trình chỉnh sửa ảnh đa lớp không phá huỷ trên nền Photon Framework
+Exec=@BINDIR@/photon-image-editor %U
+TryExec=@BINDIR@/photon-image-editor
+Icon=io.github.tienv2i.Photon.ImageEditor
+Terminal=false
+Categories=Graphics;2DGraphics;RasterGraphics;Photography;
+Keywords=photo;image;editor;layers;ora;psd;canvas;
+Actions=new-window;
+StartupWMClass=io.github.tienv2i.Photon.ImageEditor
+StartupNotify=true
+
+[Desktop Action new-window]
+Name=Open New Window
+Name[vi]=Mở cửa sổ mới
+Exec=@BINDIR@/photon-image-editor --new-window %U

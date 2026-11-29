@@ -1,0 +1,525 @@
+//! Sparse Copy-on-Write (`CoW`) `256×256` CPU tile storage (`TiledSurface` & `TiledMask`).
+//!
+//! Design invariants:
+//! - Empty / all-transparent raster layers allocate **0** tiles (`0` bytes) regardless of canvas size.
+//! - Duplicating a layer clones `HashMap<TileCoord, TileEntry>` via `Arc::clone` — **0** pixel bytes copied.
+//! - Mutating a shared tile detaches only that `256 KiB` tile via `Arc::make_mut`.
+//! - Signed tile coordinates `(tx, ty)` with Euclidean division (`div_euclid` / `rem_euclid`) support
+//!   arbitrary negative layer offsets without overflow or panics.
+//! - Tiles whose alpha channel becomes all `0` (or mask tiles equal to `default_value`) are trimmed
+//!   automatically to preserve sparsity.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+pub const CPU_TILE_SIZE: u32 = 256;
+pub const CPU_TILE_SIZE_I64: i64 = CPU_TILE_SIZE as i64;
+pub const CPU_TILE_PIXELS: usize = (CPU_TILE_SIZE as usize) * (CPU_TILE_SIZE as usize);
+pub const CPU_TILE_RGBA_BYTES: usize = CPU_TILE_PIXELS * 4;
+pub const CPU_TILE_MASK_BYTES: usize = CPU_TILE_PIXELS;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct TileCoord {
+    pub tx: i32,
+    pub ty: i32,
+}
+
+impl TileCoord {
+    pub const fn new(tx: i32, ty: i32) -> Self {
+        Self { tx, ty }
+    }
+}
+
+/// Maps a signed pixel coordinate `(px, py)` to its `256×256` tile coordinate and local `(lx, ly)` in `0..256`.
+#[inline]
+pub fn pixel_to_tile(px: i64, py: i64) -> (TileCoord, usize, usize) {
+    let tx = px.div_euclid(CPU_TILE_SIZE_I64);
+    let ty = py.div_euclid(CPU_TILE_SIZE_I64);
+    let lx = px.rem_euclid(CPU_TILE_SIZE_I64) as usize;
+    let ly = py.rem_euclid(CPU_TILE_SIZE_I64) as usize;
+    let tx_i32 = tx.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+    let ty_i32 = ty.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+    (TileCoord::new(tx_i32, ty_i32), lx, ly)
+}
+
+#[derive(Debug, Clone)]
+pub struct TileEntry {
+    pub data: Arc<Vec<u8>>,
+    pub revision: u64,
+}
+
+impl TileEntry {
+    pub fn new_zeroed(revision: u64) -> Self {
+        Self {
+            data: Arc::new(vec![0u8; CPU_TILE_RGBA_BYTES]),
+            revision,
+        }
+    }
+
+    pub fn from_bytes(bytes: Vec<u8>, revision: u64) -> Self {
+        debug_assert_eq!(bytes.len(), CPU_TILE_RGBA_BYTES);
+        Self {
+            data: Arc::new(bytes),
+            revision,
+        }
+    }
+
+    #[inline]
+    pub fn ptr_id(&self) -> usize {
+        Arc::as_ptr(&self.data) as usize
+    }
+
+    pub fn is_all_transparent(&self) -> bool {
+        self.data.as_chunks::<4>().0.iter().all(|px| px[3] == 0)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct TiledSurface {
+    tiles: HashMap<TileCoord, TileEntry>,
+    next_tile_rev: u64,
+    content_revision: u64,
+}
+
+impl Default for TiledSurface {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TiledSurface {
+    pub fn new() -> Self {
+        Self {
+            tiles: HashMap::new(),
+            next_tile_rev: 1,
+            content_revision: 1,
+        }
+    }
+
+    /// Build a sparse `TiledSurface` from a straight RGBA8 buffer of size `width × height`.
+    /// Any `256×256` tile whose alpha channel is all `0` is omitted (0 bytes allocated).
+    pub fn from_rgba8(width: u32, height: u32, rgba: &[u8]) -> Self {
+        let mut surf = Self::new();
+        let expected = (width as usize)
+            .saturating_mul(height as usize)
+            .saturating_mul(4);
+        if width == 0 || height == 0 || rgba.len() < expected {
+            return surf;
+        }
+        let tiles_x = width.div_ceil(CPU_TILE_SIZE);
+        let tiles_y = height.div_ceil(CPU_TILE_SIZE);
+        let src_stride = (width as usize) * 4;
+        let tile_stride = (CPU_TILE_SIZE as usize) * 4;
+
+        for ty in 0..tiles_y {
+            let py0 = ty * CPU_TILE_SIZE;
+            let copy_h = (height - py0).min(CPU_TILE_SIZE) as usize;
+            for tx in 0..tiles_x {
+                let px0 = tx * CPU_TILE_SIZE;
+                let copy_w = (width - px0).min(CPU_TILE_SIZE) as usize;
+                let mut buf = vec![0u8; CPU_TILE_RGBA_BYTES];
+                let mut has_alpha = false;
+                for row in 0..copy_h {
+                    let src_off = ((py0 as usize) + row) * src_stride + (px0 as usize) * 4;
+                    let dst_off = row * tile_stride;
+                    let row_bytes = copy_w * 4;
+                    let src_slice = &rgba[src_off..src_off + row_bytes];
+                    if !has_alpha && src_slice.as_chunks::<4>().0.iter().any(|p| p[3] != 0) {
+                        has_alpha = true;
+                    }
+                    buf[dst_off..dst_off + row_bytes].copy_from_slice(src_slice);
+                }
+                if has_alpha {
+                    let rev = surf.alloc_tile_rev();
+                    surf.tiles.insert(
+                        TileCoord::new(tx as i32, ty as i32),
+                        TileEntry::from_bytes(buf, rev),
+                    );
+                }
+            }
+        }
+        surf.content_revision += 1;
+        surf
+    }
+
+    fn alloc_tile_rev(&mut self) -> u64 {
+        let rev = self.next_tile_rev;
+        self.next_tile_rev += 1;
+        rev
+    }
+
+    #[inline]
+    pub fn tile_count(&self) -> usize {
+        self.tiles.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.tiles.is_empty()
+    }
+
+    #[inline]
+    pub fn content_revision(&self) -> u64 {
+        self.content_revision
+    }
+
+    #[inline]
+    pub fn tiles(&self) -> &HashMap<TileCoord, TileEntry> {
+        &self.tiles
+    }
+
+    #[inline]
+    pub fn get_tile(&self, coord: TileCoord) -> Option<&TileEntry> {
+        self.tiles.get(&coord)
+    }
+
+    pub fn collect_unique_ptrs(&self, seen: &mut HashSet<usize>) {
+        for entry in self.tiles.values() {
+            seen.insert(entry.ptr_id());
+        }
+    }
+
+    #[inline]
+    pub fn get_pixel(&self, lx: i64, ly: i64) -> [u8; 4] {
+        let (coord, x, y) = pixel_to_tile(lx, ly);
+        let Some(entry) = self.tiles.get(&coord) else {
+            return [0, 0, 0, 0];
+        };
+        let off = (y * (CPU_TILE_SIZE as usize) + x) * 4;
+        [
+            entry.data[off],
+            entry.data[off + 1],
+            entry.data[off + 2],
+            entry.data[off + 3],
+        ]
+    }
+
+    /// Sets a single pixel using Copy-on-Write (`Arc::make_mut`), trimming the tile if all alpha == 0.
+    pub fn set_pixel(&mut self, lx: i64, ly: i64, rgba: [u8; 4]) {
+        let (coord, x, y) = pixel_to_tile(lx, ly);
+        if rgba[3] == 0 && !self.tiles.contains_key(&coord) {
+            return;
+        }
+        let rev = self.alloc_tile_rev();
+        let entry = self
+            .tiles
+            .entry(coord)
+            .or_insert_with(|| TileEntry::new_zeroed(rev));
+        let buf = Arc::make_mut(&mut entry.data);
+        let off = (y * (CPU_TILE_SIZE as usize) + x) * 4;
+        buf[off..off + 4].copy_from_slice(&rgba);
+        entry.revision = rev;
+        if rgba[3] == 0 && entry.is_all_transparent() {
+            self.tiles.remove(&coord);
+        }
+        self.content_revision += 1;
+    }
+
+    /// Directly replaces or removes a tile entry (used by tile-delta Undo/Redo).
+    pub fn set_tile(&mut self, coord: TileCoord, entry: Option<TileEntry>) {
+        match entry {
+            Some(e) if !e.is_all_transparent() => {
+                self.tiles.insert(coord, e);
+            }
+            _ => {
+                self.tiles.remove(&coord);
+            }
+        }
+        self.content_revision += 1;
+    }
+
+    /// Fills a layer-local rectangle with a solid straight RGBA8 color (CoW per touched tile).
+    pub fn fill_rect(&mut self, x0: i32, y0: i32, width: u32, height: u32, rgba: [u8; 4]) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        let x1 = i64::from(x0) + i64::from(width);
+        let y1 = i64::from(y0) + i64::from(height);
+        let tx0 = i64::from(x0).div_euclid(CPU_TILE_SIZE_I64);
+        let ty0 = i64::from(y0).div_euclid(CPU_TILE_SIZE_I64);
+        let tx1 = (x1 - 1).div_euclid(CPU_TILE_SIZE_I64);
+        let ty1 = (y1 - 1).div_euclid(CPU_TILE_SIZE_I64);
+
+        for ty in ty0..=ty1 {
+            let tile_y0 = ty * CPU_TILE_SIZE_I64;
+            let row_start = (i64::from(y0).max(tile_y0) - tile_y0) as usize;
+            let row_end = (y1.min(tile_y0 + CPU_TILE_SIZE_I64) - tile_y0) as usize;
+            for tx in tx0..=tx1 {
+                let coord = TileCoord::new(tx as i32, ty as i32);
+                if rgba[3] == 0 && !self.tiles.contains_key(&coord) {
+                    continue;
+                }
+                let tile_x0 = tx * CPU_TILE_SIZE_I64;
+                let col_start = (i64::from(x0).max(tile_x0) - tile_x0) as usize;
+                let col_end = (x1.min(tile_x0 + CPU_TILE_SIZE_I64) - tile_x0) as usize;
+
+                let rev = self.alloc_tile_rev();
+                let entry = self
+                    .tiles
+                    .entry(coord)
+                    .or_insert_with(|| TileEntry::new_zeroed(rev));
+                let buf = Arc::make_mut(&mut entry.data);
+                for row in row_start..row_end {
+                    let row_off = row * (CPU_TILE_SIZE as usize) * 4;
+                    for col in col_start..col_end {
+                        let off = row_off + col * 4;
+                        buf[off..off + 4].copy_from_slice(&rgba);
+                    }
+                }
+                entry.revision = rev;
+                if rgba[3] == 0 && entry.is_all_transparent() {
+                    self.tiles.remove(&coord);
+                }
+            }
+        }
+        self.content_revision += 1;
+    }
+
+    /// Tile-aligned local bounding box `[min_x, min_y, max_x_excl, max_y_excl]`, or `None` if empty.
+    pub fn bounds_px(&self) -> Option<[i32; 4]> {
+        let mut iter = self.tiles.keys();
+        let first = *iter.next()?;
+        let mut min_tx = first.tx;
+        let mut min_ty = first.ty;
+        let mut max_tx = first.tx;
+        let mut max_ty = first.ty;
+        for c in iter {
+            min_tx = min_tx.min(c.tx);
+            min_ty = min_ty.min(c.ty);
+            max_tx = max_tx.max(c.tx);
+            max_ty = max_ty.max(c.ty);
+        }
+        let min_x = min_tx.saturating_mul(CPU_TILE_SIZE as i32);
+        let min_y = min_ty.saturating_mul(CPU_TILE_SIZE as i32);
+        let max_x = max_tx
+            .saturating_add(1)
+            .saturating_mul(CPU_TILE_SIZE as i32);
+        let max_y = max_ty
+            .saturating_add(1)
+            .saturating_mul(CPU_TILE_SIZE as i32);
+        Some([min_x, min_y, max_x, max_y])
+    }
+
+    /// Canvas-space bounding box `[min_x, min_y, max_x_excl, max_y_excl]` after applying `(offset_x, offset_y)`.
+    pub fn canvas_bounds_px(&self, offset_x: i32, offset_y: i32) -> Option<[i32; 4]> {
+        let [x0, y0, x1, y1] = self.bounds_px()?;
+        Some([
+            x0.saturating_add(offset_x),
+            y0.saturating_add(offset_y),
+            x1.saturating_add(offset_x),
+            y1.saturating_add(offset_y),
+        ])
+    }
+
+    /// Generates a compact square RGBA8 thumbnail (`thumb_size × thumb_size`) representing this
+    /// layer's content projected into the document canvas `[0..canvas_w, 0..canvas_h]`.
+    pub fn render_thumbnail(
+        &self,
+        thumb_size: u32,
+        canvas_w: u32,
+        canvas_h: u32,
+        offset_x: i32,
+        offset_y: i32,
+    ) -> Vec<u8> {
+        let ts = thumb_size.max(1) as usize;
+        let mut out = vec![0u8; ts * ts * 4];
+        if self.tiles.is_empty() || canvas_w == 0 || canvas_h == 0 {
+            return out;
+        }
+        let scale = (f64::from(canvas_w) / ts as f64).max(f64::from(canvas_h) / ts as f64);
+        let draw_w = ((f64::from(canvas_w) / scale).round() as usize).clamp(1, ts);
+        let draw_h = ((f64::from(canvas_h) / scale).round() as usize).clamp(1, ts);
+        let pad_x = (ts - draw_w) / 2;
+        let pad_y = (ts - draw_h) / 2;
+
+        for ty in 0..draw_h {
+            let cy = (((ty as f64 + 0.5) / draw_h as f64) * f64::from(canvas_h)).floor() as i64;
+            let ly = cy - i64::from(offset_y);
+            for tx in 0..draw_w {
+                let cx = (((tx as f64 + 0.5) / draw_w as f64) * f64::from(canvas_w)).floor() as i64;
+                let lx = cx - i64::from(offset_x);
+                let px = self.get_pixel(lx, ly);
+                if px[3] != 0 {
+                    let off = ((pad_y + ty) * ts + (pad_x + tx)) * 4;
+                    out[off..off + 4].copy_from_slice(&px);
+                }
+            }
+        }
+        out
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct MaskTileEntry {
+    pub data: Arc<Vec<u8>>,
+    pub revision: u64,
+}
+
+impl MaskTileEntry {
+    pub fn new_filled(val: u8, revision: u64) -> Self {
+        Self {
+            data: Arc::new(vec![val; CPU_TILE_MASK_BYTES]),
+            revision,
+        }
+    }
+
+    #[inline]
+    pub fn ptr_id(&self) -> usize {
+        Arc::as_ptr(&self.data) as usize
+    }
+
+    pub fn is_all_equal(&self, val: u8) -> bool {
+        self.data.iter().all(|&b| b == val)
+    }
+}
+
+/// Sparse `256×256` 8-bit alpha mask (`255` = revealed, `0` = hidden).
+/// Creating a Reveal-All or Hide-All mask allocates **0 bytes** until modified.
+#[derive(Debug, Clone)]
+pub struct TiledMask {
+    default_value: u8,
+    tiles: HashMap<TileCoord, MaskTileEntry>,
+    next_tile_rev: u64,
+    content_revision: u64,
+}
+
+impl TiledMask {
+    pub fn reveal_all() -> Self {
+        Self {
+            default_value: 255,
+            tiles: HashMap::new(),
+            next_tile_rev: 1,
+            content_revision: 1,
+        }
+    }
+
+    pub fn hide_all() -> Self {
+        Self {
+            default_value: 0,
+            tiles: HashMap::new(),
+            next_tile_rev: 1,
+            content_revision: 1,
+        }
+    }
+
+    #[inline]
+    pub fn default_value(&self) -> u8 {
+        self.default_value
+    }
+
+    #[inline]
+    pub fn tile_count(&self) -> usize {
+        self.tiles.len()
+    }
+
+    #[inline]
+    pub fn content_revision(&self) -> u64 {
+        self.content_revision
+    }
+
+    /// Tile-aligned local bounding box `[min_x, min_y, max_x_excl, max_y_excl]`, or `None` if no allocated tiles.
+    pub fn bounds_px(&self) -> Option<[i32; 4]> {
+        let mut iter = self.tiles.keys();
+        let first = *iter.next()?;
+        let mut min_tx = first.tx;
+        let mut min_ty = first.ty;
+        let mut max_tx = first.tx;
+        let mut max_ty = first.ty;
+        for c in iter {
+            min_tx = min_tx.min(c.tx);
+            min_ty = min_ty.min(c.ty);
+            max_tx = max_tx.max(c.tx);
+            max_ty = max_ty.max(c.ty);
+        }
+        let min_x = min_tx.saturating_mul(CPU_TILE_SIZE as i32);
+        let min_y = min_ty.saturating_mul(CPU_TILE_SIZE as i32);
+        let max_x = max_tx
+            .saturating_add(1)
+            .saturating_mul(CPU_TILE_SIZE as i32);
+        let max_y = max_ty
+            .saturating_add(1)
+            .saturating_mul(CPU_TILE_SIZE as i32);
+        Some([min_x, min_y, max_x, max_y])
+    }
+
+    pub fn collect_unique_ptrs(&self, seen: &mut HashSet<usize>) {
+        for entry in self.tiles.values() {
+            seen.insert(entry.ptr_id());
+        }
+    }
+
+    #[inline]
+    pub fn get_alpha(&self, lx: i64, ly: i64) -> u8 {
+        let (coord, x, y) = pixel_to_tile(lx, ly);
+        match self.tiles.get(&coord) {
+            Some(entry) => entry.data[y * (CPU_TILE_SIZE as usize) + x],
+            None => self.default_value,
+        }
+    }
+
+    pub fn set_alpha(&mut self, lx: i64, ly: i64, val: u8) {
+        let (coord, x, y) = pixel_to_tile(lx, ly);
+        if val == self.default_value && !self.tiles.contains_key(&coord) {
+            return;
+        }
+        let rev = self.next_tile_rev;
+        self.next_tile_rev += 1;
+        let default_v = self.default_value;
+        let entry = self
+            .tiles
+            .entry(coord)
+            .or_insert_with(|| MaskTileEntry::new_filled(default_v, rev));
+        let buf = Arc::make_mut(&mut entry.data);
+        buf[y * (CPU_TILE_SIZE as usize) + x] = val;
+        entry.revision = rev;
+        if val == default_v && entry.is_all_equal(default_v) {
+            self.tiles.remove(&coord);
+        }
+        self.content_revision += 1;
+    }
+
+    pub fn fill_rect(&mut self, x0: i32, y0: i32, width: u32, height: u32, val: u8) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        let x1 = i64::from(x0) + i64::from(width);
+        let y1 = i64::from(y0) + i64::from(height);
+        let tx0 = i64::from(x0).div_euclid(CPU_TILE_SIZE_I64);
+        let ty0 = i64::from(y0).div_euclid(CPU_TILE_SIZE_I64);
+        let tx1 = (x1 - 1).div_euclid(CPU_TILE_SIZE_I64);
+        let ty1 = (y1 - 1).div_euclid(CPU_TILE_SIZE_I64);
+        let default_v = self.default_value;
+
+        for ty in ty0..=ty1 {
+            let tile_y0 = ty * CPU_TILE_SIZE_I64;
+            let row_start = (i64::from(y0).max(tile_y0) - tile_y0) as usize;
+            let row_end = (y1.min(tile_y0 + CPU_TILE_SIZE_I64) - tile_y0) as usize;
+            for tx in tx0..=tx1 {
+                let coord = TileCoord::new(tx as i32, ty as i32);
+                if val == default_v && !self.tiles.contains_key(&coord) {
+                    continue;
+                }
+                let tile_x0 = tx * CPU_TILE_SIZE_I64;
+                let col_start = (i64::from(x0).max(tile_x0) - tile_x0) as usize;
+                let col_end = (x1.min(tile_x0 + CPU_TILE_SIZE_I64) - tile_x0) as usize;
+
+                let rev = self.next_tile_rev;
+                self.next_tile_rev += 1;
+                let entry = self
+                    .tiles
+                    .entry(coord)
+                    .or_insert_with(|| MaskTileEntry::new_filled(default_v, rev));
+                let buf = Arc::make_mut(&mut entry.data);
+                for row in row_start..row_end {
+                    let row_off = row * (CPU_TILE_SIZE as usize);
+                    buf[row_off + col_start..row_off + col_end].fill(val);
+                }
+                entry.revision = rev;
+                if val == default_v && entry.is_all_equal(default_v) {
+                    self.tiles.remove(&coord);
+                }
+            }
+        }
+        self.content_revision += 1;
+    }
+}

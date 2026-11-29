@@ -1,0 +1,841 @@
+//! Dockable, collapsible, resizable, and floating right panels (`Layers` & `History`)
+//! built directly on shared `comp_egui_kit::sidebar` primitives.
+
+use std::collections::HashMap;
+
+use comp_egui_kit::sidebar::MIN_SIDEBAR_PANEL_HEIGHT;
+use comp_egui_kit::{
+    DesignTokens, FloatingPanelPlacement, Icon, ScrubberSpec, SidebarPanelOutcome,
+    SidebarPanelSpec, SidebarSide, active_palette, floating_panel, labeled_scrubber,
+    paint_alpha_checkerboard, paint_icon, sidebar_container_side, sidebar_panel, sidebar_splitter,
+    toolbar_icon_button, truncated_label,
+};
+use comp_egui_viewport::SemanticCollector;
+use editor_core::{SharedDocumentStore, fetch_layer_thumbnail};
+use editor_protocol::{
+    BlendMode, DocumentId, DocumentSummary, EditorCommand, EditorState, LayerId,
+};
+use egui::{
+    ColorImage, ComboBox, CornerRadius, Frame, Margin, Pos2, Rect, Sense, Stroke, TextureHandle,
+    TextureOptions, Ui, Vec2,
+};
+
+use super::{EditorUiIntent, TOOLBAR_BTN_SIZE, push_semantic};
+use crate::ui_prefs::EditorUiPrefs;
+
+const RIGHT_IDS: [&str; 2] = ["layers", "history"];
+
+pub type LayerThumbTextureMap = HashMap<(DocumentId, LayerId), (u64, TextureHandle)>;
+
+pub struct LayersPanelUiState<'a> {
+    pub doc_store: &'a SharedDocumentStore,
+    pub thumbs: &'a mut LayerThumbTextureMap,
+    pub drag_reorder_layer: &'a mut Option<LayerId>,
+    pub opacity_gesture_id: &'a mut Option<String>,
+    pub next_gesture_seq: &'a mut u64,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_right_panels(
+    ui: &mut Ui,
+    state: &EditorState,
+    prefs: &mut EditorUiPrefs,
+    layers_ui: &mut LayersPanelUiState<'_>,
+    default_width: f32,
+    top_inset_pt: f32,
+    bottom_inset_pt: f32,
+    semantics: &mut SemanticCollector,
+) -> (Option<f32>, Vec<EditorUiIntent>) {
+    let mut intents = Vec::new();
+    let active: Vec<&str> = RIGHT_IDS
+        .iter()
+        .copied()
+        .filter(|&id| match id {
+            "layers" => prefs.show_layers_panel,
+            "history" => prefs.show_history_panel,
+            _ => false,
+        })
+        .collect();
+    if active.is_empty() {
+        return (None, intents);
+    }
+
+    let docked = prefs.right_dock.docked_visible_ids(&active);
+    let floating = prefs.right_dock.floating_visible_ids(&active);
+
+    let docked_w = if !docked.is_empty() {
+        let panel_resp = sidebar_container_side(
+            ui,
+            "editor_right_sidebar",
+            SidebarSide::Right,
+            top_inset_pt,
+            bottom_inset_pt,
+            default_width,
+            220.0..=560.0,
+            |ui| {
+                let mut dock = std::mem::take(&mut prefs.right_dock);
+                let ordered = dock.docked_visible_ids(&active);
+                let total = ordered.len();
+                let mut close_id: Option<String> = None;
+                let mut pin_id: Option<(String, bool)> = None;
+                let mut float_id: Option<(String, bool)> = None;
+                let mut move_req: Option<(String, isize)> = None;
+
+                for (idx, &id) in ordered.iter().enumerate() {
+                    if idx > 0 {
+                        let prev_id = ordered[idx - 1];
+                        let (dy, reset) = sidebar_splitter(ui, &format!("right_{prev_id}__{id}"));
+                        if reset {
+                            dock.clear_split_height(prev_id);
+                        } else if dy.abs() > 0.25 {
+                            let base_h = dock
+                                .split_height(prev_id)
+                                .or_else(|| dock.natural_height(prev_id))
+                                .unwrap_or(260.0);
+                            let max_h = dock
+                                .natural_height(prev_id)
+                                .unwrap_or(560.0)
+                                .max(MIN_SIDEBAR_PANEL_HEIGHT);
+                            let next_h = (base_h + dy).clamp(MIN_SIDEBAR_PANEL_HEIGHT, max_h);
+                            if (next_h - max_h).abs() < 1.0 && dy > 0.0 {
+                                dock.clear_split_height(prev_id);
+                            } else {
+                                dock.set_split_height(prev_id, next_h);
+                            }
+                        }
+                    }
+
+                    let mut collapsed = dock.is_collapsed(id);
+                    let pinned = dock.is_pinned(id);
+                    let has_below = idx + 1 < total;
+                    let split_h = if has_below && !collapsed {
+                        dock.split_height(id)
+                    } else {
+                        None
+                    };
+
+                    let spec = make_panel_spec(id, pinned, false, split_h);
+                    let can_up = idx > 0;
+                    let can_down = idx + 1 < total;
+                    let out: SidebarPanelOutcome =
+                        sidebar_panel(ui, spec, &mut collapsed, can_up, can_down, |ui| match id {
+                            "layers" => {
+                                render_layers_body(ui, state, layers_ui, &mut intents, semantics)
+                            }
+                            _ => render_history_body(ui, state, &mut intents, semantics),
+                        });
+                    dock.set_collapsed(id, collapsed);
+                    if out.natural_height_pt > 0.0 {
+                        dock.record_natural_height(id, out.natural_height_pt);
+                    }
+                    if out.close_clicked {
+                        close_id = Some(id.to_owned());
+                    }
+                    if out.pin_clicked {
+                        pin_id = Some((id.to_owned(), !pinned));
+                    }
+                    if out.float_toggle_clicked {
+                        float_id = Some((id.to_owned(), true));
+                    }
+                    if out.move_delta != 0 {
+                        move_req = Some((id.to_owned(), out.move_delta));
+                    }
+                }
+
+                if let Some((mid, delta)) = move_req {
+                    dock.move_step(&mid, &ordered, delta);
+                }
+                if let Some((pid, next_pin)) = pin_id {
+                    dock.set_pinned(&pid, next_pin);
+                }
+                if let Some((fid, next_float)) = float_id {
+                    dock.set_floating(&fid, next_float);
+                }
+                if let Some(cid) = close_id {
+                    match cid.as_str() {
+                        "layers" => prefs.show_layers_panel = false,
+                        "history" => prefs.show_history_panel = false,
+                        _ => {}
+                    }
+                }
+                prefs.right_dock = dock;
+            },
+        );
+        Some(panel_resp.rect.width())
+    } else {
+        None
+    };
+
+    // Floating right panels
+    if !floating.is_empty() {
+        let ctx = ui.ctx().clone();
+        let screen = ctx.content_rect();
+        let constrain = Rect::from_min_max(
+            egui::pos2(screen.left() + 8.0, screen.top() + top_inset_pt + 8.0),
+            egui::pos2(
+                screen.right() - 8.0,
+                screen.bottom() - bottom_inset_pt - 8.0,
+            ),
+        );
+        let mut dock = std::mem::take(&mut prefs.right_dock);
+        for (idx, &id) in floating.iter().enumerate() {
+            let mut collapsed = dock.is_collapsed(id);
+            let pinned = dock.is_pinned(id);
+            let spec = make_panel_spec(id, pinned, true, None);
+            let placement = FloatingPanelPlacement {
+                default_pos: egui::pos2(
+                    (constrain.right() - 310.0 - idx as f32 * 18.0).max(constrain.left()),
+                    constrain.top() + 12.0 + idx as f32 * 28.0,
+                ),
+                default_width: 296.0,
+                min_width: 220.0,
+                max_height: (constrain.height() - 24.0).max(200.0),
+                constrain_rect: constrain,
+            };
+            let mut saved = dock.floating_rect(id);
+            let out = floating_panel(
+                &ctx,
+                spec,
+                placement,
+                saved.as_mut(),
+                &mut collapsed,
+                |ui| match id {
+                    "layers" => render_layers_body(ui, state, layers_ui, &mut intents, semantics),
+                    _ => render_history_body(ui, state, &mut intents, semantics),
+                },
+            );
+            if let Some(r) = saved {
+                dock.set_floating_rect(id, r);
+            }
+            dock.set_collapsed(id, collapsed);
+            if out.close_clicked {
+                match id {
+                    "layers" => prefs.show_layers_panel = false,
+                    "history" => prefs.show_history_panel = false,
+                    _ => {}
+                }
+            }
+            if out.float_toggle_clicked {
+                dock.set_floating(id, false);
+            }
+        }
+        prefs.right_dock = dock;
+    }
+
+    (docked_w, intents)
+}
+
+fn make_panel_spec(
+    id: &'static str,
+    pinned: bool,
+    floating: bool,
+    max_height_pt: Option<f32>,
+) -> SidebarPanelSpec<'static> {
+    match id {
+        "layers" => SidebarPanelSpec {
+            id,
+            title: "Layers",
+            icon: Some(Icon::Layers),
+            pinned,
+            allow_floating: true,
+            floating,
+            max_height_pt,
+            ..Default::default()
+        },
+        _ => SidebarPanelSpec {
+            id,
+            title: "History",
+            icon: Some(Icon::History),
+            pinned,
+            allow_floating: true,
+            floating,
+            max_height_pt,
+            ..Default::default()
+        },
+    }
+}
+
+fn render_layers_body(
+    ui: &mut Ui,
+    state: &EditorState,
+    layers_ui: &mut LayersPanelUiState<'_>,
+    intents: &mut Vec<EditorUiIntent>,
+    semantics: &mut SemanticCollector,
+) {
+    let pal = active_palette(ui.ctx());
+    let Some(doc) = state.active_document() else {
+        ui.label(
+            egui::RichText::new("No active document")
+                .size(DesignTokens::TEXT_CAPTION)
+                .color(pal.text_muted),
+        );
+        return;
+    };
+
+    let active_layer = doc
+        .active_layer_id
+        .and_then(|aid| doc.layers.iter().find(|l| l.id == aid));
+
+    if let Some(layer) = active_layer {
+        let mut blend = layer.blend_mode;
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new("Blend")
+                    .size(DesignTokens::TEXT_CAPTION)
+                    .color(pal.text_secondary),
+            );
+            ComboBox::from_id_salt("editor_layer_blend_mode")
+                .selected_text(blend.label())
+                .width(ui.available_width().max(110.0))
+                .show_ui(ui, |ui| {
+                    for mode in BlendMode::ALL {
+                        ui.selectable_value(&mut blend, mode, mode.label());
+                    }
+                });
+        });
+        if blend != layer.blend_mode {
+            intents.push(EditorUiIntent::Command(EditorCommand::SetLayerBlendMode {
+                layer_id: layer.id,
+                blend_mode: blend,
+            }));
+        }
+
+        let mut opacity_pct = (layer.opacity * 100.0).round();
+        let scrub = labeled_scrubber(
+            ui,
+            &mut opacity_pct,
+            &ScrubberSpec {
+                id_salt: "editor_layer_opacity",
+                label: "Opacity",
+                min: 0.0,
+                max: 100.0,
+                default_value: 100.0,
+                step: 1.0,
+                decimals: 0,
+                suffix: "%",
+            },
+        );
+        if scrub.drag_started() {
+            *layers_ui.next_gesture_seq += 1;
+            *layers_ui.opacity_gesture_id =
+                Some(format!("opacity-{}", *layers_ui.next_gesture_seq));
+        }
+        if scrub.changed() {
+            intents.push(EditorUiIntent::Command(EditorCommand::SetLayerOpacity {
+                layer_id: layer.id,
+                opacity: (opacity_pct / 100.0).clamp(0.0, 1.0),
+                gesture_id: layers_ui.opacity_gesture_id.clone(),
+            }));
+        }
+        if scrub.drag_stopped() {
+            *layers_ui.opacity_gesture_id = None;
+        }
+        ui.add_space(4.0);
+    }
+
+    let mut drop_target: Option<usize> = None;
+    let pointer_pos = ui.input(|i| i.pointer.hover_pos());
+    let primary_down = ui.input(|i| i.pointer.primary_down());
+
+    egui::ScrollArea::vertical()
+        .id_salt("editor_layers_scroll")
+        .max_height(260.0)
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 3.0;
+            let total_layers = doc.layers.len();
+            for (rev_idx, layer) in doc.layers.iter().rev().enumerate() {
+                let bottom_idx = total_layers - 1 - rev_idx;
+                let is_active = doc.active_layer_id == Some(layer.id);
+                let is_selected = doc.selected_layer_ids.contains(&layer.id);
+                let is_dragged = *layers_ui.drag_reorder_layer == Some(layer.id);
+                let bg = if is_dragged {
+                    pal.bg_pressed
+                } else if is_active {
+                    pal.bg_selected
+                } else if is_selected {
+                    pal.bg_hover
+                } else {
+                    pal.bg_elevated
+                };
+                let stroke = if is_active {
+                    Stroke::new(1.0, pal.accent)
+                } else {
+                    Stroke::new(1.0, pal.border)
+                };
+
+                let row_resp = Frame::new()
+                    .fill(bg)
+                    .stroke(stroke)
+                    .corner_radius(CornerRadius::same(4))
+                    .inner_margin(Margin::symmetric(6, 4))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0;
+
+                            let vis_icon = if layer.visible {
+                                Icon::Eye
+                            } else {
+                                Icon::EyeOff
+                            };
+                            let (vis_r, vis_resp) =
+                                ui.allocate_exact_size(Vec2::splat(16.0), Sense::click());
+                            paint_icon(
+                                ui.painter(),
+                                vis_r,
+                                vis_icon,
+                                if layer.visible {
+                                    pal.text_primary
+                                } else {
+                                    pal.text_muted
+                                },
+                            );
+                            if vis_resp.on_hover_text("Toggle visibility").clicked() {
+                                intents.push(EditorUiIntent::Command(
+                                    EditorCommand::SetLayerVisibility {
+                                        layer_id: layer.id,
+                                        visible: !layer.visible,
+                                    },
+                                ));
+                            }
+
+                            let (thumb_r, thumb_resp) =
+                                ui.allocate_exact_size(Vec2::splat(24.0), Sense::click_and_drag());
+                            paint_alpha_checkerboard(ui.painter(), thumb_r, 4.0);
+                            if let Some(tex) = ensure_layer_thumb_texture(
+                                ui.ctx(),
+                                layers_ui.doc_store,
+                                layers_ui.thumbs,
+                                doc.id,
+                                layer.id,
+                                layer.thumb_revision,
+                            ) {
+                                ui.painter().image(
+                                    tex.id(),
+                                    thumb_r,
+                                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                    egui::Color32::WHITE,
+                                );
+                            }
+                            ui.painter().rect_stroke(
+                                thumb_r,
+                                CornerRadius::same(2),
+                                Stroke::new(1.0, pal.border_strong),
+                                egui::StrokeKind::Middle,
+                            );
+                            if thumb_resp.drag_started() {
+                                *layers_ui.drag_reorder_layer = Some(layer.id);
+                            }
+
+                            let name_str = if layer.clipped_to_below {
+                                format!("↳ {}", layer.name)
+                            } else {
+                                layer.name.clone()
+                            };
+                            let name_w = (ui.available_width() - 44.0).max(40.0);
+                            let lbl_resp = truncated_label(
+                                ui,
+                                egui::RichText::new(&name_str)
+                                    .size(DesignTokens::TEXT_CONTROL)
+                                    .color(if layer.visible {
+                                        pal.text_primary
+                                    } else {
+                                        pal.text_muted
+                                    }),
+                                name_w,
+                            )
+                            .interact(Sense::click_and_drag());
+                            if lbl_resp.drag_started() {
+                                *layers_ui.drag_reorder_layer = Some(layer.id);
+                            } else if lbl_resp.double_clicked() {
+                                intents.push(EditorUiIntent::StartRenameLayer(
+                                    layer.id,
+                                    layer.name.clone(),
+                                ));
+                            } else if lbl_resp.clicked() {
+                                select_layer_click(ui, doc, layer.id, intents);
+                            }
+
+                            if layer.has_mask {
+                                let (mr, mresp) =
+                                    ui.allocate_exact_size(Vec2::splat(15.0), Sense::click());
+                                paint_icon(
+                                    ui.painter(),
+                                    mr,
+                                    Icon::Mask,
+                                    if layer.mask_enabled {
+                                        pal.accent
+                                    } else {
+                                        pal.text_muted
+                                    },
+                                );
+                                if mresp.on_hover_text("Toggle layer mask").clicked() {
+                                    intents.push(EditorUiIntent::Command(
+                                        EditorCommand::SetLayerMaskEnabled {
+                                            layer_id: layer.id,
+                                            enabled: !layer.mask_enabled,
+                                        },
+                                    ));
+                                }
+                            }
+
+                            let lock_icon = if layer.locked {
+                                Icon::Lock
+                            } else {
+                                Icon::Unlock
+                            };
+                            let (lr, lresp) =
+                                ui.allocate_exact_size(Vec2::splat(15.0), Sense::click());
+                            paint_icon(
+                                ui.painter(),
+                                lr,
+                                lock_icon,
+                                if layer.locked {
+                                    pal.accent
+                                } else {
+                                    pal.text_muted
+                                },
+                            );
+                            if lresp.on_hover_text("Toggle layer lock").clicked() {
+                                intents.push(EditorUiIntent::Command(
+                                    EditorCommand::SetLayerLocked {
+                                        layer_id: layer.id,
+                                        locked: !layer.locked,
+                                    },
+                                ));
+                            }
+                        });
+                    })
+                    .response;
+
+                // Visual drop indicator when dragging another layer over this row
+                if let Some(drag_id) = *layers_ui.drag_reorder_layer
+                    && drag_id != layer.id
+                    && let Some(pos) = pointer_pos
+                    && row_resp.rect.contains(pos)
+                {
+                    let upper_half = pos.y < row_resp.rect.center().y;
+                    let line_y = if upper_half {
+                        row_resp.rect.top()
+                    } else {
+                        row_resp.rect.bottom()
+                    };
+                    ui.painter().line_segment(
+                        [
+                            Pos2::new(row_resp.rect.left(), line_y),
+                            Pos2::new(row_resp.rect.right(), line_y),
+                        ],
+                        Stroke::new(2.0, pal.accent),
+                    );
+                    drop_target = Some(bottom_idx);
+                }
+
+                push_semantic(
+                    semantics,
+                    format!("layer-row-{}", layer.id.0),
+                    "listitem",
+                    &layer.name,
+                    row_resp.rect,
+                    is_active,
+                );
+            }
+        });
+
+    if !primary_down
+        && let Some(drag_id) = layers_ui.drag_reorder_layer.take()
+        && let Some(target_idx) = drop_target
+    {
+        intents.push(EditorUiIntent::Command(EditorCommand::ReorderLayer {
+            layer_id: drag_id,
+            new_index: target_idx,
+        }));
+    }
+
+    ui.add_space(6.0);
+    ui.separator();
+    ui.add_space(4.0);
+
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 3.0;
+        let add_r = toolbar_icon_button(
+            ui,
+            Icon::Plus,
+            false,
+            true,
+            "New Empty Layer",
+            TOOLBAR_BTN_SIZE,
+        );
+        push_semantic(
+            semantics,
+            "btn-layer-add",
+            "button",
+            "New Layer",
+            add_r.rect,
+            false,
+        );
+        if add_r.clicked() {
+            intents.push(EditorUiIntent::Command(EditorCommand::AddEmptyLayer {
+                name: None,
+            }));
+        }
+
+        let dup_enabled = active_layer.is_some();
+        if toolbar_icon_button(
+            ui,
+            Icon::Duplicate,
+            false,
+            dup_enabled,
+            "Duplicate Layer",
+            TOOLBAR_BTN_SIZE,
+        )
+        .clicked()
+            && let Some(l) = active_layer
+        {
+            intents.push(EditorUiIntent::Command(EditorCommand::DuplicateLayer {
+                layer_id: l.id,
+            }));
+        }
+
+        let mask_enabled = active_layer.is_some();
+        let has_mask = active_layer.map(|l| l.has_mask).unwrap_or(false);
+        if toolbar_icon_button(
+            ui,
+            Icon::Mask,
+            has_mask,
+            mask_enabled,
+            if has_mask {
+                "Remove Layer Mask"
+            } else {
+                "Add Layer Mask"
+            },
+            TOOLBAR_BTN_SIZE,
+        )
+        .clicked()
+            && let Some(l) = active_layer
+        {
+            if l.has_mask {
+                intents.push(EditorUiIntent::Command(EditorCommand::RemoveLayerMask {
+                    layer_id: l.id,
+                }));
+            } else {
+                intents.push(EditorUiIntent::Command(EditorCommand::AddLayerMask {
+                    layer_id: l.id,
+                }));
+            }
+        }
+
+        let up_enabled = active_layer
+            .and_then(|l| doc.layers.iter().position(|x| x.id == l.id))
+            .map(|i| i + 1 < doc.layers.len())
+            .unwrap_or(false);
+        if toolbar_icon_button(
+            ui,
+            Icon::ArrowUp,
+            false,
+            up_enabled,
+            "Move Layer Up",
+            TOOLBAR_BTN_SIZE,
+        )
+        .clicked()
+            && let Some(l) = active_layer
+            && let Some(i) = doc.layers.iter().position(|x| x.id == l.id)
+        {
+            intents.push(EditorUiIntent::Command(EditorCommand::ReorderLayer {
+                layer_id: l.id,
+                new_index: i + 1,
+            }));
+        }
+
+        let down_enabled = active_layer
+            .and_then(|l| doc.layers.iter().position(|x| x.id == l.id))
+            .map(|i| i > 0)
+            .unwrap_or(false);
+        if toolbar_icon_button(
+            ui,
+            Icon::ArrowDown,
+            false,
+            down_enabled,
+            "Move Layer Down",
+            TOOLBAR_BTN_SIZE,
+        )
+        .clicked()
+            && let Some(l) = active_layer
+            && let Some(i) = doc.layers.iter().position(|x| x.id == l.id)
+        {
+            intents.push(EditorUiIntent::Command(EditorCommand::ReorderLayer {
+                layer_id: l.id,
+                new_index: i.saturating_sub(1),
+            }));
+        }
+
+        let del_enabled = active_layer.is_some() && doc.layers.len() > 1;
+        if toolbar_icon_button(
+            ui,
+            Icon::Trash,
+            false,
+            del_enabled,
+            "Delete Layer",
+            TOOLBAR_BTN_SIZE,
+        )
+        .clicked()
+            && let Some(l) = active_layer
+        {
+            intents.push(EditorUiIntent::Command(EditorCommand::DeleteLayer {
+                layer_id: l.id,
+            }));
+        }
+    });
+}
+
+fn ensure_layer_thumb_texture<'a>(
+    ctx: &egui::Context,
+    doc_store: &SharedDocumentStore,
+    thumbs: &'a mut LayerThumbTextureMap,
+    doc_id: DocumentId,
+    layer_id: LayerId,
+    thumb_revision: u64,
+) -> Option<&'a TextureHandle> {
+    let key = (doc_id, layer_id);
+    let needs_refresh = thumbs
+        .get(&key)
+        .map(|(rev, _)| *rev != thumb_revision)
+        .unwrap_or(true);
+    if needs_refresh {
+        let cached = fetch_layer_thumbnail(doc_store, doc_id, layer_id)?;
+        let img = ColorImage::from_rgba_unmultiplied(
+            [cached.size as usize, cached.size as usize],
+            &cached.rgba8,
+        );
+        let tex = ctx.load_texture(
+            format!("layer-thumb-{}-{}", doc_id.0, layer_id.0),
+            img,
+            TextureOptions::LINEAR,
+        );
+        thumbs.insert(key, (cached.revision, tex));
+    }
+    thumbs.get(&key).map(|(_, t)| t)
+}
+
+fn select_layer_click(
+    ui: &Ui,
+    doc: &DocumentSummary,
+    layer_id: LayerId,
+    intents: &mut Vec<EditorUiIntent>,
+) {
+    let ctrl = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
+    let mut ids = if ctrl {
+        let mut cur = doc.selected_layer_ids.clone();
+        if let Some(pos) = cur.iter().position(|&id| id == layer_id) {
+            if cur.len() > 1 {
+                cur.remove(pos);
+            }
+        } else {
+            cur.push(layer_id);
+        }
+        cur
+    } else {
+        vec![layer_id]
+    };
+    if ids.is_empty() {
+        ids.push(layer_id);
+    }
+    intents.push(EditorUiIntent::Command(EditorCommand::SelectLayers {
+        layer_ids: ids,
+        active_layer_id: Some(layer_id),
+    }));
+}
+
+fn render_history_body(
+    ui: &mut Ui,
+    state: &EditorState,
+    intents: &mut Vec<EditorUiIntent>,
+    semantics: &mut SemanticCollector,
+) {
+    let pal = active_palette(ui.ctx());
+    let Some(doc) = state.active_document() else {
+        ui.label(
+            egui::RichText::new("No active document")
+                .size(DesignTokens::TEXT_CAPTION)
+                .color(pal.text_muted),
+        );
+        return;
+    };
+
+    ui.horizontal(|ui| {
+        if toolbar_icon_button(
+            ui,
+            Icon::Undo,
+            false,
+            doc.can_undo,
+            "Undo (Ctrl+Z)",
+            TOOLBAR_BTN_SIZE,
+        )
+        .clicked()
+        {
+            intents.push(EditorUiIntent::Command(EditorCommand::Undo));
+        }
+        if toolbar_icon_button(
+            ui,
+            Icon::Redo,
+            false,
+            doc.can_redo,
+            "Redo (Ctrl+Shift+Z)",
+            TOOLBAR_BTN_SIZE,
+        )
+        .clicked()
+        {
+            intents.push(EditorUiIntent::Command(EditorCommand::Redo));
+        }
+        ui.label(
+            egui::RichText::new(format!("{} step(s)", doc.history.len()))
+                .size(DesignTokens::TEXT_CAPTION)
+                .color(pal.text_muted),
+        );
+    });
+    ui.add_space(4.0);
+
+    egui::ScrollArea::vertical()
+        .id_salt("editor_history_scroll")
+        .max_height(180.0)
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            for entry in &doc.history {
+                let bg = if entry.is_current {
+                    pal.bg_selected
+                } else {
+                    egui::Color32::TRANSPARENT
+                };
+                let resp = Frame::new()
+                    .fill(bg)
+                    .corner_radius(CornerRadius::same(3))
+                    .inner_margin(Margin::symmetric(6, 3))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(&entry.label)
+                                    .size(DesignTokens::TEXT_CAPTION)
+                                    .color(if entry.is_current {
+                                        pal.text_primary
+                                    } else {
+                                        pal.text_secondary
+                                    }),
+                            );
+                        });
+                    })
+                    .response
+                    .interact(Sense::click());
+                push_semantic(
+                    semantics,
+                    format!("history-step-{}", entry.index),
+                    "listitem",
+                    &entry.label,
+                    resp.rect,
+                    entry.is_current,
+                );
+                if resp.clicked() && !entry.is_current {
+                    intents.push(EditorUiIntent::Command(EditorCommand::JumpHistory {
+                        index: entry.index,
+                    }));
+                }
+            }
+        });
+}

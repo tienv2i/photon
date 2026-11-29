@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <title>Photon Image Viewer (Dev)</title>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#334155"/>
+      <stop offset="100%" stop-color="#0f172a"/>
+    </linearGradient>
+    <clipPath id="photo">
+      <rect x="20" y="24" width="88" height="54" rx="8"/>
+    </clipPath>
+  </defs>
+  <rect x="6" y="6" width="116" height="116" rx="26" fill="url(#bg)" stroke="#f59e0b" stroke-width="4"/>
+  <g clip-path="url(#photo)">
+    <rect x="20" y="24" width="88" height="54" fill="#1e293b"/>
+    <circle cx="88" cy="38" r="7" fill="#f59e0b"/>
+    <path d="M14 78l28-25 18 16 14-11 38 20z" fill="#38bdf8"/>
+  </g>
+  <rect x="24" y="86" width="80" height="22" rx="6" fill="#f59e0b"/>
+  <text x="64" y="102" font-family="monospace" font-size="15" font-weight="bold" text-anchor="middle" fill="#0f172a">DEV</text>
+</svg>

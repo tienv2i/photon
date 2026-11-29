@@ -1,9 +1,8 @@
 /target
-/plugins/*/target
-/build
 **/*.rs.bk
 *.swp
+*.tmp
 .DS_Store
-/tmp
-/docs/evidence/*.tmp.png
-**/__pycache__/
+/artifacts
+__pycache__/
+*.pyc

@@ -1,0 +1,959 @@
+//! Independent per-application configuration (`config.json`), ephemeral window state
+//! (`ui_state.json`), and I/O + Filmstrip diagnostic DTOs for `photon-image-viewer`.
+//!
+//! Pure data definitions (`L3 protocol`) — zero GUI, image decoder, or runtime dependencies.
+
+use std::collections::BTreeMap;
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+pub const VIEWER_CONFIG_VERSION: u32 = 1;
+
+fn default_config_version() -> u32 {
+    VIEWER_CONFIG_VERSION
+}
+fn default_max_file_bytes() -> u64 {
+    256 * 1024 * 1024
+}
+fn default_max_dimension() -> u32 {
+    32_768
+}
+fn default_max_pixels() -> u64 {
+    300_000_000
+}
+fn default_ram_budget_mib() -> u32 {
+    512
+}
+fn default_true() -> bool {
+    true
+}
+fn default_manual_bg() -> u8 {
+    2
+}
+fn default_cache_mib() -> u16 {
+    32
+}
+fn default_gpu_single_tex_max_edge() -> u32 {
+    4096
+}
+fn default_gpu_tile_budget_mib() -> u16 {
+    96
+}
+fn default_tile_height_pt() -> u16 {
+    96
+}
+fn default_scale_pct() -> u16 {
+    100
+}
+fn default_window_w() -> u32 {
+    960
+}
+fn default_window_h() -> u32 {
+    640
+}
+fn default_min_window_w() -> u32 {
+    460
+}
+fn default_min_window_h() -> u32 {
+    360
+}
+fn default_manga_page_gap_pt() -> u16 {
+    8
+}
+fn default_max_screen_pct() -> u8 {
+    85
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum IoModeSetting {
+    #[default]
+    Auto,
+    Fast,
+    Conservative,
+    Manual,
+}
+
+impl IoModeSetting {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Fast => "fast",
+            Self::Conservative => "conservative",
+            Self::Manual => "manual",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ConfigThemeMode {
+    #[default]
+    Dark,
+    Light,
+    System,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ConfigFontChoice {
+    #[default]
+    BuiltinNoto,
+    SystemUi,
+    BuiltinSans,
+    Cantarell,
+    NotoSans,
+    SegoeUi,
+    DejaVuSans,
+    Monospace,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowInstanceMode {
+    /// Open each invocation in its own independent window (`default`, `win-2`, `win-3`, ...)
+    /// so multiple images can be opened and compared simultaneously.
+    #[default]
+    MultiWindow,
+    /// Forward file opens into an already-running `"default"` window over IPC (< 5 ms).
+    SingleWindowReuse,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum StartupWindowFitMode {
+    /// Automatically size the initial window to fit the first opened image and screen resolution
+    /// (preserving image aspect ratio and capping within `max_screen_pct` of monitor work area).
+    #[default]
+    AutoFit,
+    /// Restore the last saved window dimensions from `ui_state.json`.
+    RememberLastSize,
+    /// Open with fixed dimensions (`fixed_width_pt` x `fixed_height_pt`).
+    FixedSize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WindowConfig {
+    #[serde(default)]
+    pub instance_mode: WindowInstanceMode,
+    #[serde(default)]
+    pub startup_fit: StartupWindowFitMode,
+    #[serde(default = "default_max_screen_pct")]
+    pub max_screen_pct: u8,
+    #[serde(default = "default_min_window_w")]
+    pub min_width_pt: u32,
+    #[serde(default = "default_min_window_h")]
+    pub min_height_pt: u32,
+    #[serde(default = "default_window_w")]
+    pub fixed_width_pt: u32,
+    #[serde(default = "default_window_h")]
+    pub fixed_height_pt: u32,
+    #[serde(default = "default_true")]
+    pub remember_ui_state: bool,
+}
+
+impl Default for WindowConfig {
+    fn default() -> Self {
+        Self {
+            instance_mode: WindowInstanceMode::MultiWindow,
+            startup_fit: StartupWindowFitMode::AutoFit,
+            max_screen_pct: default_max_screen_pct(),
+            min_width_pt: default_min_window_w(),
+            min_height_pt: default_min_window_h(),
+            fixed_width_pt: default_window_w(),
+            fixed_height_pt: default_window_h(),
+            remember_ui_state: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DecodeConfig {
+    #[serde(default = "default_max_file_bytes")]
+    pub max_file_bytes: u64,
+    #[serde(default = "default_max_dimension")]
+    pub max_dimension: u32,
+    #[serde(default = "default_max_pixels")]
+    pub max_pixels: u64,
+    #[serde(default = "default_ram_budget_mib")]
+    pub ram_budget_mib: u32,
+    #[serde(default = "default_true")]
+    pub auto_orient_exif: bool,
+}
+
+impl Default for DecodeConfig {
+    fn default() -> Self {
+        Self {
+            max_file_bytes: default_max_file_bytes(),
+            max_dimension: default_max_dimension(),
+            max_pixels: default_max_pixels(),
+            ram_budget_mib: default_ram_budget_mib(),
+            auto_orient_exif: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct IoPolicyConfig {
+    #[serde(default)]
+    pub mode: IoModeSetting,
+    #[serde(default = "default_true")]
+    pub prefetch_enabled: bool,
+    #[serde(default = "default_manual_bg")]
+    pub manual_bg_concurrency: u8,
+}
+
+impl Default for IoPolicyConfig {
+    fn default() -> Self {
+        Self {
+            mode: IoModeSetting::Auto,
+            prefetch_enabled: true,
+            manual_bg_concurrency: 2,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CacheConfig {
+    #[serde(default = "default_cache_mib")]
+    pub thumbnail_ram_mib: u16,
+    #[serde(default = "default_cache_mib")]
+    pub thumbnail_gpu_mib: u16,
+    #[serde(default = "default_gpu_single_tex_max_edge")]
+    pub gpu_single_tex_max_edge: u32,
+    #[serde(default = "default_gpu_tile_budget_mib")]
+    pub gpu_tile_budget_mib: u16,
+}
+
+impl Default for CacheConfig {
+    fn default() -> Self {
+        Self {
+            thumbnail_ram_mib: 32,
+            thumbnail_gpu_mib: 32,
+            gpu_single_tex_max_edge: default_gpu_single_tex_max_edge(),
+            gpu_tile_budget_mib: default_gpu_tile_budget_mib(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct FilmstripConfig {
+    /// Defaults to `false` (OFF) so new profiles incur zero thumbnail work until toggled ON.
+    #[serde(default)]
+    pub default_visible: bool,
+    /// Overlay translucent preview strip over bottom of canvas instead of resizing viewport.
+    #[serde(default)]
+    pub overlay: bool,
+    #[serde(default = "default_tile_height_pt")]
+    pub tile_height_pt: u16,
+}
+
+impl Default for FilmstripConfig {
+    fn default() -> Self {
+        Self {
+            default_visible: false,
+            overlay: false,
+            tile_height_pt: 96,
+        }
+    }
+}
+
+fn default_viewport_bg_rgb() -> [u8; 3] {
+    [18, 20, 24]
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ViewportBackground {
+    #[default]
+    ThemeDefault,
+    Checkerboard,
+    Black,
+    DarkGray,
+    NeutralGray,
+    LightGray,
+    White,
+    Custom,
+}
+
+impl ViewportBackground {
+    pub const ALL: [Self; 8] = [
+        Self::ThemeDefault,
+        Self::Checkerboard,
+        Self::Black,
+        Self::DarkGray,
+        Self::NeutralGray,
+        Self::LightGray,
+        Self::White,
+        Self::Custom,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::ThemeDefault => "Theme",
+            Self::Checkerboard => "Checkerboard",
+            Self::Black => "Black",
+            Self::DarkGray => "Dark Gray",
+            Self::NeutralGray => "Neutral Gray",
+            Self::LightGray => "Light Gray",
+            Self::White => "White",
+            Self::Custom => "Custom",
+        }
+    }
+
+    pub const fn is_checkerboard(self) -> bool {
+        matches!(self, Self::Checkerboard)
+    }
+
+    pub const fn resolve_rgb(self, custom_rgb: [u8; 3]) -> Option<[u8; 3]> {
+        match self {
+            Self::ThemeDefault | Self::Checkerboard => None,
+            Self::Black => Some([0, 0, 0]),
+            Self::DarkGray => Some([24, 24, 28]),
+            Self::NeutralGray => Some([96, 96, 102]),
+            Self::LightGray => Some([212, 214, 220]),
+            Self::White => Some([255, 255, 255]),
+            Self::Custom => Some(custom_rgb),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ConfigAntiAliasingMode {
+    Off,
+    #[default]
+    Smooth,
+    HighQuality,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AppearanceConfig {
+    #[serde(default)]
+    pub theme_mode: ConfigThemeMode,
+    #[serde(default = "default_scale_pct")]
+    pub ui_scale_pct: u16,
+    #[serde(default = "default_scale_pct")]
+    pub font_scale_pct: u16,
+    #[serde(default)]
+    pub font_choice: ConfigFontChoice,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_font_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_mono_font_path: Option<String>,
+    #[serde(default)]
+    pub viewport_bg: ViewportBackground,
+    #[serde(default = "default_viewport_bg_rgb")]
+    pub viewport_custom_rgb: [u8; 3],
+    #[serde(default)]
+    pub use_svg_icons: bool,
+    #[serde(default = "default_true")]
+    pub hardware_acceleration: bool,
+    #[serde(default)]
+    pub anti_aliasing: ConfigAntiAliasingMode,
+}
+
+impl Default for AppearanceConfig {
+    fn default() -> Self {
+        Self {
+            theme_mode: ConfigThemeMode::Dark,
+            ui_scale_pct: 100,
+            font_scale_pct: 100,
+            font_choice: ConfigFontChoice::BuiltinNoto,
+            custom_font_path: None,
+            custom_mono_font_path: None,
+            viewport_bg: ViewportBackground::ThemeDefault,
+            viewport_custom_rgb: default_viewport_bg_rgb(),
+            use_svg_icons: false,
+            hardware_acceleration: true,
+            anti_aliasing: ConfigAntiAliasingMode::Smooth,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ViewerViewMode {
+    #[default]
+    Single,
+    Dual,
+    Vertical,
+}
+
+impl ViewerViewMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Single => "single",
+            Self::Dual => "dual",
+            Self::Vertical => "vertical",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ManhwaFitMode {
+    #[default]
+    Auto,
+    Width,
+    Original,
+}
+
+impl ManhwaFitMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Width => "width",
+            Self::Original => "original",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ReaderConfig {
+    #[serde(default)]
+    pub default_view_mode: ViewerViewMode,
+    #[serde(default = "default_true")]
+    pub manga_rtl: bool,
+    #[serde(default = "default_true")]
+    pub manga_cover_separate: bool,
+    #[serde(default = "default_manga_page_gap_pt")]
+    pub manga_page_gap_pt: u16,
+    #[serde(default)]
+    pub manhwa_fit_mode: ManhwaFitMode,
+}
+
+impl Default for ReaderConfig {
+    fn default() -> Self {
+        Self {
+            default_view_mode: ViewerViewMode::Single,
+            manga_rtl: true,
+            manga_cover_separate: true,
+            manga_page_gap_pt: default_manga_page_gap_pt(),
+            manhwa_fit_mode: ManhwaFitMode::Auto,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum QuickToolbarAlign {
+    Left,
+    #[default]
+    Center,
+    Right,
+}
+
+impl QuickToolbarAlign {
+    pub const ALL: [Self; 3] = [Self::Left, Self::Center, Self::Right];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Left => "Float Left",
+            Self::Center => "Center",
+            Self::Right => "Float Right",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ViewerQuickActionId {
+    Separator,
+    #[serde(alias = "open")]
+    OpenFile,
+    OpenFolder,
+    Refresh,
+    ZoomIn,
+    ZoomOut,
+    ActualSize,
+    FitWindow,
+    FlipH,
+    FlipV,
+    Prev,
+    Fullscreen,
+    Next,
+    RotateLeft,
+    RotateRight,
+    ResetRotate,
+    ViewSingle,
+    ViewDual,
+    ViewManhwa,
+    ReaderOptions,
+    Filmstrip,
+    ColorAdjust,
+    Inspector,
+    #[serde(alias = "back_to_browser")]
+    BackToManager,
+}
+
+impl ViewerQuickActionId {
+    pub const ALL: [Self; 24] = [
+        Self::Separator,
+        Self::OpenFile,
+        Self::OpenFolder,
+        Self::Refresh,
+        Self::ZoomIn,
+        Self::ZoomOut,
+        Self::ActualSize,
+        Self::FitWindow,
+        Self::FlipH,
+        Self::FlipV,
+        Self::Prev,
+        Self::Fullscreen,
+        Self::Next,
+        Self::RotateLeft,
+        Self::RotateRight,
+        Self::ResetRotate,
+        Self::ViewSingle,
+        Self::ViewDual,
+        Self::ViewManhwa,
+        Self::ReaderOptions,
+        Self::Filmstrip,
+        Self::ColorAdjust,
+        Self::Inspector,
+        Self::BackToManager,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Separator => "--- Separator ---",
+            Self::OpenFile => "Open File (Ctrl+O)",
+            Self::OpenFolder => "Open Folder (Ctrl+Shift+O)",
+            Self::Refresh => "Refresh (F5)",
+            Self::ZoomIn => "Zoom In (+)",
+            Self::ZoomOut => "Zoom Out (-)",
+            Self::ActualSize => "Actual Size (1:1 / Ctrl+0)",
+            Self::FitWindow => "Fit Window (0)",
+            Self::FlipH => "Flip Horizontal (H)",
+            Self::FlipV => "Flip Vertical (Shift+H)",
+            Self::Prev => "Previous Image (Left)",
+            Self::Fullscreen => "Fullscreen (F11)",
+            Self::Next => "Next Image (Right)",
+            Self::RotateLeft => "Rotate Left (L)",
+            Self::RotateRight => "Rotate Right (R)",
+            Self::ResetRotate => "Reset Transform (Shift+R)",
+            Self::ViewSingle => "Single Page (1)",
+            Self::ViewDual => "Dual Spread (2)",
+            Self::ViewManhwa => "Manhwa Strip (3)",
+            Self::ReaderOptions => "Reader Options",
+            Self::Filmstrip => "Filmstrip Toggle (F)",
+            Self::ColorAdjust => "Color & Light (A)",
+            Self::Inspector => "Image Inspector (I)",
+            Self::BackToManager => "Back to Manager",
+        }
+    }
+}
+
+fn default_viewer_quick_order() -> Vec<ViewerQuickActionId> {
+    vec![
+        ViewerQuickActionId::Refresh,
+        ViewerQuickActionId::Separator,
+        ViewerQuickActionId::ZoomIn,
+        ViewerQuickActionId::ZoomOut,
+        ViewerQuickActionId::ActualSize,
+        ViewerQuickActionId::FitWindow,
+        ViewerQuickActionId::Separator,
+        ViewerQuickActionId::FlipH,
+        ViewerQuickActionId::FlipV,
+        ViewerQuickActionId::Separator,
+        ViewerQuickActionId::Prev,
+        ViewerQuickActionId::Fullscreen,
+        ViewerQuickActionId::Next,
+        ViewerQuickActionId::Separator,
+        ViewerQuickActionId::RotateLeft,
+        ViewerQuickActionId::RotateRight,
+        ViewerQuickActionId::ResetRotate,
+        ViewerQuickActionId::Separator,
+        ViewerQuickActionId::ViewSingle,
+        ViewerQuickActionId::ViewDual,
+        ViewerQuickActionId::ViewManhwa,
+        ViewerQuickActionId::ReaderOptions,
+        ViewerQuickActionId::Separator,
+        ViewerQuickActionId::Filmstrip,
+        ViewerQuickActionId::ColorAdjust,
+        ViewerQuickActionId::Inspector,
+        ViewerQuickActionId::Separator,
+        ViewerQuickActionId::BackToManager,
+    ]
+}
+
+fn default_viewer_quick_pinned() -> Vec<ViewerQuickActionId> {
+    vec![
+        ViewerQuickActionId::Prev,
+        ViewerQuickActionId::Fullscreen,
+        ViewerQuickActionId::Next,
+        ViewerQuickActionId::BackToManager,
+    ]
+}
+
+fn deserialize_quick_action_list<'de, D>(
+    deserializer: D,
+) -> Result<Vec<ViewerQuickActionId>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let tokens = Vec::<String>::deserialize(deserializer)?;
+    let mut out = Vec::with_capacity(tokens.len() + 8);
+    let mut saw_legacy_group = false;
+    let mut saw_nav = false;
+    for tok in tokens {
+        match tok.as_str() {
+            "zoom" => {
+                saw_legacy_group = true;
+                out.extend_from_slice(&[
+                    ViewerQuickActionId::ZoomIn,
+                    ViewerQuickActionId::ZoomOut,
+                    ViewerQuickActionId::ActualSize,
+                    ViewerQuickActionId::FitWindow,
+                ]);
+            }
+            "flip" => {
+                saw_legacy_group = true;
+                out.extend_from_slice(&[ViewerQuickActionId::FlipH, ViewerQuickActionId::FlipV]);
+            }
+            "rotate" => {
+                saw_legacy_group = true;
+                out.extend_from_slice(&[
+                    ViewerQuickActionId::RotateLeft,
+                    ViewerQuickActionId::RotateRight,
+                    ViewerQuickActionId::ResetRotate,
+                ]);
+            }
+            "view_modes" => {
+                saw_legacy_group = true;
+                out.extend_from_slice(&[
+                    ViewerQuickActionId::ViewSingle,
+                    ViewerQuickActionId::ViewDual,
+                    ViewerQuickActionId::ViewManhwa,
+                    ViewerQuickActionId::ReaderOptions,
+                ]);
+            }
+            other => {
+                let id = ViewerQuickActionId::deserialize(serde::de::value::StrDeserializer::<
+                    D::Error,
+                >::new(other))?;
+                if matches!(
+                    id,
+                    ViewerQuickActionId::Prev
+                        | ViewerQuickActionId::Fullscreen
+                        | ViewerQuickActionId::Next
+                ) {
+                    saw_nav = true;
+                }
+                out.push(id);
+            }
+        }
+    }
+    if saw_legacy_group && !saw_nav {
+        out.extend_from_slice(&[
+            ViewerQuickActionId::Prev,
+            ViewerQuickActionId::Fullscreen,
+            ViewerQuickActionId::Next,
+        ]);
+    }
+    Ok(out)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct ViewerQuickActionConfig {
+    #[serde(default)]
+    pub align: QuickToolbarAlign,
+    #[serde(default = "default_true")]
+    pub show_left_open: bool,
+    #[serde(
+        default = "default_viewer_quick_order",
+        deserialize_with = "deserialize_quick_action_list"
+    )]
+    pub active: Vec<ViewerQuickActionId>,
+    /// Quick actions prioritized to stay visible longer on the top toolbar before auto-collapsing
+    /// into the `...` overflow menu.
+    #[serde(default = "default_viewer_quick_pinned")]
+    pub pinned: Vec<ViewerQuickActionId>,
+}
+
+impl Default for ViewerQuickActionConfig {
+    fn default() -> Self {
+        Self {
+            align: QuickToolbarAlign::Center,
+            show_left_open: true,
+            active: default_viewer_quick_order(),
+            pinned: default_viewer_quick_pinned(),
+        }
+    }
+}
+
+impl ViewerQuickActionConfig {
+    pub fn sanitized(mut self) -> Self {
+        let mut dedup = Vec::with_capacity(self.active.len());
+        for id in self.active.drain(..) {
+            if id == ViewerQuickActionId::Separator || !dedup.contains(&id) {
+                dedup.push(id);
+            }
+        }
+        self.active = dedup;
+        let mut dedup_pin = Vec::with_capacity(self.pinned.len());
+        for id in self.pinned.drain(..) {
+            if id != ViewerQuickActionId::Separator && !dedup_pin.contains(&id) {
+                dedup_pin.push(id);
+            }
+        }
+        self.pinned = dedup_pin;
+        self
+    }
+
+    pub fn contains(&self, id: ViewerQuickActionId) -> bool {
+        self.active.contains(&id)
+    }
+
+    pub fn is_pinned(&self, id: ViewerQuickActionId) -> bool {
+        id != ViewerQuickActionId::Separator && self.pinned.contains(&id)
+    }
+}
+
+/// Durable user & policy configuration specific to `photon-image-viewer` (`config.json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ViewerConfig {
+    #[serde(default = "default_config_version")]
+    pub version: u32,
+    #[serde(default)]
+    pub decode: DecodeConfig,
+    #[serde(default)]
+    pub io: IoPolicyConfig,
+    #[serde(default)]
+    pub cache: CacheConfig,
+    #[serde(default)]
+    pub filmstrip: FilmstripConfig,
+    #[serde(default)]
+    pub appearance: AppearanceConfig,
+    #[serde(default)]
+    pub window: WindowConfig,
+    #[serde(default)]
+    pub reader: ReaderConfig,
+    #[serde(default)]
+    pub quick_actions: ViewerQuickActionConfig,
+}
+
+impl Default for ViewerConfig {
+    fn default() -> Self {
+        Self {
+            version: VIEWER_CONFIG_VERSION,
+            decode: DecodeConfig::default(),
+            io: IoPolicyConfig::default(),
+            cache: CacheConfig::default(),
+            filmstrip: FilmstripConfig::default(),
+            appearance: AppearanceConfig::default(),
+            window: WindowConfig::default(),
+            reader: ReaderConfig::default(),
+            quick_actions: ViewerQuickActionConfig::default(),
+        }
+    }
+}
+
+impl ViewerConfig {
+    pub fn sanitized(mut self) -> Self {
+        self.version = VIEWER_CONFIG_VERSION;
+        self.decode.max_file_bytes = self
+            .decode
+            .max_file_bytes
+            .clamp(64 * 1024, 1024 * 1024 * 1024);
+        self.decode.max_dimension = self.decode.max_dimension.clamp(16, 65_536);
+        self.decode.max_pixels = self.decode.max_pixels.clamp(256, 536_870_912);
+        self.decode.ram_budget_mib = self.decode.ram_budget_mib.clamp(32, 4096);
+        self.io.manual_bg_concurrency = self.io.manual_bg_concurrency.clamp(1, 4);
+        self.cache.thumbnail_ram_mib = self.cache.thumbnail_ram_mib.clamp(4, 512);
+        self.cache.thumbnail_gpu_mib = self.cache.thumbnail_gpu_mib.clamp(4, 512);
+        self.cache.gpu_single_tex_max_edge = self.cache.gpu_single_tex_max_edge.clamp(1024, 16_384);
+        self.cache.gpu_tile_budget_mib = self.cache.gpu_tile_budget_mib.clamp(16, 512);
+        self.filmstrip.tile_height_pt = self.filmstrip.tile_height_pt.clamp(64, 180);
+        self.appearance.ui_scale_pct = self.appearance.ui_scale_pct.clamp(75, 200);
+        self.appearance.font_scale_pct = self.appearance.font_scale_pct.clamp(75, 200);
+        self.window.max_screen_pct = self.window.max_screen_pct.clamp(50, 96);
+        self.window.min_width_pt = self.window.min_width_pt.clamp(380, 1920);
+        self.window.min_height_pt = self.window.min_height_pt.clamp(300, 1440);
+        self.window.fixed_width_pt = self
+            .window
+            .fixed_width_pt
+            .clamp(self.window.min_width_pt, 7680);
+        self.window.fixed_height_pt = self
+            .window
+            .fixed_height_pt
+            .clamp(self.window.min_height_pt, 4320);
+        self.reader.manga_page_gap_pt = self.reader.manga_page_gap_pt.clamp(0, 64);
+        self.quick_actions = self.quick_actions.sanitized();
+        self
+    }
+}
+
+/// Ephemeral per-instance window/panel session state (`ui_state.json`).
+/// Kept compatible with Phase 2 fields if an older `ui_state.json` exists.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ViewerUiState {
+    #[serde(default = "default_window_w")]
+    pub window_width: u32,
+    #[serde(default = "default_window_h")]
+    pub window_height: u32,
+    #[serde(default)]
+    pub show_inspector: bool,
+    #[serde(default)]
+    pub show_filmstrip: bool,
+    #[serde(default)]
+    pub show_color_panel: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sidebar_order: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sidebar_collapsed: Vec<String>,
+    /// `None` lets Viewer apply built-in defaults (`inspector` + `color_adjust` float by default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidebar_floating: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sidebar_floating_rects: BTreeMap<String, [f32; 4]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_monitor_w_pt: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_monitor_h_pt: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_native_ppp_milli: Option<u32>,
+}
+
+impl Default for ViewerUiState {
+    fn default() -> Self {
+        Self {
+            window_width: default_window_w(),
+            window_height: default_window_h(),
+            show_inspector: false,
+            show_filmstrip: false,
+            show_color_panel: false,
+            sidebar_order: Vec::new(),
+            sidebar_collapsed: Vec::new(),
+            sidebar_floating: None,
+            sidebar_floating_rects: BTreeMap::new(),
+            last_monitor_w_pt: None,
+            last_monitor_h_pt: None,
+            last_native_ppp_milli: None,
+        }
+    }
+}
+
+impl ViewerUiState {
+    pub fn from_config_defaults(cfg: &ViewerConfig) -> Self {
+        Self {
+            show_filmstrip: cfg.filmstrip.default_visible,
+            ..Self::default()
+        }
+    }
+
+    pub fn sanitized(mut self) -> Self {
+        self.window_width = self.window_width.clamp(480, 7680);
+        self.window_height = self.window_height.clamp(360, 4320);
+        self
+    }
+}
+
+/// Sanitized adaptive I/O diagnostics exposed via `ViewerQuery::IoDiagnostics` and `ViewerState`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct IoDiagnostics {
+    pub configured_mode: IoModeSetting,
+    pub effective_profile: String,
+    pub detected_medium: String,
+    pub fs_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotational: Option<bool>,
+    pub bg_concurrency_limit: usize,
+    pub prefetch_allowed: bool,
+    pub fg_inflight: usize,
+    pub bg_inflight: usize,
+    pub deferred_bg_admissions: u64,
+    pub observed_read_ema_ms: f64,
+    pub observed_samples: u64,
+    pub prefetch_hits: u64,
+}
+
+/// Sanitized GUI filmstrip & thumbnail pipeline diagnostics (no pixel data or full paths).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct FilmstripDiagnostics {
+    pub visible: bool,
+    pub visibility_epoch: u64,
+    pub collection_epoch: u64,
+    pub playlist_len: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_item_id: Option<u64>,
+    pub viewport_range: [usize; 2],
+    pub overscan_range: [usize; 2],
+    pub target_bucket_px: u32,
+    pub demanded_count: usize,
+    pub queued_visible: usize,
+    pub queued_overscan: usize,
+    pub inflight_workers: usize,
+    pub ready_visible_count: usize,
+    pub ram_cache_entries: usize,
+    pub ram_cache_bytes: usize,
+    pub ram_cache_budget_bytes: usize,
+    pub ram_cache_hits: u64,
+    pub ram_cache_misses: u64,
+    pub gpu_cache_entries: usize,
+    pub gpu_cache_bytes: usize,
+    pub gpu_cache_budget_bytes: usize,
+    pub negative_cache_entries: usize,
+    pub error_count: u64,
+    pub stale_or_cancelled_count: u64,
+    pub last_decode_ms: f64,
+    pub last_frame_uploads: usize,
+}
+
+/// Sanitized Glow canvas & tiled/LOD viewport diagnostics (zero pixel buffers).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ViewportDiagnostics {
+    pub render_tier: String,
+    pub gl_max_texture_size: u32,
+    pub image_width: u32,
+    pub image_height: u32,
+    pub overview_width: u32,
+    pub overview_height: u32,
+    pub active_lod: u8,
+    pub pyramid_levels: usize,
+    pub tiles_cached_gpu: usize,
+    pub tiles_gpu_bytes: usize,
+    pub tiles_gpu_budget_bytes: usize,
+    pub tiles_uploaded_total: u64,
+    pub tiles_evicted_total: u64,
+    pub gl_sub_image_reuses: u64,
+    pub single_tex_uploads: u64,
+    pub ui_frames_rendered: u64,
+    pub last_decode_ms: f64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_grouped_quick_actions_migrate_to_individual_actions_with_pinned_defaults() {
+        let json = r#"{
+            "align": "right",
+            "show_left_open": false,
+            "active": ["open", "zoom", "separator", "rotate", "back_to_browser"]
+        }"#;
+        let parsed: ViewerQuickActionConfig =
+            serde_json::from_str(json).expect("legacy config deserializes");
+        let sanitized = parsed.sanitized();
+        assert_eq!(sanitized.align, QuickToolbarAlign::Right);
+        assert!(!sanitized.show_left_open);
+        assert!(sanitized.contains(ViewerQuickActionId::OpenFile));
+        assert!(sanitized.contains(ViewerQuickActionId::ZoomIn));
+        assert!(sanitized.contains(ViewerQuickActionId::ZoomOut));
+        assert!(sanitized.contains(ViewerQuickActionId::ActualSize));
+        assert!(sanitized.contains(ViewerQuickActionId::FitWindow));
+        assert!(sanitized.contains(ViewerQuickActionId::RotateLeft));
+        assert!(sanitized.contains(ViewerQuickActionId::RotateRight));
+        assert!(sanitized.contains(ViewerQuickActionId::ResetRotate));
+        assert!(sanitized.contains(ViewerQuickActionId::Prev));
+        assert!(sanitized.contains(ViewerQuickActionId::Fullscreen));
+        assert!(sanitized.contains(ViewerQuickActionId::Next));
+        assert!(sanitized.is_pinned(ViewerQuickActionId::Prev));
+        assert!(sanitized.is_pinned(ViewerQuickActionId::Fullscreen));
+        assert!(sanitized.is_pinned(ViewerQuickActionId::Next));
+    }
+}

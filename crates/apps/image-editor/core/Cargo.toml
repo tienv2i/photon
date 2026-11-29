@@ -1,0 +1,20 @@
+[package]
+name = "editor-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+comp-image = { workspace = true }
+comp-open = { workspace = true }
+editor-protocol = { workspace = true }
+fw-protocol = { workspace = true }
+fw-runtime = { workspace = true }
+fw-storage = { workspace = true }
+roxmltree = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+xmlwriter = { workspace = true }
+zip = { workspace = true }

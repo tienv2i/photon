@@ -1,0 +1,1335 @@
+//! Pure non-GUI `AppCore` domain actor for `photon-image-editor`.
+//!
+//! Single authoritative owner of open documents, sparse CoW `TiledSurface` / `TiledMask` layer
+//! storage, deterministic W3C Straight RGBA8 compositing, metadata + tile-delta Undo/Redo with
+//! RAM/step budgets and gesture coalescing, and image decoding via `comp-image`.
+
+pub mod blend;
+pub mod compositor;
+pub mod document;
+pub mod history;
+pub mod io;
+#[cfg(test)]
+mod tests;
+pub mod tile;
+
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use comp_image::{DecodeBudget, DecodeLimits, ImageCodecError, decode_image_with_budget};
+use comp_open::{
+    SUPPORTED_IMAGE_SPECS, all_supported_extensions, is_openraster_extension, is_openraster_magic,
+    sniff_format_from_magic,
+};
+use editor_protocol::{
+    DocumentId, EditorCommand, EditorConfig, EditorDiagnostics, EditorEvent, EditorQuery,
+    EditorState, Guide, LayerId, protocol_schemas,
+};
+use fw_protocol::{CommandResponse, CommandStatus, Envelope, ProtocolError};
+use fw_runtime::{AppCore, RuntimeContext};
+use serde_json::json;
+
+pub use blend::{blend_channel, composite_pixel_straight, composite_rect_layers};
+pub use compositor::{
+    CompositeTileKey, CpuCompositeCache, CpuCompositeStats, GPU_TILE_CONTENT_PX, GPU_TILE_GUARD_PX,
+    GPU_TILE_SIZE_PX, OVERVIEW_MAX_SIDE_PX, OverviewSubrectData, PaddedGpuTileData,
+    build_level_dims, build_padded_gpu_tile_rgba, composite_overview_rgba,
+    composite_overview_subrect_rgba, compute_overview_size, dirty_tiles_canvas_rect,
+};
+pub use document::{
+    CachedLayerThumb, DirtyTileTracker, EditorDocument, EditorDocumentStore, LAYER_THUMB_SIZE_PX,
+    Layer, LayerContent, LayerMetadata, SharedDocumentStore, StoreRamMetrics,
+    fetch_layer_thumbnail, new_shared_document_store,
+};
+pub use history::{DocumentHistory, HistoryOp, HistoryRecord};
+pub use tile::{
+    CPU_TILE_MASK_BYTES, CPU_TILE_PIXELS, CPU_TILE_RGBA_BYTES, CPU_TILE_SIZE, MaskTileEntry,
+    TileCoord, TileEntry, TiledMask, TiledSurface, pixel_to_tile,
+};
+
+pub type RepaintHook = Arc<dyn Fn() + Send + Sync>;
+pub type WindowFocusHook = Arc<dyn Fn(Option<String>) + Send + Sync>;
+pub type DiagnosticsSlot = Arc<Mutex<EditorDiagnostics>>;
+
+#[derive(Debug, Clone)]
+pub enum EditorCoreCustom {
+    UiActionComplete,
+}
+
+#[derive(Clone)]
+pub struct EditorCoreOptions {
+    pub config: EditorConfig,
+    pub doc_store: SharedDocumentStore,
+    pub diagnostics: DiagnosticsSlot,
+    pub repaint_hook: Option<RepaintHook>,
+    pub focus_hook: Option<WindowFocusHook>,
+}
+
+impl Default for EditorCoreOptions {
+    fn default() -> Self {
+        Self {
+            config: EditorConfig::default(),
+            doc_store: new_shared_document_store(),
+            diagnostics: Arc::new(Mutex::new(EditorDiagnostics::default())),
+            repaint_hook: None,
+            focus_hook: None,
+        }
+    }
+}
+
+pub struct EditorCore {
+    config: EditorConfig,
+    state: EditorState,
+    doc_store: SharedDocumentStore,
+    diagnostics: DiagnosticsSlot,
+    repaint_hook: Option<RepaintHook>,
+    focus_hook: Option<WindowFocusHook>,
+    layer_ram_budget_override: Option<u64>,
+    next_doc_id: u64,
+    next_layer_id: u64,
+    next_guide_id: u64,
+    next_untitled_idx: u64,
+}
+
+struct LoadedLayerStack {
+    path: PathBuf,
+    width: u32,
+    height: u32,
+    layers: Vec<Layer>,
+}
+
+impl EditorCore {
+    pub fn with_options(opts: EditorCoreOptions) -> Self {
+        let cfg = opts.config.sanitized();
+        let state = EditorState {
+            show_rulers: cfg.workspace.show_rulers,
+            show_guides: cfg.workspace.show_guides,
+            show_grid: cfg.workspace.show_grid,
+            grid_spacing_px: cfg.workspace.grid_spacing_px,
+            ..Default::default()
+        };
+        Self {
+            config: cfg,
+            state,
+            doc_store: opts.doc_store,
+            diagnostics: opts.diagnostics,
+            repaint_hook: opts.repaint_hook,
+            focus_hook: opts.focus_hook,
+            layer_ram_budget_override: None,
+            next_doc_id: 1,
+            next_layer_id: 1,
+            next_guide_id: 1,
+            next_untitled_idx: 1,
+        }
+    }
+
+    pub fn set_layer_ram_budget_override(&mut self, bytes: Option<u64>) {
+        self.layer_ram_budget_override = bytes;
+    }
+
+    pub fn new(config: EditorConfig) -> Self {
+        Self::with_options(EditorCoreOptions {
+            config,
+            ..Default::default()
+        })
+    }
+
+    pub fn state(&self) -> &EditorState {
+        &self.state
+    }
+
+    pub fn doc_store(&self) -> &SharedDocumentStore {
+        &self.doc_store
+    }
+
+    pub fn apply_sync_for_replay(&mut self, env: Envelope<EditorCommand>) -> CommandResponse {
+        self.dispatch_inner(env)
+    }
+
+    fn alloc_doc_id(&mut self) -> DocumentId {
+        let id = DocumentId(self.next_doc_id);
+        self.next_doc_id += 1;
+        id
+    }
+
+    fn alloc_layer_id(&mut self) -> LayerId {
+        let id = LayerId(self.next_layer_id);
+        self.next_layer_id += 1;
+        id
+    }
+
+    fn alloc_guide_id(&mut self) -> u64 {
+        let id = self.next_guide_id;
+        self.next_guide_id += 1;
+        id
+    }
+
+    fn undo_budgets(&self) -> (usize, u64) {
+        let steps = self.config.performance.undo_max_steps.max(1) as usize;
+        let bytes = u64::from(self.config.performance.undo_budget_mib.max(16)) * 1024 * 1024;
+        (steps, bytes)
+    }
+
+    fn layer_ram_budget_bytes(&self) -> u64 {
+        if let Some(override_bytes) = self.layer_ram_budget_override {
+            return override_bytes;
+        }
+        let mib = (u64::from(self.config.performance.cpu_tile_cache_mib) * 4).max(1024);
+        mib * 1024 * 1024
+    }
+
+    fn notify_repaint(&self) {
+        if let Some(hook) = &self.repaint_hook {
+            hook();
+        }
+    }
+
+    fn sync_summaries_and_diagnostics(&mut self) {
+        if let Ok(store) = self.doc_store.read() {
+            self.state.documents = store
+                .documents
+                .iter()
+                .map(EditorDocument::summary)
+                .collect();
+            let metrics = store.compute_ram_metrics();
+            if let Ok(mut diag) = self.diagnostics.lock() {
+                diag.allocated_layer_tiles = metrics.allocated_layer_tiles;
+                diag.unique_layer_tiles = metrics.unique_layer_tiles;
+                diag.layer_tile_bytes = metrics.layer_tile_bytes;
+                diag.undo_entries = metrics.undo_entries;
+                diag.undo_bytes = metrics.undo_bytes;
+                diag.dirty_tile_count = metrics.dirty_tile_count;
+            }
+        }
+    }
+
+    fn ok_response(&mut self, env: &Envelope<EditorCommand>) -> CommandResponse {
+        self.sync_summaries_and_diagnostics();
+        self.state.revision += 1;
+        self.state.last_error = None;
+        self.notify_repaint();
+        CommandResponse {
+            id: env.id.clone(),
+            ok: true,
+            status: CommandStatus::Completed,
+            revision: self.state.revision,
+            deduplicated: false,
+            task_id: None,
+            message: None,
+            ui: None,
+            data: None,
+            error: None,
+        }
+    }
+
+    fn err_response(
+        &mut self,
+        env: &Envelope<EditorCommand>,
+        code: &str,
+        message: impl Into<String>,
+    ) -> CommandResponse {
+        let err = ProtocolError::new(code, message.into());
+        self.state.last_error = Some(err.clone());
+        self.state.revision += 1;
+        self.notify_repaint();
+        CommandResponse {
+            id: env.id.clone(),
+            ok: false,
+            status: CommandStatus::Failed,
+            revision: self.state.revision,
+            deduplicated: false,
+            task_id: None,
+            message: None,
+            ui: None,
+            data: None,
+            error: Some(err),
+        }
+    }
+
+    fn load_layers_from_path(
+        &mut self,
+        raw_path: &str,
+    ) -> Result<LoadedLayerStack, (&'static str, String)> {
+        let resolved = io::normalize_fs_path(raw_path)?;
+        if !resolved.is_file() {
+            return Err((
+                "file_not_found",
+                format!("file not found: {}", resolved.display()),
+            ));
+        }
+
+        let ram_budget = self.layer_ram_budget_bytes();
+        let current_bytes = self
+            .doc_store
+            .read()
+            .map(|s| s.compute_ram_metrics().layer_tile_bytes)
+            .unwrap_or(0);
+        let remaining_budget = ram_budget.saturating_sub(current_bytes);
+        if remaining_budget < (CPU_TILE_RGBA_BYTES as u64) {
+            return Err((
+                "ram_budget_exceeded",
+                format!(
+                    "layer RAM budget ({} MiB) is exhausted (used {} MiB)",
+                    ram_budget / (1024 * 1024),
+                    current_bytes / (1024 * 1024)
+                ),
+            ));
+        }
+
+        let mut hdr = [0u8; 512];
+        let hdr_len = std::fs::File::open(&resolved)
+            .and_then(|mut f| f.read(&mut hdr))
+            .unwrap_or(0);
+        let ext = resolved.extension().and_then(|e| e.to_str()).unwrap_or("");
+
+        if is_openraster_extension(ext) || is_openraster_magic(&hdr[..hdr_len]) {
+            let mut next_id = self.next_layer_id;
+            let mut alloc = || {
+                let id = LayerId(next_id);
+                next_id += 1;
+                id
+            };
+            let res = io::read_ora_document(&resolved, remaining_budget, &mut alloc)?;
+            self.next_layer_id = next_id;
+            return Ok(LoadedLayerStack {
+                path: resolved,
+                width: res.0,
+                height: res.1,
+                layers: res.2,
+            });
+        }
+
+        if ext.eq_ignore_ascii_case("psd")
+            || sniff_format_from_magic(&hdr[..hdr_len]) == Some("psd")
+        {
+            let mut next_id = self.next_layer_id;
+            let mut alloc = || {
+                let id = LayerId(next_id);
+                next_id += 1;
+                id
+            };
+            let res = io::load_psd_layers(&resolved, remaining_budget, &mut alloc)?;
+            self.next_layer_id = next_id;
+            return Ok(LoadedLayerStack {
+                path: resolved,
+                width: res.0,
+                height: res.1,
+                layers: res.2,
+            });
+        }
+
+        let budget = DecodeBudget {
+            limits: DecodeLimits {
+                max_file_bytes: 512 * 1024 * 1024,
+                max_dimension: 16_384,
+                max_pixels: 16_384 * 16_384,
+            },
+            ram_budget_bytes: remaining_budget,
+            single_tex_max_edge: 16_384,
+            single_tex_max_bytes: remaining_budget,
+            overview_max_edge: 2048,
+        };
+
+        let decoded = decode_image_with_budget(&resolved, &budget, true).map_err(|e| match e {
+            ImageCodecError::NotFound(m) => ("file_not_found", m),
+            ImageCodecError::RamBudgetExceeded {
+                width,
+                height,
+                required_mib,
+                budget_mib,
+            } => (
+                "ram_budget_exceeded",
+                format!(
+                    "image {width}x{height} requires {required_mib} MiB RGBA8 which exceeds remaining layer RAM budget ({budget_mib} MiB)"
+                ),
+            ),
+            ImageCodecError::DimensionsExceeded {
+                width,
+                height,
+                max_dimension,
+                ..
+            } => (
+                "invalid_dimensions",
+                format!("image {width}x{height} exceeds max editor dimension ({max_dimension} px)"),
+            ),
+            ImageCodecError::UnsupportedFormat(f) => {
+                ("unsupported_format", format!("unsupported image format: {f}"))
+            }
+            other => ("decode_failed", other.to_string()),
+        })?;
+
+        if decoded.is_streamed_overview {
+            return Err((
+                "ram_budget_exceeded",
+                format!(
+                    "image {}x{} exceeds layer RAM budget ({} MiB); refusing silent downscale for editing",
+                    decoded.width,
+                    decoded.height,
+                    ram_budget / (1024 * 1024)
+                ),
+            ));
+        }
+
+        let surface = TiledSurface::from_rgba8(decoded.width, decoded.height, &decoded.rgba8);
+        let new_bytes = (surface.tile_count() as u64) * (CPU_TILE_RGBA_BYTES as u64);
+        if current_bytes.saturating_add(new_bytes) > ram_budget {
+            return Err((
+                "ram_budget_exceeded",
+                format!(
+                    "layer tiles ({} MiB) would exceed configured layer RAM budget ({} MiB)",
+                    new_bytes.div_ceil(1024 * 1024),
+                    ram_budget / (1024 * 1024)
+                ),
+            ));
+        }
+
+        let layer_name = resolved
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Background")
+            .to_owned();
+        let layer = Layer::new_raster_with_surface(self.alloc_layer_id(), layer_name, surface);
+        Ok(LoadedLayerStack {
+            path: resolved,
+            width: decoded.width,
+            height: decoded.height,
+            layers: vec![layer],
+        })
+    }
+
+    fn with_active_doc_mut<T>(
+        &mut self,
+        f: impl FnOnce(&mut EditorDocument) -> Result<T, (&'static str, String)>,
+    ) -> Result<T, (&'static str, String)> {
+        let Some(active_id) = self.state.active_doc_id else {
+            return Err(("no_active_document", "no active document".to_owned()));
+        };
+        let mut store = self
+            .doc_store
+            .write()
+            .map_err(|_| ("internal_lock_error", "document store poisoned".to_owned()))?;
+        let Some(doc) = store.get_mut(active_id) else {
+            return Err(("no_active_document", "active document not found".to_owned()));
+        };
+        f(doc)
+    }
+
+    fn dispatch_inner(&mut self, env: Envelope<EditorCommand>) -> CommandResponse {
+        match env.command.clone() {
+            EditorCommand::NewDocument {
+                title,
+                width,
+                height,
+            } => {
+                if !(1..=16384).contains(&width) || !(1..=16384).contains(&height) {
+                    return self.err_response(
+                        &env,
+                        "invalid_dimensions",
+                        format!(
+                            "document dimensions must be within 1..=16384, got {width}x{height}"
+                        ),
+                    );
+                }
+                let doc_id = self.alloc_doc_id();
+                let title = title
+                    .map(|t| t.trim().to_owned())
+                    .filter(|t| !t.is_empty())
+                    .unwrap_or_else(|| {
+                        let idx = self.next_untitled_idx;
+                        self.next_untitled_idx += 1;
+                        format!("Untitled-{idx}")
+                    });
+                let base_layer =
+                    Layer::new_empty_raster(self.alloc_layer_id(), "Layer 1".to_owned());
+                let (max_steps, max_bytes) = self.undo_budgets();
+                let doc = EditorDocument::new(
+                    doc_id,
+                    title,
+                    None,
+                    width,
+                    height,
+                    vec![base_layer],
+                    "New Document",
+                    max_steps,
+                    max_bytes,
+                );
+                if let Ok(mut store) = self.doc_store.write() {
+                    store.documents.push(doc);
+                }
+                self.state.active_doc_id = Some(doc_id);
+                self.ok_response(&env)
+            }
+            EditorCommand::CloseDocument { doc_id } => {
+                let close_res = self.doc_store.write().ok().and_then(|mut store| {
+                    let pos = store.documents.iter().position(|d| d.id == doc_id)?;
+                    store.documents.remove(pos);
+                    let next_active = if self.state.active_doc_id == Some(doc_id) {
+                        store
+                            .documents
+                            .get(pos.saturating_sub(1))
+                            .or_else(|| store.documents.first())
+                            .map(|d| d.id)
+                    } else {
+                        self.state.active_doc_id
+                    };
+                    Some(next_active)
+                });
+                let Some(next_active) = close_res else {
+                    return self.err_response(
+                        &env,
+                        "document_not_found",
+                        format!("document {} not found", doc_id.0),
+                    );
+                };
+                self.state.active_doc_id = next_active;
+                self.ok_response(&env)
+            }
+            EditorCommand::SelectDocument { doc_id } => {
+                let exists = self
+                    .doc_store
+                    .read()
+                    .map(|s| s.get(doc_id).is_some())
+                    .unwrap_or(false);
+                if !exists {
+                    return self.err_response(
+                        &env,
+                        "document_not_found",
+                        format!("document {} not found", doc_id.0),
+                    );
+                }
+                self.state.active_doc_id = Some(doc_id);
+                self.ok_response(&env)
+            }
+            EditorCommand::OpenFile { path } => {
+                let loaded = match self.load_layers_from_path(&path) {
+                    Ok(v) => v,
+                    Err((code, msg)) => return self.err_response(&env, code, msg),
+                };
+                let doc_id = self.alloc_doc_id();
+                let title = file_name_or_untitled(&loaded.path);
+                let (max_steps, max_bytes) = self.undo_budgets();
+                let doc = EditorDocument::new(
+                    doc_id,
+                    title.clone(),
+                    Some(loaded.path),
+                    loaded.width,
+                    loaded.height,
+                    loaded.layers,
+                    format!("Open {title}"),
+                    max_steps,
+                    max_bytes,
+                );
+                if let Ok(mut store) = self.doc_store.write() {
+                    store.documents.push(doc);
+                }
+                self.state.active_doc_id = Some(doc_id);
+                self.ok_response(&env)
+            }
+            EditorCommand::ImportLayer { path } => {
+                if self.state.active_doc_id.is_none() {
+                    return self.err_response(&env, "no_active_document", "no active document");
+                }
+                let mut loaded = match self.load_layers_from_path(&path) {
+                    Ok(v) => v,
+                    Err((code, msg)) => return self.err_response(&env, code, msg),
+                };
+                if loaded.layers.is_empty() {
+                    return self.err_response(
+                        &env,
+                        "decode_failed",
+                        format!("file '{}' contains no layers", loaded.path.display()),
+                    );
+                }
+                let file_label = file_name_or_untitled(&loaded.path);
+
+                let res = self.with_active_doc_mut(|doc| {
+                    let prev_active = doc.active_layer_id;
+                    let prev_selected = doc.selected_layer_ids.clone();
+                    let insert_idx = prev_active
+                        .and_then(|aid| doc.layers.iter().position(|l| l.meta.id == aid))
+                        .map(|i| i + 1)
+                        .unwrap_or(doc.layers.len());
+                    if loaded.layers.len() == 1 {
+                        let layer = loaded.layers.remove(0);
+                        let label = format!("Import Layer '{}'", layer.meta.name);
+                        let op = HistoryOp::AddLayer {
+                            index: insert_idx,
+                            layer,
+                            prev_active,
+                            prev_selected,
+                        };
+                        doc.apply_history_op(&op, true);
+                        doc.push_history(HistoryRecord::new(label, op, None));
+                    } else {
+                        let label =
+                            format!("Import {} Layers from '{file_label}'", loaded.layers.len());
+                        let op = HistoryOp::AddLayers {
+                            index: insert_idx,
+                            layers: loaded.layers,
+                            prev_active,
+                            prev_selected,
+                        };
+                        doc.apply_history_op(&op, true);
+                        doc.push_history(HistoryRecord::new(label, op, None));
+                    }
+                    Ok(())
+                });
+                match res {
+                    Ok(()) => self.ok_response(&env),
+                    Err((c, m)) => self.err_response(&env, c, m),
+                }
+            }
+            EditorCommand::SaveDocument { path } => {
+                let backup = self.config.workspace.backup_on_save;
+                let budget = self.layer_ram_budget_bytes();
+                let res = self.with_active_doc_mut(|doc| {
+                    io::save_document(doc, path.as_deref(), backup, budget).map(|_| ())
+                });
+                match res {
+                    Ok(()) => self.ok_response(&env),
+                    Err((c, m)) => self.err_response(&env, c, m),
+                }
+            }
+            EditorCommand::ExportDocument {
+                path,
+                confirm_flatten,
+                quality,
+            } => {
+                let Some(active_id) = self.state.active_doc_id else {
+                    return self.err_response(&env, "no_active_document", "no active document");
+                };
+                let backup = self.config.workspace.backup_on_save;
+                let budget = self.layer_ram_budget_bytes();
+                let res = match self.doc_store.read() {
+                    Ok(store) => match store.get(active_id) {
+                        Some(doc) => io::export_document(
+                            doc,
+                            &path,
+                            confirm_flatten,
+                            quality,
+                            backup,
+                            budget,
+                        )
+                        .map(|_| ()),
+                        None => Err(("no_active_document", "active document not found".to_owned())),
+                    },
+                    Err(_) => Err(("internal_lock_error", "document store poisoned".to_owned())),
+                };
+                match res {
+                    Ok(()) => self.ok_response(&env),
+                    Err((c, m)) => self.err_response(&env, c, m),
+                }
+            }
+            EditorCommand::SetActiveTool { tool } => {
+                if !tool.is_implemented_phase9() {
+                    return self.err_response(
+                        &env,
+                        "tool_not_implemented",
+                        format!("tool '{}' is deferred to post-Phase 9", tool.short_name()),
+                    );
+                }
+                self.state.active_tool = tool;
+                self.ok_response(&env)
+            }
+            EditorCommand::SetForegroundColor { rgba } => {
+                self.state.fg_color = rgba;
+                self.ok_response(&env)
+            }
+            EditorCommand::SetBackgroundColor { rgba } => {
+                self.state.bg_color = rgba;
+                self.ok_response(&env)
+            }
+            EditorCommand::SwapColors => {
+                std::mem::swap(&mut self.state.fg_color, &mut self.state.bg_color);
+                self.ok_response(&env)
+            }
+            EditorCommand::ResetColors => {
+                self.state.fg_color = [255, 255, 255, 255];
+                self.state.bg_color = [24, 24, 28, 255];
+                self.ok_response(&env)
+            }
+            EditorCommand::ToggleRulers => {
+                self.state.show_rulers = !self.state.show_rulers;
+                self.ok_response(&env)
+            }
+            EditorCommand::ToggleGuides => {
+                self.state.show_guides = !self.state.show_guides;
+                self.ok_response(&env)
+            }
+            EditorCommand::ToggleGrid => {
+                self.state.show_grid = !self.state.show_grid;
+                self.ok_response(&env)
+            }
+            EditorCommand::SetGridSpacing { spacing_px } => {
+                self.state.grid_spacing_px = spacing_px.clamp(4, 512);
+                self.ok_response(&env)
+            }
+            EditorCommand::AddGuide {
+                orientation,
+                position_px,
+            } => {
+                let id = self.alloc_guide_id();
+                let res = self.with_active_doc_mut(|doc| {
+                    doc.guides.push(Guide {
+                        id,
+                        orientation,
+                        position_px,
+                    });
+                    doc.doc_revision += 1;
+                    Ok(())
+                });
+                match res {
+                    Ok(()) => self.ok_response(&env),
+                    Err((c, m)) => self.err_response(&env, c, m),
+                }
+            }
+            EditorCommand::RemoveGuide { guide_id } => {
+                let res = self.with_active_doc_mut(|doc| {
+                    doc.guides.retain(|g| g.id != guide_id);
+                    doc.doc_revision += 1;
+                    Ok(())
+                });
+                match res {
+                    Ok(()) => self.ok_response(&env),
+                    Err((c, m)) => self.err_response(&env, c, m),
+                }
+            }
+            EditorCommand::ClearGuides => {
+                let res = self.with_active_doc_mut(|doc| {
+                    doc.guides.clear();
+                    doc.doc_revision += 1;
+                    Ok(())
+                });
+                match res {
+                    Ok(()) => self.ok_response(&env),
+                    Err((c, m)) => self.err_response(&env, c, m),
+                }
+            }
+            EditorCommand::AddEmptyLayer { name } => {
+                let new_id = self.alloc_layer_id();
+                let res = self.with_active_doc_mut(|doc| {
+                    let next_idx = doc.layers.len() + 1;
+                    let layer_name = name
+                        .map(|n| n.trim().to_owned())
+                        .filter(|n| !n.is_empty())
+                        .unwrap_or_else(|| format!("Layer {next_idx}"));
+                    let layer = Layer::new_empty_raster(new_id, layer_name.clone());
+                    let prev_active = doc.active_layer_id;
+                    let prev_selected = doc.selected_layer_ids.clone();
+                    let insert_idx = doc.layers.len();
+                    let op = HistoryOp::AddLayer {
+                        index: insert_idx,
+                        layer,
+                        prev_active,
+                        prev_selected,
+                    };
+                    doc.apply_history_op(&op, true);
+                    doc.push_history(HistoryRecord::new(
+                        format!("Add Layer '{layer_name}'"),
+                        op,
+                        None,
+                    ));
+                    Ok(())
+                });
+                match res {
+                    Ok(()) => self.ok_response(&env),
+                    Err((c, m)) => self.err_response(&env, c, m),
+                }
+            }
+            EditorCommand::DeleteLayer { layer_id } => {
+                let res = self.with_active_doc_mut(|doc| {
+                    if doc.layers.len() <= 1 {
+                        return Err((
+                            "cannot_delete_last_layer",
+                            "document must keep at least one layer".to_owned(),
+                        ));
+                    }
+                    let Some(pos) = doc.layers.iter().position(|l| l.meta.id == layer_id) else {
+                        return Err(("layer_not_found", "layer not found".to_owned()));
+                    };
+                    let layer = doc.layers[pos].clone();
+                    let prev_active = doc.active_layer_id;
+                    let prev_selected = doc.selected_layer_ids.clone();
+
+                    let mut next_selected = prev_selected.clone();
+                    next_selected.retain(|id| *id != layer_id);
+                    let next_active = if prev_active == Some(layer_id) {
+                        let fallback_idx = pos.saturating_sub(1);
+                        doc.layers
+                            .iter()
+                            .enumerate()
+                            .filter(|(i, _)| *i != pos)
+                            .nth(fallback_idx)
+                            .or_else(|| doc.layers.iter().enumerate().find(|(i, _)| *i != pos))
+                            .map(|(_, l)| l.meta.id)
+                    } else {
+                        prev_active
+                    };
+                    if next_selected.is_empty()
+                        && let Some(aid) = next_active
+                    {
+                        next_selected.push(aid);
+                    }
+
+                    let label = format!("Delete Layer '{}'", layer.meta.name);
+                    let op = HistoryOp::DeleteLayer {
+                        index: pos,
+                        layer,
+                        prev_active,
+                        prev_selected,
+                        next_active,
+                        next_selected,
+                    };
+                    doc.apply_history_op(&op, true);
+                    doc.push_history(HistoryRecord::new(label, op, None));
+                    Ok(())
+                });
+                match res {
+                    Ok(()) => self.ok_response(&env),
+                    Err((c, m)) => self.err_response(&env, c, m),
+                }
+            }
+            EditorCommand::DuplicateLayer { layer_id } => {
+                let new_id = self.alloc_layer_id();
+                let res = self.with_active_doc_mut(|doc| {
+                    let Some(pos) = doc.layers.iter().position(|l| l.meta.id == layer_id) else {
+                        return Err(("layer_not_found", "layer not found".to_owned()));
+                    };
+                    // CoW clone: clones Arc tile pointers (0 new pixel bytes allocated!)
+                    let mut cloned = doc.layers[pos].clone();
+                    cloned.meta.id = new_id;
+                    cloned.meta.name = format!("{} copy", cloned.meta.name);
+                    let label = format!("Duplicate Layer '{}'", doc.layers[pos].meta.name);
+                    let prev_active = doc.active_layer_id;
+                    let prev_selected = doc.selected_layer_ids.clone();
+                    let op = HistoryOp::AddLayer {
+                        index: pos + 1,
+                        layer: cloned,
+                        prev_active,
+                        prev_selected,
+                    };
+                    doc.apply_history_op(&op, true);
+                    doc.push_history(HistoryRecord::new(label, op, None));
+                    Ok(())
+                });
+                match res {
+                    Ok(()) => self.ok_response(&env),
+                    Err((c, m)) => self.err_response(&env, c, m),
+                }
+            }
+            EditorCommand::RenameLayer { layer_id, name } => {
+                let clean = name.trim().to_owned();
+                if clean.is_empty() {
+                    return self.err_response(&env, "invalid_name", "layer name cannot be empty");
+                }
+                let res = self.with_active_doc_mut(|doc| {
+                    let Some(layer) = doc.layers.iter().find(|l| l.meta.id == layer_id) else {
+                        return Err(("layer_not_found", "layer not found".to_owned()));
+                    };
+                    if layer.meta.name == clean {
+                        return Ok(());
+                    }
+                    let op = HistoryOp::RenameLayer {
+                        layer_id,
+                        old_name: layer.meta.name.clone(),
+                        new_name: clean.clone(),
+                    };
+                    doc.apply_history_op(&op, true);
+                    doc.push_history(HistoryRecord::new(
+                        format!("Rename Layer '{clean}'"),
+                        op,
+                        None,
+                    ));
+                    Ok(())
+                });
+                match res {
+                    Ok(()) => self.ok_response(&env),
+                    Err((c, m)) => self.err_response(&env, c, m),
+                }
+            }
+            EditorCommand::ReorderLayer {
+                layer_id,
+                new_index,
+            } => {
+                let res = self.with_active_doc_mut(|doc| {
+                    let Some(pos) = doc.layers.iter().position(|l| l.meta.id == layer_id) else {
+                        return Err(("layer_not_found", "layer not found".to_owned()));
+                    };
+                    let target = new_index.min(doc.layers.len().saturating_sub(1));
+                    if pos == target {
+                        return Ok(());
+                    }
+                    let label = format!("Reorder Layer '{}'", doc.layers[pos].meta.name);
+                    let op = HistoryOp::ReorderLayer {
+                        layer_id,
+                        old_index: pos,
+                        new_index: target,
+                    };
+                    doc.apply_history_op(&op, true);
+                    doc.push_history(HistoryRecord::new(label, op, None));
+                    Ok(())
+                });
+                match res {
+                    Ok(()) => self.ok_response(&env),
+                    Err((c, m)) => self.err_response(&env, c, m),
+                }
+            }
+            EditorCommand::SelectLayers {
+                layer_ids,
+                active_layer_id,
+            } => {
+                let res = self.with_active_doc_mut(|doc| {
+                    let valid: Vec<LayerId> = layer_ids
+                        .into_iter()
+                        .filter(|id| doc.layers.iter().any(|l| l.meta.id == *id))
+                        .collect();
+                    doc.selected_layer_ids = valid;
+                    doc.active_layer_id = active_layer_id
+                        .filter(|id| doc.layers.iter().any(|l| l.meta.id == *id))
+                        .or_else(|| doc.selected_layer_ids.last().copied());
+                    Ok(())
+                });
+                match res {
+                    Ok(()) => self.ok_response(&env),
+                    Err((c, m)) => self.err_response(&env, c, m),
+                }
+            }
+            EditorCommand::SetLayerVisibility { layer_id, visible } => {
+                let res = self.with_active_doc_mut(|doc| {
+                    let Some(layer) = doc.layers.iter().find(|l| l.meta.id == layer_id) else {
+                        return Err(("layer_not_found", "layer not found".to_owned()));
+                    };
+                    if layer.meta.visible == visible {
+                        return Ok(());
+                    }
+                    let label = format!(
+                        "{} Layer '{}'",
+                        if visible { "Show" } else { "Hide" },
+                        layer.meta.name
+                    );
+                    let op = HistoryOp::SetVisibility {
+                        layer_id,
+                        old: layer.meta.visible,
+                        new: visible,
+                    };
+                    doc.apply_history_op(&op, true);
+                    doc.push_history(HistoryRecord::new(label, op, None));
+                    Ok(())
+                });
+                match res {
+                    Ok(()) => self.ok_response(&env),
+                    Err((c, m)) => self.err_response(&env, c, m),
+                }
+            }
+            EditorCommand::SetLayerLocked { layer_id, locked } => {
+                let res = self.with_active_doc_mut(|doc| {
+                    let Some(layer) = doc.layers.iter().find(|l| l.meta.id == layer_id) else {
+                        return Err(("layer_not_found", "layer not found".to_owned()));
+                    };
+                    if layer.meta.locked == locked {
+                        return Ok(());
+                    }
+                    let label = format!(
+                        "{} Layer '{}'",
+                        if locked { "Lock" } else { "Unlock" },
+                        layer.meta.name
+                    );
+                    let op = HistoryOp::SetLocked {
+                        layer_id,
+                        old: layer.meta.locked,
+                        new: locked,
+                    };
+                    doc.apply_history_op(&op, true);
+                    doc.push_history(HistoryRecord::new(label, op, None));
+                    Ok(())
+                });
+                match res {
+                    Ok(()) => self.ok_response(&env),
+                    Err((c, m)) => self.err_response(&env, c, m),
+                }
+            }
+            EditorCommand::SetLayerAlphaLock {
+                layer_id,
+                alpha_lock,
+            } => {
+                let res = self.with_active_doc_mut(|doc| {
+                    let Some(layer) = doc.layers.iter().find(|l| l.meta.id == layer_id) else {
+                        return Err(("layer_not_found", "layer not found".to_owned()));
+                    };
+                    if layer.meta.alpha_lock == alpha_lock {
+                        return Ok(());
+                    }
+                    let label = format!("Alpha Lock '{}'", layer.meta.name);
+                    let op = HistoryOp::SetAlphaLock {
+                        layer_id,
+                        old: layer.meta.alpha_lock,
+                        new: alpha_lock,
+                    };
+                    doc.apply_history_op(&op, true);
+                    doc.push_history(HistoryRecord::new(label, op, None));
+                    Ok(())
+                });
+                match res {
+                    Ok(()) => self.ok_response(&env),
+                    Err((c, m)) => self.err_response(&env, c, m),
+                }
+            }
+            EditorCommand::SetLayerOpacity {
+                layer_id,
+                opacity,
+                gesture_id,
+            } => {
+                let clamped = opacity.clamp(0.0, 1.0);
+                let res = self.with_active_doc_mut(|doc| {
+                    let Some(layer) = doc.layers.iter().find(|l| l.meta.id == layer_id) else {
+                        return Err(("layer_not_found", "layer not found".to_owned()));
+                    };
+                    if (layer.meta.opacity - clamped).abs() < 1e-4 {
+                        return Ok(());
+                    }
+                    let label = format!(
+                        "Opacity {}% '{}'",
+                        (clamped * 100.0).round() as i32,
+                        layer.meta.name
+                    );
+                    let op = HistoryOp::SetOpacity {
+                        layer_id,
+                        old: layer.meta.opacity,
+                        new: clamped,
+                    };
+                    doc.apply_history_op(&op, true);
+                    doc.push_history(HistoryRecord::new(label, op, gesture_id));
+                    Ok(())
+                });
+                match res {
+                    Ok(()) => self.ok_response(&env),
+                    Err((c, m)) => self.err_response(&env, c, m),
+                }
+            }
+            EditorCommand::SetLayerBlendMode {
+                layer_id,
+                blend_mode,
+            } => {
+                let res = self.with_active_doc_mut(|doc| {
+                    let Some(layer) = doc.layers.iter().find(|l| l.meta.id == layer_id) else {
+                        return Err(("layer_not_found", "layer not found".to_owned()));
+                    };
+                    if layer.meta.blend_mode == blend_mode {
+                        return Ok(());
+                    }
+                    let label = format!("Blend {} '{}'", blend_mode.label(), layer.meta.name);
+                    let op = HistoryOp::SetBlendMode {
+                        layer_id,
+                        old: layer.meta.blend_mode,
+                        new: blend_mode,
+                    };
+                    doc.apply_history_op(&op, true);
+                    doc.push_history(HistoryRecord::new(label, op, None));
+                    Ok(())
+                });
+                match res {
+                    Ok(()) => self.ok_response(&env),
+                    Err((c, m)) => self.err_response(&env, c, m),
+                }
+            }
+            EditorCommand::MoveLayer {
+                layer_id,
+                offset_x,
+                offset_y,
+                gesture_id,
+            } => {
+                let res = self.with_active_doc_mut(|doc| {
+                    let Some(layer) = doc.layers.iter().find(|l| l.meta.id == layer_id) else {
+                        return Err(("layer_not_found", "layer not found".to_owned()));
+                    };
+                    if layer.meta.locked {
+                        return Err(("layer_locked", "cannot move a locked layer".to_owned()));
+                    }
+                    if layer.meta.offset_x == offset_x && layer.meta.offset_y == offset_y {
+                        return Ok(());
+                    }
+                    let label = format!("Move '{}' ({offset_x}, {offset_y})", layer.meta.name);
+                    let op = HistoryOp::MoveLayer {
+                        layer_id,
+                        old_x: layer.meta.offset_x,
+                        old_y: layer.meta.offset_y,
+                        new_x: offset_x,
+                        new_y: offset_y,
+                    };
+                    doc.apply_history_op(&op, true);
+                    doc.push_history(HistoryRecord::new(label, op, gesture_id));
+                    Ok(())
+                });
+                match res {
+                    Ok(()) => self.ok_response(&env),
+                    Err((c, m)) => self.err_response(&env, c, m),
+                }
+            }
+            EditorCommand::AddLayerMask { layer_id } => {
+                let res = self.with_active_doc_mut(|doc| {
+                    let Some(layer) = doc.layers.iter().find(|l| l.meta.id == layer_id) else {
+                        return Err(("layer_not_found", "layer not found".to_owned()));
+                    };
+                    if layer.mask.is_some() {
+                        return Ok(());
+                    }
+                    let label = format!("Add Mask '{}'", layer.meta.name);
+                    let op = HistoryOp::SetLayerMask {
+                        layer_id,
+                        old_mask: None,
+                        new_mask: Some(TiledMask::reveal_all()),
+                        old_enabled: layer.meta.mask_enabled,
+                        new_enabled: true,
+                    };
+                    doc.apply_history_op(&op, true);
+                    doc.push_history(HistoryRecord::new(label, op, None));
+                    Ok(())
+                });
+                match res {
+                    Ok(()) => self.ok_response(&env),
+                    Err((c, m)) => self.err_response(&env, c, m),
+                }
+            }
+            EditorCommand::RemoveLayerMask { layer_id } => {
+                let res = self.with_active_doc_mut(|doc| {
+                    let Some(layer) = doc.layers.iter().find(|l| l.meta.id == layer_id) else {
+                        return Err(("layer_not_found", "layer not found".to_owned()));
+                    };
+                    if layer.mask.is_none() {
+                        return Ok(());
+                    }
+                    let label = format!("Remove Mask '{}'", layer.meta.name);
+                    let op = HistoryOp::SetLayerMask {
+                        layer_id,
+                        old_mask: layer.mask.clone(),
+                        new_mask: None,
+                        old_enabled: layer.meta.mask_enabled,
+                        new_enabled: true,
+                    };
+                    doc.apply_history_op(&op, true);
+                    doc.push_history(HistoryRecord::new(label, op, None));
+                    Ok(())
+                });
+                match res {
+                    Ok(()) => self.ok_response(&env),
+                    Err((c, m)) => self.err_response(&env, c, m),
+                }
+            }
+            EditorCommand::SetLayerMaskEnabled { layer_id, enabled } => {
+                let res = self.with_active_doc_mut(|doc| {
+                    let Some(layer) = doc.layers.iter().find(|l| l.meta.id == layer_id) else {
+                        return Err(("layer_not_found", "layer not found".to_owned()));
+                    };
+                    if layer.meta.mask_enabled == enabled {
+                        return Ok(());
+                    }
+                    let label = format!(
+                        "{} Mask '{}'",
+                        if enabled { "Enable" } else { "Disable" },
+                        layer.meta.name
+                    );
+                    let op = HistoryOp::SetMaskEnabled {
+                        layer_id,
+                        old: layer.meta.mask_enabled,
+                        new: enabled,
+                    };
+                    doc.apply_history_op(&op, true);
+                    doc.push_history(HistoryRecord::new(label, op, None));
+                    Ok(())
+                });
+                match res {
+                    Ok(()) => self.ok_response(&env),
+                    Err((c, m)) => self.err_response(&env, c, m),
+                }
+            }
+            EditorCommand::SetLayerClipped { layer_id, clipped } => {
+                let res = self.with_active_doc_mut(|doc| {
+                    let Some(layer) = doc.layers.iter().find(|l| l.meta.id == layer_id) else {
+                        return Err(("layer_not_found", "layer not found".to_owned()));
+                    };
+                    if layer.meta.clipped_to_below == clipped {
+                        return Ok(());
+                    }
+                    let label = format!(
+                        "{} Clipping '{}'",
+                        if clipped { "Enable" } else { "Disable" },
+                        layer.meta.name
+                    );
+                    let op = HistoryOp::SetClipped {
+                        layer_id,
+                        old: layer.meta.clipped_to_below,
+                        new: clipped,
+                    };
+                    doc.apply_history_op(&op, true);
+                    doc.push_history(HistoryRecord::new(label, op, None));
+                    Ok(())
+                });
+                match res {
+                    Ok(()) => self.ok_response(&env),
+                    Err((c, m)) => self.err_response(&env, c, m),
+                }
+            }
+            EditorCommand::Undo => {
+                let res = self.with_active_doc_mut(|doc| {
+                    let Some(rec) = doc.history.step_undo() else {
+                        return Err((
+                            "nothing_to_undo",
+                            "history is already at initial state".to_owned(),
+                        ));
+                    };
+                    doc.apply_history_op(&rec.op, false);
+                    Ok(())
+                });
+                match res {
+                    Ok(()) => self.ok_response(&env),
+                    Err((c, m)) => self.err_response(&env, c, m),
+                }
+            }
+            EditorCommand::Redo => {
+                let res = self.with_active_doc_mut(|doc| {
+                    let Some(rec) = doc.history.step_redo() else {
+                        return Err((
+                            "nothing_to_redo",
+                            "history is already at latest state".to_owned(),
+                        ));
+                    };
+                    doc.apply_history_op(&rec.op, true);
+                    Ok(())
+                });
+                match res {
+                    Ok(()) => self.ok_response(&env),
+                    Err((c, m)) => self.err_response(&env, c, m),
+                }
+            }
+            EditorCommand::JumpHistory { index } => {
+                let res = self.with_active_doc_mut(|doc| {
+                    let max_idx = doc.history.entry_count().saturating_sub(1);
+                    if index > max_idx {
+                        return Err((
+                            "invalid_history_index",
+                            format!("history index {index} out of range 0..={max_idx}"),
+                        ));
+                    }
+                    while doc.history.cursor() > index {
+                        if let Some(rec) = doc.history.step_undo() {
+                            doc.apply_history_op(&rec.op, false);
+                        } else {
+                            break;
+                        }
+                    }
+                    while doc.history.cursor() < index {
+                        if let Some(rec) = doc.history.step_redo() {
+                            doc.apply_history_op(&rec.op, true);
+                        } else {
+                            break;
+                        }
+                    }
+                    Ok(())
+                });
+                match res {
+                    Ok(()) => self.ok_response(&env),
+                    Err((c, m)) => self.err_response(&env, c, m),
+                }
+            }
+            EditorCommand::FocusWindow => {
+                self.state.focus_request_seq += 1;
+                if let Some(hook) = &self.focus_hook {
+                    hook(None);
+                }
+                self.ok_response(&env)
+            }
+            EditorCommand::ActivateWindow { activation_token } => {
+                self.state.focus_request_seq += 1;
+                if let Some(hook) = &self.focus_hook {
+                    hook(activation_token);
+                }
+                self.ok_response(&env)
+            }
+            EditorCommand::DebugUiAction { .. } => self.ok_response(&env),
+        }
+    }
+}
+
+fn file_name_or_untitled(path: &Path) -> String {
+    path.file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Untitled")
+        .to_owned()
+}
+
+impl AppCore for EditorCore {
+    type Command = EditorCommand;
+    type Query = EditorQuery;
+    type Event = EditorEvent;
+    type State = EditorState;
+    type Custom = EditorCoreCustom;
+
+    fn snapshot(&self) -> Self::State {
+        self.state.clone()
+    }
+
+    fn revision(&self) -> u64 {
+        self.state.revision
+    }
+
+    fn dispatch(&mut self, envelope: Envelope<Self::Command>) -> CommandResponse {
+        self.dispatch_inner(envelope)
+    }
+
+    fn query(&self, query: Self::Query) -> Result<serde_json::Value, ProtocolError> {
+        match query {
+            EditorQuery::State => serde_json::to_value(&self.state)
+                .map_err(|e| ProtocolError::new("serialize_error", e.to_string())),
+            EditorQuery::NormalizedState => serde_json::to_value(self.state.normalized())
+                .map_err(|e| ProtocolError::new("serialize_error", e.to_string())),
+            EditorQuery::Schema => Ok(protocol_schemas()),
+            EditorQuery::Config => serde_json::to_value(&self.config)
+                .map_err(|e| ProtocolError::new("serialize_error", e.to_string())),
+            EditorQuery::Diagnostics => {
+                let diag = self
+                    .diagnostics
+                    .lock()
+                    .map(|g| g.clone())
+                    .unwrap_or_default();
+                serde_json::to_value(diag)
+                    .map_err(|e| ProtocolError::new("serialize_error", e.to_string()))
+            }
+            EditorQuery::SupportedFormats => Ok(json!({
+                "extensions": all_supported_extensions(),
+                "count": SUPPORTED_IMAGE_SPECS.len(),
+                "native_project": ["ora"],
+                "layered_import": ["ora", "psd"],
+            })),
+        }
+    }
+
+    fn on_dispatch_done(
+        &mut self,
+        envelope: &Envelope<Self::Command>,
+        response: &CommandResponse,
+        ctx: &RuntimeContext<Self>,
+    ) {
+        if let EditorCommand::DebugUiAction { target_id, action } = &envelope.command {
+            ctx.emit_event(EditorEvent::UiActionRequested {
+                request_id: envelope.id.clone(),
+                target_id: target_id.clone(),
+                action: action.clone(),
+            });
+        }
+        if response.ok {
+            ctx.emit_event(EditorEvent::StateChanged {
+                revision: self.state.revision,
+            });
+        } else if let Some(err) = &response.error {
+            ctx.emit_event(EditorEvent::ErrorRaised {
+                revision: self.state.revision,
+                error: err.clone(),
+            });
+        }
+    }
+
+    fn handle_custom(&mut self, _msg: Self::Custom, _ctx: &RuntimeContext<Self>) {}
+}

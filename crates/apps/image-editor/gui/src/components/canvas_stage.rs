@@ -1,0 +1,1083 @@
+//! Central Canvas stage (`Milestone 9D`):
+//! - Strict separation of Input Routing (`handle_canvas_input`) and Presentation (`paint_canvas_stage`)
+//! - Incremental CPU Compositor (`CompositorWorker`) -> Mutable GPU `TiledViewportPool` (`512×512`)
+//! - Zero alpha double-compositing (detailed tile replaces overview sub-rect, never blends over it)
+//! - `Nearest` magnification at `>= 4.0x` physical pixel zoom, `Linear` below `4.0x`
+//! - Bounded `<= 4` GPU tile uploads per frame, zero idle repaints when stationary
+//! - Crisp overlays (`egui::Painter`: Grid, Guides, Rulers, Active Layer Bounds) never filtered by image AA.
+
+use std::collections::{HashSet, VecDeque};
+use std::time::Instant;
+
+use comp_egui_kit::{DesignTokens, active_palette, paint_alpha_checkerboard};
+use comp_egui_viewport::{
+    MAX_TILE_UPLOADS_PER_FRAME, MutableTiledPaintCtx, SemanticCollector, TiledViewportPool,
+    VIEWPORT_TILE_SIZE_PX, ViewportTransform, compute_scroll_zoom_factor,
+    compute_viewport_transform_dpi, raw_wheel_scroll_y, tile_texture_options_for_scale,
+};
+use editor_core::{
+    DiagnosticsSlot, SharedDocumentStore, build_level_dims, dirty_tiles_canvas_rect,
+};
+use editor_protocol::{
+    CanvasBackgroundMode, DocumentId, DocumentSummary, EditorCommand, EditorConfig, EditorState,
+    EditorTool, GuideOrientation, LayerId,
+};
+use egui::{Align2, Color32, FontId, Key, PointerButton, Pos2, Rect, Sense, Stroke, Ui, Vec2};
+
+use super::{EditorUiIntent, push_semantic};
+use crate::compositor_worker::{
+    CompletedCanvasWork, CompositorWorker, OverviewJob, OverviewJobKind, TileJob,
+};
+
+const RULER_THICKNESS: f32 = 20.0;
+const FRAME_TIME_HISTORY_CAP: usize = 120;
+
+#[derive(Debug, Clone)]
+pub struct MoveLayerDragState {
+    pub layer_id: LayerId,
+    pub start_offset_x: i32,
+    pub start_offset_y: i32,
+    pub accum_dx: f32,
+    pub accum_dy: f32,
+    pub last_sent_x: i32,
+    pub last_sent_y: i32,
+    pub gesture_id: String,
+}
+
+pub struct CanvasInteractionOutput {
+    pub intents: Vec<EditorUiIntent>,
+    pub cursor_doc_px: Option<(i32, i32)>,
+}
+
+/// Long-lived per-window canvas rendering & async compositor state owned by `EditorEguiApp`.
+pub struct CanvasPipelineState {
+    gpu_pool: TiledViewportPool,
+    worker: CompositorWorker,
+    last_doc_id: Option<DocumentId>,
+    last_structural_gen: u64,
+    last_doc_revision: u64,
+    last_pixel_revision: u64,
+    in_flight_tiles: HashSet<(DocumentId, u64, u8, u32, u32)>,
+    in_flight_overview: bool,
+    gpu_uploads_total: u64,
+    gpu_uploaded_bytes_total: u64,
+    gpu_cache_hits_total: u64,
+    gpu_cache_misses_total: u64,
+    gpu_uploads_last_frame: u64,
+    idle_gpu_uploads_total: u64,
+    last_pan: [f32; 2],
+    last_zoom: f32,
+    frame_times_ms: VecDeque<f32>,
+    last_frame_instant: Option<Instant>,
+}
+
+impl CanvasPipelineState {
+    pub fn new(doc_store: SharedDocumentStore, config: &EditorConfig) -> Self {
+        let cpu_budget = u64::from(config.performance.cpu_tile_cache_mib.max(16)) * 1024 * 1024;
+        let gpu_budget = (config.performance.gpu_tile_budget_mib.max(16) as usize) * 1024 * 1024;
+        Self {
+            gpu_pool: TiledViewportPool::new(gpu_budget),
+            worker: CompositorWorker::spawn(doc_store, cpu_budget),
+            last_doc_id: None,
+            last_structural_gen: 0,
+            last_doc_revision: 0,
+            last_pixel_revision: 0,
+            in_flight_tiles: HashSet::new(),
+            in_flight_overview: false,
+            gpu_uploads_total: 0,
+            gpu_uploaded_bytes_total: 0,
+            gpu_cache_hits_total: 0,
+            gpu_cache_misses_total: 0,
+            gpu_uploads_last_frame: 0,
+            idle_gpu_uploads_total: 0,
+            last_pan: [0.0, 0.0],
+            last_zoom: 1.0,
+            frame_times_ms: VecDeque::with_capacity(FRAME_TIME_HISTORY_CAP),
+            last_frame_instant: None,
+        }
+    }
+
+    pub fn update_budgets(&mut self, config: &EditorConfig) {
+        let cpu_budget = u64::from(config.performance.cpu_tile_cache_mib.max(16)) * 1024 * 1024;
+        self.worker.set_cpu_cache_budget_bytes(cpu_budget);
+    }
+
+    pub fn evict_closed_documents(&mut self, open_doc_ids: &HashSet<DocumentId>) {
+        if let Some(last) = self.last_doc_id
+            && !open_doc_ids.contains(&last)
+        {
+            self.worker.evict_document(last);
+            self.gpu_pool.clear_document();
+            self.last_doc_id = None;
+            self.last_structural_gen = 0;
+            self.last_doc_revision = 0;
+            self.last_pixel_revision = 0;
+            self.in_flight_tiles.clear();
+            self.in_flight_overview = false;
+        }
+    }
+
+    fn record_frame_time(&mut self) -> (f32, f32, f32) {
+        let now = Instant::now();
+        if let Some(prev) = self.last_frame_instant {
+            let dt_ms = prev.elapsed().as_secs_f32() * 1000.0;
+            // Ignore idle pauses (> 500ms) so rolling p50/p95/p99 reflect active frame render times
+            if dt_ms <= 500.0 {
+                if self.frame_times_ms.len() >= FRAME_TIME_HISTORY_CAP {
+                    self.frame_times_ms.pop_front();
+                }
+                self.frame_times_ms.push_back(dt_ms);
+            }
+        }
+        self.last_frame_instant = Some(now);
+        compute_percentiles(&self.frame_times_ms)
+    }
+}
+
+fn compute_percentiles(samples: &VecDeque<f32>) -> (f32, f32, f32) {
+    if samples.is_empty() {
+        return (0.0, 0.0, 0.0);
+    }
+    let mut sorted: Vec<f32> = samples.iter().copied().collect();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let pick = |p: f32| -> f32 {
+        let idx = (((sorted.len() - 1) as f32) * p).round() as usize;
+        sorted[idx.min(sorted.len() - 1)]
+    };
+    (pick(0.50), pick(0.95), pick(0.99))
+}
+
+fn resolve_backdrop_color(config: &EditorConfig) -> Color32 {
+    match config.appearance.canvas_bg_mode {
+        CanvasBackgroundMode::DarkNeutral => Color32::from_rgb(30, 30, 32),
+        CanvasBackgroundMode::Charcoal => Color32::from_rgb(40, 40, 44),
+        CanvasBackgroundMode::LightNeutral => Color32::from_rgb(216, 216, 220),
+        CanvasBackgroundMode::Custom => parse_hex_rgb(&config.appearance.canvas_bg_custom)
+            .map(|[r, g, b]| Color32::from_rgb(r, g, b))
+            .unwrap_or(Color32::from_rgb(32, 32, 36)),
+    }
+}
+
+pub fn parse_hex_rgb(hex: &str) -> Option<[u8; 3]> {
+    let h = hex.trim().strip_prefix('#').unwrap_or(hex.trim());
+    if h.len() != 6 {
+        return None;
+    }
+    let r = u8::from_str_radix(&h[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&h[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&h[4..6], 16).ok()?;
+    Some([r, g, b])
+}
+
+/// Computes the DPI-aware fit zoom (`1.0 == 1:1 physical pixels`) for a document inside `canvas_area`.
+pub fn compute_editor_fit_zoom(canvas_area: Rect, doc_w: u32, doc_h: u32, ppp: f32) -> f32 {
+    let pad = 32.0;
+    let max_w = (canvas_area.width() - pad * 2.0).max(32.0);
+    let max_h = (canvas_area.height() - pad * 2.0).max(32.0);
+    let scale = ppp.clamp(0.5, 4.0);
+    ((max_w * scale) / doc_w.max(1) as f32)
+        .min((max_h * scale) / doc_h.max(1) as f32)
+        .clamp(0.05, 16.0)
+}
+
+/// Builds the shared DPI-aware [`ViewportTransform`] for the editor canvas (`zoom = 1.0` maps 1
+/// document pixel to 1 physical screen pixel regardless of `pixels_per_point`).
+pub fn editor_viewport_transform(
+    canvas_area: Rect,
+    doc_w: u32,
+    doc_h: u32,
+    zoom: f32,
+    pan: Vec2,
+    ppp: f32,
+) -> ViewportTransform {
+    compute_viewport_transform_dpi(
+        canvas_area,
+        [doc_w.max(1), doc_h.max(1)],
+        zoom,
+        [pan.x, pan.y],
+        false,
+        ppp,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_canvas_stage(
+    ui: &mut Ui,
+    state: &EditorState,
+    config: &EditorConfig,
+    doc_store: &SharedDocumentStore,
+    diag_slot: &DiagnosticsSlot,
+    pipeline: &mut CanvasPipelineState,
+    zoom: &mut f32,
+    pan: &mut Vec2,
+    fit_requested: &mut bool,
+    move_drag: &mut Option<MoveLayerDragState>,
+    next_gesture_seq: &mut u64,
+    semantics: &mut SemanticCollector,
+) -> CanvasInteractionOutput {
+    pipeline.worker.bind_egui_context(ui.ctx());
+    let (p50, p95, p99) = pipeline.record_frame_time();
+
+    let pal = active_palette(ui.ctx());
+    let avail = ui.available_rect_before_wrap();
+    let resp = ui.allocate_rect(avail, Sense::click_and_drag());
+    let painter = ui.painter_at(avail);
+
+    // Fill workspace backdrop
+    painter.rect_filled(avail, 0.0, resolve_backdrop_color(config));
+
+    push_semantic(
+        semantics,
+        "editor-canvas-stage",
+        "canvas",
+        "Editor Canvas",
+        avail,
+        false,
+    );
+
+    let Some(doc) = state.active_document() else {
+        if pipeline.last_doc_id.is_some() {
+            pipeline.gpu_pool.clear_document();
+            pipeline.worker.set_active_document(None, 0, 0);
+            pipeline.last_doc_id = None;
+            pipeline.last_structural_gen = 0;
+            pipeline.last_doc_revision = 0;
+            pipeline.last_pixel_revision = 0;
+            pipeline.in_flight_tiles.clear();
+            pipeline.in_flight_overview = false;
+        }
+        sync_diagnostics_slot(diag_slot, pipeline, (p50, p95, p99));
+        painter.text(
+            avail.center(),
+            Align2::CENTER_CENTER,
+            "No document open — Press Ctrl+N to create a new document",
+            FontId::proportional(DesignTokens::TEXT_BODY),
+            pal.text_muted,
+        );
+        return CanvasInteractionOutput {
+            intents: Vec::new(),
+            cursor_doc_px: None,
+        };
+    };
+
+    let ruler_off = if state.show_rulers {
+        RULER_THICKNESS
+    } else {
+        0.0
+    };
+    let canvas_area = Rect::from_min_max(
+        Pos2::new(avail.left() + ruler_off, avail.top() + ruler_off),
+        avail.right_bottom(),
+    );
+
+    let ppp = ui.ctx().pixels_per_point().clamp(0.5, 4.0);
+
+    // Phase 1: Pure Input Routing (never triggers document recomposition on pan/zoom)
+    let intents = handle_canvas_input(
+        ui,
+        &resp,
+        canvas_area,
+        state,
+        doc,
+        zoom,
+        pan,
+        fit_requested,
+        move_drag,
+        next_gesture_seq,
+        ppp,
+    );
+
+    // Build DPI-aware ViewportTransform shared with comp-egui-viewport (`100% == 1:1 physical px`)
+    let tf = editor_viewport_transform(canvas_area, doc.width, doc.height, *zoom, *pan, ppp);
+    let doc_rect = tf.image_rect;
+
+    // Phase 2: Incremental Compositor Sync + Anti-Double-Compositing GPU Tile Presentation
+    let stage_painter = ui.painter_at(canvas_area);
+    let visible_doc = doc_rect.intersect(canvas_area);
+    if visible_doc.is_positive() {
+        paint_alpha_checkerboard(&stage_painter, visible_doc, 10.0);
+    }
+
+    sync_and_paint_tiled_canvas(
+        ui.ctx(),
+        &stage_painter,
+        canvas_area,
+        doc,
+        doc_store,
+        pipeline,
+        tf,
+        *pan,
+        *zoom,
+    );
+
+    // Phase 3: Crisp Overlays via egui::Painter (never passed through image AA/filters)
+    paint_canvas_overlays(
+        &painter,
+        &stage_painter,
+        avail,
+        canvas_area,
+        state,
+        doc,
+        tf,
+        pal.border_strong,
+        pal.accent,
+        pal.bg_surface,
+        pal.border,
+        pal.text_muted,
+        ui.input(|i| i.pointer.hover_pos()),
+    );
+
+    // Cursor coordinates in document pixels via ViewportTransform::screen_to_image_px
+    let cursor_doc_px = ui.input(|i| i.pointer.hover_pos()).and_then(|pos| {
+        if canvas_area.contains(pos) {
+            let img_pt = tf.screen_to_image_px(pos);
+            Some((img_pt.x.floor() as i32, img_pt.y.floor() as i32))
+        } else {
+            None
+        }
+    });
+
+    sync_diagnostics_slot(diag_slot, pipeline, (p50, p95, p99));
+
+    CanvasInteractionOutput {
+        intents,
+        cursor_doc_px,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_canvas_input(
+    ui: &Ui,
+    resp: &egui::Response,
+    canvas_area: Rect,
+    state: &EditorState,
+    doc: &DocumentSummary,
+    zoom: &mut f32,
+    pan: &mut Vec2,
+    fit_requested: &mut bool,
+    move_drag: &mut Option<MoveLayerDragState>,
+    next_gesture_seq: &mut u64,
+    ppp: f32,
+) -> Vec<EditorUiIntent> {
+    let mut intents = Vec::new();
+
+    if *fit_requested {
+        *zoom = compute_editor_fit_zoom(canvas_area, doc.width, doc.height, ppp);
+        *pan = Vec2::ZERO;
+        *fit_requested = false;
+    }
+
+    // FPS-independent scroll wheel & pinch cursor-centered zoom
+    let space_down = ui.input(|i| i.key_down(Key::Space));
+    if resp.hovered() {
+        let (raw_scroll_y, pinch_delta) = ui.input(|i| (raw_wheel_scroll_y(i), i.zoom_delta()));
+        if let Some(factor) = compute_scroll_zoom_factor(raw_scroll_y, pinch_delta) {
+            let old_zoom = *zoom;
+            let new_zoom = (old_zoom * factor).clamp(0.05, 64.0);
+            if let Some(pointer) = ui.input(|i| i.pointer.hover_pos()) {
+                let rel = pointer - (canvas_area.center() + *pan);
+                let ratio = new_zoom / old_zoom;
+                *pan += rel * (1.0 - ratio);
+            }
+            *zoom = new_zoom;
+        }
+    }
+
+    let pan_drag = resp.dragged_by(PointerButton::Middle)
+        || (resp.dragged_by(PointerButton::Primary)
+            && (state.active_tool == EditorTool::Hand || space_down));
+    if pan_drag {
+        *pan += resp.drag_delta();
+    }
+
+    // Move tool interactive layer drag (coalesced into 1 Undo entry via gesture_id)
+    if state.active_tool == EditorTool::Move && !space_down {
+        if resp.drag_started_by(PointerButton::Primary)
+            && let Some(aid) = doc.active_layer_id
+            && let Some(layer) = doc.layers.iter().find(|l| l.id == aid)
+            && !layer.locked
+        {
+            *next_gesture_seq += 1;
+            *move_drag = Some(MoveLayerDragState {
+                layer_id: layer.id,
+                start_offset_x: layer.offset_x,
+                start_offset_y: layer.offset_y,
+                accum_dx: 0.0,
+                accum_dy: 0.0,
+                last_sent_x: layer.offset_x,
+                last_sent_y: layer.offset_y,
+                gesture_id: format!("move-{}", *next_gesture_seq),
+            });
+        }
+        if resp.dragged_by(PointerButton::Primary)
+            && let Some(drag) = move_drag.as_mut()
+        {
+            let delta = resp.drag_delta();
+            let pt_per_px = ((*zoom) / ppp.clamp(0.5, 4.0)).max(1e-4);
+            drag.accum_dx += delta.x / pt_per_px;
+            drag.accum_dy += delta.y / pt_per_px;
+            let nx = drag
+                .start_offset_x
+                .saturating_add(drag.accum_dx.round() as i32);
+            let ny = drag
+                .start_offset_y
+                .saturating_add(drag.accum_dy.round() as i32);
+            if nx != drag.last_sent_x || ny != drag.last_sent_y {
+                drag.last_sent_x = nx;
+                drag.last_sent_y = ny;
+                intents.push(EditorUiIntent::Command(EditorCommand::MoveLayer {
+                    layer_id: drag.layer_id,
+                    offset_x: nx,
+                    offset_y: ny,
+                    gesture_id: Some(drag.gesture_id.clone()),
+                }));
+            }
+        }
+        if resp.drag_stopped_by(PointerButton::Primary) || !ui.input(|i| i.pointer.primary_down()) {
+            *move_drag = None;
+        }
+    } else if !ui.input(|i| i.pointer.primary_down()) {
+        *move_drag = None;
+    }
+
+    if state.active_tool == EditorTool::Zoom && resp.clicked() {
+        let alt = ui.input(|i| i.modifiers.alt);
+        if alt {
+            intents.push(EditorUiIntent::ZoomOut);
+        } else {
+            intents.push(EditorUiIntent::ZoomIn);
+        }
+    }
+
+    intents
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sync_and_paint_tiled_canvas(
+    ctx: &egui::Context,
+    stage_painter: &egui::Painter,
+    canvas_area: Rect,
+    doc_summary: &DocumentSummary,
+    doc_store: &SharedDocumentStore,
+    pipeline: &mut CanvasPipelineState,
+    tf: ViewportTransform,
+    pan: Vec2,
+    zoom: f32,
+) {
+    let doc_id = doc_summary.id;
+    let level_dims = build_level_dims(doc_summary.width, doc_summary.height);
+
+    // Read structural_generation & drain dirty tiles from authoritative store
+    let (structural_gen, doc_revision, drained_dirty) = {
+        let mut guard = match doc_store.write() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        let Some(doc) = guard.get_mut(doc_id) else {
+            return;
+        };
+        let dirty = if !doc.dirty_tiles.is_empty() {
+            doc.dirty_tiles.drain_all()
+        } else {
+            Vec::new()
+        };
+        (doc.structural_generation, doc.doc_revision, dirty)
+    };
+
+    // Unique structural key combining doc_id + structural_generation so different docs never collide
+    let pool_gen = (doc_id.0 << 32) ^ structural_gen;
+    let doc_or_struct_changed =
+        pipeline.last_doc_id != Some(doc_id) || pipeline.last_structural_gen != pool_gen;
+    let was_stable_idle = !doc_or_struct_changed
+        && drained_dirty.is_empty()
+        && pipeline.last_doc_revision == doc_revision
+        && !pipeline.in_flight_overview
+        && pipeline.in_flight_tiles.is_empty()
+        && (pipeline.last_pan[0] - pan.x).abs() < 1e-3
+        && (pipeline.last_pan[1] - pan.y).abs() < 1e-3
+        && (pipeline.last_zoom - zoom).abs() < 1e-5;
+
+    if doc_or_struct_changed {
+        pipeline.gpu_pool.ensure_generation(pool_gen);
+        pipeline.in_flight_tiles.clear();
+        pipeline.in_flight_overview = false;
+        pipeline.last_doc_id = Some(doc_id);
+        pipeline.last_structural_gen = pool_gen;
+        pipeline.last_doc_revision = doc_revision;
+        pipeline.last_pixel_revision = doc_revision;
+        pipeline
+            .worker
+            .set_active_document(Some(doc_id), structural_gen, doc_revision);
+        pipeline.worker.enqueue_overview(OverviewJob {
+            doc_id,
+            structural_gen,
+            doc_revision,
+            kind: OverviewJobKind::Full,
+        });
+        pipeline.in_flight_overview = true;
+    } else if !drained_dirty.is_empty() {
+        pipeline.last_doc_revision = doc_revision;
+        pipeline.last_pixel_revision = doc_revision;
+        if let Some(dirty_rect) =
+            dirty_tiles_canvas_rect(&drained_dirty, doc_summary.width, doc_summary.height)
+        {
+            pipeline
+                .gpu_pool
+                .invalidate_canvas_rect(pool_gen, dirty_rect, &level_dims);
+            pipeline
+                .in_flight_tiles
+                .retain(|(d, g, _, _, _)| !(*d == doc_id && *g == structural_gen));
+            pipeline.worker.invalidate_dirty_tiles(
+                doc_id,
+                structural_gen,
+                doc_revision,
+                drained_dirty,
+            );
+            let ov_kind = if pipeline.gpu_pool.has_overview_generation(pool_gen) {
+                OverviewJobKind::Subrect(dirty_rect)
+            } else {
+                OverviewJobKind::Full
+            };
+            pipeline.worker.enqueue_overview(OverviewJob {
+                doc_id,
+                structural_gen,
+                doc_revision,
+                kind: ov_kind,
+            });
+            pipeline.in_flight_overview = true;
+        }
+    } else if pipeline.last_doc_revision != doc_revision {
+        // Metadata-only edit (e.g. RenameLayer, SetLayerLocked): 0 dirty tiles -> 0 recomposite, 0 upload!
+        pipeline.last_doc_revision = doc_revision;
+    }
+
+    // Drain completed GPU uploads with strict per-frame budget (<= 4 tiles/frame)
+    let ppp = ctx.pixels_per_point().clamp(0.5, 4.0);
+    let effective_pixel_scale = tf.effective_scale * ppp;
+    let tile_opts = tile_texture_options_for_scale(effective_pixel_scale);
+    let tile_bytes = (VIEWPORT_TILE_SIZE_PX as u64) * (VIEWPORT_TILE_SIZE_PX as u64) * 4;
+
+    let mut tile_uploads_this_frame = 0usize;
+    let mut total_uploads_this_frame = 0u64;
+    let mut hit_upload_cap = false;
+    while let Some(done) = pipeline.worker.try_recv() {
+        match done {
+            CompletedCanvasWork::OverviewFull {
+                doc_id: d,
+                structural_gen: g,
+                doc_revision: rev,
+                size,
+                rgba8,
+            } => {
+                if d == doc_id && g == structural_gen && rev >= pipeline.last_pixel_revision {
+                    pipeline.in_flight_overview = false;
+                    let bytes = (size[0] as u64) * (size[1] as u64) * 4;
+                    pipeline
+                        .gpu_pool
+                        .upload_overview(ctx, pool_gen, size, &rgba8);
+                    pipeline.gpu_uploads_total += 1;
+                    pipeline.gpu_uploaded_bytes_total += bytes;
+                    total_uploads_this_frame += 1;
+                }
+            }
+            CompletedCanvasWork::OverviewPartial {
+                doc_id: d,
+                structural_gen: g,
+                doc_revision: rev,
+                subrect,
+            } => {
+                if d == doc_id && g == structural_gen && rev >= pipeline.last_pixel_revision {
+                    pipeline.in_flight_overview = false;
+                    let bytes = (subrect.size[0] as u64) * (subrect.size[1] as u64) * 4;
+                    if pipeline.gpu_pool.update_overview_partial(
+                        pool_gen,
+                        subrect.pos,
+                        subrect.size,
+                        &subrect.rgba8,
+                    ) {
+                        pipeline.gpu_uploads_total += 1;
+                        pipeline.gpu_uploaded_bytes_total += bytes;
+                        total_uploads_this_frame += 1;
+                    } else {
+                        // Overview not resident yet -> request full overview
+                        pipeline.worker.enqueue_overview(OverviewJob {
+                            doc_id,
+                            structural_gen,
+                            doc_revision,
+                            kind: OverviewJobKind::Full,
+                        });
+                        pipeline.in_flight_overview = true;
+                    }
+                }
+            }
+            CompletedCanvasWork::Tile {
+                doc_id: d,
+                doc_revision: rev,
+                mut key,
+                upload,
+            } => {
+                pipeline.in_flight_tiles.remove(&(
+                    d,
+                    key.generation,
+                    key.level,
+                    key.tile_x,
+                    key.tile_y,
+                ));
+                if d == doc_id
+                    && key.generation == structural_gen
+                    && rev >= pipeline.last_pixel_revision
+                {
+                    key.generation = pool_gen;
+                    pipeline
+                        .gpu_pool
+                        .upload_tile_with_options(ctx, key, upload, tile_opts);
+                    pipeline.gpu_uploads_total += 1;
+                    pipeline.gpu_uploaded_bytes_total += tile_bytes;
+                    total_uploads_this_frame += 1;
+                    tile_uploads_this_frame += 1;
+                    if tile_uploads_this_frame >= MAX_TILE_UPLOADS_PER_FRAME {
+                        hit_upload_cap = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    // Paint composited canvas with zero alpha double-compositing
+    let report = pipeline
+        .gpu_pool
+        .paint_mutable_tiled_canvas(MutableTiledPaintCtx {
+            painter: stage_painter,
+            canvas_rect: canvas_area,
+            image_rect: tf.image_rect,
+            structural_generation: pool_gen,
+            level_dims: &level_dims,
+            effective_pixel_scale,
+        });
+
+    pipeline.gpu_cache_hits_total += report.gpu_cache_hits;
+    pipeline.gpu_cache_misses_total += report.gpu_cache_misses;
+
+    // Schedule missing visible tiles + filter-mismatch tiles first, then 1-tile prefetch ring
+    let mut to_enqueue = Vec::new();
+    for &(tx, ty) in report
+        .missing_visible_tiles
+        .iter()
+        .chain(report.filter_mismatch_tiles.iter())
+    {
+        let flight_key = (doc_id, structural_gen, report.active_lod, tx, ty);
+        if pipeline.in_flight_tiles.insert(flight_key) {
+            to_enqueue.push(TileJob {
+                doc_id,
+                structural_gen,
+                doc_revision,
+                lod: report.active_lod,
+                tile_x: tx,
+                tile_y: ty,
+                is_visible: true,
+            });
+        }
+    }
+    if report.missing_visible_tiles.is_empty() && !hit_upload_cap {
+        for &(tx, ty) in &report.missing_prefetch_tiles {
+            let flight_key = (doc_id, structural_gen, report.active_lod, tx, ty);
+            if pipeline.in_flight_tiles.insert(flight_key) {
+                to_enqueue.push(TileJob {
+                    doc_id,
+                    structural_gen,
+                    doc_revision,
+                    lod: report.active_lod,
+                    tile_x: tx,
+                    tile_y: ty,
+                    is_visible: false,
+                });
+            }
+        }
+    }
+    if !to_enqueue.is_empty() {
+        pipeline.worker.enqueue_tiles(&to_enqueue);
+    }
+
+    pipeline.gpu_uploads_last_frame = total_uploads_this_frame;
+    if was_stable_idle && total_uploads_this_frame > 0 {
+        pipeline.idle_gpu_uploads_total += total_uploads_this_frame;
+    }
+    pipeline.last_pan = [pan.x, pan.y];
+    pipeline.last_zoom = zoom;
+
+    // Only request repaint if we hit the per-frame upload cap and still have completed tiles waiting.
+    // Otherwise the worker thread calls `ctx.request_repaint()` when new tiles finish -> 0 idle repaints!
+    if hit_upload_cap {
+        ctx.request_repaint();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_canvas_overlays(
+    painter: &egui::Painter,
+    stage_painter: &egui::Painter,
+    avail: Rect,
+    canvas_area: Rect,
+    state: &EditorState,
+    doc: &DocumentSummary,
+    tf: ViewportTransform,
+    border_strong: Color32,
+    accent: Color32,
+    ruler_bg: Color32,
+    ruler_border: Color32,
+    ruler_text: Color32,
+    hover_pos: Option<Pos2>,
+) {
+    let doc_rect = tf.image_rect;
+    let zoom = tf.effective_scale;
+
+    // Subtle document frame border
+    stage_painter.rect_stroke(
+        doc_rect,
+        0.0,
+        Stroke::new(1.0, border_strong),
+        egui::StrokeKind::Outside,
+    );
+
+    // Active layer bounding outline when Move tool is selected
+    if state.active_tool == EditorTool::Move
+        && let Some(aid) = doc.active_layer_id
+        && let Some(layer) = doc.layers.iter().find(|l| l.id == aid)
+        && let Some([bx0, by0, bx1, by1]) = layer.bounds_px
+    {
+        let p0 = tf.image_to_screen_pos(Vec2::new(bx0 as f32, by0 as f32));
+        let p1 = tf.image_to_screen_pos(Vec2::new(bx1 as f32, by1 as f32));
+        stage_painter.rect_stroke(
+            Rect::from_min_max(p0, p1),
+            0.0,
+            Stroke::new(1.0, accent),
+            egui::StrokeKind::Middle,
+        );
+    }
+
+    // Subtle empty-canvas info badge when 0 layer tiles are allocated
+    let total_tiles: usize = doc.layers.iter().map(|l| l.pixel_tile_count).sum();
+    if total_tiles == 0 && doc_rect.width() > 140.0 && doc_rect.height() > 60.0 {
+        stage_painter.text(
+            doc_rect.center(),
+            Align2::CENTER_CENTER,
+            format!(
+                "{} × {} px · {} sparse layer{}",
+                doc.width,
+                doc.height,
+                doc.layers.len(),
+                if doc.layers.len() == 1 { "" } else { "s" }
+            ),
+            FontId::proportional(DesignTokens::TEXT_CAPTION),
+            Color32::from_rgba_unmultiplied(128, 128, 136, 180),
+        );
+    }
+
+    // Pixel / Document Grid overlay
+    if state.show_grid {
+        let step_px = state.grid_spacing_px.max(4) as f32;
+        let step_pt = step_px * zoom;
+        if step_pt >= 6.0 {
+            let grid_col = Color32::from_rgba_unmultiplied(120, 160, 220, 64);
+            let grid_stroke = Stroke::new(1.0, grid_col);
+            let mut x_px = step_px;
+            while x_px < doc.width as f32 {
+                let sx = tf.image_to_screen_pos(Vec2::new(x_px, 0.0)).x;
+                if sx >= canvas_area.left() && sx <= canvas_area.right() {
+                    stage_painter.line_segment(
+                        [
+                            Pos2::new(sx, doc_rect.top()),
+                            Pos2::new(sx, doc_rect.bottom()),
+                        ],
+                        grid_stroke,
+                    );
+                }
+                x_px += step_px;
+            }
+            let mut y_px = step_px;
+            while y_px < doc.height as f32 {
+                let sy = tf.image_to_screen_pos(Vec2::new(0.0, y_px)).y;
+                if sy >= canvas_area.top() && sy <= canvas_area.bottom() {
+                    stage_painter.line_segment(
+                        [
+                            Pos2::new(doc_rect.left(), sy),
+                            Pos2::new(doc_rect.right(), sy),
+                        ],
+                        grid_stroke,
+                    );
+                }
+                y_px += step_px;
+            }
+        }
+    }
+
+    // Guides overlay
+    if state.show_guides {
+        let guide_stroke = Stroke::new(1.0, Color32::from_rgb(56, 189, 248));
+        for g in &doc.guides {
+            match g.orientation {
+                GuideOrientation::Vertical => {
+                    let sx = tf.image_to_screen_pos(Vec2::new(g.position_px, 0.0)).x;
+                    if sx >= canvas_area.left() && sx <= canvas_area.right() {
+                        stage_painter.line_segment(
+                            [
+                                Pos2::new(sx, canvas_area.top()),
+                                Pos2::new(sx, canvas_area.bottom()),
+                            ],
+                            guide_stroke,
+                        );
+                    }
+                }
+                GuideOrientation::Horizontal => {
+                    let sy = tf.image_to_screen_pos(Vec2::new(0.0, g.position_px)).y;
+                    if sy >= canvas_area.top() && sy <= canvas_area.bottom() {
+                        stage_painter.line_segment(
+                            [
+                                Pos2::new(canvas_area.left(), sy),
+                                Pos2::new(canvas_area.right(), sy),
+                            ],
+                            guide_stroke,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // Rulers overlay (top & left) with live cursor tick
+    if state.show_rulers {
+        paint_rulers(
+            painter,
+            avail,
+            doc_rect,
+            zoom,
+            ruler_bg,
+            ruler_border,
+            ruler_text,
+            accent,
+            hover_pos,
+        );
+    }
+}
+
+fn sync_diagnostics_slot(
+    diag_slot: &DiagnosticsSlot,
+    pipeline: &CanvasPipelineState,
+    percentiles: (f32, f32, f32),
+) {
+    let tel = pipeline.worker.telemetry();
+    if let Ok(mut diag) = diag_slot.lock() {
+        diag.cpu_cache_tiles = tel.cpu_cache_tiles;
+        diag.cpu_cache_bytes = tel.cpu_cache_bytes;
+        diag.cpu_cache_hits = tel.cpu_cache_hits;
+        diag.cpu_cache_misses = tel.cpu_cache_misses;
+        diag.composite_tiles_computed = tel.composite_tiles_computed;
+        diag.last_composite_ms = tel.last_composite_ms;
+        diag.pending_jobs = tel.pending_jobs;
+        diag.cancelled_jobs = tel.cancelled_jobs;
+        diag.gpu_tile_count = pipeline.gpu_pool.cached_count();
+        diag.gpu_tile_bytes = pipeline.gpu_pool.estimated_gpu_bytes();
+        diag.gpu_uploads = pipeline.gpu_uploads_total;
+        diag.gpu_uploaded_bytes = pipeline.gpu_uploaded_bytes_total;
+        diag.gpu_uploads_last_frame = pipeline.gpu_uploads_last_frame;
+        diag.idle_gpu_uploads = pipeline.idle_gpu_uploads_total;
+        diag.pan = pipeline.last_pan;
+        diag.zoom = pipeline.last_zoom;
+        diag.gpu_cache_hits = pipeline.gpu_cache_hits_total;
+        diag.gpu_cache_misses = pipeline.gpu_cache_misses_total;
+        diag.frame_time_ms_p50 = percentiles.0;
+        diag.frame_time_ms_p95 = percentiles.1;
+        diag.frame_time_ms_p99 = percentiles.2;
+    }
+}
+
+fn choose_ruler_step(zoom: f32) -> f32 {
+    let min_pt = 48.0;
+    let candidates = [10.0, 25.0, 50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0];
+    for &c in &candidates {
+        if c * zoom >= min_pt {
+            return c;
+        }
+    }
+    4000.0
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_rulers(
+    painter: &egui::Painter,
+    avail: Rect,
+    doc_rect: Rect,
+    zoom: f32,
+    bg: Color32,
+    border: Color32,
+    text_col: Color32,
+    accent: Color32,
+    hover_pos: Option<Pos2>,
+) {
+    let top_r = Rect::from_min_max(
+        Pos2::new(avail.left() + RULER_THICKNESS, avail.top()),
+        Pos2::new(avail.right(), avail.top() + RULER_THICKNESS),
+    );
+    let left_r = Rect::from_min_max(
+        Pos2::new(avail.left(), avail.top() + RULER_THICKNESS),
+        Pos2::new(avail.left() + RULER_THICKNESS, avail.bottom()),
+    );
+    let corner_r = Rect::from_min_size(avail.left_top(), Vec2::splat(RULER_THICKNESS));
+
+    painter.rect_filled(top_r, 0.0, bg);
+    painter.rect_filled(left_r, 0.0, bg);
+    painter.rect_filled(corner_r, 0.0, bg);
+
+    let stroke = Stroke::new(1.0, border);
+    painter.line_segment([top_r.left_bottom(), top_r.right_bottom()], stroke);
+    painter.line_segment([left_r.right_top(), left_r.right_bottom()], stroke);
+
+    let step = choose_ruler_step(zoom);
+    let font = FontId::proportional(9.5);
+
+    // Top horizontal ticks
+    let start_x = (((top_r.left() - doc_rect.left()) / zoom) / step).floor() * step;
+    let end_x = (((top_r.right() - doc_rect.left()) / zoom) / step).ceil() * step;
+    let mut x = start_x;
+    while x <= end_x {
+        let sx = doc_rect.left() + x * zoom;
+        if sx >= top_r.left() && sx <= top_r.right() {
+            painter.line_segment(
+                [
+                    Pos2::new(sx, top_r.bottom() - 7.0),
+                    Pos2::new(sx, top_r.bottom()),
+                ],
+                stroke,
+            );
+            painter.text(
+                Pos2::new(sx + 2.0, top_r.top() + 2.0),
+                Align2::LEFT_TOP,
+                format!("{}", x as i32),
+                font.clone(),
+                text_col,
+            );
+        }
+        x += step;
+    }
+
+    // Left vertical ticks
+    let start_y = (((left_r.top() - doc_rect.top()) / zoom) / step).floor() * step;
+    let end_y = (((left_r.bottom() - doc_rect.top()) / zoom) / step).ceil() * step;
+    let mut y = start_y;
+    while y <= end_y {
+        let sy = doc_rect.top() + y * zoom;
+        if sy >= left_r.top() && sy <= left_r.bottom() {
+            painter.line_segment(
+                [
+                    Pos2::new(left_r.right() - 7.0, sy),
+                    Pos2::new(left_r.right(), sy),
+                ],
+                stroke,
+            );
+            painter.text(
+                Pos2::new(left_r.left() + 2.0, sy + 1.0),
+                Align2::LEFT_TOP,
+                format!("{}", y as i32),
+                font.clone(),
+                text_col,
+            );
+        }
+        y += step;
+    }
+
+    // Live cursor position indicator ticks on top & left rulers
+    if let Some(pos) = hover_pos {
+        let cursor_stroke = Stroke::new(1.2, accent);
+        if pos.x >= top_r.left() && pos.x <= top_r.right() {
+            painter.line_segment(
+                [
+                    Pos2::new(pos.x, top_r.top()),
+                    Pos2::new(pos.x, top_r.bottom()),
+                ],
+                cursor_stroke,
+            );
+        }
+        if pos.y >= left_r.top() && pos.y <= left_r.bottom() {
+            painter.line_segment(
+                [
+                    Pos2::new(left_r.left(), pos.y),
+                    Pos2::new(left_r.right(), pos.y),
+                ],
+                cursor_stroke,
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use editor_core::{EditorDocument, Layer, new_shared_document_store};
+
+    #[test]
+    fn multi_dpi_coordinate_mapping_and_actual_size_preserve_physical_pixels() {
+        let canvas = Rect::from_min_size(Pos2::new(40.0, 56.0), Vec2::new(1200.0, 800.0));
+        for &ppp in &[1.0_f32, 1.25, 1.5, 2.0] {
+            // 100% zoom (1.0) maps 1 document pixel to 1 physical screen pixel
+            let tf_100 =
+                editor_viewport_transform(canvas, 1920, 1080, 1.0, Vec2::new(12.0, -7.0), ppp);
+            assert!(
+                (tf_100.effective_scale * ppp - 1.0).abs() < 1e-4,
+                "effective_pixel_scale must stay 1.0 at 100% for ppp={ppp}"
+            );
+            assert!((tf_100.image_rect.width() - (1920.0 / ppp)).abs() < 1e-2);
+
+            for &pt in &[
+                Vec2::new(0.0, 0.0),
+                Vec2::new(960.0, 540.0),
+                Vec2::new(1920.0, 1080.0),
+            ] {
+                let s = tf_100.image_to_screen_pos(pt);
+                let back = tf_100.screen_to_image_px(s);
+                assert!((back.x - pt.x).abs() < 1e-3 && (back.y - pt.y).abs() < 1e-3);
+            }
+
+            // Fit zoom fits document cleanly inside padded canvas_area
+            let fit_z = compute_editor_fit_zoom(canvas, 3840, 2160, ppp);
+            let tf_fit = editor_viewport_transform(canvas, 3840, 2160, fit_z, Vec2::ZERO, ppp);
+            assert!(tf_fit.image_rect.width() <= canvas.width() - 63.0);
+            assert!(tf_fit.image_rect.height() <= canvas.height() - 63.0);
+        }
+    }
+
+    #[test]
+    fn canvas_pipeline_document_switch_and_close_eviction_isolate_caches() {
+        let store = new_shared_document_store();
+        {
+            let mut g = store.write().unwrap();
+            for id in [DocumentId(1), DocumentId(2)] {
+                let l = Layer::new_empty_raster(LayerId(id.0), "Base".to_owned());
+                g.documents.push(EditorDocument::new(
+                    id,
+                    format!("Doc{}", id.0),
+                    None,
+                    512,
+                    512,
+                    vec![l],
+                    "New",
+                    16,
+                    8 * 1024 * 1024,
+                ));
+            }
+        }
+        let cfg = EditorConfig::default();
+        let mut pipeline = CanvasPipelineState::new(store, &cfg);
+        pipeline.last_doc_id = Some(DocumentId(1));
+        pipeline.last_structural_gen = (1u64 << 32) ^ 1;
+        pipeline
+            .gpu_pool
+            .ensure_generation(pipeline.last_structural_gen);
+
+        let mut open = HashSet::new();
+        open.insert(DocumentId(2));
+        pipeline.evict_closed_documents(&open);
+        assert!(pipeline.last_doc_id.is_none());
+        assert_eq!(pipeline.gpu_pool.cached_count(), 0);
+    }
+}

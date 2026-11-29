@@ -1,0 +1,2131 @@
+//! Unit & golden tests for Milestone 9C:
+//! - Sparse CoW `TiledSurface` & `TiledMask` invariants
+//! - All 7 W3C Straight RGBA8 blend modes + opacity + mask + clipping mask
+//! - Dependency invalidation (0 dirty tiles for metadata-only ops)
+//! - Deterministic Undo/Redo/JumpHistory, gesture coalescing, and RAM/step budget eviction
+//! - Real `OpenFile` / `ImportLayer` PNG decoding & lazy `48×48` thumbnails
+
+use std::collections::HashSet;
+
+use comp_image::encode_png_rgba8;
+use editor_protocol::{BlendMode, EditorCommand, EditorConfig, EditorTool, LayerId};
+use fw_protocol::{ClientKind, Envelope};
+
+use crate::{
+    CPU_TILE_RGBA_BYTES, CpuCompositeCache, DocumentHistory, EditorCore, GPU_TILE_CONTENT_PX,
+    GPU_TILE_GUARD_PX, GPU_TILE_SIZE_PX, HistoryOp, HistoryRecord, Layer, TileCoord, TileEntry,
+    TiledMask, TiledSurface, build_level_dims, build_padded_gpu_tile_rgba, composite_overview_rgba,
+    composite_overview_subrect_rgba, composite_pixel_straight, composite_rect_layers,
+    compute_overview_size, fetch_layer_thumbnail,
+};
+
+fn env(id: &str, cmd: EditorCommand) -> Envelope<EditorCommand> {
+    Envelope::new(id, ClientKind::Cli, cmd)
+}
+
+#[test]
+fn sparse_empty_layer_allocates_zero_tiles_on_16k_canvas() {
+    let mut core = EditorCore::new(EditorConfig::default());
+    let r = core.dispatch_inner(env(
+        "1",
+        EditorCommand::NewDocument {
+            title: Some("Huge Sparse".to_owned()),
+            width: 16_384,
+            height: 16_384,
+        },
+    ));
+    assert!(r.ok);
+    let doc = core.state().active_document().unwrap();
+    assert_eq!(doc.width, 16_384);
+    assert_eq!(doc.height, 16_384);
+    assert_eq!(doc.layers.len(), 1);
+    assert_eq!(doc.layers[0].pixel_tile_count, 0);
+
+    let metrics = core.doc_store().read().unwrap().compute_ram_metrics();
+    assert_eq!(metrics.allocated_layer_tiles, 0);
+    assert_eq!(metrics.unique_layer_tiles, 0);
+    assert_eq!(metrics.layer_tile_bytes, 0);
+
+    // Unimplemented Phase 9 tools remain cleanly rejected
+    let bad = core.dispatch_inner(env(
+        "2",
+        EditorCommand::SetActiveTool {
+            tool: EditorTool::Brush,
+        },
+    ));
+    assert!(!bad.ok);
+    assert_eq!(core.state().active_tool, EditorTool::Move);
+}
+
+#[test]
+fn cow_duplicate_shares_tiles_and_detaches_only_mutated_tile() {
+    let mut core = EditorCore::new(EditorConfig::default());
+    assert!(
+        core.dispatch_inner(env(
+            "1",
+            EditorCommand::NewDocument {
+                title: Some("CoW".to_owned()),
+                width: 1024,
+                height: 1024,
+            },
+        ))
+        .ok
+    );
+
+    let doc_id = core.state().active_doc_id.unwrap();
+    let layer1_id = core.state().active_document().unwrap().layers[0].id;
+
+    // Populate 4 tiles (512x512 solid red)
+    {
+        let mut store = core.doc_store().write().unwrap();
+        let doc = store.get_mut(doc_id).unwrap();
+        doc.layers[0]
+            .raster_surface_mut()
+            .unwrap()
+            .fill_rect(0, 0, 512, 512, [220, 40, 40, 255]);
+    }
+
+    // Duplicate layer via command -> CoW must share all 4 tiles (0 extra unique tile bytes!)
+    assert!(
+        core.dispatch_inner(env(
+            "2",
+            EditorCommand::DuplicateLayer {
+                layer_id: layer1_id,
+            },
+        ))
+        .ok
+    );
+
+    let m_after_dup = core.doc_store().read().unwrap().compute_ram_metrics();
+    assert_eq!(m_after_dup.allocated_layer_tiles, 8);
+    assert_eq!(m_after_dup.unique_layer_tiles, 4);
+    assert_eq!(m_after_dup.layer_tile_bytes, 4 * CPU_TILE_RGBA_BYTES as u64);
+
+    // Mutate 1 pixel in tile (0, 0) of the duplicated layer -> detaches ONLY that 1 tile
+    {
+        let mut store = core.doc_store().write().unwrap();
+        let doc = store.get_mut(doc_id).unwrap();
+        doc.layers[1]
+            .raster_surface_mut()
+            .unwrap()
+            .set_pixel(10, 10, [10, 200, 30, 255]);
+        assert_eq!(
+            doc.layers[0].raster_surface().unwrap().get_pixel(10, 10),
+            [220, 40, 40, 255]
+        );
+        assert_eq!(
+            doc.layers[1].raster_surface().unwrap().get_pixel(10, 10),
+            [10, 200, 30, 255]
+        );
+    }
+
+    let m_after_mut = core.doc_store().read().unwrap().compute_ram_metrics();
+    assert_eq!(m_after_mut.allocated_layer_tiles, 8);
+    assert_eq!(m_after_mut.unique_layer_tiles, 5);
+}
+
+#[test]
+fn negative_offsets_and_sparse_trimming_never_panic() {
+    let mut surf = TiledSurface::new();
+    assert_eq!(surf.tile_count(), 0);
+    surf.set_pixel(-1, -1, [100, 150, 200, 255]);
+    surf.set_pixel(-257, -513, [50, 60, 70, 128]);
+    assert_eq!(surf.tile_count(), 2);
+    assert_eq!(surf.get_pixel(-1, -1), [100, 150, 200, 255]);
+    assert_eq!(surf.get_pixel(-257, -513), [50, 60, 70, 128]);
+
+    // Clearing pixels back to alpha 0 automatically trims tiles to 0
+    surf.set_pixel(-1, -1, [0, 0, 0, 0]);
+    surf.set_pixel(-257, -513, [0, 0, 0, 0]);
+    assert_eq!(surf.tile_count(), 0);
+    assert!(surf.bounds_px().is_none());
+
+    // Sparse TiledMask zero-alloc & trimming
+    let mut mask = TiledMask::reveal_all();
+    assert_eq!(mask.tile_count(), 0);
+    assert_eq!(mask.get_alpha(-42, 99), 255);
+    mask.set_alpha(-42, 99, 128);
+    assert_eq!(mask.tile_count(), 1);
+    assert_eq!(mask.get_alpha(-42, 99), 128);
+    mask.set_alpha(-42, 99, 255);
+    assert_eq!(mask.tile_count(), 0);
+}
+
+#[test]
+fn blend_modes_opacity_mask_and_clipping_golden() {
+    let dst = [200, 100, 50, 255];
+    let src = [100, 200, 150, 255];
+
+    // Normal opaque
+    assert_eq!(
+        composite_pixel_straight(dst, src, 1.0, 255, 255, BlendMode::Normal),
+        src
+    );
+    // Multiply: round(200/255 * 100/255 * 255) = 78, round(100*200/255)=78, round(50*150/255)=29
+    let mul = composite_pixel_straight(dst, src, 1.0, 255, 255, BlendMode::Multiply);
+    assert_eq!(mul, [78, 78, 29, 255]);
+    // Screen: 255 - (55*155)/255 = 222, 255 - (155*55)/255 = 222, 255 - (205*105)/255 = 171
+    let scr = composite_pixel_straight(dst, src, 1.0, 255, 255, BlendMode::Screen);
+    assert_eq!(scr, [222, 222, 171, 255]);
+    // Darken & Lighten
+    assert_eq!(
+        composite_pixel_straight(dst, src, 1.0, 255, 255, BlendMode::Darken),
+        [100, 100, 50, 255]
+    );
+    assert_eq!(
+        composite_pixel_straight(dst, src, 1.0, 255, 255, BlendMode::Lighten),
+        [200, 200, 150, 255]
+    );
+    // Difference
+    assert_eq!(
+        composite_pixel_straight(dst, src, 1.0, 255, 255, BlendMode::Difference),
+        [100, 100, 100, 255]
+    );
+    // Overlay: dst_r=200/255>0.5, dst_g=100/255<0.5, dst_b=50/255<0.5
+    let ov = composite_pixel_straight(dst, src, 1.0, 255, 255, BlendMode::Overlay);
+    assert_eq!(ov[3], 255);
+    assert!((i32::from(ov[0]) - 188).abs() <= 2);
+    assert!((i32::from(ov[1]) - 157).abs() <= 2);
+    assert!((i32::from(ov[2]) - 59).abs() <= 2);
+
+    // Layer stack test with TiledMask + Clipping Mask
+    let mut base = Layer::new_empty_raster(LayerId(1), "Base".to_owned());
+    base.raster_surface_mut()
+        .unwrap()
+        .fill_rect(0, 0, 4, 4, [255, 0, 0, 255]); // Red in [0..4, 0..4]
+
+    let mut top = Layer::new_empty_raster(LayerId(2), "Clipped".to_owned());
+    top.raster_surface_mut()
+        .unwrap()
+        .fill_rect(0, 0, 8, 8, [0, 0, 255, 255]); // Blue in [0..8, 0..8]
+    top.meta.clipped_to_below = true;
+    let mut mask = TiledMask::reveal_all();
+    mask.fill_rect(0, 0, 2, 4, 0); // Hide left half [0..2, 0..4]
+    top.mask = Some(mask);
+    top.meta.mask_enabled = true;
+
+    let mut out = vec![0u8; 8 * 8 * 4];
+    composite_rect_layers(&[base, top], None, 0, 0, 8, 8, &mut out);
+
+    let px = |x: usize, y: usize| -> [u8; 4] {
+        let i = (y * 8 + x) * 4;
+        [out[i], out[i + 1], out[i + 2], out[i + 3]]
+    };
+    // (1, 1): inside base, masked out on top -> stays red
+    assert_eq!(px(1, 1), [255, 0, 0, 255]);
+    // (3, 1): inside base, revealed on top -> blue over red = blue
+    assert_eq!(px(3, 1), [0, 0, 255, 255]);
+    // (6, 6): outside base -> clipped top contributes 0 alpha -> transparent
+    assert_eq!(px(6, 6), [0, 0, 0, 0]);
+}
+
+#[test]
+fn metadata_only_ops_invalidate_zero_dirty_tiles() {
+    let mut core = EditorCore::new(EditorConfig::default());
+    assert!(
+        core.dispatch_inner(env(
+            "1",
+            EditorCommand::NewDocument {
+                title: Some("DirtyCheck".to_owned()),
+                width: 512,
+                height: 512,
+            },
+        ))
+        .ok
+    );
+    let doc_id = core.state().active_doc_id.unwrap();
+    let lid = core.state().active_document().unwrap().layers[0].id;
+    {
+        let mut store = core.doc_store().write().unwrap();
+        let doc = store.get_mut(doc_id).unwrap();
+        doc.layers[0]
+            .raster_surface_mut()
+            .unwrap()
+            .fill_rect(0, 0, 128, 128, [255, 255, 255, 255]);
+        doc.dirty_tiles.clear();
+    }
+
+    // Metadata-only commands must produce 0 dirty tiles
+    assert!(
+        core.dispatch_inner(env(
+            "2",
+            EditorCommand::RenameLayer {
+                layer_id: lid,
+                name: "Renamed".to_owned(),
+            },
+        ))
+        .ok
+    );
+    assert!(
+        core.dispatch_inner(env(
+            "3",
+            EditorCommand::SetLayerLocked {
+                layer_id: lid,
+                locked: true,
+            },
+        ))
+        .ok
+    );
+    assert!(
+        core.dispatch_inner(env(
+            "4",
+            EditorCommand::SetLayerAlphaLock {
+                layer_id: lid,
+                alpha_lock: true,
+            },
+        ))
+        .ok
+    );
+    assert!(
+        core.dispatch_inner(env("5", EditorCommand::AddEmptyLayer { name: None },))
+            .ok
+    );
+    {
+        let store = core.doc_store().read().unwrap();
+        assert_eq!(store.get(doc_id).unwrap().dirty_tiles.len(), 0);
+    }
+
+    // Visual op (opacity on populated layer) marks dirty tile (0, 0)
+    assert!(
+        core.dispatch_inner(env(
+            "6",
+            EditorCommand::SetLayerOpacity {
+                layer_id: lid,
+                opacity: 0.5,
+                gesture_id: None,
+            },
+        ))
+        .ok
+    );
+    {
+        let store = core.doc_store().read().unwrap();
+        assert!(!store.get(doc_id).unwrap().dirty_tiles.is_empty());
+    }
+}
+
+#[test]
+fn undo_redo_jump_history_and_gesture_coalescing() {
+    let mut core = EditorCore::new(EditorConfig::default());
+    assert!(
+        core.dispatch_inner(env(
+            "1",
+            EditorCommand::NewDocument {
+                title: Some("UndoTest".to_owned()),
+                width: 512,
+                height: 512,
+            },
+        ))
+        .ok
+    );
+    let lid = core.state().active_document().unwrap().layers[0].id;
+
+    // 15 continuous drag updates sharing one gesture_id -> MUST coalesce into 1 history entry
+    for i in 1..=15 {
+        assert!(
+            core.dispatch_inner(env(
+                &format!("m{i}"),
+                EditorCommand::MoveLayer {
+                    layer_id: lid,
+                    offset_x: i * 4,
+                    offset_y: i * 2,
+                    gesture_id: Some("drag-1".to_owned()),
+                },
+            ))
+            .ok
+        );
+    }
+    let doc = core.state().active_document().unwrap();
+    assert_eq!(doc.layers[0].offset_x, 60);
+    assert_eq!(doc.layers[0].offset_y, 30);
+    // History has 2 entries: [0] New Document, [1] Coalesced Move
+    assert_eq!(doc.history.len(), 2);
+    assert_eq!(doc.history_cursor, 1);
+
+    // Single Undo restores (0, 0)!
+    assert!(core.dispatch_inner(env("u1", EditorCommand::Undo)).ok);
+    let doc = core.state().active_document().unwrap();
+    assert_eq!(doc.layers[0].offset_x, 0);
+    assert_eq!(doc.layers[0].offset_y, 0);
+    assert!(!doc.can_undo);
+    assert!(doc.can_redo);
+
+    // Redo restores (60, 30)
+    assert!(core.dispatch_inner(env("r1", EditorCommand::Redo)).ok);
+    assert_eq!(
+        core.state().active_document().unwrap().layers[0].offset_x,
+        60
+    );
+
+    // Add layer + Rename + JumpHistory back to 0
+    assert!(
+        core.dispatch_inner(env(
+            "a1",
+            EditorCommand::AddEmptyLayer {
+                name: Some("Top".to_owned()),
+            },
+        ))
+        .ok
+    );
+    assert_eq!(core.state().active_document().unwrap().layers.len(), 2);
+    assert!(
+        core.dispatch_inner(env("j0", EditorCommand::JumpHistory { index: 0 }))
+            .ok
+    );
+    let doc = core.state().active_document().unwrap();
+    assert_eq!(doc.layers.len(), 1);
+    assert_eq!(doc.layers[0].offset_x, 0);
+}
+
+#[test]
+fn history_step_and_ram_budget_eviction() {
+    // Step budget = 3
+    let mut hist = DocumentHistory::new("Init", 3, 64 * 1024 * 1024);
+    let empty = HashSet::new();
+    for i in 0..7 {
+        hist.push(
+            HistoryRecord::new(
+                format!("Rename {i}"),
+                HistoryOp::RenameLayer {
+                    layer_id: LayerId(1),
+                    old_name: format!("L{i}"),
+                    new_name: format!("L{}", i + 1),
+                },
+                None,
+            ),
+            &empty,
+            &empty,
+        );
+    }
+    // Base entry (0) + 3 retained records = 4 summaries
+    assert_eq!(hist.entry_count(), 4);
+
+    // RAM budget = 1 MiB (4 tiles of 256 KiB); pushing 6 distinct 512 KiB deltas evicts oldest
+    let mut ram_hist = DocumentHistory::new("Init", 64, 1024 * 1024);
+    for i in 0..6u64 {
+        let mut buf = vec![0u8; CPU_TILE_RGBA_BYTES];
+        buf[3] = 255;
+        let t_before = TileEntry::from_bytes(buf.clone(), i * 2 + 1);
+        let t_after = TileEntry::from_bytes(buf, i * 2 + 2);
+        ram_hist.push(
+            HistoryRecord::new(
+                format!("Paint {i}"),
+                HistoryOp::TilePixelDelta {
+                    layer_id: LayerId(1),
+                    tiles: vec![(TileCoord::new(0, 0), Some(t_before), Some(t_after))],
+                },
+                None,
+            ),
+            &empty,
+            &empty,
+        );
+    }
+    assert!(ram_hist.unique_history_bytes(&empty, &empty) <= 1024 * 1024);
+    assert!(ram_hist.entry_count() <= 3); // base + at most 2 records of 512 KiB each
+}
+
+#[test]
+fn open_file_and_import_layer_real_png_and_thumbnails() {
+    let dir = std::env::temp_dir().join(format!("photon-editor-9c-test-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let png_path = dir.join("sample.png");
+
+    let mut rgba = vec![0u8; 64 * 64 * 4];
+    for px in rgba.as_chunks_mut::<4>().0 {
+        px.copy_from_slice(&[40, 140, 240, 255]);
+    }
+    let png_bytes = encode_png_rgba8(64, 64, &rgba).expect("encode test png");
+    std::fs::write(&png_path, png_bytes).expect("write test png");
+
+    let mut core = EditorCore::new(EditorConfig::default());
+    let path_str = png_path.to_string_lossy().into_owned();
+    let r_open = core.dispatch_inner(env(
+        "open-1",
+        EditorCommand::OpenFile {
+            path: path_str.clone(),
+        },
+    ));
+    assert!(r_open.ok, "open failed: {:?}", r_open.error);
+    let doc = core.state().active_document().unwrap();
+    assert_eq!(doc.width, 64);
+    assert_eq!(doc.height, 64);
+    assert_eq!(doc.layers.len(), 1);
+    assert_eq!(doc.layers[0].pixel_tile_count, 1);
+
+    // Lazy 48x48 thumbnail generation
+    let thumb = fetch_layer_thumbnail(core.doc_store(), doc.id, doc.layers[0].id)
+        .expect("thumbnail generated");
+    assert_eq!(thumb.size, 48);
+    assert_eq!(thumb.rgba8.len(), 48 * 48 * 4);
+    // Center pixel of thumbnail should be blue [40, 140, 240, 255]
+    let center_off = (24 * 48 + 24) * 4;
+    assert_eq!(
+        &thumb.rgba8[center_off..center_off + 4],
+        &[40, 140, 240, 255]
+    );
+
+    // Import second layer from PNG and verify Undo removes it cleanly
+    let r_imp = core.dispatch_inner(env("imp-1", EditorCommand::ImportLayer { path: path_str }));
+    assert!(r_imp.ok);
+    assert_eq!(core.state().active_document().unwrap().layers.len(), 2);
+
+    assert!(core.dispatch_inner(env("undo-imp", EditorCommand::Undo)).ok);
+    assert_eq!(core.state().active_document().unwrap().layers.len(), 1);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cpu_composite_cache_selective_invalidation_keeps_untouched_tiles() {
+    let mut core = EditorCore::new(EditorConfig::default());
+    assert!(
+        core.dispatch_inner(env(
+            "new-1",
+            EditorCommand::NewDocument {
+                title: Some("CompTest".to_owned()),
+                width: 1024,
+                height: 1024,
+            },
+        ))
+        .ok
+    );
+    let doc_id = core.state().active_doc_id.unwrap();
+    let layer_id = core.state().active_document().unwrap().layers[0].id;
+
+    // Paint a small pixel in tile (0, 0)
+    {
+        let mut store = core.doc_store().write().unwrap();
+        let doc = store.get_mut(doc_id).unwrap();
+        doc.layers[0]
+            .raster_surface_mut()
+            .unwrap()
+            .fill_rect(10, 10, 40, 40, [220, 40, 40, 255]);
+        doc.dirty_tiles.mark_canvas_rect_dirty(
+            [10, 10, 50, 50],
+            doc.canvas_width,
+            doc.canvas_height,
+        );
+    }
+
+    let mut cache = CpuCompositeCache::new(16 * 1024 * 1024);
+    {
+        let store = core.doc_store().read().unwrap();
+        let doc = store.get(doc_id).unwrap();
+        let _ = cache.get_or_composite_tile(doc, TileCoord::new(0, 0));
+        let _ = cache.get_or_composite_tile(doc, TileCoord::new(1, 0));
+        let _ = cache.get_or_composite_tile(doc, TileCoord::new(0, 1));
+        let _ = cache.get_or_composite_tile(doc, TileCoord::new(1, 1));
+    }
+    assert_eq!(cache.stats().tiles_computed, 4);
+
+    // Metadata-only op (RenameLayer) produces 0 dirty tiles -> 0 recomposites!
+    {
+        let mut store = core.doc_store().write().unwrap();
+        store.get_mut(doc_id).unwrap().dirty_tiles.clear();
+    }
+    assert!(
+        core.dispatch_inner(env(
+            "ren-1",
+            EditorCommand::RenameLayer {
+                layer_id,
+                name: "Renamed".to_owned(),
+            },
+        ))
+        .ok
+    );
+    let dirty_after_rename = {
+        let mut store = core.doc_store().write().unwrap();
+        store.get_mut(doc_id).unwrap().dirty_tiles.drain_all()
+    };
+    assert!(dirty_after_rename.is_empty());
+
+    // Re-querying all 4 tiles hits cache with 0 additional recomposites
+    {
+        let store = core.doc_store().read().unwrap();
+        let doc = store.get(doc_id).unwrap();
+        for &(tx, ty) in &[(0, 0), (1, 0), (0, 1), (1, 1)] {
+            let _ = cache.get_or_composite_tile(doc, TileCoord::new(tx, ty));
+        }
+    }
+    assert_eq!(cache.stats().tiles_computed, 4);
+    assert_eq!(cache.stats().hits, 4);
+
+    // Invalidate ONLY tile (0, 0): untouched tiles (1,0), (0,1), (1,1) remain cached
+    let removed = cache.invalidate_tiles(doc_id, &[TileCoord::new(0, 0)]);
+    assert_eq!(removed, 1);
+    assert!(!cache.contains(doc_id, TileCoord::new(0, 0)));
+    assert!(cache.contains(doc_id, TileCoord::new(1, 0)));
+    assert!(cache.contains(doc_id, TileCoord::new(1, 1)));
+    {
+        let store = core.doc_store().read().unwrap();
+        let doc = store.get(doc_id).unwrap();
+        for &(tx, ty) in &[(0, 0), (1, 0), (0, 1), (1, 1)] {
+            let _ = cache.get_or_composite_tile(doc, TileCoord::new(tx, ty));
+        }
+    }
+    assert_eq!(cache.stats().tiles_computed, 5); // only 1 tile recomposited!
+}
+
+#[test]
+fn cpu_composite_cache_enforces_lru_byte_budget() {
+    let mut core = EditorCore::new(EditorConfig::default());
+    assert!(
+        core.dispatch_inner(env(
+            "new-lru",
+            EditorCommand::NewDocument {
+                title: None,
+                width: 4096,
+                height: 4096,
+            },
+        ))
+        .ok
+    );
+    let doc_id = core.state().active_doc_id.unwrap();
+    // 4 MiB budget = 16 tiles of 256 KiB each
+    let budget = 4 * 1024 * 1024;
+    let mut cache = CpuCompositeCache::new(budget);
+    let store = core.doc_store().read().unwrap();
+    let doc = store.get(doc_id).unwrap();
+    for tx in 0..10 {
+        for ty in 0..3 {
+            let _ = cache.get_or_composite_tile(doc, TileCoord::new(tx, ty));
+        }
+    }
+    assert!(cache.cached_bytes() <= budget);
+    assert!(cache.cached_tile_count() <= 16);
+}
+
+#[test]
+fn padded_gpu_tile_guard_border_and_overview_subrect_match_reference() {
+    let mut core = EditorCore::new(EditorConfig::default());
+    assert!(
+        core.dispatch_inner(env(
+            "new-pad",
+            EditorCommand::NewDocument {
+                title: None,
+                width: 1200,
+                height: 900,
+            },
+        ))
+        .ok
+    );
+    let doc_id = core.state().active_doc_id.unwrap();
+    {
+        let mut store = core.doc_store().write().unwrap();
+        let doc = store.get_mut(doc_id).unwrap();
+        let surf = doc.layers[0].raster_surface_mut().unwrap();
+        // Paint across the 510px GPU tile boundary so tile (0,0) and (1,0) share a seam
+        surf.fill_rect(500, 100, 40, 40, [30, 200, 120, 200]);
+    }
+
+    let mut cache = CpuCompositeCache::new(32 * 1024 * 1024);
+    let store = core.doc_store().read().unwrap();
+    let doc = store.get(doc_id).unwrap();
+    let level_dims = build_level_dims(doc.canvas_width, doc.canvas_height);
+    assert!(level_dims.len() >= 2);
+
+    let t0 = build_padded_gpu_tile_rgba(doc, &mut cache, &level_dims, 0, 0, 0).unwrap();
+    let t1 = build_padded_gpu_tile_rgba(doc, &mut cache, &level_dims, 0, 1, 0).unwrap();
+    assert_eq!(t0.content_width, GPU_TILE_CONTENT_PX);
+    assert_eq!(
+        t0.rgba8.len(),
+        (GPU_TILE_SIZE_PX * GPU_TILE_SIZE_PX * 4) as usize
+    );
+
+    // Right guard pixel of tile (0,0) at row y=105 (canvas x=510, y=105) must equal
+    // the first content pixel of tile (1,0) at row y=105 (canvas x=510, y=105) -> 0 seam!
+    let py = 105 + GPU_TILE_GUARD_PX as usize;
+    let right_guard_px = (GPU_TILE_GUARD_PX + GPU_TILE_CONTENT_PX) as usize;
+    let left_content_px = GPU_TILE_GUARD_PX as usize;
+    let idx0 = (py * GPU_TILE_SIZE_PX as usize + right_guard_px) * 4;
+    let idx1 = (py * GPU_TILE_SIZE_PX as usize + left_content_px) * 4;
+    assert_eq!(&t0.rgba8[idx0..idx0 + 4], &t1.rgba8[idx1..idx1 + 4]);
+    assert_eq!(&t0.rgba8[idx0..idx0 + 4], &[30, 200, 120, 200]);
+
+    // Overview subrect update matches full overview pixel-for-pixel inside the dirty region
+    let ov_size = compute_overview_size(doc.canvas_width, doc.canvas_height);
+    let full_ov = composite_overview_rgba(doc, &mut cache, ov_size);
+    let sub =
+        composite_overview_subrect_rgba(doc, &mut cache, ov_size, [480, 80, 560, 160]).unwrap();
+    for sy in 0..sub.size[1] as usize {
+        for sx in 0..sub.size[0] as usize {
+            let full_x = sub.pos[0] + sx;
+            let full_y = sub.pos[1] + sy;
+            let f_idx = (full_y * ov_size[0] as usize + full_x) * 4;
+            let s_idx = (sy * sub.size[0] as usize + sx) * 4;
+            assert_eq!(
+                &sub.rgba8[s_idx..s_idx + 4],
+                &full_ov[f_idx..f_idx + 4],
+                "overview subrect mismatch at ({full_x}, {full_y})"
+            );
+        }
+    }
+}
+
+#[test]
+fn document_switching_and_eviction_isolates_composite_cache() {
+    let mut core = EditorCore::new(EditorConfig::default());
+    assert!(
+        core.dispatch_inner(env(
+            "doc-a",
+            EditorCommand::NewDocument {
+                title: Some("A".to_owned()),
+                width: 512,
+                height: 512,
+            },
+        ))
+        .ok
+    );
+    let doc_a = core.state().active_doc_id.unwrap();
+    assert!(
+        core.dispatch_inner(env(
+            "doc-b",
+            EditorCommand::NewDocument {
+                title: Some("B".to_owned()),
+                width: 512,
+                height: 512,
+            },
+        ))
+        .ok
+    );
+    let doc_b = core.state().active_doc_id.unwrap();
+    assert_ne!(doc_a, doc_b);
+
+    let mut cache = CpuCompositeCache::new(16 * 1024 * 1024);
+    {
+        let store = core.doc_store().read().unwrap();
+        let _ = cache.get_or_composite_tile(store.get(doc_a).unwrap(), TileCoord::new(0, 0));
+        let _ = cache.get_or_composite_tile(store.get(doc_b).unwrap(), TileCoord::new(0, 0));
+    }
+    assert!(cache.contains(doc_a, TileCoord::new(0, 0)));
+    assert!(cache.contains(doc_b, TileCoord::new(0, 0)));
+
+    let evicted = cache.evict_document(doc_a);
+    assert_eq!(evicted, 1);
+    assert!(!cache.contains(doc_a, TileCoord::new(0, 0)));
+    assert!(cache.contains(doc_b, TileCoord::new(0, 0)));
+}
+
+fn make_temp_test_dir(tag: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("photon-editor-core-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn build_synthetic_multilayer_psd(w: u32, h: u32) -> Vec<u8> {
+    fn push_be16(out: &mut Vec<u8>, v: u16) {
+        out.extend_from_slice(&v.to_be_bytes());
+    }
+    fn push_be32(out: &mut Vec<u8>, v: u32) {
+        out.extend_from_slice(&v.to_be_bytes());
+    }
+    fn push_ibe32(out: &mut Vec<u8>, v: i32) {
+        out.extend_from_slice(&v.to_be_bytes());
+    }
+    struct Spec<'a> {
+        blend: &'a [u8; 4],
+        opacity: u8,
+        clipping: u8,
+        flags: u8,
+        name: &'a str,
+        rgba: [u8; 4],
+    }
+    // Stored top-to-bottom in PSD file so `psd` crate yields bottom-to-top [Base, Accent]
+    let specs = [
+        Spec {
+            blend: b"mul ",
+            opacity: 128,
+            clipping: 1,
+            flags: 0x02,
+            name: "Accent",
+            rgba: [40, 120, 220, 255],
+        },
+        Spec {
+            blend: b"norm",
+            opacity: 255,
+            clipping: 0,
+            flags: 0x02,
+            name: "Base",
+            rgba: [220, 60, 40, 255],
+        },
+    ];
+
+    let mut out = Vec::new();
+    out.extend_from_slice(b"8BPS");
+    push_be16(&mut out, 1);
+    out.extend_from_slice(&[0u8; 6]);
+    push_be16(&mut out, 4);
+    push_be32(&mut out, h);
+    push_be32(&mut out, w);
+    push_be16(&mut out, 8);
+    push_be16(&mut out, 3);
+    push_be32(&mut out, 0);
+    push_be32(&mut out, 0);
+
+    let mut layer_info = Vec::new();
+    layer_info.extend_from_slice(&(specs.len() as i16).to_be_bytes());
+    let mut channel_blobs = Vec::new();
+    let plane_len = (w * h) as usize;
+    let ch_len = (2 + plane_len) as u32;
+    for l in &specs {
+        push_ibe32(&mut layer_info, 0);
+        push_ibe32(&mut layer_info, 0);
+        push_ibe32(&mut layer_info, h as i32);
+        push_ibe32(&mut layer_info, w as i32);
+        push_be16(&mut layer_info, 4);
+        for (cid, val) in [
+            (-1i16, l.rgba[3]),
+            (0, l.rgba[0]),
+            (1, l.rgba[1]),
+            (2, l.rgba[2]),
+        ] {
+            layer_info.extend_from_slice(&cid.to_be_bytes());
+            push_be32(&mut layer_info, ch_len);
+            push_be16(&mut channel_blobs, 0);
+            channel_blobs.resize(channel_blobs.len() + plane_len, val);
+        }
+        layer_info.extend_from_slice(b"8BIM");
+        layer_info.extend_from_slice(l.blend);
+        layer_info.push(l.opacity);
+        layer_info.push(l.clipping);
+        layer_info.push(l.flags);
+        layer_info.push(0);
+        let nb = l.name.as_bytes();
+        let pad = (4 - ((nb.len() + 1) % 4)) % 4;
+        push_be32(&mut layer_info, (8 + 1 + nb.len() + pad) as u32);
+        push_be32(&mut layer_info, 0);
+        push_be32(&mut layer_info, 0);
+        layer_info.push(nb.len() as u8);
+        layer_info.extend_from_slice(nb);
+        layer_info.resize(layer_info.len() + pad, 0);
+    }
+    layer_info.extend_from_slice(&channel_blobs);
+
+    let mut section = Vec::new();
+    push_be32(&mut section, layer_info.len() as u32);
+    section.extend_from_slice(&layer_info);
+    push_be32(&mut section, 0);
+    push_be32(&mut out, section.len() as u32);
+    out.extend_from_slice(&section);
+
+    push_be16(&mut out, 0);
+    for c in [220u8, 60, 40, 255] {
+        out.resize(out.len() + plane_len, c);
+    }
+    out
+}
+
+#[test]
+fn ora_roundtrip_preserves_layout_masks_clipping_offsets_and_sparse_empty() {
+    use std::io::Read;
+
+    let dir = make_temp_test_dir("ora-roundtrip");
+    let ora_path = dir.join("project.ora");
+
+    let mut core = EditorCore::new(EditorConfig::default());
+    assert!(
+        core.dispatch_inner(env(
+            "1",
+            EditorCommand::NewDocument {
+                title: Some("Layered".to_owned()),
+                width: 320,
+                height: 240,
+            },
+        ))
+        .ok
+    );
+    let doc_id = core.state().active_doc_id.unwrap();
+    let base_id = core.state().active_document().unwrap().layers[0].id;
+
+    // Layer 0 (Base): painted rect + negative offset + mask hiding left half (enabled!)
+    assert!(
+        core.dispatch_inner(env("2", EditorCommand::AddLayerMask { layer_id: base_id }))
+            .ok
+    );
+    {
+        let mut store = core.doc_store().write().unwrap();
+        let doc = store.get_mut(doc_id).unwrap();
+        doc.layers[0]
+            .raster_surface_mut()
+            .unwrap()
+            .fill_rect(0, 0, 80, 60, [240, 30, 50, 255]);
+        doc.layers[0].meta.offset_x = -12;
+        doc.layers[0].meta.offset_y = -8;
+        doc.layers[0].meta.mask_offset_x = -12;
+        doc.layers[0].meta.mask_offset_y = -8;
+        doc.layers[0]
+            .mask
+            .as_mut()
+            .unwrap()
+            .fill_rect(0, 0, 20, 60, 0);
+    }
+
+    // Layer 1 (Clipped Overlay): clipped to Base, Multiply blend, 75% opacity
+    assert!(
+        core.dispatch_inner(env(
+            "3",
+            EditorCommand::AddEmptyLayer {
+                name: Some("Shade".to_owned()),
+            },
+        ))
+        .ok
+    );
+    let shade_id = core.state().active_document().unwrap().layers[1].id;
+    {
+        let mut store = core.doc_store().write().unwrap();
+        let doc = store.get_mut(doc_id).unwrap();
+        doc.layers[1]
+            .raster_surface_mut()
+            .unwrap()
+            .fill_rect(10, 10, 40, 40, [60, 120, 220, 255]);
+    }
+    assert!(
+        core.dispatch_inner(env(
+            "4",
+            EditorCommand::SetLayerClipped {
+                layer_id: shade_id,
+                clipped: true
+            }
+        ))
+        .ok
+    );
+    assert!(
+        core.dispatch_inner(env(
+            "5",
+            EditorCommand::SetLayerBlendMode {
+                layer_id: shade_id,
+                blend_mode: BlendMode::Multiply
+            }
+        ))
+        .ok
+    );
+    assert!(
+        core.dispatch_inner(env(
+            "6",
+            EditorCommand::SetLayerOpacity {
+                layer_id: shade_id,
+                opacity: 0.75,
+                gesture_id: None
+            }
+        ))
+        .ok
+    );
+
+    // Layer 2 (Sparse Empty): 0 tiles
+    assert!(
+        core.dispatch_inner(env(
+            "7",
+            EditorCommand::AddEmptyLayer {
+                name: Some("EmptyNote".to_owned()),
+            },
+        ))
+        .ok
+    );
+
+    // Capture expected composite BEFORE save
+    let mut expected_comp = vec![0u8; 320 * 240 * 4];
+    {
+        let store = core.doc_store().read().unwrap();
+        store
+            .get(doc_id)
+            .unwrap()
+            .composite_rect(0, 0, 320, 240, &mut expected_comp);
+    }
+
+    // Save to `.ora`
+    let save_resp = core.dispatch_inner(env(
+        "8",
+        EditorCommand::SaveDocument {
+            path: Some(ora_path.to_string_lossy().into_owned()),
+        },
+    ));
+    assert!(save_resp.ok, "save ora failed: {:?}", save_resp.error);
+    let summary = core.state().active_document().unwrap();
+    assert!(!summary.dirty);
+    assert_eq!(
+        summary.save_path.as_deref(),
+        Some(ora_path.to_str().unwrap())
+    );
+
+    // Inspect ZIP archive invariants: mimetype Stored FIRST, mergedimage.png, thumbnail <= 256x256
+    {
+        let file = std::fs::File::open(&ora_path).unwrap();
+        let mut zip = zip::ZipArchive::new(file).unwrap();
+        {
+            let first = zip.by_index(0).unwrap();
+            assert_eq!(first.name(), "mimetype");
+            assert_eq!(first.compression(), zip::CompressionMethod::Stored);
+            let mut mt = Vec::new();
+            first.take(64).read_to_end(&mut mt).unwrap();
+            assert_eq!(mt.as_slice(), b"image/openraster");
+        }
+        {
+            let mut merged_entry = zip.by_name("mergedimage.png").unwrap();
+            let mut merged_bytes = Vec::new();
+            merged_entry.read_to_end(&mut merged_bytes).unwrap();
+            let (mw, mh, merged_px) = comp_image::decode_png_bytes(&merged_bytes).unwrap();
+            assert_eq!((mw, mh), (320, 240));
+            assert_eq!(merged_px, expected_comp);
+        }
+        {
+            let mut thumb_entry = zip.by_name("Thumbnails/thumbnail.png").unwrap();
+            let mut thumb_bytes = Vec::new();
+            thumb_entry.read_to_end(&mut thumb_bytes).unwrap();
+            let (tw, th, _) = comp_image::decode_png_bytes(&thumb_bytes).unwrap();
+            assert!(tw <= 256 && th <= 256);
+        }
+        // Interop: baked layer_2.png (Base is bottom, index 2 in top-to-bottom stack) has mask baked!
+        assert!(zip.by_name("data/raw_layer_2.png").is_ok());
+    }
+
+    // Reload in a fresh EditorCore and verify lossless fidelity
+    let mut core2 = EditorCore::new(EditorConfig::default());
+    let open_resp = core2.dispatch_inner(env(
+        "o1",
+        EditorCommand::OpenFile {
+            path: ora_path.to_string_lossy().into_owned(),
+        },
+    ));
+    assert!(open_resp.ok, "open ora failed: {:?}", open_resp.error);
+    let doc2_id = core2.state().active_doc_id.unwrap();
+    let doc2_sum = core2.state().active_document().unwrap();
+    assert!(!doc2_sum.dirty);
+    assert_eq!(
+        doc2_sum.save_path.as_deref(),
+        Some(ora_path.to_str().unwrap())
+    );
+    assert_eq!(doc2_sum.layers.len(), 3);
+    assert_eq!(doc2_sum.layers[0].offset_x, -12);
+    assert_eq!(doc2_sum.layers[0].offset_y, -8);
+    assert!(doc2_sum.layers[0].has_mask);
+    assert!(doc2_sum.layers[1].clipped_to_below);
+    assert_eq!(doc2_sum.layers[1].blend_mode, BlendMode::Multiply);
+    assert!((doc2_sum.layers[1].opacity - 0.75).abs() < 1e-4);
+    assert_eq!(doc2_sum.layers[2].name, "EmptyNote");
+    assert_eq!(doc2_sum.layers[2].pixel_tile_count, 0);
+
+    let mut reloaded_comp = vec![0u8; 320 * 240 * 4];
+    {
+        let store2 = core2.doc_store().read().unwrap();
+        store2
+            .get(doc2_id)
+            .unwrap()
+            .composite_rect(0, 0, 320, 240, &mut reloaded_comp);
+    }
+    assert_eq!(reloaded_comp, expected_comp);
+
+    // Disabling mask after reload MUST restore masked-out pixels (via `photon:raw-src`)
+    let reloaded_base_id = core2.state().active_document().unwrap().layers[0].id;
+    assert!(
+        core2
+            .dispatch_inner(env(
+                "o2",
+                EditorCommand::SetLayerMaskEnabled {
+                    layer_id: reloaded_base_id,
+                    enabled: false,
+                },
+            ))
+            .ok
+    );
+    let store2 = core2.doc_store().read().unwrap();
+    let mut px = [0u8; 4];
+    // Canvas (0, 0) was covered by mask alpha=0 at local (12, 8); with mask disabled it must be red!
+    store2
+        .get(doc2_id)
+        .unwrap()
+        .composite_rect(0, 0, 1, 1, &mut px);
+    assert_eq!(px, [240, 30, 50, 255]);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ora_nested_stack_and_mergedimage_fallback_decode_correctly() {
+    use std::io::Write;
+    use zip::write::SimpleFileOptions;
+
+    let dir = make_temp_test_dir("ora-nested");
+    let nested_ora = dir.join("nested.ora");
+    let fallback_ora = dir.join("fallback.ora");
+
+    let red_png = encode_png_rgba8(10, 10, &[255, 0, 0, 255].repeat(100)).unwrap();
+    let blue_png = encode_png_rgba8(10, 10, &[0, 0, 255, 255].repeat(100)).unwrap();
+
+    // Nested stack with parent (x=10, y=20, opacity=0.5) + child (x=5, y=6, opacity=0.8)
+    {
+        let mut zw = zip::ZipWriter::new(std::fs::File::create(&nested_ora).unwrap());
+        let stored =
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        let defl =
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        zw.start_file("mimetype", stored).unwrap();
+        zw.write_all(b"image/openraster").unwrap();
+        zw.start_file("stack.xml", defl).unwrap();
+        zw.write_all(
+            br#"<image version="0.0.5" w="64" h="64"><stack><stack x="10" y="20" opacity="0.5"><layer name="TopNested" src="data/top.png" x="5" y="6" opacity="0.8" visibility="visible" composite-op="svg:screen"/></stack><layer name="Bottom" src="data/bot.png" x="0" y="0" opacity="1.0" visibility="hidden"/></stack></image>"#,
+        )
+        .unwrap();
+        zw.start_file("data/top.png", defl).unwrap();
+        zw.write_all(&blue_png).unwrap();
+        zw.start_file("data/bot.png", defl).unwrap();
+        zw.write_all(&red_png).unwrap();
+        zw.finish().unwrap();
+    }
+
+    // Empty stack -> mergedimage.png fallback
+    {
+        let mut zw = zip::ZipWriter::new(std::fs::File::create(&fallback_ora).unwrap());
+        let stored =
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        let defl =
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        zw.start_file("mimetype", stored).unwrap();
+        zw.write_all(b"image/openraster").unwrap();
+        zw.start_file("stack.xml", defl).unwrap();
+        zw.write_all(br#"<image version="0.0.5" w="10" h="10"><stack/></image>"#)
+            .unwrap();
+        zw.start_file("mergedimage.png", defl).unwrap();
+        zw.write_all(&red_png).unwrap();
+        zw.finish().unwrap();
+    }
+
+    let mut core = EditorCore::new(EditorConfig::default());
+    assert!(
+        core.dispatch_inner(env(
+            "n1",
+            EditorCommand::OpenFile {
+                path: nested_ora.to_string_lossy().into_owned(),
+            },
+        ))
+        .ok
+    );
+    let doc = core.state().active_document().unwrap();
+    assert_eq!(doc.layers.len(), 2);
+    // Bottom is index 0 (hidden), TopNested is index 1 (x=15, y=26, op=0.4, Screen)
+    assert_eq!(doc.layers[0].name, "Bottom");
+    assert!(!doc.layers[0].visible);
+    assert_eq!(doc.layers[1].name, "TopNested");
+    assert_eq!((doc.layers[1].offset_x, doc.layers[1].offset_y), (15, 26));
+    assert!((doc.layers[1].opacity - 0.4).abs() < 1e-4);
+    assert_eq!(doc.layers[1].blend_mode, BlendMode::Screen);
+
+    assert!(
+        core.dispatch_inner(env(
+            "f1",
+            EditorCommand::OpenFile {
+                path: fallback_ora.to_string_lossy().into_owned(),
+            },
+        ))
+        .ok
+    );
+    let doc_fb = core.state().active_document().unwrap();
+    assert_eq!(doc_fb.layers.len(), 1);
+    assert_eq!(doc_fb.layers[0].name, "Background");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn psd_open_and_multilayer_import_with_atomic_single_step_undo_and_ram_budget() {
+    let dir = make_temp_test_dir("psd-import");
+    let psd_path = dir.join("sample.psd");
+    std::fs::write(&psd_path, build_synthetic_multilayer_psd(16, 12)).unwrap();
+
+    // 1. Open PSD via `file://` URI -> multi-layer loaded, `save_path` MUST be None
+    let uri = format!("file://{}", psd_path.display());
+    let mut core = EditorCore::new(EditorConfig::default());
+    let r = core.dispatch_inner(env("p1", EditorCommand::OpenFile { path: uri.clone() }));
+    assert!(r.ok, "open psd failed: {:?}", r.error);
+    let doc = core.state().active_document().unwrap();
+    assert_eq!(doc.width, 16);
+    assert_eq!(doc.height, 12);
+    assert_eq!(doc.save_path, None);
+    assert_eq!(doc.path.as_deref(), Some(psd_path.to_str().unwrap()));
+    assert!(!doc.dirty);
+    assert_eq!(doc.layers.len(), 2);
+    assert_eq!(doc.layers[0].name, "Base");
+    assert_eq!(doc.layers[1].name, "Accent");
+    assert!(doc.layers[1].clipped_to_below);
+    assert_eq!(doc.layers[1].blend_mode, BlendMode::Multiply);
+
+    // 2. Import multi-layer PSD into a NewDocument -> single-step atomic Undo/Redo
+    assert!(
+        core.dispatch_inner(env(
+            "n1",
+            EditorCommand::NewDocument {
+                title: Some("Host".to_owned()),
+                width: 32,
+                height: 32,
+            },
+        ))
+        .ok
+    );
+    assert_eq!(core.state().active_document().unwrap().layers.len(), 1);
+    assert!(
+        core.dispatch_inner(env("imp1", EditorCommand::ImportLayer { path: uri }))
+            .ok
+    );
+    assert_eq!(core.state().active_document().unwrap().layers.len(), 3);
+    assert_eq!(
+        core.state().active_document().unwrap().layers[1].name,
+        "Base"
+    );
+    assert_eq!(
+        core.state().active_document().unwrap().layers[2].name,
+        "Accent"
+    );
+
+    // 1 Undo removes both imported layers
+    assert!(core.dispatch_inner(env("u1", EditorCommand::Undo)).ok);
+    assert_eq!(core.state().active_document().unwrap().layers.len(), 1);
+    // 1 Redo restores both imported layers
+    assert!(core.dispatch_inner(env("r1", EditorCommand::Redo)).ok);
+    assert_eq!(core.state().active_document().unwrap().layers.len(), 3);
+
+    // 3. RAM budget enforcement without silent downscale
+    let big_png = dir.join("big.png");
+    let big_rgba = [10u8, 20, 30, 255].repeat(512 * 512);
+    std::fs::write(&big_png, encode_png_rgba8(512, 512, &big_rgba).unwrap()).unwrap();
+    core.set_layer_ram_budget_override(Some(512 * 1024)); // 512 KiB < 1 MiB needed for 512x512
+    let tight_err = core.dispatch_inner(env(
+        "ram1",
+        EditorCommand::OpenFile {
+            path: big_png.to_string_lossy().into_owned(),
+        },
+    ));
+    assert!(!tight_err.ok);
+    assert_eq!(
+        tight_err.error.as_ref().map(|e| e.code.as_str()),
+        Some("ram_budget_exceeded")
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn save_and_export_enforce_no_silent_flatten_overwrite_guard_and_backups() {
+    let dir = make_temp_test_dir("save-export");
+    let src_png = dir.join("source.png");
+    std::fs::write(
+        &src_png,
+        encode_png_rgba8(32, 24, &[20u8, 180, 90, 255].repeat(32 * 24)).unwrap(),
+    )
+    .unwrap();
+
+    let mut core = EditorCore::new(EditorConfig::default());
+    assert!(
+        core.dispatch_inner(env(
+            "o1",
+            EditorCommand::OpenFile {
+                path: src_png.to_string_lossy().into_owned(),
+            },
+        ))
+        .ok
+    );
+    // Opening a PNG leaves save_path = None
+    assert_eq!(core.state().active_document().unwrap().save_path, None);
+
+    // SaveDocument { path: None } must return no_save_path
+    let no_path = core.dispatch_inner(env("s0", EditorCommand::SaveDocument { path: None }));
+    assert!(!no_path.ok);
+    assert_eq!(
+        no_path.error.as_ref().map(|e| e.code.as_str()),
+        Some("no_save_path")
+    );
+
+    // Add a second layer -> doc is now multi-layer & dirty
+    assert!(
+        core.dispatch_inner(env(
+            "l2",
+            EditorCommand::AddEmptyLayer {
+                name: Some("Overlay".to_owned()),
+            },
+        ))
+        .ok
+    );
+    assert!(core.state().active_document().unwrap().dirty);
+
+    // SaveDocument to flat PNG must refuse silent flatten
+    let flat_save = dir.join("flat_save.png");
+    let err_flat_save = core.dispatch_inner(env(
+        "s1",
+        EditorCommand::SaveDocument {
+            path: Some(flat_save.to_string_lossy().into_owned()),
+        },
+    ));
+    assert!(!err_flat_save.ok);
+    assert_eq!(
+        err_flat_save.error.as_ref().map(|e| e.code.as_str()),
+        Some("flatten_confirmation_required")
+    );
+    assert!(!flat_save.exists());
+
+    // SaveDocument to `.ora` succeeds, sets save_path, clears dirty; second save creates `.ora.bak`
+    let proj_ora = dir.join("proj.ora");
+    let s2 = core.dispatch_inner(env(
+        "s2",
+        EditorCommand::SaveDocument {
+            path: Some(proj_ora.to_string_lossy().into_owned()),
+        },
+    ));
+    assert!(s2.ok, "save ora failed: {:?}", s2.error);
+    assert!(proj_ora.is_file());
+    assert!(!core.state().active_document().unwrap().dirty);
+    assert_eq!(
+        core.state().active_document().unwrap().save_path.as_deref(),
+        Some(proj_ora.to_str().unwrap())
+    );
+
+    let bak_ora = dir.join("proj.ora.bak");
+    assert!(!bak_ora.exists());
+    assert!(
+        core.dispatch_inner(env("s3", EditorCommand::SaveDocument { path: None }))
+            .ok
+    );
+    assert!(bak_ora.is_file());
+
+    // ExportDocument refuses overwriting source.png OR proj.ora
+    let err_src = core.dispatch_inner(env(
+        "e1",
+        EditorCommand::ExportDocument {
+            path: format!("file://{}", src_png.display()),
+            confirm_flatten: true,
+            quality: Some(90),
+        },
+    ));
+    assert_eq!(
+        err_src.error.as_ref().map(|e| e.code.as_str()),
+        Some("cannot_overwrite_source")
+    );
+    let err_proj = core.dispatch_inner(env(
+        "e2",
+        EditorCommand::ExportDocument {
+            path: proj_ora.to_string_lossy().into_owned(),
+            confirm_flatten: false,
+            quality: None,
+        },
+    ));
+    assert_eq!(
+        err_proj.error.as_ref().map(|e| e.code.as_str()),
+        Some("cannot_overwrite_source")
+    );
+
+    // ExportDocument to flat format without confirm_flatten refuses silent flatten
+    let export_jpg = dir.join("out.jpg");
+    let err_unconfirmed = core.dispatch_inner(env(
+        "e3",
+        EditorCommand::ExportDocument {
+            path: export_jpg.to_string_lossy().into_owned(),
+            confirm_flatten: false,
+            quality: Some(85),
+        },
+    ));
+    assert_eq!(
+        err_unconfirmed.error.as_ref().map(|e| e.code.as_str()),
+        Some("flatten_confirmation_required")
+    );
+    assert!(!export_jpg.exists());
+
+    // Make document dirty again before exporting -> Export MUST NOT alter dirty/source_path/save_path
+    assert!(
+        core.dispatch_inner(env(
+            "l3",
+            EditorCommand::AddEmptyLayer {
+                name: Some("DirtyCheck".to_owned()),
+            },
+        ))
+        .ok
+    );
+    assert!(core.state().active_document().unwrap().dirty);
+
+    for ext in ["png", "jpg", "webp", "tiff", "bmp", "tga", "qoi"] {
+        let out_file = dir.join(format!("export.{ext}"));
+        let ok_exp = core.dispatch_inner(env(
+            &format!("exp-{ext}"),
+            EditorCommand::ExportDocument {
+                path: out_file.to_string_lossy().into_owned(),
+                confirm_flatten: true,
+                quality: Some(88),
+            },
+        ));
+        assert!(ok_exp.ok, "export {ext} failed: {:?}", ok_exp.error);
+        assert!(out_file.is_file());
+    }
+    let after_export = core.state().active_document().unwrap();
+    assert!(after_export.dirty);
+    assert_eq!(
+        after_export.save_path.as_deref(),
+        Some(proj_ora.to_str().unwrap())
+    );
+
+    // Overwriting existing export creates `.bak` when backup_on_save == true
+    let export_png = dir.join("export.png");
+    assert!(
+        core.dispatch_inner(env(
+            "exp-bak",
+            EditorCommand::ExportDocument {
+                path: export_png.to_string_lossy().into_owned(),
+                confirm_flatten: true,
+                quality: None,
+            },
+        ))
+        .ok
+    );
+    assert!(dir.join("export.png.bak").is_file());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn export_rejects_traversal_and_symlink_overwrite_without_creating_dirs() {
+    let dir = make_temp_test_dir("export-traversal");
+    let src_png = dir.join("source.png");
+    let src_bytes = encode_png_rgba8(16, 16, &[10u8, 20, 30, 255].repeat(16 * 16)).unwrap();
+    std::fs::write(&src_png, &src_bytes).unwrap();
+
+    let mut core = EditorCore::new(EditorConfig::default());
+    assert!(
+        core.dispatch_inner(env(
+            "o1",
+            EditorCommand::OpenFile {
+                path: src_png.to_string_lossy().into_owned(),
+            },
+        ))
+        .ok
+    );
+
+    // 1. Traversal via non-existent intermediate directory against source_path
+    let trav_src = dir.join("nonexistent_dir/../source.png");
+    let r_trav_src = core.dispatch_inner(env(
+        "e1",
+        EditorCommand::ExportDocument {
+            path: trav_src.to_string_lossy().into_owned(),
+            confirm_flatten: true,
+            quality: None,
+        },
+    ));
+    assert!(!r_trav_src.ok);
+    assert_eq!(
+        r_trav_src.error.as_ref().map(|e| e.code.as_str()),
+        Some("cannot_overwrite_source")
+    );
+    assert!(!dir.join("nonexistent_dir").exists());
+    assert_eq!(std::fs::read(&src_png).unwrap(), src_bytes);
+
+    // 2. Save as `.ora` (`save_path = rel.ora`), then export via `newsub/../rel.ora`
+    let rel_ora = dir.join("rel.ora");
+    assert!(
+        core.dispatch_inner(env(
+            "s1",
+            EditorCommand::SaveDocument {
+                path: Some(rel_ora.to_string_lossy().into_owned()),
+            },
+        ))
+        .ok
+    );
+    let ora_before = std::fs::read(&rel_ora).unwrap();
+
+    let trav_save = dir.join("newsub/../rel.ora");
+    let r_trav_save = core.dispatch_inner(env(
+        "e2",
+        EditorCommand::ExportDocument {
+            path: trav_save.to_string_lossy().into_owned(),
+            confirm_flatten: true,
+            quality: None,
+        },
+    ));
+    assert!(!r_trav_save.ok);
+    assert_eq!(
+        r_trav_save.error.as_ref().map(|e| e.code.as_str()),
+        Some("cannot_overwrite_source")
+    );
+    assert!(!dir.join("newsub").exists());
+    assert_eq!(std::fs::read(&rel_ora).unwrap(), ora_before);
+
+    // 3. Symlink file and symlink ancestor directory
+    #[cfg(unix)]
+    {
+        let link_src = dir.join("link_source.png");
+        std::os::unix::fs::symlink(&src_png, &link_src).unwrap();
+        let r_link = core.dispatch_inner(env(
+            "e3",
+            EditorCommand::ExportDocument {
+                path: link_src.to_string_lossy().into_owned(),
+                confirm_flatten: true,
+                quality: None,
+            },
+        ));
+        assert!(!r_link.ok);
+        assert_eq!(
+            r_link.error.as_ref().map(|e| e.code.as_str()),
+            Some("cannot_overwrite_source")
+        );
+
+        let link_dir = dir.join("link_dir");
+        std::os::unix::fs::symlink(&dir, &link_dir).unwrap();
+        let r_anc_src = core.dispatch_inner(env(
+            "e4",
+            EditorCommand::ExportDocument {
+                path: link_dir
+                    .join("nonexistent_sub/../source.png")
+                    .to_string_lossy()
+                    .into_owned(),
+                confirm_flatten: true,
+                quality: None,
+            },
+        ));
+        assert!(!r_anc_src.ok);
+        assert_eq!(
+            r_anc_src.error.as_ref().map(|e| e.code.as_str()),
+            Some("cannot_overwrite_source")
+        );
+        assert!(!dir.join("nonexistent_sub").exists());
+
+        let r_anc_ora = core.dispatch_inner(env(
+            "e5",
+            EditorCommand::ExportDocument {
+                path: link_dir.join("rel.ora").to_string_lossy().into_owned(),
+                confirm_flatten: true,
+                quality: None,
+            },
+        ));
+        assert!(!r_anc_ora.ok);
+        assert_eq!(
+            r_anc_ora.error.as_ref().map(|e| e.code.as_str()),
+            Some("cannot_overwrite_source")
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ora_rejects_oversized_mask_png_dimensions() {
+    use std::io::Write;
+    use zip::write::SimpleFileOptions;
+
+    let dir = make_temp_test_dir("ora-mask-dims");
+    let ora_path = dir.join("wide_mask.ora");
+
+    let layer_png = encode_png_rgba8(4, 4, &[255, 0, 0, 255].repeat(16)).unwrap();
+    let wide_mask_png = encode_png_rgba8(20_000, 1, &[255, 255, 255, 255].repeat(20_000)).unwrap();
+
+    {
+        let mut zw = zip::ZipWriter::new(std::fs::File::create(&ora_path).unwrap());
+        let stored =
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        let defl =
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        zw.start_file("mimetype", stored).unwrap();
+        zw.write_all(b"image/openraster").unwrap();
+        zw.start_file("stack.xml", defl).unwrap();
+        zw.write_all(
+            br#"<image version="0.0.5" w="4" h="4" xmlns:photon="https://github.com/tienv2i/photon/ns/ora"><stack><layer name="L" src="data/l.png" photon:mask-src="data/m.png"/></stack></image>"#,
+        )
+        .unwrap();
+        zw.start_file("data/l.png", defl).unwrap();
+        zw.write_all(&layer_png).unwrap();
+        zw.start_file("data/m.png", defl).unwrap();
+        zw.write_all(&wide_mask_png).unwrap();
+        zw.finish().unwrap();
+    }
+
+    let mut next_id = 1u64;
+    let res = crate::io::read_ora_document(&ora_path, 64 * 1024 * 1024, &mut || {
+        let id = LayerId(next_id);
+        next_id += 1;
+        id
+    });
+    assert!(
+        matches!(res, Err(("invalid_dimensions", _))),
+        "expected invalid_dimensions error, got: {res:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn open_extensionless_ora_with_zip_extra_field_and_unprefixed_blend_modes() {
+    use std::io::Write;
+    use zip::write::{FullFileOptions, SimpleFileOptions};
+
+    let dir = make_temp_test_dir("ora-extra-blend");
+    let ora_no_ext = dir.join("project_no_ext");
+    let plain_zip_no_ext = dir.join("plain_zip_no_ext");
+
+    let px_png = encode_png_rgba8(8, 8, &[10, 20, 30, 255].repeat(64)).unwrap();
+
+    {
+        let mut zw = zip::ZipWriter::new(std::fs::File::create(&ora_no_ext).unwrap());
+        let mut stored_extra =
+            FullFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        stored_extra
+            .add_extra_data(0x5554, vec![0x01u8; 24].into_boxed_slice(), false)
+            .unwrap();
+        let defl =
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+
+        zw.start_file("mimetype", stored_extra).unwrap();
+        zw.write_all(b"image/openraster").unwrap();
+        zw.start_file("stack.xml", defl).unwrap();
+        zw.write_all(
+            br#"<image version="0.0.5" w="8" h="8"><stack><layer name="Diff" src="data/l.png" composite-op="difference"/><layer name="Light" src="data/l.png" composite-op="lighten"/><layer name="Dark" src="data/l.png" composite-op="darken"/><layer name="Over" src="data/l.png" composite-op="overlay"/><layer name="Scr" src="data/l.png" composite-op="screen"/><layer name="Mul" src="data/l.png" composite-op="multiply"/></stack></image>"#,
+        )
+        .unwrap();
+        zw.start_file("data/l.png", defl).unwrap();
+        zw.write_all(&px_png).unwrap();
+        zw.finish().unwrap();
+    }
+
+    {
+        let mut zw = zip::ZipWriter::new(std::fs::File::create(&plain_zip_no_ext).unwrap());
+        let defl =
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        zw.start_file("hello.txt", defl).unwrap();
+        zw.write_all(b"not an ora archive").unwrap();
+        zw.finish().unwrap();
+    }
+
+    let mut core = EditorCore::new(EditorConfig::default());
+    let r = core.dispatch_inner(env(
+        "open-extra",
+        EditorCommand::OpenFile {
+            path: ora_no_ext.to_string_lossy().into_owned(),
+        },
+    ));
+    assert!(
+        r.ok,
+        "extensionless ORA with ZIP extra field failed: {:?}",
+        r.error
+    );
+    let doc = core.state().active_document().unwrap();
+    assert_eq!(doc.layers.len(), 6);
+    assert_eq!(doc.layers[0].blend_mode, BlendMode::Multiply);
+    assert_eq!(doc.layers[1].blend_mode, BlendMode::Screen);
+    assert_eq!(doc.layers[2].blend_mode, BlendMode::Overlay);
+    assert_eq!(doc.layers[3].blend_mode, BlendMode::Darken);
+    assert_eq!(doc.layers[4].blend_mode, BlendMode::Lighten);
+    assert_eq!(doc.layers[5].blend_mode, BlendMode::Difference);
+
+    let r_zip = core.dispatch_inner(env(
+        "open-plain-zip",
+        EditorCommand::OpenFile {
+            path: plain_zip_no_ext.to_string_lossy().into_owned(),
+        },
+    ));
+    assert!(!r_zip.ok);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn w3c_reference_blend(mode: BlendMode, dst: [u8; 4], src: [u8; 4], opacity: f32) -> [u8; 4] {
+    let sa = (f32::from(src[3]) / 255.0) * opacity.clamp(0.0, 1.0);
+    if sa <= 1e-5 {
+        return dst;
+    }
+    let da = f32::from(dst[3]) / 255.0;
+    let out_a = sa + da * (1.0 - sa);
+    if out_a <= 1e-5 {
+        return [0, 0, 0, 0];
+    }
+    let ch = |dc: u8, sc: u8| -> u8 {
+        let dc_f = f32::from(dc) / 255.0;
+        let sc_f = f32::from(sc) / 255.0;
+        if da <= 1e-5 && mode == BlendMode::Normal {
+            return (sc_f * 255.0).round().clamp(0.0, 255.0) as u8;
+        }
+        let b = match mode {
+            BlendMode::Normal => sc_f,
+            BlendMode::Multiply => dc_f * sc_f,
+            BlendMode::Screen => dc_f + sc_f - dc_f * sc_f,
+            BlendMode::Overlay => {
+                if dc_f <= 0.5 {
+                    2.0 * dc_f * sc_f
+                } else {
+                    1.0 - 2.0 * (1.0 - dc_f) * (1.0 - sc_f)
+                }
+            }
+            BlendMode::Darken => dc_f.min(sc_f),
+            BlendMode::Lighten => dc_f.max(sc_f),
+            BlendMode::Difference => (dc_f - sc_f).abs(),
+        };
+        let c_eff = (1.0 - da) * sc_f + da * b;
+        let oc = (sa * c_eff + (1.0 - sa) * da * dc_f) / out_a;
+        (oc * 255.0).round().clamp(0.0, 255.0) as u8
+    };
+    [
+        ch(dst[0], src[0]),
+        ch(dst[1], src[1]),
+        ch(dst[2], src[2]),
+        (out_a * 255.0).round().clamp(0.0, 255.0) as u8,
+    ]
+}
+
+#[test]
+fn blend_modes_semi_transparent_and_transparent_compositing_golden() {
+    let dst = [64, 180, 220, 180];
+    let src = [210, 90, 40, 140];
+    let opacity = 0.65_f32;
+    let modes = [
+        BlendMode::Normal,
+        BlendMode::Multiply,
+        BlendMode::Screen,
+        BlendMode::Overlay,
+        BlendMode::Darken,
+        BlendMode::Lighten,
+        BlendMode::Difference,
+    ];
+
+    for mode in modes {
+        let mut base = Layer::new_empty_raster(LayerId(1), "Base".to_owned());
+        base.raster_surface_mut()
+            .unwrap()
+            .fill_rect(0, 0, 8, 8, dst);
+        let mut top = Layer::new_empty_raster(LayerId(2), "Top".to_owned());
+        top.meta.blend_mode = mode;
+        top.meta.opacity = opacity;
+        top.raster_surface_mut().unwrap().fill_rect(0, 0, 8, 8, src);
+
+        let doc = crate::document::EditorDocument::new(
+            editor_protocol::DocumentId(1),
+            "BlendGolden".to_owned(),
+            None,
+            8,
+            8,
+            vec![base, top],
+            "New",
+            16,
+            8 * 1024 * 1024,
+        );
+        let mut out = vec![0u8; 8 * 8 * 4];
+        doc.composite_rect(0, 0, 8, 8, &mut out);
+        let expected = w3c_reference_blend(mode, dst, src, opacity);
+        assert_eq!(
+            &out[0..4],
+            &expected,
+            "semi-transparent golden mismatch for blend mode {mode:?}"
+        );
+    }
+
+    // Transparent-over-transparent & transparent-over-opaque edge cases
+    let mut empty_base = Layer::new_empty_raster(LayerId(1), "Empty".to_owned());
+    empty_base
+        .raster_surface_mut()
+        .unwrap()
+        .fill_rect(0, 0, 2, 2, [0, 0, 0, 0]);
+    let mut semi = Layer::new_empty_raster(LayerId(2), "Semi".to_owned());
+    semi.meta.opacity = 0.5;
+    semi.meta.blend_mode = BlendMode::Multiply;
+    semi.raster_surface_mut()
+        .unwrap()
+        .fill_rect(0, 0, 2, 2, [120, 200, 80, 160]);
+    let doc = crate::document::EditorDocument::new(
+        editor_protocol::DocumentId(2),
+        "Trans".to_owned(),
+        None,
+        4,
+        4,
+        vec![empty_base, semi],
+        "New",
+        16,
+        8 * 1024 * 1024,
+    );
+    let mut out = vec![0u8; 4 * 4 * 4];
+    doc.composite_rect(0, 0, 4, 4, &mut out);
+    assert_eq!(
+        &out[0..4],
+        &w3c_reference_blend(BlendMode::Multiply, [0, 0, 0, 0], [120, 200, 80, 160], 0.5)
+    );
+    // Unpainted pixel (3,3) remains pure transparent [0, 0, 0, 0]
+    let p33 = (3 * 4 + 3) * 4;
+    assert_eq!(&out[p33..p33 + 4], &[0, 0, 0, 0]);
+}
+
+#[test]
+fn layer_ordering_unlinked_mask_and_clipping_chain_golden() {
+    let mut core = EditorCore::new(EditorConfig::default());
+    assert!(
+        core.dispatch_inner(env(
+            "1",
+            EditorCommand::NewDocument {
+                title: Some("ClipOrder".to_owned()),
+                width: 64,
+                height: 64,
+            },
+        ))
+        .ok
+    );
+    let doc_id = core.state().active_doc_id.unwrap();
+    let base_id = core.state().active_document().unwrap().layers[0].id;
+    assert!(
+        core.dispatch_inner(env(
+            "2",
+            EditorCommand::AddEmptyLayer {
+                name: Some("Clip1".to_owned()),
+            },
+        ))
+        .ok
+    );
+    let clip1_id = core.state().active_document().unwrap().layers[1].id;
+    assert!(
+        core.dispatch_inner(env(
+            "3",
+            EditorCommand::AddEmptyLayer {
+                name: Some("Clip2".to_owned()),
+            },
+        ))
+        .ok
+    );
+    let clip2_id = core.state().active_document().unwrap().layers[2].id;
+
+    // Paint base at [0..20, 0..20], clip1 at [0..30, 0..30], clip2 at [5..30, 5..30]
+    {
+        let mut store = core.doc_store().write().unwrap();
+        let doc = store.get_mut(doc_id).unwrap();
+        doc.layers[0]
+            .raster_surface_mut()
+            .unwrap()
+            .fill_rect(0, 0, 20, 20, [200, 40, 40, 255]);
+        doc.layers[1]
+            .raster_surface_mut()
+            .unwrap()
+            .fill_rect(0, 0, 30, 30, [40, 200, 40, 255]);
+        doc.layers[2]
+            .raster_surface_mut()
+            .unwrap()
+            .fill_rect(5, 5, 25, 25, [40, 40, 220, 255]);
+    }
+    assert!(
+        core.dispatch_inner(env(
+            "4",
+            EditorCommand::SetLayerClipped {
+                layer_id: clip1_id,
+                clipped: true,
+            },
+        ))
+        .ok
+    );
+    assert!(
+        core.dispatch_inner(env(
+            "5",
+            EditorCommand::SetLayerClipped {
+                layer_id: clip2_id,
+                clipped: true,
+            },
+        ))
+        .ok
+    );
+
+    let mut comp = vec![0u8; 64 * 64 * 4];
+    {
+        let store = core.doc_store().read().unwrap();
+        store
+            .get(doc_id)
+            .unwrap()
+            .composite_rect(0, 0, 64, 64, &mut comp);
+    }
+    // Inside base (10,10): Clip2 covers Clip1 -> blue
+    let p_in = (10 * 64 + 10) * 4;
+    assert_eq!(&comp[p_in..p_in + 4], &[40, 40, 220, 255]);
+    // Outside base (25,25): even though Clip1 & Clip2 cover (25,25), clipped chain contributes 0!
+    let p_out = (25 * 64 + 25) * 4;
+    assert_eq!(&comp[p_out..p_out + 4], &[0, 0, 0, 0]);
+
+    // Hidden clip base suppresses all clipped children
+    assert!(
+        core.dispatch_inner(env(
+            "6",
+            EditorCommand::SetLayerVisibility {
+                layer_id: base_id,
+                visible: false,
+            },
+        ))
+        .ok
+    );
+    {
+        let store = core.doc_store().read().unwrap();
+        store
+            .get(doc_id)
+            .unwrap()
+            .composite_rect(0, 0, 64, 64, &mut comp);
+    }
+    assert_eq!(&comp[p_in..p_in + 4], &[0, 0, 0, 0]);
+
+    // Restore base visibility + add unlinked mask (reveal_all, hiding [0..10, 0..20])
+    assert!(
+        core.dispatch_inner(env(
+            "7",
+            EditorCommand::SetLayerVisibility {
+                layer_id: base_id,
+                visible: true,
+            },
+        ))
+        .ok
+    );
+    assert!(
+        core.dispatch_inner(env("8", EditorCommand::AddLayerMask { layer_id: base_id }))
+            .ok
+    );
+    {
+        let mut store = core.doc_store().write().unwrap();
+        let doc = store.get_mut(doc_id).unwrap();
+        doc.layers[0].meta.mask_linked = false;
+        doc.layers[0]
+            .mask
+            .as_mut()
+            .unwrap()
+            .fill_rect(0, 0, 10, 20, 0);
+    }
+    // Move base by (+10, 0): unlinked mask stays at mask_offset_x = 0!
+    assert!(
+        core.dispatch_inner(env(
+            "9",
+            EditorCommand::MoveLayer {
+                layer_id: base_id,
+                offset_x: 10,
+                offset_y: 0,
+                gesture_id: None,
+            },
+        ))
+        .ok
+    );
+    {
+        let store = core.doc_store().read().unwrap();
+        let doc = store.get(doc_id).unwrap();
+        assert_eq!(doc.layers[0].meta.offset_x, 10);
+        assert_eq!(doc.layers[0].meta.mask_offset_x, 0);
+        doc.composite_rect(0, 0, 64, 64, &mut comp);
+    }
+    // Pixel (15, 10) is inside moved base [10..30] AND unmasked (>10) -> visible blue
+    let p_unmasked = (10 * 64 + 15) * 4;
+    assert_eq!(&comp[p_unmasked..p_unmasked + 4], &[40, 40, 220, 255]);
+
+    // Reorder Clip1 above Clip2 changes composite color at (15,10) to green!
+    assert!(
+        core.dispatch_inner(env(
+            "10",
+            EditorCommand::ReorderLayer {
+                layer_id: clip1_id,
+                new_index: 2,
+            },
+        ))
+        .ok
+    );
+    {
+        let store = core.doc_store().read().unwrap();
+        store
+            .get(doc_id)
+            .unwrap()
+            .composite_rect(0, 0, 64, 64, &mut comp);
+    }
+    assert_eq!(&comp[p_unmasked..p_unmasked + 4], &[40, 200, 40, 255]);
+}
+
+#[test]
+fn tile_pixel_delta_and_structural_undo_redo_pixel_exact() {
+    use crate::history::{HistoryOp, HistoryRecord};
+    use crate::tile::TileCoord;
+
+    let mut core = EditorCore::new(EditorConfig::default());
+    assert!(
+        core.dispatch_inner(env(
+            "1",
+            EditorCommand::NewDocument {
+                title: Some("UndoPixels".to_owned()),
+                width: 128,
+                height: 128,
+            },
+        ))
+        .ok
+    );
+    let doc_id = core.state().active_doc_id.unwrap();
+    let layer_id = core.state().active_document().unwrap().layers[0].id;
+
+    let snap = |core: &EditorCore| -> Vec<u8> {
+        let mut buf = vec![0u8; 128 * 128 * 4];
+        let store = core.doc_store().read().unwrap();
+        store
+            .get(doc_id)
+            .unwrap()
+            .composite_rect(0, 0, 128, 128, &mut buf);
+        buf
+    };
+
+    let s0 = snap(&core);
+
+    // Step 1: TilePixelDelta stroke
+    {
+        let mut store = core.doc_store().write().unwrap();
+        let doc = store.get_mut(doc_id).unwrap();
+        let coord = TileCoord::new(0, 0);
+        let before = doc.layers[0]
+            .raster_surface()
+            .unwrap()
+            .get_tile(coord)
+            .cloned();
+        doc.layers[0]
+            .raster_surface_mut()
+            .unwrap()
+            .fill_rect(16, 16, 48, 48, [230, 80, 30, 255]);
+        let after = doc.layers[0]
+            .raster_surface()
+            .unwrap()
+            .get_tile(coord)
+            .cloned();
+        let op = HistoryOp::TilePixelDelta {
+            layer_id,
+            tiles: vec![(coord, before, after)],
+        };
+        doc.layers[0].thumb_revision += 1;
+        doc.invalidate_layer_region(0, None);
+        doc.doc_revision += 1;
+        doc.push_history(HistoryRecord::new("Paint Rect", op, None));
+    }
+    let s1 = snap(&core);
+    assert_ne!(s1, s0);
+
+    // Step 2: AddLayer + Opacity + BlendMode + Clip
+    assert!(
+        core.dispatch_inner(env(
+            "2",
+            EditorCommand::AddEmptyLayer {
+                name: Some("Top".to_owned()),
+            },
+        ))
+        .ok
+    );
+    let top_id = core.state().active_document().unwrap().layers[1].id;
+    {
+        let mut store = core.doc_store().write().unwrap();
+        let doc = store.get_mut(doc_id).unwrap();
+        let coord = TileCoord::new(0, 0);
+        let before = doc.layers[1]
+            .raster_surface()
+            .unwrap()
+            .get_tile(coord)
+            .cloned();
+        doc.layers[1]
+            .raster_surface_mut()
+            .unwrap()
+            .fill_rect(24, 24, 64, 64, [30, 140, 240, 200]);
+        let after = doc.layers[1]
+            .raster_surface()
+            .unwrap()
+            .get_tile(coord)
+            .cloned();
+        let op = HistoryOp::TilePixelDelta {
+            layer_id: top_id,
+            tiles: vec![(coord, before, after)],
+        };
+        doc.invalidate_layer_region(1, None);
+        doc.doc_revision += 1;
+        doc.push_history(HistoryRecord::new("Paint Top", op, None));
+    }
+    assert!(
+        core.dispatch_inner(env(
+            "3",
+            EditorCommand::SetLayerBlendMode {
+                layer_id: top_id,
+                blend_mode: BlendMode::Overlay,
+            },
+        ))
+        .ok
+    );
+    assert!(
+        core.dispatch_inner(env(
+            "4",
+            EditorCommand::SetLayerOpacity {
+                layer_id: top_id,
+                opacity: 0.5,
+                gesture_id: None,
+            },
+        ))
+        .ok
+    );
+    assert!(
+        core.dispatch_inner(env(
+            "5",
+            EditorCommand::SetLayerClipped {
+                layer_id: top_id,
+                clipped: true,
+            },
+        ))
+        .ok
+    );
+    let s_final = snap(&core);
+    assert_ne!(s_final, s1);
+
+    // Undo all steps back to s0 (checking s1 on the way!)
+    for _ in 0..5 {
+        assert!(core.dispatch_inner(env("u", EditorCommand::Undo)).ok);
+    }
+    assert_eq!(snap(&core), s1, "undo to step 1 must be pixel-identical");
+    assert!(core.dispatch_inner(env("u0", EditorCommand::Undo)).ok);
+    assert_eq!(
+        snap(&core),
+        s0,
+        "undo to initial empty doc must be pixel-identical"
+    );
+
+    // Redo all steps forward back to s_final
+    for _ in 0..6 {
+        assert!(core.dispatch_inner(env("r", EditorCommand::Redo)).ok);
+    }
+    assert_eq!(
+        snap(&core),
+        s_final,
+        "redo to final state must be pixel-identical"
+    );
+}
+
+#[test]
+fn fractional_zoom_510px_tile_seam_guard_borders_match() {
+    use crate::compositor::{
+        GPU_TILE_CONTENT_PX, GPU_TILE_SIZE_PX, build_level_dims, build_padded_gpu_tile_rgba,
+    };
+
+    let mut base = Layer::new_empty_raster(LayerId(1), "SeamGrid".to_owned());
+    {
+        let surf = base.raster_surface_mut().unwrap();
+        for y in 0..16 {
+            for x in 505..516 {
+                surf.set_pixel(
+                    x,
+                    y,
+                    [(x % 256) as u8, ((x >> 4) & 0xFF) as u8, y as u8, 255],
+                );
+            }
+        }
+    }
+    let doc = crate::document::EditorDocument::new(
+        editor_protocol::DocumentId(1),
+        "SeamTest".to_owned(),
+        None,
+        1024,
+        64,
+        vec![base],
+        "New",
+        8,
+        8 * 1024 * 1024,
+    );
+    let level_dims = build_level_dims(1024, 64);
+    let mut cache = CpuCompositeCache::new(16 * 1024 * 1024);
+    let t0 = build_padded_gpu_tile_rgba(&doc, &mut cache, &level_dims, 0, 0, 0).unwrap();
+    let t1 = build_padded_gpu_tile_rgba(&doc, &mut cache, &level_dims, 0, 1, 0).unwrap();
+
+    assert_eq!(t0.content_width, GPU_TILE_CONTENT_PX);
+    assert_eq!(t1.content_width, GPU_TILE_CONTENT_PX);
+
+    let stride = (GPU_TILE_SIZE_PX as usize) * 4;
+    let px = |buf: &[u8], gx: usize, gy: usize| -> [u8; 4] {
+        let off = gy * stride + gx * 4;
+        [buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]
+    };
+
+    for y in 0..16 {
+        // Rightmost content of tile 0 (gx = 510 -> doc x = 509) == left guard of tile 1 (gx = 0)
+        assert_eq!(px(&t0.rgba8, 510, y + 1), px(&t1.rgba8, 0, y + 1));
+        // Right guard of tile 0 (gx = 511 -> doc x = 510) == leftmost content of tile 1 (gx = 1)
+        assert_eq!(px(&t0.rgba8, 511, y + 1), px(&t1.rgba8, 1, y + 1));
+    }
+}

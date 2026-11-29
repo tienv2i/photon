@@ -1,0 +1,43 @@
+{
+  "name": "viewer-smoke",
+  "steps": [
+    {
+      "step": "wait_status",
+      "require_content_ready": true,
+      "timeout_ms": 4000
+    },
+    {
+      "step": "query_assert",
+      "query": { "type": "state" },
+      "pointer": "/current_index",
+      "equals": 0
+    },
+    {
+      "step": "dispatch",
+      "command": { "type": "next" },
+      "expect_ok": true
+    },
+    {
+      "step": "wait_status",
+      "min_generation": 2,
+      "timeout_ms": 4000
+    },
+    {
+      "step": "query_assert",
+      "query": { "type": "state" },
+      "pointer": "/current_index",
+      "equals": 1
+    },
+    {
+      "step": "dispatch",
+      "command": { "type": "set_zoom", "zoom": 1.5 },
+      "expect_ok": true
+    },
+    {
+      "step": "screenshot",
+      "min_generation": 2,
+      "allow_unsupported": true,
+      "timeout_ms": 4000
+    }
+  ]
+}

@@ -1,0 +1,23 @@
+[Desktop Entry]
+Type=Application
+Name=Photon Image Viewer
+Name[vi]=Photon Image Viewer
+GenericName=Image Viewer
+GenericName[vi]=Trình xem ảnh
+Comment=Fast standalone image viewer built on Photon Framework
+Comment[vi]=Trình xem ảnh độc lập tốc độ cao trên nền Photon Framework
+Exec=@BINDIR@/photon-image-viewer %U
+TryExec=@BINDIR@/photon-image-viewer
+Icon=io.github.tienv2i.Photon.ImageViewer
+Terminal=false
+Categories=Graphics;Viewer;Photography;
+Keywords=photo;image;picture;viewer;png;jpeg;webp;heic;heif;avif;jxl;svg;tiff;raw;
+MimeType=@MIMETYPES@
+Actions=new-window;
+StartupWMClass=io.github.tienv2i.Photon.ImageViewer
+StartupNotify=true
+
+[Desktop Action new-window]
+Name=Open New Window
+Name[vi]=Mở cửa sổ mới
+Exec=@BINDIR@/photon-image-viewer --new-window %U

@@ -1,0 +1,22 @@
+[Desktop Entry]
+Type=Application
+Name=Photon Image Manager
+Name[vi]=Photon Image Manager
+GenericName=Image Manager
+GenericName[vi]=Trình duyệt thư viện ảnh
+Comment=Fast standalone image manager built on Photon Framework
+Comment[vi]=Trình duyệt thư viện ảnh độc lập tốc độ cao trên nền Photon Framework
+Exec=@BINDIR@/photon-image-manager %U
+TryExec=@BINDIR@/photon-image-manager
+Icon=io.github.tienv2i.Photon.ImageManager
+Terminal=false
+Categories=Graphics;Viewer;Photography;FileManager;
+Keywords=photo;image;manager;gallery;thumbnails;folder;
+Actions=new-window;
+StartupWMClass=io.github.tienv2i.Photon.ImageManager
+StartupNotify=true
+
+[Desktop Action new-window]
+Name=Open New Window
+Name[vi]=Mở cửa sổ mới
+Exec=@BINDIR@/photon-image-manager --new-window %U

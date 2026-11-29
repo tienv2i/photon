@@ -1,0 +1,737 @@
+//! Authoritative `EditorDocument`, `Layer`, `DirtyTileTracker`, lazy `48×48` layer thumbnails,
+//! and shared in-process `EditorDocumentStore` (zero pixel payloads in IPC/watch/journal).
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::{Arc, RwLock};
+
+use editor_protocol::{
+    BlendMode, DocumentId, DocumentSummary, Guide, LayerId, LayerKind, LayerSummary,
+};
+
+use crate::blend::composite_rect_layers;
+use crate::history::{DocumentHistory, HistoryOp, HistoryRecord};
+use crate::tile::{
+    CPU_TILE_MASK_BYTES, CPU_TILE_RGBA_BYTES, CPU_TILE_SIZE, CPU_TILE_SIZE_I64, TileCoord,
+    TiledMask, TiledSurface,
+};
+
+pub const LAYER_THUMB_SIZE_PX: u32 = 48;
+
+#[derive(Debug, Clone)]
+pub struct LayerMetadata {
+    pub id: LayerId,
+    pub name: String,
+    pub visible: bool,
+    pub locked: bool,
+    pub alpha_lock: bool,
+    pub opacity: f32,
+    pub blend_mode: BlendMode,
+    pub offset_x: i32,
+    pub offset_y: i32,
+    pub clipped_to_below: bool,
+    pub mask_enabled: bool,
+    pub mask_linked: bool,
+    pub mask_offset_x: i32,
+    pub mask_offset_y: i32,
+}
+
+#[derive(Debug, Clone)]
+pub enum LayerContent {
+    Raster(TiledSurface),
+    VectorPlaceholder,
+    TextPlaceholder,
+    GroupPlaceholder,
+    AdjustmentPlaceholder,
+}
+
+impl LayerContent {
+    pub const fn kind(&self) -> LayerKind {
+        match self {
+            Self::Raster(_) => LayerKind::Raster,
+            Self::VectorPlaceholder => LayerKind::Vector,
+            Self::TextPlaceholder => LayerKind::Text,
+            Self::GroupPlaceholder => LayerKind::Group,
+            Self::AdjustmentPlaceholder => LayerKind::Adjustment,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Layer {
+    pub meta: LayerMetadata,
+    pub content: LayerContent,
+    pub mask: Option<TiledMask>,
+    pub thumb_revision: u64,
+}
+
+impl Layer {
+    pub fn new_empty_raster(id: LayerId, name: String) -> Self {
+        Self {
+            meta: LayerMetadata {
+                id,
+                name,
+                visible: true,
+                locked: false,
+                alpha_lock: false,
+                opacity: 1.0,
+                blend_mode: BlendMode::Normal,
+                offset_x: 0,
+                offset_y: 0,
+                clipped_to_below: false,
+                mask_enabled: true,
+                mask_linked: true,
+                mask_offset_x: 0,
+                mask_offset_y: 0,
+            },
+            content: LayerContent::Raster(TiledSurface::new()),
+            mask: None,
+            thumb_revision: 1,
+        }
+    }
+
+    pub fn new_raster_with_surface(id: LayerId, name: String, surface: TiledSurface) -> Self {
+        let mut layer = Self::new_empty_raster(id, name);
+        layer.content = LayerContent::Raster(surface);
+        layer.thumb_revision = 2;
+        layer
+    }
+
+    pub fn raster_surface(&self) -> Option<&TiledSurface> {
+        match &self.content {
+            LayerContent::Raster(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    pub fn raster_surface_mut(&mut self) -> Option<&mut TiledSurface> {
+        match &mut self.content {
+            LayerContent::Raster(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    pub fn tile_count(&self) -> usize {
+        self.raster_surface().map(|s| s.tile_count()).unwrap_or(0)
+    }
+
+    pub fn canvas_bounds_px(&self) -> Option<[i32; 4]> {
+        self.raster_surface()
+            .and_then(|s| s.canvas_bounds_px(self.meta.offset_x, self.meta.offset_y))
+    }
+
+    pub fn summary(&self) -> LayerSummary {
+        LayerSummary {
+            id: self.meta.id,
+            name: self.meta.name.clone(),
+            kind: self.content.kind(),
+            visible: self.meta.visible,
+            locked: self.meta.locked,
+            alpha_lock: self.meta.alpha_lock,
+            opacity: self.meta.opacity,
+            blend_mode: self.meta.blend_mode,
+            offset_x: self.meta.offset_x,
+            offset_y: self.meta.offset_y,
+            has_mask: self.mask.is_some(),
+            mask_enabled: self.meta.mask_enabled,
+            clipped_to_below: self.meta.clipped_to_below,
+            pixel_tile_count: self.tile_count(),
+            bounds_px: self.canvas_bounds_px(),
+            thumb_revision: self.thumb_revision,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DirtyTileTracker {
+    dirty: HashSet<TileCoord>,
+    all_dirty: bool,
+}
+
+impl DirtyTileTracker {
+    pub fn mark_all_dirty(&mut self, canvas_w: u32, canvas_h: u32) {
+        self.all_dirty = true;
+        let tx_count = canvas_w.div_ceil(CPU_TILE_SIZE) as i32;
+        let ty_count = canvas_h.div_ceil(CPU_TILE_SIZE) as i32;
+        for ty in 0..ty_count {
+            for tx in 0..tx_count {
+                self.dirty.insert(TileCoord::new(tx, ty));
+            }
+        }
+    }
+
+    pub fn mark_canvas_rect_dirty(&mut self, bounds: [i32; 4], canvas_w: u32, canvas_h: u32) {
+        let [bx0, by0, bx1, by1] = bounds;
+        let x0 = i64::from(bx0).max(0);
+        let y0 = i64::from(by0).max(0);
+        let x1 = i64::from(bx1).min(i64::from(canvas_w));
+        let y1 = i64::from(by1).min(i64::from(canvas_h));
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let tx0 = x0.div_euclid(CPU_TILE_SIZE_I64) as i32;
+        let ty0 = y0.div_euclid(CPU_TILE_SIZE_I64) as i32;
+        let tx1 = (x1 - 1).div_euclid(CPU_TILE_SIZE_I64) as i32;
+        let ty1 = (y1 - 1).div_euclid(CPU_TILE_SIZE_I64) as i32;
+        for ty in ty0..=ty1 {
+            for tx in tx0..=tx1 {
+                self.dirty.insert(TileCoord::new(tx, ty));
+            }
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.dirty.clear();
+        self.all_dirty = false;
+    }
+
+    pub fn len(&self) -> usize {
+        self.dirty.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.dirty.is_empty()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &TileCoord> {
+        self.dirty.iter()
+    }
+
+    pub fn drain_all(&mut self) -> Vec<TileCoord> {
+        self.all_dirty = false;
+        self.dirty.drain().collect()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CachedLayerThumb {
+    pub revision: u64,
+    pub size: u32,
+    pub rgba8: Arc<Vec<u8>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct EditorDocument {
+    pub id: DocumentId,
+    pub title: String,
+    pub source_path: Option<PathBuf>,
+    pub save_path: Option<PathBuf>,
+    pub canvas_width: u32,
+    pub canvas_height: u32,
+    pub background: Option<[u8; 3]>,
+    pub structural_generation: u64,
+    pub doc_revision: u64,
+    pub saved_revision: Option<u64>,
+    pub layers: Vec<Layer>,
+    pub active_layer_id: Option<LayerId>,
+    pub selected_layer_ids: Vec<LayerId>,
+    pub guides: Vec<Guide>,
+    pub dirty_tiles: DirtyTileTracker,
+    pub history: DocumentHistory,
+    thumb_cache: HashMap<LayerId, CachedLayerThumb>,
+}
+
+impl EditorDocument {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        id: DocumentId,
+        title: String,
+        source_path: Option<PathBuf>,
+        canvas_width: u32,
+        canvas_height: u32,
+        initial_layers: Vec<Layer>,
+        base_history_label: impl Into<String>,
+        undo_max_steps: usize,
+        undo_max_bytes: u64,
+    ) -> Self {
+        let active_layer_id = initial_layers.last().map(|l| l.meta.id);
+        let selected_layer_ids = active_layer_id.into_iter().collect();
+        let mut dirty_tiles = DirtyTileTracker::default();
+        if initial_layers.iter().any(|l| l.tile_count() > 0) {
+            dirty_tiles.mark_all_dirty(canvas_width, canvas_height);
+        }
+        let save_path = source_path
+            .as_ref()
+            .filter(|p| {
+                p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("ora"))
+            })
+            .cloned();
+        Self {
+            id,
+            title,
+            source_path,
+            save_path,
+            canvas_width,
+            canvas_height,
+            background: None,
+            structural_generation: 1,
+            doc_revision: 1,
+            saved_revision: Some(1),
+            layers: initial_layers,
+            active_layer_id,
+            selected_layer_ids,
+            guides: Vec::new(),
+            dirty_tiles,
+            history: DocumentHistory::new(base_history_label, undo_max_steps, undo_max_bytes),
+            thumb_cache: HashMap::new(),
+        }
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.saved_revision != Some(self.doc_revision)
+    }
+
+    pub fn has_any_mask(&self) -> bool {
+        self.layers.iter().any(|l| l.mask.is_some())
+    }
+
+    pub fn has_any_clipped(&self) -> bool {
+        self.layers.iter().any(|l| l.meta.clipped_to_below)
+    }
+
+    pub fn summary(&self) -> DocumentSummary {
+        DocumentSummary {
+            id: self.id,
+            title: self.title.clone(),
+            path: self
+                .save_path
+                .as_ref()
+                .or(self.source_path.as_ref())
+                .map(|p| p.to_string_lossy().into_owned()),
+            save_path: self
+                .save_path
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned()),
+            width: self.canvas_width,
+            height: self.canvas_height,
+            dirty: self.is_dirty(),
+            active_layer_id: self.active_layer_id,
+            selected_layer_ids: self.selected_layer_ids.clone(),
+            layers: self.layers.iter().map(Layer::summary).collect(),
+            history: self.history.summaries(),
+            history_cursor: self.history.cursor(),
+            can_undo: self.history.can_undo(),
+            can_redo: self.history.can_redo(),
+            guides: self.guides.clone(),
+            doc_revision: self.doc_revision,
+        }
+    }
+
+    /// Collects live tile pointers across all layers (used for deduplicated RAM accounting & history budgets).
+    pub fn collect_live_tile_ptrs(
+        &self,
+        rgba_ptrs: &mut HashSet<usize>,
+        mask_ptrs: &mut HashSet<usize>,
+    ) {
+        for layer in &self.layers {
+            if let Some(surf) = layer.raster_surface() {
+                surf.collect_unique_ptrs(rgba_ptrs);
+            }
+            if let Some(mask) = &layer.mask {
+                mask.collect_unique_ptrs(mask_ptrs);
+            }
+        }
+    }
+
+    pub fn allocated_tile_count(&self) -> usize {
+        self.layers.iter().map(Layer::tile_count).sum()
+    }
+
+    /// Marks the canvas tiles affected by `layer_idx` (and any immediately clipped children above it)
+    /// as dirty. Metadata-only ops must NOT call this.
+    pub fn invalidate_layer_region(&mut self, layer_idx: usize, extra_bounds: Option<[i32; 4]>) {
+        if let Some(b) = extra_bounds {
+            self.dirty_tiles
+                .mark_canvas_rect_dirty(b, self.canvas_width, self.canvas_height);
+        }
+        if let Some(layer) = self.layers.get(layer_idx)
+            && let Some(b) = layer.canvas_bounds_px()
+        {
+            self.dirty_tiles
+                .mark_canvas_rect_dirty(b, self.canvas_width, self.canvas_height);
+        }
+        // If this layer is a clip base, also invalidate clipped children immediately above it.
+        if let Some(layer) = self.layers.get(layer_idx)
+            && !layer.meta.clipped_to_below
+        {
+            for child in self.layers.iter().skip(layer_idx + 1) {
+                if !child.meta.clipped_to_below {
+                    break;
+                }
+                if let Some(cb) = child.canvas_bounds_px() {
+                    self.dirty_tiles.mark_canvas_rect_dirty(
+                        cb,
+                        self.canvas_width,
+                        self.canvas_height,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Push a committed history record using current live pointer sets for RAM deduplication.
+    pub fn push_history(&mut self, record: HistoryRecord) {
+        let mut live_rgba = HashSet::new();
+        let mut live_mask = HashSet::new();
+        self.collect_live_tile_ptrs(&mut live_rgba, &mut live_mask);
+        self.history.push(record, &live_rgba, &live_mask);
+    }
+
+    /// Applies a `HistoryOp` forward (`redo = true`) or backward (`redo = false`).
+    pub fn apply_history_op(&mut self, op: &HistoryOp, forward: bool) {
+        match op {
+            HistoryOp::AddLayer {
+                index,
+                layer,
+                prev_active,
+                prev_selected,
+            } => {
+                if forward {
+                    let insert_at = (*index).min(self.layers.len());
+                    let lid = layer.meta.id;
+                    let bounds = layer.canvas_bounds_px();
+                    self.layers.insert(insert_at, layer.clone());
+                    self.active_layer_id = Some(lid);
+                    self.selected_layer_ids = vec![lid];
+                    if bounds.is_some() {
+                        self.invalidate_layer_region(insert_at, bounds);
+                    }
+                } else if let Some(pos) =
+                    self.layers.iter().position(|l| l.meta.id == layer.meta.id)
+                {
+                    let bounds = self.layers[pos].canvas_bounds_px();
+                    self.invalidate_layer_region(pos, bounds);
+                    self.layers.remove(pos);
+                    self.thumb_cache.remove(&layer.meta.id);
+                    self.active_layer_id = *prev_active;
+                    self.selected_layer_ids = prev_selected.clone();
+                }
+            }
+            HistoryOp::AddLayers {
+                index,
+                layers,
+                prev_active,
+                prev_selected,
+            } => {
+                if forward {
+                    let start = (*index).min(self.layers.len());
+                    let mut new_ids = Vec::with_capacity(layers.len());
+                    for (insert_at, layer) in (start..).zip(layers.iter()) {
+                        let lid = layer.meta.id;
+                        let bounds = layer.canvas_bounds_px();
+                        self.layers.insert(insert_at, layer.clone());
+                        if bounds.is_some() {
+                            self.invalidate_layer_region(insert_at, bounds);
+                        }
+                        new_ids.push(lid);
+                    }
+                    if let Some(&last_id) = new_ids.last() {
+                        self.active_layer_id = Some(last_id);
+                        self.selected_layer_ids = new_ids;
+                    }
+                } else {
+                    for layer in layers.iter().rev() {
+                        if let Some(pos) =
+                            self.layers.iter().position(|l| l.meta.id == layer.meta.id)
+                        {
+                            let bounds = self.layers[pos].canvas_bounds_px();
+                            self.invalidate_layer_region(pos, bounds);
+                            self.layers.remove(pos);
+                            self.thumb_cache.remove(&layer.meta.id);
+                        }
+                    }
+                    self.active_layer_id = *prev_active;
+                    self.selected_layer_ids = prev_selected.clone();
+                }
+            }
+            HistoryOp::DeleteLayer {
+                index,
+                layer,
+                prev_active,
+                prev_selected,
+                next_active,
+                next_selected,
+            } => {
+                if forward {
+                    if let Some(pos) = self.layers.iter().position(|l| l.meta.id == layer.meta.id) {
+                        let bounds = self.layers[pos].canvas_bounds_px();
+                        self.invalidate_layer_region(pos, bounds);
+                        self.layers.remove(pos);
+                        self.thumb_cache.remove(&layer.meta.id);
+                    }
+                    self.active_layer_id = *next_active;
+                    self.selected_layer_ids = next_selected.clone();
+                } else {
+                    let insert_at = (*index).min(self.layers.len());
+                    let bounds = layer.canvas_bounds_px();
+                    self.layers.insert(insert_at, layer.clone());
+                    if bounds.is_some() {
+                        self.invalidate_layer_region(insert_at, bounds);
+                    }
+                    self.active_layer_id = *prev_active;
+                    self.selected_layer_ids = prev_selected.clone();
+                }
+            }
+            HistoryOp::RenameLayer {
+                layer_id,
+                old_name,
+                new_name,
+            } => {
+                if let Some(layer) = self.layers.iter_mut().find(|l| l.meta.id == *layer_id) {
+                    layer.meta.name = if forward {
+                        new_name.clone()
+                    } else {
+                        old_name.clone()
+                    };
+                }
+                // Metadata-only: 0 dirty tiles!
+            }
+            HistoryOp::ReorderLayer {
+                layer_id,
+                old_index,
+                new_index,
+            } => {
+                let (from, to) = if forward {
+                    (*old_index, *new_index)
+                } else {
+                    (*new_index, *old_index)
+                };
+                if let Some(cur) = self.layers.iter().position(|l| l.meta.id == *layer_id) {
+                    let target = to.min(self.layers.len().saturating_sub(1));
+                    let lo = cur.min(target).min(from.min(to));
+                    let hi = cur
+                        .max(target)
+                        .max(from.max(to))
+                        .min(self.layers.len().saturating_sub(1));
+                    let item = self.layers.remove(cur);
+                    self.layers.insert(target, item);
+                    for i in lo..=hi {
+                        self.invalidate_layer_region(i, None);
+                    }
+                }
+            }
+            HistoryOp::SetVisibility { layer_id, old, new } => {
+                if let Some(pos) = self.layers.iter().position(|l| l.meta.id == *layer_id) {
+                    self.layers[pos].meta.visible = if forward { *new } else { *old };
+                    self.invalidate_layer_region(pos, None);
+                }
+            }
+            HistoryOp::SetLocked { layer_id, old, new } => {
+                if let Some(layer) = self.layers.iter_mut().find(|l| l.meta.id == *layer_id) {
+                    layer.meta.locked = if forward { *new } else { *old };
+                }
+                // Metadata-only: 0 dirty tiles!
+            }
+            HistoryOp::SetAlphaLock { layer_id, old, new } => {
+                if let Some(layer) = self.layers.iter_mut().find(|l| l.meta.id == *layer_id) {
+                    layer.meta.alpha_lock = if forward { *new } else { *old };
+                }
+                // Metadata-only: 0 dirty tiles!
+            }
+            HistoryOp::SetOpacity { layer_id, old, new } => {
+                if let Some(pos) = self.layers.iter().position(|l| l.meta.id == *layer_id) {
+                    self.layers[pos].meta.opacity = if forward { *new } else { *old };
+                    self.invalidate_layer_region(pos, None);
+                }
+            }
+            HistoryOp::SetBlendMode { layer_id, old, new } => {
+                if let Some(pos) = self.layers.iter().position(|l| l.meta.id == *layer_id) {
+                    self.layers[pos].meta.blend_mode = if forward { *new } else { *old };
+                    self.invalidate_layer_region(pos, None);
+                }
+            }
+            HistoryOp::MoveLayer {
+                layer_id,
+                old_x,
+                old_y,
+                new_x,
+                new_y,
+            } => {
+                if let Some(pos) = self.layers.iter().position(|l| l.meta.id == *layer_id) {
+                    let prev_bounds = self.layers[pos].canvas_bounds_px();
+                    let (tx, ty) = if forward {
+                        (*new_x, *new_y)
+                    } else {
+                        (*old_x, *old_y)
+                    };
+                    let dx = tx.saturating_sub(self.layers[pos].meta.offset_x);
+                    let dy = ty.saturating_sub(self.layers[pos].meta.offset_y);
+                    self.layers[pos].meta.offset_x = tx;
+                    self.layers[pos].meta.offset_y = ty;
+                    if self.layers[pos].meta.mask_linked {
+                        self.layers[pos].meta.mask_offset_x =
+                            self.layers[pos].meta.mask_offset_x.saturating_add(dx);
+                        self.layers[pos].meta.mask_offset_y =
+                            self.layers[pos].meta.mask_offset_y.saturating_add(dy);
+                    }
+                    self.layers[pos].thumb_revision += 1;
+                    self.invalidate_layer_region(pos, prev_bounds);
+                }
+            }
+            HistoryOp::SetLayerMask {
+                layer_id,
+                old_mask,
+                new_mask,
+                old_enabled,
+                new_enabled,
+            } => {
+                if let Some(pos) = self.layers.iter().position(|l| l.meta.id == *layer_id) {
+                    self.layers[pos].mask = if forward {
+                        new_mask.clone()
+                    } else {
+                        old_mask.clone()
+                    };
+                    self.layers[pos].meta.mask_enabled =
+                        if forward { *new_enabled } else { *old_enabled };
+                    self.invalidate_layer_region(pos, None);
+                }
+            }
+            HistoryOp::SetMaskEnabled { layer_id, old, new } => {
+                if let Some(pos) = self.layers.iter().position(|l| l.meta.id == *layer_id) {
+                    self.layers[pos].meta.mask_enabled = if forward { *new } else { *old };
+                    self.invalidate_layer_region(pos, None);
+                }
+            }
+            HistoryOp::SetClipped { layer_id, old, new } => {
+                if let Some(pos) = self.layers.iter().position(|l| l.meta.id == *layer_id) {
+                    self.layers[pos].meta.clipped_to_below = if forward { *new } else { *old };
+                    self.invalidate_layer_region(pos, None);
+                }
+            }
+            HistoryOp::TilePixelDelta { layer_id, tiles } => {
+                if let Some(pos) = self.layers.iter().position(|l| l.meta.id == *layer_id) {
+                    let prev_bounds = self.layers[pos].canvas_bounds_px();
+                    if let Some(surf) = self.layers[pos].raster_surface_mut() {
+                        for (coord, before, after) in tiles {
+                            let target = if forward {
+                                after.clone()
+                            } else {
+                                before.clone()
+                            };
+                            surf.set_tile(*coord, target);
+                        }
+                    }
+                    self.layers[pos].thumb_revision += 1;
+                    self.invalidate_layer_region(pos, prev_bounds);
+                }
+            }
+        }
+        self.doc_revision += 1;
+    }
+
+    /// Lazily generates and caches a `48×48` RGBA8 thumbnail for `layer_id`.
+    pub fn get_or_build_thumbnail(&mut self, layer_id: LayerId) -> Option<CachedLayerThumb> {
+        let layer = self.layers.iter().find(|l| l.meta.id == layer_id)?;
+        let rev = layer.thumb_revision;
+        if let Some(cached) = self.thumb_cache.get(&layer_id)
+            && cached.revision == rev
+        {
+            return Some(cached.clone());
+        }
+        let rgba8 = match &layer.content {
+            LayerContent::Raster(surf) => surf.render_thumbnail(
+                LAYER_THUMB_SIZE_PX,
+                self.canvas_width,
+                self.canvas_height,
+                layer.meta.offset_x,
+                layer.meta.offset_y,
+            ),
+            _ => vec![0u8; (LAYER_THUMB_SIZE_PX * LAYER_THUMB_SIZE_PX * 4) as usize],
+        };
+        let entry = CachedLayerThumb {
+            revision: rev,
+            size: LAYER_THUMB_SIZE_PX,
+            rgba8: Arc::new(rgba8),
+        };
+        self.thumb_cache.insert(layer_id, entry.clone());
+        Some(entry)
+    }
+
+    /// Composites a canvas sub-rect `[x0..x0+w, y0..y0+h]` using the deterministic CPU reference compositor.
+    pub fn composite_rect(&self, x0: i32, y0: i32, w: u32, h: u32, out_rgba: &mut [u8]) {
+        composite_rect_layers(&self.layers, self.background, x0, y0, w, h, out_rgba);
+    }
+}
+
+/// Shared in-process authoritative document store owned by `EditorCore` and readable by `editor-gui`
+/// (for lazy `48×48` layer thumbnails in 9C and incremental tile compositing in 9D) without ever
+/// serializing pixel buffers into `EditorState`, `watch`, IPC, or Journal.
+#[derive(Debug, Default)]
+pub struct EditorDocumentStore {
+    pub documents: Vec<EditorDocument>,
+}
+
+impl EditorDocumentStore {
+    pub fn get(&self, doc_id: DocumentId) -> Option<&EditorDocument> {
+        self.documents.iter().find(|d| d.id == doc_id)
+    }
+
+    pub fn get_mut(&mut self, doc_id: DocumentId) -> Option<&mut EditorDocument> {
+        self.documents.iter_mut().find(|d| d.id == doc_id)
+    }
+
+    /// Computes deduplicated tile & history RAM metrics across all open documents.
+    pub fn compute_ram_metrics(&self) -> StoreRamMetrics {
+        let mut live_rgba = HashSet::new();
+        let mut live_mask = HashSet::new();
+        let mut allocated_layer_tiles = 0usize;
+        let mut dirty_tile_count = 0usize;
+        let mut undo_entries = 0usize;
+
+        for doc in &self.documents {
+            allocated_layer_tiles += doc.allocated_tile_count();
+            dirty_tile_count += doc.dirty_tiles.len();
+            undo_entries += doc.history.entry_count().saturating_sub(1);
+            doc.collect_live_tile_ptrs(&mut live_rgba, &mut live_mask);
+        }
+
+        let unique_layer_tiles = live_rgba.len();
+        let layer_tile_bytes = (live_rgba.len() as u64) * (CPU_TILE_RGBA_BYTES as u64)
+            + (live_mask.len() as u64) * (CPU_TILE_MASK_BYTES as u64);
+
+        let mut undo_bytes = 0u64;
+        for doc in &self.documents {
+            undo_bytes =
+                undo_bytes.saturating_add(doc.history.unique_history_bytes(&live_rgba, &live_mask));
+        }
+
+        StoreRamMetrics {
+            allocated_layer_tiles,
+            unique_layer_tiles,
+            layer_tile_bytes,
+            undo_entries,
+            undo_bytes,
+            dirty_tile_count,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StoreRamMetrics {
+    pub allocated_layer_tiles: usize,
+    pub unique_layer_tiles: usize,
+    pub layer_tile_bytes: u64,
+    pub undo_entries: usize,
+    pub undo_bytes: u64,
+    pub dirty_tile_count: usize,
+}
+
+pub type SharedDocumentStore = Arc<RwLock<EditorDocumentStore>>;
+
+pub fn new_shared_document_store() -> SharedDocumentStore {
+    Arc::new(RwLock::new(EditorDocumentStore::default()))
+}
+
+/// Helper for `editor-gui` to lazily fetch a `48×48` RGBA8 layer thumbnail without holding a write lock
+/// if already cached.
+pub fn fetch_layer_thumbnail(
+    store: &SharedDocumentStore,
+    doc_id: DocumentId,
+    layer_id: LayerId,
+) -> Option<CachedLayerThumb> {
+    let mut guard = store.write().ok()?;
+    let doc = guard.get_mut(doc_id)?;
+    doc.get_or_build_thumbnail(layer_id)
+}

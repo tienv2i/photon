@@ -27,6 +27,18 @@
    - Không nhồi tính năng quản lý thư viện đệ quy/album/DB của `image-manager` hay stack chỉnh sửa ảnh nặng của `image-editor` vào Viewer.
    - Bảo toàn 100% tính độc lập của `viewer-headless` (`0%` GUI) và `viewer-cli` (`0%` GUI, `0%` decoder, `0%` `fw-runtime`).
 
+## Spacing & Border Model — Card / Dashboard (bắt buộc cho Viewer)
+
+> Chi tiết primitive/style nằm ở `photon-framework/crates/components/AGENTS.md`. Mục này chỉ ghi phần áp dụng cho Viewer.
+
+1. **Card, không Seamless**: mỗi panel/sidebar là một đơn vị độc lập; giữa hai panel độc lập luôn có gutter nền `bg_app` `>= DesignTokens::SPACE_SM` (`8pt`). Không tile sát, không collapse border.
+2. **Bất biến**: `lower.top() >= upper.bottom() + SPACE_SM`; content `>= border + padding`. Splitter nằm trong gutter, pill + hit area, **không** đè lên border card.
+3. **Padding chỉ ở trong**: `SPACE_SM` là padding nội bộ card/panel; không nới padding để giả lập gap, không tăng stroke để "tách" hai card.
+4. **Inset tính đúng một lần**: `sidebar_container` kiểu overlay toàn cửa sổ truyền `top_inset`/`bot_inset` (top bar + status bar) **một lần**; panel nằm trong vùng central thì truyền `0`.
+5. **Floating = Card**: floating panel giữ border/radius/shadow; spring (nếu có) chỉ hấp thụ dư trong body, không thay panel gap.
+6. **Ngoại lệ liền khối có chủ đích**: `segmented_control`, tab strip, toolbar separator nội bộ — không áp gap.
+7. **Kiểm chứng**: `just check`, `verify_phase6_ux_reader_modes.py`, screenshot Dark/Light + `ui-tree` rect ở DPI `1.25×`.
+
 ## Quy trình Kiểm chứng Bắt buộc cho Image Viewer
 
 1. `just check`
@@ -36,3 +48,5 @@
    - `python3 scripts/verify_phase6_ux_reader_modes.py` (Floating Panels, Color & Light, Dual RTL/LTR, Manhwa Strip, Settings staged draft)
    - `python3 scripts/verify_phase8_containers_and_streaming.py` (`.cbz`/`.zip`/`.pdf`, non-PNG Tier-3 streaming, `Appearance & Settings` popover, 24 ungrouped Quick Actions + Pin)
    - (Khi sửa format/LOD/scanner/cache): `verify_phase4_open_and_formats.py`, `verify_phase5_glow_tiled_lod.py`, `bench_phase3_storage.py`
+
+**Thao tác tay**: mục kiểm chứng cần resize / gỡ maximize / đổi theme bằng tay trên WM → **dừng, nhờ người dùng** thực hiện rồi kiểm chứng lại; không tự dựng workaround (Xvfb, DBus/WM script, vá `config.json` người dùng). Ghi `[auto]` / `[manual]` cho từng mục; `[manual]` chưa chạy thì ghi "chưa kiểm chứng + lý do", không tuyên bố đạt.

@@ -23,9 +23,11 @@ import dataclasses
 import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
+import tomllib
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 PACKAGING_LINUX = ROOT / "packaging" / "linux"
@@ -160,17 +162,66 @@ APP_SPECS: dict[str, AppSpec] = {
 }
 
 
+def _read_toml(path: pathlib.Path) -> dict:
+    with path.open("rb") as fh:
+        return tomllib.load(fh)
+
+
+def discover_apps() -> dict[str, AppSpec]:
+    specs = dict(APP_SPECS)
+    apps_root = ROOT / "crates" / "apps"
+    if not apps_root.is_dir():
+        return specs
+    known_dirs = {s.crate_dir.resolve() for s in specs.values()}
+    for child in sorted(apps_root.iterdir()):
+        if not child.is_dir() or child.resolve() in known_dirs:
+            continue
+        gui_toml = child / "gui" / "Cargo.toml"
+        cli_toml = child / "cli" / "Cargo.toml"
+        hl_toml = child / "headless" / "Cargo.toml"
+        if not (gui_toml.is_file() and cli_toml.is_file() and hl_toml.is_file()):
+            continue
+        gui_data = _read_toml(gui_toml)
+        cli_data = _read_toml(cli_toml)
+        hl_data = _read_toml(hl_toml)
+        alias = child.name
+        pkg_gui = gui_data["package"]["name"]
+        pkg_cli = cli_data["package"]["name"]
+        pkg_hl = hl_data["package"]["name"]
+        bin_gui = gui_data.get("bin", [{}])[0].get("name", f"photon-{alias}")
+        bin_cli = cli_data.get("bin", [{}])[0].get("name", f"photon-{alias}ctl")
+        bin_hl = hl_data.get("bin", [{}])[0].get("name", f"photon-{alias}-headless")
+        camel = "".join(part.title() for part in alias.split("-"))
+        specs[alias] = AppSpec(
+            alias=alias,
+            slug=f"photon-{alias}",
+            display_name=f"Photon {alias.replace('-', ' ').title()}",
+            app_id=f"io.github.tienv2i.Photon.{camel}",
+            env_prefix=f"PHOTON_{alias.replace('-', '_').upper()}",
+            crate_dir=child,
+            pkg_gui=pkg_gui,
+            pkg_cli=pkg_cli,
+            pkg_headless=pkg_hl,
+            bin_gui=bin_gui,
+            bin_cli=bin_cli,
+            bin_headless=bin_hl,
+            mime_types="",
+        )
+    return specs
+
+
 def resolve_selected_apps(target: str) -> list[AppSpec]:
+    specs = discover_apps()
     key = target.strip().lower()
     if key == "all":
-        active = [spec for spec in APP_SPECS.values() if spec.is_implemented]
+        active = [spec for spec in specs.values() if spec.is_implemented]
         if not active:
             raise SystemExit("error: no implemented apps found under crates/apps/")
         return active
-    if key not in APP_SPECS:
-        valid = ", ".join([*APP_SPECS.keys(), "all"])
+    if key not in specs:
+        valid = ", ".join([*specs.keys(), "all"])
         raise SystemExit(f"error: unknown app '{target}' (expected: {valid})")
-    spec = APP_SPECS[key]
+    spec = specs[key]
     if not spec.is_implemented:
         raise SystemExit(
             f"error: app '{spec.alias}' ({spec.slug}) is on the next roadmap phase and "
@@ -584,7 +635,7 @@ def cmd_uninstall(specs: list[AppSpec], prefix: pathlib.Path, *, dev: bool) -> i
 def cmd_list() -> int:
     cfg_home = pathlib.Path(os.environ.get("XDG_CONFIG_HOME", pathlib.Path.home() / ".config"))
     rows = []
-    for spec in APP_SPECS.values():
+    for spec in discover_apps().values():
         rows.append(
             {
                 "app": spec.alias,
@@ -610,6 +661,808 @@ def cmd_list() -> int:
             }
         )
     print(json.dumps(rows, indent=2))
+    return 0
+
+
+def cmd_test(
+    specs: list[AppSpec],
+    *,
+    release: bool,
+    role: str = "full",
+    extra: list[str] | None = None,
+) -> int:
+    cmd = ["cargo", "test"]
+    for spec in specs:
+        for pkg in packages_for_role(spec, role, with_headless=False):
+            cmd.extend(["-p", pkg])
+        if role == "full":
+            for suffix in ("protocol", "core", "host"):
+                pkg_base = spec.pkg_gui.removesuffix("-gui")
+                extra_pkg = f"{pkg_base}-{suffix}"
+                if extra_pkg not in cmd:
+                    cmd.extend(["-p", extra_pkg])
+    if release:
+        cmd.append("--release")
+    if extra:
+        cmd.extend(["--", *extra])
+    print("+", " ".join(cmd))
+    return run(cmd).returncode
+
+
+def cmd_check(target: str) -> int:
+    rc = run([sys.executable, "scripts/check_deps.py"]).returncode
+    if rc != 0:
+        return rc
+    rc = run(["cargo", "fmt", "--all", "--", "--check"]).returncode
+    if rc != 0:
+        return rc
+    specs = resolve_selected_apps(target)
+    pkgs: list[str] = []
+    for spec in specs:
+        base = spec.pkg_gui.removesuffix("-gui")
+        pkgs.extend(
+            [
+                f"{base}-protocol",
+                f"{base}-core",
+                f"{base}-host",
+                spec.pkg_headless,
+                spec.pkg_cli,
+                spec.pkg_gui,
+            ]
+        )
+    clippy_cmd = ["cargo", "clippy"]
+    for pkg in pkgs:
+        clippy_cmd.extend(["-p", pkg])
+    clippy_cmd.extend(["--all-targets", "--", "-D", "warnings"])
+    print("+", " ".join(clippy_cmd))
+    rc = run(clippy_cmd).returncode
+    if rc != 0:
+        return rc
+    return cmd_test(specs, release=False, role="full")
+
+
+def _binary_for_role(spec: AppSpec, role: str) -> tuple[str, str]:
+    if role == "gui":
+        return spec.pkg_gui, spec.bin_gui
+    if role == "headless":
+        return spec.pkg_headless, spec.bin_headless
+    if role == "cli":
+        return spec.pkg_cli, spec.bin_cli
+    raise SystemExit(f"unsupported run role '{role}' (expected: gui | headless | cli)")
+
+
+def cmd_run(
+    spec: AppSpec,
+    *,
+    role: str,
+    release: bool,
+    profile: str | None,
+    skip_build: bool,
+    extra: list[str],
+) -> int:
+    pkg, bname = _binary_for_role(spec, role)
+    if not skip_build:
+        build_cmd = ["cargo", "build", "-p", pkg]
+        if release:
+            build_cmd.append("--release")
+        print("+", " ".join(build_cmd))
+        rc = run(build_cmd).returncode
+        if rc != 0:
+            return rc
+    profile_dir = "release" if release else "debug"
+    exe = ROOT / "target" / profile_dir / bname
+    env = dict(os.environ)
+    if profile:
+        env[f"{spec.env_prefix}_PROFILE"] = profile
+    cmd = [str(exe), *extra]
+    print("+", " ".join(cmd))
+    return subprocess.run(cmd, cwd=ROOT, env=env, check=False).returncode
+
+
+def cmd_dev(
+    spec: AppSpec,
+    *,
+    role: str,
+    install_stage: bool,
+    skip_build: bool,
+    extra: list[str],
+) -> int:
+    if install_stage:
+        prefix = resolve_prefix(None, user=False, default_user=True)
+        rc = cmd_install_dev(
+            [spec],
+            prefix,
+            release=False,
+            copy_bins=False,
+            with_headless=(role == "headless"),
+            skip_build=skip_build,
+            full_icons=False,
+        )
+        if rc != 0:
+            return rc
+        if role == "gui" and not extra:
+            return 0
+    return cmd_run(
+        spec,
+        role=role,
+        release=False,
+        profile="dev",
+        skip_build=skip_build,
+        extra=extra,
+    )
+
+
+def _write_scaffold_file(path: pathlib.Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content.lstrip("\n"), encoding="utf-8")
+
+
+def _register_app_in_cargo_toml(alias: str, prefix: str) -> None:
+    cargo_toml = ROOT / "Cargo.toml"
+    text = cargo_toml.read_text(encoding="utf-8")
+    rel_dir = f"crates/apps/{alias}"
+    member_lines = "".join(
+        f'    "{rel_dir}/{role}",\n'
+        for role in ("protocol", "core", "host", "headless", "cli", "gui")
+    )
+    if f'"{rel_dir}/protocol"' not in text:
+        text = text.replace(
+            "]\ndefault-members = [",
+            f"{member_lines}]\ndefault-members = [",
+            1,
+        )
+    default_lines = f'    "{rel_dir}/gui",\n    "{rel_dir}/cli",\n'
+    if f'"{rel_dir}/gui"' not in text:
+        text = text.replace(
+            "]\n\n[workspace.package]",
+            f"{default_lines}]\n\n[workspace.package]",
+            1,
+        )
+    dep_marker = "# Direct third-party dependencies used by L3 applications"
+    dep_block = (
+        f"# L3: {alias} packages\n"
+        f'{prefix}-protocol = {{ path = "{rel_dir}/protocol" }}\n'
+        f'{prefix}-core = {{ path = "{rel_dir}/core" }}\n'
+        f'{prefix}-host = {{ path = "{rel_dir}/host" }}\n\n'
+    )
+    if f"{prefix}-protocol =" not in text:
+        text = text.replace(dep_marker, dep_block + dep_marker, 1)
+    cargo_toml.write_text(text, encoding="utf-8")
+
+
+def cmd_new_app(
+    alias: str,
+    *,
+    display_name: str | None,
+    app_id: str | None,
+    env_prefix: str | None,
+) -> int:
+    if not re.fullmatch(r"[a-z][a-z0-9-]{1,30}", alias):
+        raise SystemExit(
+            f"error: invalid app name '{alias}' (expected lowercase kebab-case [a-z][a-z0-9-]+)"
+        )
+    app_dir = ROOT / "crates" / "apps" / alias
+    if app_dir.exists():
+        raise SystemExit(f"error: {app_dir} already exists")
+
+    pkg_prefix = alias.replace("-", "_")
+    slug = f"photon-{alias}"
+    disp = display_name or f"Photon {alias.replace('-', ' ').title()}"
+    aid = app_id or f"io.github.tienv2i.Photon.{''.join(w.title() for w in alias.split('-'))}"
+    env_pfx = env_prefix or f"PHOTON_{pkg_prefix.upper()}"
+
+    _write_scaffold_file(
+        app_dir / "protocol/Cargo.toml",
+        f"""
+[package]
+name = "{alias}-protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+fw-protocol = {{ workspace = true }}
+serde = {{ workspace = true }}
+""",
+    )
+    _write_scaffold_file(
+        app_dir / "protocol/src/lib.rs",
+        f"""
+use fw_protocol::ProtocolCommand;
+use serde::{{Deserialize, Serialize}};
+
+pub const APP_SLUG: &str = "{slug}";
+pub const APP_ID_BASE: &str = "{aid}";
+pub const APP_DISPLAY_NAME: &str = "{disp}";
+pub const APP_ENV_PREFIX: &str = "{env_pfx}";
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppState {{
+    pub revision: u64,
+    pub status_text: String,
+}}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+pub enum AppCommand {{
+    SetStatus {{ text: String }},
+}}
+
+impl ProtocolCommand for AppCommand {{
+    fn command_name(&self) -> &str {{
+        match self {{
+            Self::SetStatus {{ .. }} => "set_status",
+        }}
+    }}
+}}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "query", rename_all = "snake_case")]
+pub enum AppQuery {{
+    State,
+}}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum AppEvent {{
+    Updated {{ revision: u64 }},
+}}
+""",
+    )
+
+    _write_scaffold_file(
+        app_dir / "core/Cargo.toml",
+        f"""
+[package]
+name = "{alias}-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+{alias}-protocol = {{ workspace = true }}
+fw-protocol = {{ workspace = true }}
+fw-runtime = {{ workspace = true }}
+serde_json = {{ workspace = true }}
+""",
+    )
+    _write_scaffold_file(
+        app_dir / "core/src/lib.rs",
+        f"""
+use {pkg_prefix}_protocol::{{AppCommand, AppEvent, AppQuery, AppState}};
+use fw_protocol::{{CommandResponse, Envelope, ProtocolError}};
+use fw_runtime::AppCore;
+
+#[derive(Default)]
+pub struct CoreImpl {{
+    state: AppState,
+}}
+
+impl AppCore for CoreImpl {{
+    type State = AppState;
+    type Command = AppCommand;
+    type Query = AppQuery;
+    type Event = AppEvent;
+    type Custom = ();
+
+    fn snapshot(&self) -> Self::State {{
+        self.state.clone()
+    }}
+
+    fn revision(&self) -> u64 {{
+        self.state.revision
+    }}
+
+    fn dispatch(&mut self, envelope: Envelope<Self::Command>) -> CommandResponse {{
+        match envelope.command {{
+            AppCommand::SetStatus {{ text }} => {{
+                self.state.status_text = text;
+                self.state.revision += 1;
+                CommandResponse::completed(envelope.id, self.state.revision)
+            }}
+        }}
+    }}
+
+    fn query(&self, query: Self::Query) -> Result<serde_json::Value, ProtocolError> {{
+        match query {{
+            AppQuery::State => serde_json::to_value(&self.state)
+                .map_err(|e| ProtocolError::new("encode_error", e.to_string())),
+        }}
+    }}
+}}
+""",
+    )
+
+    _write_scaffold_file(
+        app_dir / "host/Cargo.toml",
+        f"""
+[package]
+name = "{alias}-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+{alias}-core = {{ workspace = true }}
+{alias}-protocol = {{ workspace = true }}
+fw-ipc = {{ workspace = true, features = ["server"] }}
+fw-observe = {{ workspace = true, features = ["router", "subscriber"] }}
+fw-runtime = {{ workspace = true }}
+fw-shell = {{ workspace = true }}
+fw-storage = {{ workspace = true }}
+tokio = {{ workspace = true }}
+""",
+    )
+    _write_scaffold_file(
+        app_dir / "host/src/lib.rs",
+        f"""
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use {pkg_prefix}_core::CoreImpl;
+use {pkg_prefix}_protocol::{{APP_DISPLAY_NAME, APP_ENV_PREFIX, APP_ID_BASE, APP_SLUG}};
+use fw_ipc::server::{{IpcServerControl, bind_socket, serve_with_control}};
+use fw_observe::{{DebugRouter, DiagnosticsReport, InstanceStatusReport, MilestoneTracker}};
+use fw_runtime::{{CoreHandle, CoreRuntime, RuntimeOptions}};
+use fw_shell::{{InstanceRecord, InstanceRegistrationGuard, LaunchLock, acquire_launch_lock, register_instance}};
+use fw_storage::{{AppBranding, AppIdentity, AppPaths, Profile}};
+use tokio::sync::watch;
+
+pub struct StartedHost {{
+    pub identity: AppIdentity,
+    pub paths: AppPaths,
+    pub core: CoreHandle<CoreImpl>,
+    pub quit_tx: watch::Sender<bool>,
+    pub quit_rx: watch::Receiver<bool>,
+    _lock: LaunchLock,
+    _reg: InstanceRegistrationGuard,
+}}
+
+pub fn resolve_identity(
+    profile: Option<&str>,
+    sandbox_dir: Option<PathBuf>,
+    instance: Option<&str>,
+) -> Result<(AppIdentity, AppPaths), String> {{
+    let branding = AppBranding::simple(APP_SLUG, APP_ID_BASE, APP_DISPLAY_NAME, APP_ENV_PREFIX);
+    let prof = Profile::resolve(profile, sandbox_dir, &branding.env_prefix)?;
+    let id = AppIdentity::new(branding, prof, instance, env!("CARGO_PKG_VERSION"), 1)?;
+    let paths = AppPaths::for_identity(&id);
+    Ok((id, paths))
+}}
+
+pub fn start_host(
+    rt: &tokio::runtime::Handle,
+    identity: AppIdentity,
+    paths: AppPaths,
+    mode: &str,
+    debug_router: DebugRouter,
+) -> Result<StartedHost, String> {{
+    paths.ensure_runtime_dirs().map_err(|e| e.to_string())?;
+    let lock = acquire_launch_lock(&paths.socket_path, Duration::from_secs(2))
+        .map_err(|e| e.to_string())?;
+    let core = CoreRuntime::spawn_on(rt, CoreImpl::default(), RuntimeOptions::default());
+    let milestones = Arc::new(MilestoneTracker::new());
+    milestones.mark_core_ready();
+    let rec = InstanceRecord::for_identity(&identity, &paths, mode);
+    let reg = register_instance(&paths, &rec).map_err(|e| e.to_string())?;
+    let (quit_tx, quit_rx) = watch::channel(false);
+    let listener = rt
+        .block_on(bind_socket(&paths.socket_path))
+        .map_err(|e| e.to_string())?;
+    milestones.mark_control_ready();
+
+    let id_clone = identity.clone();
+    let mode_s = mode.to_owned();
+    let core_c = core.clone();
+    let caps = debug_router.capabilities().clone();
+    let ms = milestones.clone();
+    let paths_c = paths.clone();
+    let build_status = Arc::new(move || InstanceStatusReport {{
+        app_id: id_clone.app_id.clone(),
+        display_name: id_clone.display_name.clone(),
+        profile: id_clone.profile.as_str().to_owned(),
+        instance_id: id_clone.instance_id.clone(),
+        mode: mode_s.clone(),
+        pid: std::process::id(),
+        version: id_clone.version.clone(),
+        protocol_version: 1,
+        boot_id: "boot-1".to_owned(),
+        revision: core_c.latest_snapshot().revision,
+        content_generation: 0,
+        shutting_down: false,
+        readiness: ms.snapshot(),
+        capabilities: caps.clone(),
+    }});
+    let st_fn = build_status.clone();
+    let ctl = IpcServerControl::<CoreImpl> {{
+        core: core.clone(),
+        debug_router,
+        build_status,
+        build_diagnostics: Arc::new(move || DiagnosticsReport {{
+            status: st_fn(),
+            recent_errors: Vec::new(),
+            journal_path: None,
+            log_dir: paths_c.log_dir.to_string_lossy().into_owned(),
+            screenshot_dir: paths_c.screenshot_dir.to_string_lossy().into_owned(),
+        }}),
+        on_dispatch_done: None,
+        export_journal: Arc::new(|| Ok(Vec::new())),
+        quit_tx: quit_tx.clone(),
+    }};
+    rt.spawn(serve_with_control::<CoreImpl>(listener, ctl));
+    Ok(StartedHost {{
+        identity,
+        paths,
+        core,
+        quit_tx,
+        quit_rx,
+        _lock: lock,
+        _reg: reg,
+    }})
+}}
+""",
+    )
+
+    _write_scaffold_file(
+        app_dir / "headless/Cargo.toml",
+        f"""
+[package]
+name = "{alias}-headless"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "{slug}-headless"
+path = "src/main.rs"
+
+[dependencies]
+{alias}-host = {{ workspace = true }}
+clap = {{ workspace = true }}
+fw-observe = {{ workspace = true, features = ["router"] }}
+tokio = {{ workspace = true }}
+""",
+    )
+    _write_scaffold_file(
+        app_dir / "headless/src/main.rs",
+        f"""
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use {pkg_prefix}_host::{{resolve_identity, start_host}};
+use clap::Parser;
+use fw_observe::DebugRouter;
+
+#[derive(Parser)]
+struct Cli {{
+    #[arg(long)]
+    profile: Option<String>,
+    #[arg(long)]
+    sandbox_dir: Option<PathBuf>,
+    #[arg(long)]
+    instance: Option<String>,
+}}
+
+fn main() -> ExitCode {{
+    let cli = Cli::parse();
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let (id, paths) = resolve_identity(cli.profile.as_deref(), cli.sandbox_dir, cli.instance.as_deref()).unwrap();
+    let mut host = start_host(rt.handle(), id, paths, "headless", DebugRouter::headless()).unwrap();
+    rt.block_on(async move {{
+        let _ = host.quit_rx.changed().await;
+    }});
+    ExitCode::SUCCESS
+}}
+""",
+    )
+
+    _write_scaffold_file(
+        app_dir / "cli/Cargo.toml",
+        f"""
+[package]
+name = "{alias}-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "{slug}ctl"
+path = "src/main.rs"
+
+[dependencies]
+{alias}-protocol = {{ workspace = true }}
+clap = {{ workspace = true }}
+fw-cli = {{ workspace = true }}
+fw-ipc = {{ workspace = true, features = ["client"] }}
+fw-observe = {{ workspace = true }}
+fw-storage = {{ workspace = true }}
+serde_json = {{ workspace = true }}
+tokio = {{ workspace = true }}
+""",
+    )
+    _write_scaffold_file(
+        app_dir / "cli/src/main.rs",
+        f"""
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use {pkg_prefix}_protocol::{{
+    APP_DISPLAY_NAME, APP_ENV_PREFIX, APP_ID_BASE, APP_SLUG, AppCommand, AppEvent, AppQuery,
+}};
+use clap::{{Parser, Subcommand}};
+use fw_cli::{{next_req_id, print_ipc_response, print_json}};
+use fw_ipc::{{IpcRequest, send_once}};
+use fw_observe::{{
+    DebugRequest, ResizeUnit, WindowControlAction, WindowControlRequest, WindowResizeRequest,
+}};
+use fw_storage::{{AppBranding, AppIdentity, AppPaths, Profile}};
+
+#[derive(Parser)]
+struct Cli {{
+    #[arg(long)]
+    profile: Option<String>,
+    #[arg(long)]
+    sandbox_dir: Option<PathBuf>,
+    #[arg(long)]
+    instance: Option<String>,
+    #[arg(long)]
+    pretty: bool,
+    #[command(subcommand)]
+    cmd: SubCmd,
+}}
+
+#[derive(Subcommand)]
+enum SubCmd {{
+    Status,
+    Resize {{ #[arg(long)] width: u32, #[arg(long)] height: u32 }},
+    WakeUp,
+    Restore,
+    Quit,
+}}
+
+fn main() -> ExitCode {{
+    let cli = Cli::parse();
+    let branding = AppBranding::simple(APP_SLUG, APP_ID_BASE, APP_DISPLAY_NAME, APP_ENV_PREFIX);
+    let prof = Profile::resolve(cli.profile.as_deref(), cli.sandbox_dir, &branding.env_prefix).unwrap();
+    let id = AppIdentity::new(branding, prof, cli.instance.as_deref(), env!("CARGO_PKG_VERSION"), 1).unwrap();
+    let paths = AppPaths::for_identity(&id);
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let req: IpcRequest<AppCommand, AppQuery> = match cli.cmd {{
+        SubCmd::Status => IpcRequest::Status,
+        SubCmd::Resize {{ width, height }} => IpcRequest::Debug {{
+            request: DebugRequest::ResizeWindow(WindowResizeRequest {{
+                request_id: next_req_id("resize"),
+                width,
+                height,
+                unit: ResizeUnit::Px,
+                unmaximize: true,
+                allow_below_min: false,
+                timeout_ms: 3000,
+            }}),
+        }},
+        SubCmd::WakeUp => IpcRequest::Debug {{
+            request: DebugRequest::WindowControl(WindowControlRequest {{
+                request_id: next_req_id("wake"),
+                action: WindowControlAction::WakeUp,
+                activation_token: None,
+                timeout_ms: 3000,
+            }}),
+        }},
+        SubCmd::Restore => IpcRequest::Debug {{
+            request: DebugRequest::WindowControl(WindowControlRequest {{
+                request_id: next_req_id("restore"),
+                action: WindowControlAction::Restore,
+                activation_token: None,
+                timeout_ms: 3000,
+            }}),
+        }},
+        SubCmd::Quit => IpcRequest::Quit,
+    }};
+    match rt.block_on(send_once::<AppCommand, AppQuery, AppEvent>(&paths.socket_path, &req)) {{
+        Ok(resp) => {{
+            let _ = print_ipc_response(&resp, cli.pretty);
+            ExitCode::SUCCESS
+        }}
+        Err(err) => {{
+            print_json(&serde_json::json!({{ "ok": false, "error": err }}), cli.pretty);
+            ExitCode::FAILURE
+        }}
+    }}
+}}
+""",
+    )
+
+    _write_scaffold_file(
+        app_dir / "gui/Cargo.toml",
+        f"""
+[package]
+name = "{alias}-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "{slug}"
+path = "src/main.rs"
+
+[dependencies]
+{alias}-core = {{ workspace = true }}
+{alias}-host = {{ workspace = true }}
+{alias}-protocol = {{ workspace = true }}
+clap = {{ workspace = true }}
+comp-egui-kit = {{ workspace = true }}
+comp-egui-viewport = {{ workspace = true }}
+eframe = {{ workspace = true }}
+egui = {{ workspace = true }}
+fw-observe = {{ workspace = true, features = ["router"] }}
+fw-protocol = {{ workspace = true }}
+tokio = {{ workspace = true }}
+""",
+    )
+    _write_scaffold_file(
+        app_dir / "gui/src/main.rs",
+        f"""
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::time::Duration;
+
+use {pkg_prefix}_host::{{resolve_identity, start_host}};
+use {pkg_prefix}_protocol::APP_DISPLAY_NAME;
+use clap::Parser;
+use comp_egui_kit::{{ThemeController, ThemeMode, install_builtin_noto}};
+use comp_egui_viewport::{{
+    WindowCommandController, WindowCommandOutcome, WindowCommandSpec, WindowControlKind,
+    WindowResizeSpec, WindowResizeUnit,
+}};
+use eframe::egui;
+use fw_observe::{{
+    DebugRouter, GuiDebugCommand, GuiDebugReceiver, ResizeUnit, WindowControlAction,
+    WindowGeometryReport,
+}};
+use fw_protocol::{{ERR_UNSUPPORTED, ProtocolError}};
+use tokio::sync::oneshot;
+
+#[derive(Parser)]
+struct Cli {{
+    #[arg(long)]
+    profile: Option<String>,
+    #[arg(long)]
+    sandbox_dir: Option<PathBuf>,
+    #[arg(long)]
+    instance: Option<String>,
+}}
+
+struct AppUi {{
+    debug_rx: GuiDebugReceiver,
+    theme_ctl: ThemeController,
+    window_ctl: WindowCommandController,
+    pending_win: Option<(String, oneshot::Sender<Result<WindowGeometryReport, ProtocolError>>)>,
+}}
+
+impl AppUi {{
+    fn drain_debug(&mut self, ctx: &egui::Context) {{
+        while let Ok(cmd) = self.debug_rx.try_recv() {{
+            match cmd {{
+                GuiDebugCommand::ResizeWindow {{ request, reply }} => {{
+                    let spec = WindowCommandSpec::Resize(WindowResizeSpec {{
+                        width: request.width,
+                        height: request.height,
+                        unit: match request.unit {{
+                            ResizeUnit::Px => WindowResizeUnit::PhysicalPx,
+                            ResizeUnit::Pt => WindowResizeUnit::LogicalPt,
+                        }},
+                        unmaximize: request.unmaximize,
+                        allow_below_min: request.allow_below_min,
+                        min_inner_size_pt: [480.0, 320.0],
+                        timeout: Duration::from_millis(request.timeout_ms),
+                    }});
+                    if let Some(WindowCommandOutcome::Failed {{ code, message }}) = self.window_ctl.enqueue(spec) {{
+                        let _ = reply.send(Err(ProtocolError::new(code, message)));
+                    }} else {{
+                        self.pending_win = Some((request.request_id, reply));
+                        ctx.request_repaint();
+                    }}
+                }}
+                GuiDebugCommand::WindowControl {{ request, reply }} => {{
+                    let spec = WindowCommandSpec::Control {{
+                        kind: match request.action {{
+                            WindowControlAction::WakeUp => WindowControlKind::WakeUp,
+                            WindowControlAction::Restore => WindowControlKind::Restore,
+                            WindowControlAction::Unmaximize => WindowControlKind::Unmaximize,
+                            WindowControlAction::Maximize => WindowControlKind::Maximize,
+                            WindowControlAction::Minimize => WindowControlKind::Minimize,
+                        }},
+                        timeout: Duration::from_millis(request.timeout_ms),
+                    }};
+                    if let Some(WindowCommandOutcome::Failed {{ code, message }}) = self.window_ctl.enqueue(spec) {{
+                        let _ = reply.send(Err(ProtocolError::new(code, message)));
+                    }} else {{
+                        self.pending_win = Some((request.request_id, reply));
+                        ctx.request_repaint();
+                    }}
+                }}
+                GuiDebugCommand::CaptureScreenshot {{ reply, .. }} => {{
+                    let _ = reply.send(Err(ProtocolError::new(ERR_UNSUPPORTED, "not wired in starter")));
+                }}
+                GuiDebugCommand::CaptureUiTree {{ reply }} => {{
+                    let _ = reply.send(Err(ProtocolError::new(ERR_UNSUPPORTED, "not wired in starter")));
+                }}
+                GuiDebugCommand::PerformAction {{ reply, .. }} => {{
+                    let _ = reply.send(Err(ProtocolError::new(ERR_UNSUPPORTED, "not wired in starter")));
+                }}
+            }}
+        }}
+    }}
+}}
+
+impl eframe::App for AppUi {{
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {{
+        let ctx = ui.ctx().clone();
+        self.theme_ctl.sync(&ctx, ThemeMode::Dark, 1.0, &egui::FontFamily::Proportional);
+        self.drain_debug(&ctx);
+        if let Some(outcome) = self.window_ctl.step(&ctx)
+            && let Some((request_id, reply)) = self.pending_win.take()
+        {{
+            match outcome {{
+                WindowCommandOutcome::Completed(s) => {{
+                    let _ = reply.send(Ok(WindowGeometryReport {{
+                        request_id,
+                        window_id: "root".to_owned(),
+                        width_px: s.width_px,
+                        height_px: s.height_px,
+                        width_pt: s.width_pt,
+                        height_pt: s.height_pt,
+                        pixels_per_point: s.pixels_per_point,
+                        visible: s.visible,
+                        minimized: s.minimized,
+                        maximized: s.maximized,
+                        fullscreen: s.fullscreen,
+                        focused: s.focused,
+                        elapsed_ms: s.elapsed_ms,
+                    }}));
+                }}
+                WindowCommandOutcome::Failed {{ code, message }} => {{
+                    let _ = reply.send(Err(ProtocolError::new(code, message)));
+                }}
+            }}
+        }}
+        egui::CentralPanel::default().show(ui, |ui| {{
+            ui.heading(APP_DISPLAY_NAME);
+        }});
+    }}
+}}
+
+fn main() -> ExitCode {{
+    let cli = Cli::parse();
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let (id, paths) = resolve_identity(cli.profile.as_deref(), cli.sandbox_dir, cli.instance.as_deref()).unwrap();
+    let (router, rx) = DebugRouter::with_gui_channel(16, None);
+    let _host = start_host(rt.handle(), id, paths, "gui", router).unwrap();
+    let opts = eframe::NativeOptions {{
+        viewport: egui::ViewportBuilder::default().with_inner_size([960.0, 640.0]),
+        ..Default::default()
+    }};
+    let _ = eframe::run_native(
+        APP_DISPLAY_NAME,
+        opts,
+        Box::new(|cc| {{
+            install_builtin_noto(&cc.egui_ctx);
+            Ok(Box::new(AppUi {{
+                debug_rx: rx,
+                theme_ctl: ThemeController::default(),
+                window_ctl: WindowCommandController::new(),
+                pending_win: None,
+            }}))
+        }}),
+    );
+    ExitCode::SUCCESS
+}}
+""",
+    )
+
+    _register_app_in_cargo_toml(alias, alias)
+    print(f"Created 6-crate L3 app '{alias}' ({slug}) at {app_dir} and registered in Cargo.toml")
     return 0
 
 
@@ -639,6 +1492,33 @@ def main() -> int:
         help="Target subset to compile (default: gui = gui + cli)",
     )
     p_build.add_argument("--with-headless", action="store_true", help="Also build headless binary")
+
+    p_test = sub.add_parser("test", help="Run cargo test selectively for <app> or 'all'")
+    p_test.add_argument("app", nargs="?", default="all", help="viewer | manager | editor | all | <custom>")
+    p_test.add_argument("--release", action="store_true")
+    p_test.add_argument("--role", choices=("gui", "headless", "cli", "full"), default="full")
+
+    p_check = sub.add_parser("check", help="Run dependency gate + fmt + clippy + tests for <app> or 'all'")
+    p_check.add_argument("app", nargs="?", default="all", help="viewer | manager | editor | all | <custom>")
+
+    p_run = sub.add_parser("run", help="Build (unless --skip-build) and run an app binary")
+    p_run.add_argument("app", nargs="?", default="viewer", help="viewer | manager | editor | <custom>")
+    p_run.add_argument("--role", choices=("gui", "headless", "cli"), default="gui")
+    p_run.add_argument("--release", action="store_true")
+    p_run.add_argument("--profile", default=None, help="Override <ENV_PREFIX>_PROFILE (dev|prod|sandbox)")
+    p_run.add_argument("--skip-build", action="store_true")
+
+    p_dev = sub.add_parser("dev", help="Fast dev workflow: build debug (+ optional install-dev) and run in dev profile")
+    p_dev.add_argument("app", nargs="?", default="viewer", help="viewer | manager | editor | <custom>")
+    p_dev.add_argument("--role", choices=("gui", "headless", "cli"), default="gui")
+    p_dev.add_argument("--install", action="store_true", help="Stage -dev wrapper into ~/.local before running")
+    p_dev.add_argument("--skip-build", action="store_true")
+
+    p_new = sub.add_parser("new", help="Scaffold a new 6-crate L3 app under crates/apps/<name>")
+    p_new.add_argument("name", help="App kebab-case name (e.g. batch-worker)")
+    p_new.add_argument("--display-name", default=None)
+    p_new.add_argument("--app-id", default=None)
+    p_new.add_argument("--env-prefix", default=None)
 
     p_inst = sub.add_parser("install", help="Build --release and install Prod channel for <app>")
     p_inst.add_argument("app", nargs="?", default="viewer", help="viewer | manager | editor | all")
@@ -688,9 +1568,25 @@ def main() -> int:
         pu.add_argument("--prefix", type=pathlib.Path, default=None)
         pu.add_argument("--user", action="store_true", help="Target ~/.local")
 
-    args = parser.parse_args()
+    raw_argv = sys.argv[1:]
+    if "--" in raw_argv:
+        idx = raw_argv.index("--")
+        cli_argv, trailing = raw_argv[:idx], raw_argv[idx + 1 :]
+    else:
+        cli_argv, trailing = raw_argv, []
+
+    args = parser.parse_args(cli_argv)
     if args.action == "list":
         return cmd_list()
+    if args.action == "new":
+        return cmd_new_app(
+            args.name,
+            display_name=args.display_name,
+            app_id=args.app_id,
+            env_prefix=args.env_prefix,
+        )
+    if args.action == "check":
+        return cmd_check(args.app)
 
     specs = resolve_selected_apps(args.app)
     if args.action == "build":
@@ -699,6 +1595,29 @@ def main() -> int:
             release=args.release,
             role=args.role,
             with_headless=args.with_headless,
+        )
+    if args.action == "test":
+        return cmd_test(specs, release=args.release, role=args.role, extra=trailing)
+    if args.action == "run":
+        if len(specs) != 1:
+            raise SystemExit("error: 'run' requires a single app (not 'all')")
+        return cmd_run(
+            specs[0],
+            role=args.role,
+            release=args.release,
+            profile=args.profile,
+            skip_build=args.skip_build,
+            extra=trailing,
+        )
+    if args.action == "dev":
+        if len(specs) != 1:
+            raise SystemExit("error: 'dev' requires a single app (not 'all')")
+        return cmd_dev(
+            specs[0],
+            role=args.role,
+            install_stage=args.install,
+            skip_build=args.skip_build,
+            extra=trailing,
         )
     if args.action == "install":
         prefix = resolve_prefix(args.prefix, args.user, default_user=False)

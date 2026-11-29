@@ -4,13 +4,13 @@
 
 ## 1. Trạng thái & Git hiện tại
 
-- **Mục tiêu hiện tại**: Tiếp tục hoàn thiện UX/UI bộ **3 ứng dụng L3 (`photon-image-viewer`, `photon-image-manager`, `photon-image-editor`)** trên nền `photon-framework` (`0.1.7-dev`); Phase 10.2 đã chuẩn hóa panel nhiều tab & sidebar full-height cho Editor.
+- **Mục tiêu hiện tại**: Chuẩn hóa tài liệu `docs/`, thu gọn `WALKTHROUGH.md`, hoàn thiện command wrapper (`new-app`, `build`, `test`, `run`, `dev`), hạ tầng sơ bộ giao tiếp tiến trình con (`fw-shell::child`, `fw-ipc`) và lệnh `resize` / `wake-up` / `restore` cửa sổ từ CLI/IPC/MCP cho cả 3 app L3 (`photon-image-viewer`, `photon-image-manager`, `photon-image-editor`) trên nền `photon-framework` (`0.1.7-dev`).
 - **Repository chính**: `/home/huynhat/Projects/photon` (`origin`: `git@github.com:tienv2i/photon`)
-  - `main`: `0.1.7-dev` (đồng bộ `Cargo.lock` tới `photon-framework#ee90e2b`, CI, `Application-Driven Parallel Development`, kiểm thử đệ qui Phase 3–9 + X11/KDE/GNOME sim)
+  - `main`: `0.1.7-dev` (đồng bộ `Cargo.lock` tới `photon-framework`, CI, `Application-Driven Parallel Development`)
   - `legacy`: **`8422969`** (pushed lên `origin/legacy` — bảo toàn mã nguồn `iced`/`wgpu` cũ)
   - `wip-legacy`: **`db98bf6`** (nhánh local bảo toàn dirty edits cũ trước khi tách)
-- **Repository nền tảng (sibling)**: `/home/huynhat/Projects/photon-framework` (`main` `ee90e2b`, `0.1.7-dev`, thuần 8 L1 + 5 L2 crates + CI Linux/Windows).
-- **Working tree**: Sạch sau commit Phase 10.2 (Editor right dock nhiều tab + full-height).
+- **Repository nền tảng (sibling)**: `/home/huynhat/Projects/photon-framework` (`main`, `0.1.7-dev`, thuần 8 L1 + 5 L2 crates + CI Linux/Windows).
+- **Working tree**: Đã chuẩn hóa đồng bộ `photon-framework` và `photon` (`.cargo/config.toml` giữ `[patch]` tắt mặc định, `Cargo.lock` khóa commit Git mới nhất của `photon-framework`).
 
 ## 2. Việc đã hoàn thành
 
@@ -29,7 +29,7 @@
    - `*-cli` (`*ctl`): `0%` GUI, `0%` image decoder, `0%` `fw-runtime`.
    - Kiểm tra tự động qua `python3 scripts/check_deps.py`.
 3. **Không nhân bản L2 vào L3 & giữ `comp_dir_scan::browser`**: Các helper/widget dùng chung phải nằm tại `photon-framework` (`comp-*`); giữ tên module L2 `comp_dir_scan::browser`.
-4. **8 UI Design Rules (`AGENTS.md` §4)** & **Dev-First Verification**: kiểm chứng hằng ngày dùng bản `dev` (`target/debug`), chỉ build `--release` khi có yêu cầu.
+4. **9 UI Design Rules (`AGENTS.md` §4 & per-app `AGENTS.md`)** & **Dev-First Verification**: Card/Dashboard cho Viewer & Manager, Seamless IDE Dock cho Editor; kiểm chứng hằng ngày dùng bản `dev` (`target/debug`), chỉ build `--release` khi có yêu cầu.
 
 ## 4. Known Debt, Deferred Scope & Các Task Tiếp theo theo Ưu tiên
 
@@ -43,7 +43,7 @@
 
 ## 5. Trạng thái Build/Test & Lệnh Kiểm chứng
 
-- **Kết quả thực tế (`0.1.7-dev`, `Cargo.lock` khóa `photon-framework#6a437ade`, bản `dev`)**:
+- **Kết quả thực tế (`0.1.7-dev`, `Cargo.lock` khóa `photon-framework#e0abfe1`, bản `dev`)**:
   - `just check` + `cargo check --locked --workspace --all-targets`: **PASS** (`18` L3 crates, `0` warnings).
   - `just build viewer --with-headless`, `just build manager --with-headless`, `just build editor --with-headless`: **PASS**.
   - Đủ **8 script kiểm thử & benchmark đệ qui**: `bench_phase3_storage.py`, `verify_phase4_open_and_formats.py`, `verify_phase5_glow_tiled_lod.py`, `verify_phase6_ux_reader_modes.py`, `verify_phase7_manager.py`, `verify_phase8_containers_and_streaming.py`, `verify_phase9_editor.py`, `verify_e2e_and_bench.py`: **ALL PASS**.

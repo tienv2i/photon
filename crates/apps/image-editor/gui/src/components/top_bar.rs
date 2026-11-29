@@ -116,10 +116,9 @@ pub fn render_top_bar(
 
     let mut overflow_items: Vec<EditorQuickActionId> = Vec::new();
 
-    Frame::new()
+    let bar_resp = Frame::NONE
         .fill(pal.bg_surface)
         .inner_margin(Margin::symmetric(8, 4))
-        .stroke(Stroke::new(1.0, pal.border))
         .show(ui, |ui| {
             ui.set_min_height(28.0);
             ui.horizontal(|ui| {
@@ -271,7 +270,13 @@ pub fn render_top_bar(
                     }
                 });
             });
-        });
+        })
+        .response;
+    ui.painter().hline(
+        bar_resp.rect.x_range(),
+        bar_resp.rect.bottom() - 0.5,
+        Stroke::new(1.0, pal.border),
+    );
 
     if *overflow_open && let Some((pos, trig)) = *overflow_anchor {
         let entries: Vec<PopupMenuEntry<'_>> = overflow_items

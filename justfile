@@ -7,6 +7,10 @@ _default:
 apps:
     python3 scripts/app.py list
 
+# Scaffold a new 6-crate L3 application under crates/apps/<name>
+new-app name *args:
+    python3 scripts/app.py new {{name}} {{args}}
+
 # Build a single app in debug mode (app: viewer | manager | editor | all)
 build app="viewer" *args:
     python3 scripts/app.py build {{app}} {{args}}
@@ -22,6 +26,18 @@ build-headless app="viewer" *args:
 # Build lightweight CLI controller only for an app
 build-cli app="viewer" *args:
     python3 scripts/app.py build {{app}} --role cli {{args}}
+
+# Run tests selectively for an app (or all)
+test app="all" *args:
+    python3 scripts/app.py test {{app}} {{args}}
+
+# Run an app binary (gui | headless | cli) forwarding trailing arguments
+run app="viewer" *args:
+    python3 scripts/app.py run {{app}} {{args}}
+
+# Fast dev workflow: build debug and run in isolated dev profile
+dev app="viewer" *args:
+    python3 scripts/app.py dev {{app}} {{args}}
 
 # Build release and install Prod channel for <app> into PREFIX (default: /usr/local)
 install app="viewer" *args:

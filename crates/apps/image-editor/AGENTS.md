@@ -18,4 +18,15 @@ Tuân thủ đồng thời `AGENTS.md` gốc và `.agents/skills/image-editor-en
    - Mọi công cụ chưa triển khai trong Phase 9 phải `disabled` / đánh dấu rõ chưa hỗ trợ, không tạo fake functionality.
 3. **Config & UI Rules**:
    - `config.json` độc lập tại `~/.config/photon-image-editor[-dev]/config.json` tách biệt với `ui_state.json`.
-   - Tuân thủ toàn bộ 8 Luật Thiết kế Giao diện Dùng Chung trong `AGENTS.md` gốc.
+   - Tuân thủ toàn bộ 9 Luật Thiết kế Giao diện Dùng Chung trong `AGENTS.md` gốc.
+4. **Spacing & Border Model — Seamless IDE Dock (bắt buộc cho Editor)**:
+   - **Nguồn chuẩn**: primitive/style do L2 sở hữu (`photon-framework/crates/components/AGENTS.md`); mục này chỉ ghi phần áp dụng cho Editor. Không copy paint code sang L3.
+   - **Docked = Seamless**: panel right dock tile sát nhau, **`0` gutter**, không border/radius/shadow ngoài, nền `bg_surface` liên tục; chỉ còn **1 hairline `1pt` dùng chung** giữa hai panel. Floating panel **luôn** quay lại `Card` chrome.
+   - **Border collapse**: `panel_bottom == next_panel_top`, `gap_total = 0`, divider thuộc splitter chứ không thuộc panel. Không bao giờ có "viền panel trên + khe + viền panel dưới"; cấm lộ dải `bg_app` giữa các section.
+   - **Splitter = divider**: visual `<= 1pt`, hit area `>= 6pt`, double-click reset giữ nguyên; ưu tiên overlay hit area sau khi vẽ panel, fallback band fill `bg_surface` nếu hit-test không ổn định.
+   - **Padding nội bộ**: `DesignTokens::SPACE_SM` (`8pt`) giữ content cách divider và mép sidebar; header là section header (không phải card title bar), chỉ 1 divider nội bộ header/body.
+   - **Inset một lần**: sidebar nằm trong vùng central → `top_inset_pt = bottom_inset_pt = 0.0`; không truyền `top_h`/`bot_h` lần nữa, không trừ thêm `4.0` trong `dock_h`.
+   - **Spring**: `sidebar_spring` cho Tool Options/History (cuối body), `sidebar_spring_reserving` cho Layers (reserve = separator + control row + bottom padding). Spring chỉ hấp thụ dư trong body, không tạo gap giữa panel, không thay inset/margin, không đẩy control row chạm divider dưới.
+   - **Bất biến kiểm chứng**: `(upper.bottom() - lower.top()).abs() <= 0.5`, `divider_count == 1`, `content_inset >= 8`, `controls.bottom() <= panel.bottom() - 8`; screenshot Dark/Light `[auto]` ở `1920×988` và kích thước nhỏ nhất hợp lệ `1200×775` (min `960×620 pt`), DPI `1.25×`, trạng thái docked/collapsed/floating/kéo splitter. `1024×620` là `[manual]` (dưới min size, cần người dùng tự resize).
+   - **Ngoại lệ liền khối có chủ đích**: tab strip trong header, `segmented_control`, toolbar group — không áp gap.
+   - **Thao tác tay**: mục kiểm chứng cần resize / gỡ maximize / đổi theme bằng tay trên WM → **dừng, nhờ người dùng** thực hiện rồi kiểm chứng lại; không tự dựng workaround (Xvfb, DBus/WM script, vá `config.json`/`ui_state.json` người dùng).

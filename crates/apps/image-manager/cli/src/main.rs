@@ -10,15 +10,19 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{ArgAction, Parser, Subcommand, ValueEnum};
 use comp_open::{SUPPORTED_IMAGE_SPECS, all_supported_extensions};
 use fw_automation::{parse_scenario, run_scenario_over_ipc};
 use fw_cli::{
-    McpServerConfig, McpToolDef, mcp_ipc_result, mcp_text_result, next_req_id, print_ipc_response,
-    print_json, serve_mcp_stdio,
+    McpServerConfig, McpToolDef, mcp_ipc_result, mcp_text_result, next_req_id,
+    parse_window_control_args, parse_window_resize_args, print_ipc_response, print_json,
+    serve_mcp_stdio, window_control_tool_def, window_resize_tool_def,
 };
 use fw_ipc::{IpcRequest, IpcResponse, send_once_timeout};
-use fw_observe::{DebugRequest, DebugResponse, GuiActionRequest, ScreenshotRequest};
+use fw_observe::{
+    DebugRequest, DebugResponse, GuiActionRequest, ResizeUnit, ScreenshotRequest,
+    WindowControlAction, WindowControlRequest, WindowResizeRequest,
+};
 use fw_protocol::{ClientKind, Envelope, PROTOCOL_VERSION, ProtocolError};
 use fw_storage::{
     AppBranding, AppIdentity, AppPaths, Profile, RecentItemsFile, load_json_or_recover,
@@ -185,6 +189,12 @@ enum ConfigSub {
     },
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliResizeUnit {
+    Px,
+    Pt,
+}
+
 #[derive(Debug, Subcommand)]
 enum DebugSub {
     Screenshot {
@@ -207,6 +217,34 @@ enum DebugSub {
         target_id: String,
         #[arg(long)]
         action: String,
+        #[arg(long)]
+        timeout_ms: Option<u64>,
+    },
+    Resize {
+        #[arg(long)]
+        width: u32,
+        #[arg(long)]
+        height: u32,
+        #[arg(long, value_enum, default_value_t = CliResizeUnit::Px)]
+        unit: CliResizeUnit,
+        #[arg(long, default_value_t = true, action = ArgAction::Set)]
+        unmaximize: bool,
+        #[arg(long)]
+        allow_below_min: bool,
+        #[arg(long)]
+        timeout_ms: Option<u64>,
+    },
+    WakeUp {
+        #[arg(long)]
+        token: Option<String>,
+        #[arg(long)]
+        timeout_ms: Option<u64>,
+    },
+    Restore {
+        #[arg(long)]
+        timeout_ms: Option<u64>,
+    },
+    Unmaximize {
         #[arg(long)]
         timeout_ms: Option<u64>,
     },
@@ -764,6 +802,91 @@ async fn run_cli(
                 .map_err(|e| emit_client_err("ipc_error", e, compact))?;
                 print_ipc_response(&resp, compact)
             }
+            DebugSub::Resize {
+                width,
+                height,
+                unit,
+                unmaximize,
+                allow_below_min,
+                timeout_ms,
+            } => {
+                let req_timeout = timeout_ms.unwrap_or(cli.timeout_ms);
+                let resp = send_req(
+                    socket,
+                    &Req::Debug {
+                        request: DebugRequest::ResizeWindow(WindowResizeRequest {
+                            request_id: next_req_id("resize"),
+                            width: *width,
+                            height: *height,
+                            unit: match unit {
+                                CliResizeUnit::Px => ResizeUnit::Px,
+                                CliResizeUnit::Pt => ResizeUnit::Pt,
+                            },
+                            unmaximize: *unmaximize,
+                            allow_below_min: *allow_below_min,
+                            timeout_ms: req_timeout,
+                        }),
+                    },
+                    req_timeout.saturating_add(1_000),
+                )
+                .await
+                .map_err(|e| emit_client_err("ipc_error", e, compact))?;
+                print_ipc_response(&resp, compact)
+            }
+            DebugSub::WakeUp { token, timeout_ms } => {
+                let req_timeout = timeout_ms.unwrap_or(cli.timeout_ms);
+                let resp = send_req(
+                    socket,
+                    &Req::Debug {
+                        request: DebugRequest::WindowControl(WindowControlRequest {
+                            request_id: next_req_id("wake"),
+                            action: WindowControlAction::WakeUp,
+                            activation_token: token.clone(),
+                            timeout_ms: req_timeout,
+                        }),
+                    },
+                    req_timeout.saturating_add(1_000),
+                )
+                .await
+                .map_err(|e| emit_client_err("ipc_error", e, compact))?;
+                print_ipc_response(&resp, compact)
+            }
+            DebugSub::Restore { timeout_ms } => {
+                let req_timeout = timeout_ms.unwrap_or(cli.timeout_ms);
+                let resp = send_req(
+                    socket,
+                    &Req::Debug {
+                        request: DebugRequest::WindowControl(WindowControlRequest {
+                            request_id: next_req_id("restore"),
+                            action: WindowControlAction::Restore,
+                            activation_token: None,
+                            timeout_ms: req_timeout,
+                        }),
+                    },
+                    req_timeout.saturating_add(1_000),
+                )
+                .await
+                .map_err(|e| emit_client_err("ipc_error", e, compact))?;
+                print_ipc_response(&resp, compact)
+            }
+            DebugSub::Unmaximize { timeout_ms } => {
+                let req_timeout = timeout_ms.unwrap_or(cli.timeout_ms);
+                let resp = send_req(
+                    socket,
+                    &Req::Debug {
+                        request: DebugRequest::WindowControl(WindowControlRequest {
+                            request_id: next_req_id("unmax"),
+                            action: WindowControlAction::Unmaximize,
+                            activation_token: None,
+                            timeout_ms: req_timeout,
+                        }),
+                    },
+                    req_timeout.saturating_add(1_000),
+                )
+                .await
+                .map_err(|e| emit_client_err("ipc_error", e, compact))?;
+                print_ipc_response(&resp, compact)
+            }
         },
         SubCmd::Journal { sub } => match sub {
             JournalSub::Export { output } => {
@@ -971,6 +1094,8 @@ async fn run_mcp_bridge(socket: PathBuf, timeout_ms: u64) -> Result<(), String> 
             description: "Inspect status, recent errors, journal, and artifact paths".to_owned(),
             input_schema: json!({ "type": "object", "properties": {} }),
         },
+        window_resize_tool_def("manager_resize_window"),
+        window_control_tool_def("manager_window_control"),
     ];
 
     let config = McpServerConfig {
@@ -1061,6 +1186,32 @@ async fn run_mcp_bridge(socket: PathBuf, timeout_ms: u64) -> Result<(), String> 
                     )
                     .await,
                 ),
+                "manager_resize_window" => {
+                    match parse_window_resize_args(next_req_id("mcp-resize"), &args, timeout_ms) {
+                        Ok(request) => mcp_ipc_result(
+                            send_req(
+                                &sock,
+                                &Req::Debug { request },
+                                timeout_ms.saturating_add(1_000),
+                            )
+                            .await,
+                        ),
+                        Err(err) => mcp_text_result(err, true),
+                    }
+                }
+                "manager_window_control" => {
+                    match parse_window_control_args(next_req_id("mcp-winctl"), &args, timeout_ms) {
+                        Ok(request) => mcp_ipc_result(
+                            send_req(
+                                &sock,
+                                &Req::Debug { request },
+                                timeout_ms.saturating_add(1_000),
+                            )
+                            .await,
+                        ),
+                        Err(err) => mcp_text_result(err, true),
+                    }
+                }
                 other => mcp_text_result(format!("unknown MCP tool: {other}"), true),
             }
         }

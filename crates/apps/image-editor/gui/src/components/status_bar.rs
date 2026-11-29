@@ -5,7 +5,7 @@ use comp_egui_kit::{
 };
 use comp_egui_viewport::SemanticCollector;
 use editor_protocol::EditorState;
-use egui::{Align, Frame, Layout, Margin, Stroke, Ui};
+use egui::{Align, Frame, Layout, Margin, Ui};
 
 use super::{EditorUiIntent, TOOLBAR_BTN_SIZE, push_semantic};
 
@@ -21,10 +21,9 @@ pub fn render_status_bar(
     let mut intents = Vec::new();
     let pal = active_palette(ui.ctx());
 
-    Frame::new()
+    Frame::NONE
         .fill(pal.bg_surface)
         .inner_margin(Margin::symmetric(10, 4))
-        .stroke(Stroke::new(1.0, pal.border))
         .show(ui, |ui| {
             ui.set_min_height(24.0);
             ui.horizontal(|ui| {

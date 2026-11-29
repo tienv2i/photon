@@ -1,6 +1,6 @@
 # Post-Phase 9 Backlog — Verified Bugs & L1 Framework Roadmap
 
-> **Trạng thái**: Đã kiểm chứng trực tiếp trên mã nguồn (`2026-11-29`). **Mục #1 và #2 đã được sửa và kiểm chứng hoàn tất trong Phase 9E (`0.1.6-dev`)** theo yêu cầu bổ sung của người dùng; **mục #3 (L1 Process Supervisor & Cross-System Flow Control)** giữ nguyên trong backlog chờ RFC ở phase kế tiếp.
+> **Trạng thái**: Đã kiểm chứng trực tiếp trên mã nguồn (`2026-11-29`). **Mục #1 và #2 đã được sửa và kiểm chứng hoàn tất trong Phase 9E (`0.1.6-dev`)**; **mục #3 đã có lớp giao tiếp tiến trình con sơ bộ (`fw-shell::child`, `fw-ipc`) ở `photon-framework` trong Phase 10.3**, phần supervisor policy đầy đủ giữ trong backlog chờ RFC ở phase kế tiếp.
 
 ---
 

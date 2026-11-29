@@ -10,8 +10,8 @@ use comp_dir_scan::browser::{
     entry_name_matches_filter, format_bytes, format_modified_ms, thumb_card_min_width,
 };
 use comp_egui_kit::{
-    ButtonVariant, DetailsTableColumn, Icon, ListRowSpec, ThumbnailCardSpec, active_palette,
-    button, details_table_header, details_table_row, list_row, thumbnail_card,
+    ButtonVariant, DesignTokens, DetailsTableColumn, Icon, ListRowSpec, ThumbnailCardSpec,
+    active_palette, button, details_table_header, details_table_row, list_row, thumbnail_card,
 };
 use comp_egui_viewport::{SemanticCollector, ViewportSemanticNode};
 use egui::{ScrollArea, TextureId, Ui};
@@ -104,41 +104,35 @@ where
         scroll_to_path.and_then(|target| filtered.iter().position(|e| e.path == target));
 
     if state.entries.is_empty() {
-        ui.vertical_centered(|ui| {
-            ui.add_space(64.0);
-            ui.label(
-                egui::RichText::new("No folder open or folder is empty").color(pal.text_muted),
-            );
-            ui.add_space(10.0);
-            if button(
-                ui,
-                "Open Folder",
-                Some(Icon::FolderOpen),
-                ButtonVariant::Primary,
-                true,
-            )
-            .clicked()
-            {
-                intents.push(ManagerUiIntent::OpenFolderDialogRequested);
-            }
-        });
+        render_empty_stage_state(
+            ui,
+            state,
+            "manager_empty_stage_scroll",
+            "No folder open or folder is empty",
+            pal.text_muted,
+            true,
+            semantics,
+            &mut intents,
+        );
         return (visible_indices, intents);
     }
 
     if filtered.is_empty() {
-        ui.vertical_centered(|ui| {
-            ui.add_space(64.0);
-            let msg = if regex_error {
-                "Invalid regular expression in filter"
-            } else {
-                "No files match the active filter"
-            };
-            ui.label(egui::RichText::new(msg).color(if regex_error {
-                pal.danger
-            } else {
-                pal.text_muted
-            }));
-        });
+        let (msg, col) = if regex_error {
+            ("Invalid regular expression in filter", pal.danger)
+        } else {
+            ("No files match the active filter", pal.text_muted)
+        };
+        render_empty_stage_state(
+            ui,
+            state,
+            "manager_filtered_empty_stage_scroll",
+            msg,
+            col,
+            false,
+            semantics,
+            &mut intents,
+        );
         return (visible_indices, intents);
     }
 
@@ -380,6 +374,66 @@ where
     (visible_indices, intents)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn render_empty_stage_state(
+    ui: &mut Ui,
+    state: &ManagerState,
+    id_salt: &str,
+    message: &str,
+    color: egui::Color32,
+    show_open_folder: bool,
+    semantics: &mut SemanticCollector,
+    intents: &mut Vec<ManagerUiIntent>,
+) {
+    let stage_rect = ui.available_rect_before_wrap();
+    ScrollArea::vertical()
+        .id_salt((id_salt, state.current_folder.as_deref()))
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            let top_pad =
+                ((ui.available_height() - 120.0) * 0.35).clamp(DesignTokens::SPACE_MD, 96.0);
+            ui.vertical_centered(|ui| {
+                ui.add_space(top_pad);
+                ui.label(egui::RichText::new(message).color(color));
+                if show_open_folder {
+                    ui.add_space(DesignTokens::SPACE_SM);
+                    let open_resp = button(
+                        ui,
+                        "Open Folder",
+                        Some(Icon::FolderOpen),
+                        ButtonVariant::Primary,
+                        true,
+                    );
+                    semantics.record_response(
+                        "btn-empty-open-folder",
+                        "button",
+                        "Open Folder",
+                        &open_resp,
+                        false,
+                        None,
+                    );
+                    if open_resp.clicked() {
+                        intents.push(ManagerUiIntent::OpenFolderDialogRequested);
+                    }
+                }
+                ui.add_space(DesignTokens::SPACE_MD);
+            });
+        });
+    semantics.push(ViewportSemanticNode {
+        id: "manager-stage".to_owned(),
+        role: "region".to_owned(),
+        label: state
+            .current_folder
+            .clone()
+            .unwrap_or_else(|| "Manager Canvas".to_owned()),
+        rect: Some(stage_rect),
+        enabled: true,
+        selected: false,
+        visible: true,
+        value: Some(format!("0 items ({})", state.view_mode.as_str())),
+    });
+}
+
 fn handle_entry_interactions(
     resp: &egui::Response,
     entry: &ManagerEntry,
@@ -466,6 +520,64 @@ mod tests {
         assert!(
             visible.contains(&95),
             "expected row 95 to be scrolled into visible range, got {visible:?}"
+        );
+    }
+
+    #[test]
+    fn empty_folder_card_fills_viewport_and_keeps_open_button_inset() {
+        let ctx = egui::Context::default();
+        comp_egui_kit::install_builtin_noto(&ctx);
+        let state = ManagerState {
+            current_folder: Some("/tmp/empty".to_owned()),
+            ..Default::default()
+        };
+        let mut frame_rect = egui::Rect::NOTHING;
+        let mut btn_rect = egui::Rect::NOTHING;
+
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::Vec2::new(800.0, 500.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                let mut semantics = SemanticCollector::new();
+                frame_rect = egui::Frame::NONE
+                    .stroke(egui::Stroke::new(1.0, egui::Color32::GRAY))
+                    .show(ui, |ui| {
+                        ui.set_min_size(ui.available_size());
+                        let _ = render_manager_stage(
+                            ui,
+                            &state,
+                            &[],
+                            false,
+                            None,
+                            |_, _| None,
+                            &mut semantics,
+                        );
+                    })
+                    .response
+                    .rect;
+                if let Some(n) = semantics
+                    .nodes()
+                    .iter()
+                    .find(|n| n.id == "btn-empty-open-folder")
+                {
+                    btn_rect = n.rect.unwrap_or(egui::Rect::NOTHING);
+                }
+            },
+        );
+        out.textures_delta.clear();
+        assert!(
+            frame_rect.height() >= 480.0,
+            "empty stage wrapper must expand to full height: {frame_rect:?}"
+        );
+        assert!(
+            btn_rect != egui::Rect::NOTHING
+                && btn_rect.bottom() <= frame_rect.bottom() - DesignTokens::SPACE_MD,
+            "Open Folder button must keep bottom inset >= SPACE_MD from wrapper border: btn={btn_rect:?}, frame={frame_rect:?}"
         );
     }
 }

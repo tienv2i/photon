@@ -78,55 +78,33 @@ def main() -> int:
         for p in ws_pkgs.values()
         if "/crates/apps/" in p["manifest_path"].replace("\\", "/")
     )
+    all_gui_pkgs = {p for p in l3_pkgs if p.endswith("-gui")}
+    all_core_pkgs = {p for p in l3_pkgs if p.endswith("-core")}
+    all_host_pkgs = {p for p in l3_pkgs if p.endswith("-host")}
 
     errors: list[str] = []
 
     # 1. L3 isolation: non-GUI protocol/core/host/headless must have ZERO GUI deps
-    for non_gui_app_pkg in (
-        "viewer-protocol",
-        "viewer-core",
-        "viewer-host",
-        "viewer-headless",
-        "manager-protocol",
-        "manager-core",
-        "manager-host",
-        "manager-headless",
-        "editor-protocol",
-        "editor-core",
-        "editor-host",
-        "editor-headless",
-    ):
-        if non_gui_app_pkg in l3_pkgs:
+    for non_gui_app_pkg in l3_pkgs:
+        if non_gui_app_pkg.endswith(("-protocol", "-core", "-host", "-headless")):
             closure = cargo_tree_packages(non_gui_app_pkg, "normal,build") - {non_gui_app_pkg}
-            bad_gui = closure & (
-                FORBIDDEN_GUI_CRATES
-                | {"comp-egui-viewport", "viewer-gui", "manager-gui", "editor-gui"}
-            )
+            bad_gui = closure & (FORBIDDEN_GUI_CRATES | {"comp-egui-viewport"} | all_gui_pkgs)
             if bad_gui:
                 errors.append(
                     f"[L3 non-GUI] {non_gui_app_pkg} pulls GUI crates: {sorted(bad_gui)}"
                 )
 
     # 2. L3 lightweight CLIs must have ZERO GUI, ZERO image decoder, ZERO AppCore runtime
-    for cli_pkg in ("viewer-cli", "manager-cli", "editor-cli"):
-        if cli_pkg in l3_pkgs:
+    for cli_pkg in l3_pkgs:
+        if cli_pkg.endswith("-cli"):
             cli_closure = cargo_tree_packages(cli_pkg, "normal,build") - {cli_pkg}
             bad_cli = cli_closure & (
                 FORBIDDEN_GUI_CRATES
                 | FORBIDDEN_IMAGE_CRATES
-                | {
-                    "fw-runtime",
-                    "viewer-core",
-                    "viewer-host",
-                    "viewer-gui",
-                    "manager-core",
-                    "manager-host",
-                    "manager-gui",
-                    "editor-core",
-                    "editor-host",
-                    "editor-gui",
-                    "comp-egui-viewport",
-                }
+                | {"fw-runtime", "comp-egui-viewport"}
+                | all_core_pkgs
+                | all_host_pkgs
+                | all_gui_pkgs
             )
             if bad_cli:
                 errors.append(

@@ -57,6 +57,13 @@
    - `python3 scripts/verify_phase9_editor.py`
    - (Tuỳ chọn theo vùng chạm: `verify_phase4_open_and_formats.py`, `verify_phase5_glow_tiled_lod.py`, `bench_phase3_storage.py`)
 
+### 2.1 Thao tác Đặc biệt — Dừng và Nhờ Người dùng
+
+- **Agent tự làm**: build / test / clippy / script verify / screenshot / `ui-tree` / `debug resize` (với kích thước `>= min_inner_size` trên cửa sổ floating/maximized/fullscreen) / `debug wake-up` / `debug restore`.
+- **Phải dừng và nhờ người dùng**: thao tác kéo thả/gỡ tile cứng trên WM khi compositor từ chối resize, test dưới `min_inner_size` nếu không dùng cờ debug, đổi theme desktop trên WM, đổi resolution, sửa config người dùng, hoặc thao tác cần quyền root — nêu "cần gì – vì sao – cách làm – tiêu chí kiểm chứng", rồi chờ.
+- Không dựng workaround (Xvfb, DBus/WM script, `kwinrulesrc`, vá config người dùng) để đủ checklist; ghi `[manual]` + "chưa kiểm chứng + lý do" thay vì tuyên bố đạt.
+- Bản đầy đủ: `photon-framework/AGENTS.md` §2.1.
+
 ## 3. Versioning, Docs & Git sau mỗi Phase
 
 1. `python3 scripts/bump_version.py` (`0.<minor>.<patch>-<stage>`, không nhảy lên `1.0.0`) + đồng bộ `Cargo.lock`.
@@ -74,3 +81,4 @@
 6. **Modal Layering & Resize**: Backdrop `Order::Middle` dưới Dialog `Order::Foreground`; modal cấp 2 `Order::Tooltip`; resize dialog chỉ qua góc dưới phải.
 7. **Toggle Popover (`popup_menu_with_options`)**: Truyền `trigger_rect` (nhấn 1 mở, nhấn 2 đóng), dùng `trailing_check: true` + `stay_open_ids`.
 8. **Dialog Footer & Deferred Staged Draft (`DialogFooterSpec`)**: Mặc định dialog cấu hình dùng `DialogFooterSpec::restore_ok_cancel_apply` (`Restore Default` trái `---` `OK` | `Cancel` | `Apply` phải); mọi widget chỉ cập nhật `draft` cho tới khi bấm `Apply` hoặc `OK`.
+9. **Spacing & Border Model theo app**: **Card/Dashboard** cho Viewer & Manager, **Seamless IDE Dock** cho Editor. Không dùng chung một bộ luật cho cả 3 app; đọc chi tiết trong `crates/apps/image-{viewer,manager,editor}/AGENTS.md` (đã tách riêng để tiết kiệm context), primitive/style do `comp-egui-kit::sidebar` ở repo framework sở hữu. Border không thay thế gap/padding.

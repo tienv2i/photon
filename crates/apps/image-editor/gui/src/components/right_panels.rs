@@ -5,11 +5,11 @@ use std::collections::HashMap;
 
 use comp_egui_kit::sidebar::MIN_SIDEBAR_PANEL_HEIGHT;
 use comp_egui_kit::{
-    DesignTokens, FloatingPanelPlacement, Icon, ScrubberSpec, SidebarPanelOutcome,
-    SidebarPanelSpec, SidebarPanelTab, SidebarSide, active_palette, floating_panel,
-    floating_panel_tabbed, labeled_scrubber, paint_alpha_checkerboard, paint_icon,
-    sidebar_container_side, sidebar_panel, sidebar_panel_tabbed, sidebar_splitter,
-    toolbar_icon_button, truncated_label,
+    DesignTokens, FloatingPanelPlacement, Icon, PanelChrome, ScrubberSpec, SidebarDockStyle,
+    SidebarPanelOutcome, SidebarPanelSpec, SidebarPanelTab, SidebarSide, active_palette,
+    floating_panel, floating_panel_tabbed, labeled_scrubber, paint_alpha_checkerboard, paint_icon,
+    sidebar_container_side_styled, sidebar_panel, sidebar_panel_tabbed, sidebar_seamless_splitter,
+    sidebar_spring, sidebar_spring_reserving, toolbar_icon_button, truncated_label,
 };
 use comp_egui_viewport::SemanticCollector;
 use editor_core::{SharedDocumentStore, fetch_layer_thumbnail};
@@ -79,28 +79,28 @@ pub fn render_right_panels(
         },
     ];
 
-    // The outer sidebar dock wraps its content in a ScrollArea; `ui.available_height()` inside
-    // that closure follows the *content* height and would feed back into our panel sizing. Use
-    // the height available to the dock itself (minus its frame insets) as the stable budget.
-    let dock_h = (ui.available_height() - top_inset_pt - bottom_inset_pt - 4.0).max(180.0);
-
     let docked_w = if !docked.is_empty() {
-        let panel_resp = sidebar_container_side(
+        let panel_resp = sidebar_container_side_styled(
             ui,
             "editor_right_sidebar",
             SidebarSide::Right,
+            SidebarDockStyle::Seamless,
             top_inset_pt,
             bottom_inset_pt,
             default_width,
             220.0..=560.0,
             |ui| {
+                // Seamless dock container does not wrap in an outer ScrollArea, so `available_height()`
+                // is the exact viewport budget for the dock.
+                let dock_h = ui.available_height().max(180.0);
                 let mut dock = std::mem::take(&mut prefs.right_dock);
                 let ordered = dock.docked_visible_ids(&active);
                 let total = ordered.len();
                 let collapsed_count = ordered.iter().filter(|&&id| dock.is_collapsed(id)).count();
                 let expanded_count = total.saturating_sub(collapsed_count).max(1);
-                let gap_total = total.saturating_sub(1) as f32 * 8.0;
-                let header_total = collapsed_count as f32 * (MIN_SIDEBAR_PANEL_HEIGHT + 10.0);
+                // Seamless dock: zero outer gutter, collapsed flat section header is 30pt.
+                let gap_total = 0.0_f32;
+                let header_total = collapsed_count as f32 * MIN_SIDEBAR_PANEL_HEIGHT;
                 let body_total = (dock_h - gap_total - header_total).max(160.0);
                 let share = body_total / expanded_count as f32;
                 let mut allocated = 0.0_f32;
@@ -110,24 +110,13 @@ pub fn render_right_panels(
                 let mut pin_id: Option<(String, bool)> = None;
                 let mut float_id: Option<(String, bool)> = None;
                 let mut move_req: Option<(String, isize)> = None;
+                let mut prev_panel: Option<(&'static str, Rect)> = None;
+                let mut pending_seams: Vec<(&'static str, &'static str, f32, egui::Rangef)> =
+                    Vec::new();
 
                 for (idx, &id) in ordered.iter().enumerate() {
-                    if idx > 0 {
-                        let prev_id = ordered[idx - 1];
-                        let (dy, reset) = sidebar_splitter(ui, &format!("right_{prev_id}__{id}"));
-                        if reset {
-                            dock.clear_split_height(prev_id);
-                        } else if dy.abs() > 0.25 {
-                            let base_h = dock.split_height(prev_id).unwrap_or(share);
-                            let min_h = MIN_SIDEBAR_PANEL_HEIGHT + 24.0;
-                            let max_h = (body_total - min_h).max(min_h);
-                            let next_h = (base_h + dy).clamp(min_h, max_h);
-                            if (next_h - max_h).abs() < 1.0 && dy > 0.0 {
-                                dock.clear_split_height(prev_id);
-                            } else {
-                                dock.set_split_height(prev_id, next_h);
-                            }
-                        }
+                    if let Some((prev_id, prev_rect)) = prev_panel {
+                        pending_seams.push((prev_id, id, prev_rect.bottom(), prev_rect.x_range()));
                     }
 
                     let mut collapsed = dock.is_collapsed(id);
@@ -175,6 +164,7 @@ pub fn render_right_panels(
                             render_layers_body(ui, state, layers_ui, &mut intents, semantics)
                         })
                     };
+                    prev_panel = Some((id, out.response.rect));
                     prefs.active_utility_tab = active_tab;
                     push_semantic(
                         semantics,
@@ -217,6 +207,29 @@ pub fn render_right_panels(
                     }
                     if out.move_delta != 0 {
                         move_req = Some((id.to_owned(), out.move_delta));
+                    }
+                }
+
+                // Render Seamless splitter hairlines + overlay hit strips after panels so `(upper.bottom() - lower.top()) == 0`.
+                for (prev_id, next_id, seam_y, x_range) in pending_seams {
+                    let (dy, reset) = sidebar_seamless_splitter(
+                        ui,
+                        &format!("right_{prev_id}__{next_id}"),
+                        seam_y,
+                        x_range,
+                    );
+                    if reset {
+                        dock.clear_split_height(prev_id);
+                    } else if dy.abs() > 0.25 {
+                        let base_h = dock.split_height(prev_id).unwrap_or(share);
+                        let min_h = MIN_SIDEBAR_PANEL_HEIGHT + 24.0;
+                        let max_h = (body_total - min_h).max(min_h);
+                        let next_h = (base_h + dy).clamp(min_h, max_h);
+                        if (next_h - max_h).abs() < 1.0 && dy > 0.0 {
+                            dock.clear_split_height(prev_id);
+                        } else {
+                            dock.set_split_height(prev_id, next_h);
+                        }
                     }
                 }
 
@@ -342,6 +355,11 @@ fn make_panel_spec<'a>(
     max_height_pt: Option<f32>,
     tabs: &'a [SidebarPanelTab<'a>],
 ) -> SidebarPanelSpec<'a> {
+    let chrome = if floating {
+        PanelChrome::Card
+    } else {
+        PanelChrome::Seamless
+    };
     match id {
         "layers" => SidebarPanelSpec {
             id,
@@ -350,6 +368,7 @@ fn make_panel_spec<'a>(
             pinned,
             allow_floating: true,
             floating,
+            chrome,
             min_height_pt,
             max_height_pt,
             ..Default::default()
@@ -362,6 +381,7 @@ fn make_panel_spec<'a>(
             pinned,
             allow_floating: true,
             floating,
+            chrome,
             min_height_pt,
             max_height_pt,
             ..Default::default()
@@ -471,6 +491,17 @@ fn render_tool_options_body(
             );
         }
     }
+
+    // Keep the tool controls top-aligned and let the blank remainder fill the docked panel.
+    sidebar_spring(ui);
+}
+
+/// Height of the trailing divider + control row so the spring can leave exactly that much room
+/// and pin the controls to the bottom of the panel without changing the controls themselves.
+fn layer_controls_reserve(ui: &Ui) -> f32 {
+    // 3 item spacings + gap(6) + separator(6) + gap(4) + control row + 4pt DPI/frame cushion
+    // so `controls.bottom() <= panel.bottom() - 8.0` holds cleanly at 1.25x DPI.
+    6.0 + 6.0 + 4.0 + 4.0 + 3.0 * ui.spacing().item_spacing.y + TOOLBAR_BTN_SIZE
 }
 
 fn render_layers_body(
@@ -487,6 +518,7 @@ fn render_layers_body(
                 .size(DesignTokens::TEXT_CAPTION)
                 .color(pal.text_muted),
         );
+        sidebar_spring(ui);
         return;
     };
 
@@ -768,6 +800,10 @@ fn render_layers_body(
         }));
     }
 
+    // Slack between the layer list and the control row: the list keeps its size, the controls
+    // stay pinned to the bottom of the docked panel, and only this gap stretches.
+    sidebar_spring_reserving(ui, layer_controls_reserve(ui));
+
     ui.add_space(6.0);
     ui.separator();
     ui.add_space(4.0);
@@ -975,6 +1011,7 @@ fn render_history_body(
                 .size(DesignTokens::TEXT_CAPTION)
                 .color(pal.text_muted),
         );
+        sidebar_spring(ui);
         return;
     };
 
@@ -1060,4 +1097,8 @@ fn render_history_body(
                 }
             }
         });
+
+    // Few entries -> the list shrinks to content and this spring takes the remainder; many
+    // entries -> the list scrolls and the spring collapses to zero.
+    sidebar_spring(ui);
 }

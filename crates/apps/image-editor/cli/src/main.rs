@@ -19,11 +19,15 @@ use editor_protocol::{
 };
 use fw_automation::{parse_scenario, run_scenario_over_ipc};
 use fw_cli::{
-    McpServerConfig, McpToolDef, mcp_ipc_result, mcp_text_result, next_req_id, print_ipc_response,
-    print_json, serve_mcp_stdio,
+    McpServerConfig, McpToolDef, mcp_ipc_result, mcp_text_result, next_req_id,
+    parse_window_control_args, parse_window_resize_args, print_ipc_response, print_json,
+    serve_mcp_stdio, window_control_tool_def, window_resize_tool_def,
 };
 use fw_ipc::{IpcRequest, IpcResponse, send_once_timeout};
-use fw_observe::{DebugRequest, DebugResponse, GuiActionRequest, ScreenshotRequest};
+use fw_observe::{
+    DebugRequest, DebugResponse, GuiActionRequest, ResizeUnit, ScreenshotRequest,
+    WindowControlAction, WindowControlRequest, WindowResizeRequest,
+};
 use fw_protocol::{ClientKind, Envelope, PROTOCOL_VERSION, ProtocolError};
 use fw_storage::{
     AppBranding, AppIdentity, AppPaths, Profile, load_json_or_recover, write_bytes_atomically,
@@ -164,6 +168,12 @@ enum ConfigSub {
     },
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliResizeUnit {
+    Px,
+    Pt,
+}
+
 #[derive(Debug, Subcommand)]
 enum DebugSub {
     Screenshot {
@@ -185,6 +195,34 @@ enum DebugSub {
         target: String,
         #[arg(long, default_value = "click")]
         action: String,
+        #[arg(long)]
+        timeout_ms: Option<u64>,
+    },
+    Resize {
+        #[arg(long)]
+        width: u32,
+        #[arg(long)]
+        height: u32,
+        #[arg(long, value_enum, default_value_t = CliResizeUnit::Px)]
+        unit: CliResizeUnit,
+        #[arg(long, default_value_t = true, action = ArgAction::Set)]
+        unmaximize: bool,
+        #[arg(long)]
+        allow_below_min: bool,
+        #[arg(long)]
+        timeout_ms: Option<u64>,
+    },
+    WakeUp {
+        #[arg(long)]
+        token: Option<String>,
+        #[arg(long)]
+        timeout_ms: Option<u64>,
+    },
+    Restore {
+        #[arg(long)]
+        timeout_ms: Option<u64>,
+    },
+    Unmaximize {
         #[arg(long)]
         timeout_ms: Option<u64>,
     },
@@ -534,6 +572,55 @@ fn handle_debug_sub(
             }),
             None,
         ),
+        DebugSub::Resize {
+            width,
+            height,
+            unit,
+            unmaximize,
+            allow_below_min,
+            timeout_ms,
+        } => (
+            DebugRequest::ResizeWindow(WindowResizeRequest {
+                request_id: next_req_id("resize"),
+                width,
+                height,
+                unit: match unit {
+                    CliResizeUnit::Px => ResizeUnit::Px,
+                    CliResizeUnit::Pt => ResizeUnit::Pt,
+                },
+                unmaximize,
+                allow_below_min,
+                timeout_ms: timeout_ms.unwrap_or(3000),
+            }),
+            None,
+        ),
+        DebugSub::WakeUp { token, timeout_ms } => (
+            DebugRequest::WindowControl(WindowControlRequest {
+                request_id: next_req_id("wake"),
+                action: WindowControlAction::WakeUp,
+                activation_token: token,
+                timeout_ms: timeout_ms.unwrap_or(3000),
+            }),
+            None,
+        ),
+        DebugSub::Restore { timeout_ms } => (
+            DebugRequest::WindowControl(WindowControlRequest {
+                request_id: next_req_id("restore"),
+                action: WindowControlAction::Restore,
+                activation_token: None,
+                timeout_ms: timeout_ms.unwrap_or(3000),
+            }),
+            None,
+        ),
+        DebugSub::Unmaximize { timeout_ms } => (
+            DebugRequest::WindowControl(WindowControlRequest {
+                request_id: next_req_id("unmax"),
+                action: WindowControlAction::Unmaximize,
+                activation_token: None,
+                timeout_ms: timeout_ms.unwrap_or(3000),
+            }),
+            None,
+        ),
     };
     let req: IpcRequest<EditorCommand, EditorQuery> = IpcRequest::Debug { request: debug_req };
     match send_ipc(rt, socket, timeout, &req) {
@@ -603,6 +690,8 @@ fn run_mcp(rt: &tokio::runtime::Runtime, socket: PathBuf, timeout: Duration) -> 
                 "required": ["command"]
             }),
         },
+        window_resize_tool_def("editor_resize_window"),
+        window_control_tool_def("editor_window_control"),
     ];
 
     let cfg = McpServerConfig {
@@ -659,6 +748,40 @@ fn run_mcp(rt: &tokio::runtime::Runtime, socket: PathBuf, timeout: Duration) -> 
                                 .to_string(),
                             true,
                         ),
+                    }
+                }
+                "editor_resize_window" => {
+                    match parse_window_resize_args(
+                        next_req_id("mcp-resize"),
+                        &args,
+                        timeout.as_millis() as u64,
+                    ) {
+                        Ok(debug_req) => {
+                            let req: IpcRequest<EditorCommand, EditorQuery> =
+                                IpcRequest::Debug { request: debug_req };
+                            let resp: Result<IpcResponse<EditorEvent>, String> =
+                                send_once_timeout(&socket, &req, Duration::from_secs(2), timeout)
+                                    .await;
+                            mcp_ipc_result(resp)
+                        }
+                        Err(err) => mcp_text_result(err, true),
+                    }
+                }
+                "editor_window_control" => {
+                    match parse_window_control_args(
+                        next_req_id("mcp-winctl"),
+                        &args,
+                        timeout.as_millis() as u64,
+                    ) {
+                        Ok(debug_req) => {
+                            let req: IpcRequest<EditorCommand, EditorQuery> =
+                                IpcRequest::Debug { request: debug_req };
+                            let resp: Result<IpcResponse<EditorEvent>, String> =
+                                send_once_timeout(&socket, &req, Duration::from_secs(2), timeout)
+                                    .await;
+                            mcp_ipc_result(resp)
+                        }
+                        Err(err) => mcp_text_result(err, true),
                     }
                 }
                 _ => mcp_text_result(format!("unknown tool '{name}'"), true),

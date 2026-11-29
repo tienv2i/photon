@@ -21,8 +21,9 @@ use comp_egui_kit::{
     set_use_svg_icons, setting_dimensions_row, setting_row,
 };
 use comp_egui_viewport::{
-    SemanticCollector, ViewportSemanticNode, compute_scroll_zoom_factor,
-    request_viewport_screenshot,
+    SemanticCollector, ViewportSemanticNode, WindowCommandController, WindowCommandOutcome,
+    WindowCommandSpec, WindowControlKind, WindowResizeSpec, WindowResizeUnit,
+    compute_scroll_zoom_factor, request_viewport_screenshot,
 };
 use comp_image::encode_png_rgba8;
 use comp_open::{
@@ -43,7 +44,8 @@ use eframe::egui;
 use egui::{Key, PointerButton, Pos2, Rect, TextEdit, Vec2};
 use fw_observe::{
     DebugRouter, GuiActionRequest, GuiDebugCommand, GuiDebugReceiver, MilestoneTracker, RectBounds,
-    ScreenshotArtifact, ScreenshotRequest, SemanticNode, UiTreeReport,
+    ResizeUnit, ScreenshotArtifact, ScreenshotRequest, SemanticNode, UiTreeReport,
+    WindowControlAction, WindowGeometryReport,
 };
 use fw_protocol::{
     ClientKind, ERR_BARRIER_UNMET, ERR_INVALID_REQUEST, ERR_TARGET_UNAVAILABLE, Envelope,
@@ -68,6 +70,36 @@ use ui_prefs::{EditorUiPrefs, load_editor_ui_state, save_editor_ui_state};
 const MAX_SCREENSHOT_ARTIFACT_BYTES: usize = 32 * 1024 * 1024;
 /// Outer width of the left tool rail panel: 36pt content + 2×5pt frame margin + 2×1pt stroke.
 const RAIL_PANEL_WIDTH: f32 = 48.0;
+
+enum PendingWindowReply {
+    Geometry {
+        request_id: String,
+        reply: oneshot::Sender<Result<WindowGeometryReport, ProtocolError>>,
+    },
+    Action {
+        reply: oneshot::Sender<Result<bool, ProtocolError>>,
+    },
+}
+
+fn parse_resize_spec(
+    raw: &str,
+    unit: WindowResizeUnit,
+    min_inner_size_pt: [f32; 2],
+    timeout_ms: u64,
+) -> Option<WindowCommandSpec> {
+    let mut parts = raw.split(',');
+    let w = parts.next()?.trim().parse::<u32>().ok()?;
+    let h = parts.next()?.trim().parse::<u32>().ok()?;
+    Some(WindowCommandSpec::Resize(WindowResizeSpec {
+        width: w,
+        height: h,
+        unit,
+        unmaximize: true,
+        allow_below_min: false,
+        min_inner_size_pt,
+        timeout: Duration::from_millis(timeout_ms.clamp(50, 30_000)),
+    }))
+}
 
 #[derive(Debug, Parser)]
 #[command(
@@ -177,6 +209,8 @@ struct EditorEguiApp {
         GuiActionRequest,
         oneshot::Sender<Result<bool, ProtocolError>>,
     )>,
+    window_ctl: WindowCommandController,
+    pending_window_cmd: Option<PendingWindowReply>,
     frame_id: u64,
     first_frame_logged: bool,
     is_fullscreen: bool,
@@ -560,6 +594,58 @@ impl EditorEguiApp {
                     self.pending_actions.push((request, reply));
                     ctx.request_repaint();
                 }
+                GuiDebugCommand::ResizeWindow { request, reply } => {
+                    let min_w = f32::from(self.config.workspace.min_width_pt.max(640));
+                    let min_h = f32::from(self.config.workspace.min_height_pt.max(420));
+                    let spec = WindowCommandSpec::Resize(WindowResizeSpec {
+                        width: request.width,
+                        height: request.height,
+                        unit: match request.unit {
+                            ResizeUnit::Px => WindowResizeUnit::PhysicalPx,
+                            ResizeUnit::Pt => WindowResizeUnit::LogicalPt,
+                        },
+                        unmaximize: request.unmaximize,
+                        allow_below_min: request.allow_below_min,
+                        min_inner_size_pt: [min_w, min_h],
+                        timeout: Duration::from_millis(request.timeout_ms.clamp(50, 30_000)),
+                    });
+                    if let Some(WindowCommandOutcome::Failed { code, message }) =
+                        self.window_ctl.enqueue(spec)
+                    {
+                        let _ = reply.send(Err(ProtocolError::new(code, message)));
+                    } else {
+                        self.pending_window_cmd = Some(PendingWindowReply::Geometry {
+                            request_id: request.request_id,
+                            reply,
+                        });
+                        ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
+                        ctx.request_repaint();
+                    }
+                }
+                GuiDebugCommand::WindowControl { request, reply } => {
+                    let spec = WindowCommandSpec::Control {
+                        kind: match request.action {
+                            WindowControlAction::WakeUp => WindowControlKind::WakeUp,
+                            WindowControlAction::Restore => WindowControlKind::Restore,
+                            WindowControlAction::Unmaximize => WindowControlKind::Unmaximize,
+                            WindowControlAction::Maximize => WindowControlKind::Maximize,
+                            WindowControlAction::Minimize => WindowControlKind::Minimize,
+                        },
+                        timeout: Duration::from_millis(request.timeout_ms.clamp(50, 30_000)),
+                    };
+                    if let Some(WindowCommandOutcome::Failed { code, message }) =
+                        self.window_ctl.enqueue(spec)
+                    {
+                        let _ = reply.send(Err(ProtocolError::new(code, message)));
+                    } else {
+                        self.pending_window_cmd = Some(PendingWindowReply::Geometry {
+                            request_id: request.request_id,
+                            reply,
+                        });
+                        ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
+                        ctx.request_repaint();
+                    }
+                }
             }
         }
     }
@@ -608,6 +694,67 @@ impl EditorEguiApp {
         }
 
         for (req, tx) in self.pending_actions.drain(..) {
+            if req.target_id == "window-root" || req.target_id == "main" {
+                let min_w = f32::from(self.config.workspace.min_width_pt.max(640));
+                let min_h = f32::from(self.config.workspace.min_height_pt.max(420));
+                let spec = if let Some(rest) = req.action.strip_prefix("resize_pt:") {
+                    parse_resize_spec(
+                        rest,
+                        WindowResizeUnit::LogicalPt,
+                        [min_w, min_h],
+                        req.timeout_ms,
+                    )
+                } else if let Some(rest) = req
+                    .action
+                    .strip_prefix("resize_px:")
+                    .or_else(|| req.action.strip_prefix("resize:"))
+                {
+                    parse_resize_spec(
+                        rest,
+                        WindowResizeUnit::PhysicalPx,
+                        [min_w, min_h],
+                        req.timeout_ms,
+                    )
+                } else {
+                    match req.action.as_str() {
+                        "wake_up" => Some(WindowCommandSpec::Control {
+                            kind: WindowControlKind::WakeUp,
+                            timeout: Duration::from_millis(req.timeout_ms.clamp(50, 30_000)),
+                        }),
+                        "restore" => Some(WindowCommandSpec::Control {
+                            kind: WindowControlKind::Restore,
+                            timeout: Duration::from_millis(req.timeout_ms.clamp(50, 30_000)),
+                        }),
+                        "unmaximize" => Some(WindowCommandSpec::Control {
+                            kind: WindowControlKind::Unmaximize,
+                            timeout: Duration::from_millis(req.timeout_ms.clamp(50, 30_000)),
+                        }),
+                        _ => None,
+                    }
+                };
+                match spec {
+                    Some(spec) => {
+                        if let Some(WindowCommandOutcome::Failed { code, message }) =
+                            self.window_ctl.enqueue(spec)
+                        {
+                            let _ = tx.send(Err(ProtocolError::new(code, message)));
+                        } else {
+                            self.pending_window_cmd =
+                                Some(PendingWindowReply::Action { reply: tx });
+                            ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
+                            ctx.request_repaint();
+                        }
+                    }
+                    None => {
+                        let _ = tx.send(Err(ProtocolError::new(
+                            ERR_INVALID_REQUEST,
+                            format!("unsupported window action: {}", req.action),
+                        )));
+                    }
+                }
+                continue;
+            }
+
             if req.target_id == "editor-canvas-stage" {
                 let mut handled = true;
                 if let Some(rest) = req.action.strip_prefix("pan:") {
@@ -747,6 +894,48 @@ impl EditorEguiApp {
             }
         }
 
+        if let Some(outcome) = self.window_ctl.step(ctx)
+            && let Some(pending) = self.pending_window_cmd.take()
+        {
+            match (outcome, pending) {
+                (
+                    WindowCommandOutcome::Completed(snap),
+                    PendingWindowReply::Geometry { request_id, reply },
+                ) => {
+                    let _ = reply.send(Ok(WindowGeometryReport {
+                        request_id,
+                        window_id: "main".to_owned(),
+                        width_px: snap.width_px,
+                        height_px: snap.height_px,
+                        width_pt: snap.width_pt,
+                        height_pt: snap.height_pt,
+                        pixels_per_point: snap.pixels_per_point,
+                        visible: snap.visible,
+                        minimized: snap.minimized,
+                        maximized: snap.maximized,
+                        fullscreen: snap.fullscreen,
+                        focused: snap.focused,
+                        elapsed_ms: snap.elapsed_ms,
+                    }));
+                }
+                (WindowCommandOutcome::Completed(_), PendingWindowReply::Action { reply }) => {
+                    let _ = reply.send(Ok(true));
+                }
+                (
+                    WindowCommandOutcome::Failed { code, message },
+                    PendingWindowReply::Geometry { reply, .. },
+                ) => {
+                    let _ = reply.send(Err(ProtocolError::new(code, message)));
+                }
+                (
+                    WindowCommandOutcome::Failed { code, message },
+                    PendingWindowReply::Action { reply },
+                ) => {
+                    let _ = reply.send(Err(ProtocolError::new(code, message)));
+                }
+            }
+        }
+
         let now = Instant::now();
         while let Some(front) = self.pending_screenshots.front() {
             if now >= front.deadline {
@@ -831,6 +1020,18 @@ impl eframe::App for EditorEguiApp {
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
         if !self.injected_events.is_empty() {
             raw_input.events.append(&mut self.injected_events);
+        }
+    }
+
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.drain_debug_commands(ctx);
+        if self.pending_window_cmd.is_some()
+            || !self.pending_screenshots.is_empty()
+            || !self.pending_ui_trees.is_empty()
+            || !self.pending_actions.is_empty()
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
+            ctx.request_repaint();
         }
     }
 
@@ -970,9 +1171,12 @@ impl eframe::App for EditorEguiApp {
         let mut all_intents = Vec::new();
         let mut prefs_changed = false;
 
-        let top_h = egui::Panel::top("editor_top_bar")
-            .frame(egui::Frame::NONE)
+        let pal = comp_egui_kit::active_palette(&ctx);
+        egui::Panel::top("editor_top_bar")
+            .frame(egui::Frame::NONE.fill(pal.bg_surface))
+            .show_separator_line(false)
             .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
                 let (intents, changed) = render_top_bar(
                     &ctx,
                     ui,
@@ -993,13 +1197,11 @@ impl eframe::App for EditorEguiApp {
                 }
                 let tab_intents = render_doc_tabs(ui, &state, &mut semantics);
                 all_intents.extend(tab_intents);
-            })
-            .response
-            .rect
-            .height();
+            });
 
-        let bot_h = egui::Panel::bottom("editor_status_bar")
-            .frame(egui::Frame::NONE)
+        egui::Panel::bottom("editor_status_bar")
+            .frame(egui::Frame::NONE.fill(pal.bg_surface))
+            .show_separator_line(true)
             .show(ui, |ui| {
                 let st_intents = render_status_bar(
                     ui,
@@ -1011,13 +1213,10 @@ impl eframe::App for EditorEguiApp {
                     &mut semantics,
                 );
                 all_intents.extend(st_intents);
-            })
-            .response
-            .rect
-            .height();
+            });
 
         egui::Panel::left("editor_tool_rail")
-            .frame(egui::Frame::NONE.fill(comp_egui_kit::active_palette(&ctx).bg_surface))
+            .frame(egui::Frame::NONE.fill(pal.bg_surface))
             .resizable(false)
             .exact_size(RAIL_PANEL_WIDTH)
             .show(ui, |ui| {
@@ -1046,8 +1245,8 @@ impl eframe::App for EditorEguiApp {
                 &mut self.prefs,
                 &mut layers_ui,
                 f32::from(self.config.workspace.right_sidebar_width),
-                top_h,
-                bot_h,
+                0.0,
+                0.0,
                 self.zoom,
                 &mut semantics,
             )
@@ -1543,6 +1742,8 @@ fn main() -> ExitCode {
                 pending_screenshots: VecDeque::new(),
                 pending_ui_trees: Vec::new(),
                 pending_actions: Vec::new(),
+                window_ctl: WindowCommandController::new(),
+                pending_window_cmd: None,
                 frame_id: 0,
                 first_frame_logged: false,
                 is_fullscreen: false,

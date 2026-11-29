@@ -28,8 +28,9 @@ use comp_egui_kit::{
 };
 use comp_egui_viewport::{
     GenerationTextureCache, SemanticCollector, StartupWindowFitInput, TiledViewportPool,
-    ViewportSemanticNode, compute_startup_window_fit, compute_top_bottom_bar_overlap,
-    request_viewport_screenshot, rotation_deg_to_quarters,
+    ViewportSemanticNode, WindowCommandController, WindowCommandOutcome, WindowCommandSpec,
+    WindowControlKind, WindowResizeSpec, WindowResizeUnit, compute_startup_window_fit,
+    compute_top_bottom_bar_overlap, request_viewport_screenshot, rotation_deg_to_quarters,
 };
 use comp_image::{
     ColorAdjustLut, ColorAdjustParams, encode_png_rgba8, probe_oriented_dimensions, transform_rgba8,
@@ -50,7 +51,8 @@ use components::{
 use egui::{Key, PointerButton};
 use fw_observe::{
     DebugRouter, GuiActionRequest, GuiDebugCommand, GuiDebugReceiver, MilestoneTracker, RectBounds,
-    ScreenshotArtifact, ScreenshotRequest, SemanticNode, UiTreeReport,
+    ResizeUnit, ScreenshotArtifact, ScreenshotRequest, SemanticNode, UiTreeReport,
+    WindowControlAction, WindowGeometryReport,
 };
 use fw_protocol::{
     ClientKind, ERR_BARRIER_UNMET, ERR_INVALID_REQUEST, ERR_TARGET_UNAVAILABLE, Envelope,
@@ -78,6 +80,36 @@ use viewer_protocol::{
 
 const MAX_SCREENSHOT_ARTIFACT_BYTES: usize = 32 * 1024 * 1024;
 const SCREENSHOT_WAIT_THUMBS_TAG: &str = "root+filmstrip";
+
+enum PendingWindowReply {
+    Geometry {
+        request_id: String,
+        reply: oneshot::Sender<Result<WindowGeometryReport, ProtocolError>>,
+    },
+    Action {
+        reply: oneshot::Sender<Result<bool, ProtocolError>>,
+    },
+}
+
+fn parse_resize_spec(
+    raw: &str,
+    unit: WindowResizeUnit,
+    min_inner_size_pt: [f32; 2],
+    timeout_ms: u64,
+) -> Option<WindowCommandSpec> {
+    let mut parts = raw.split(',');
+    let w = parts.next()?.trim().parse::<u32>().ok()?;
+    let h = parts.next()?.trim().parse::<u32>().ok()?;
+    Some(WindowCommandSpec::Resize(WindowResizeSpec {
+        width: w,
+        height: h,
+        unit,
+        unmaximize: true,
+        allow_below_min: false,
+        min_inner_size_pt,
+        timeout: Duration::from_millis(timeout_ms.clamp(50, 30_000)),
+    }))
+}
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum CliIoMode {
@@ -222,6 +254,8 @@ struct ViewerEguiApp {
         GuiActionRequest,
         oneshot::Sender<Result<bool, ProtocolError>>,
     )>,
+    window_ctl: WindowCommandController,
+    pending_window_cmd: Option<PendingWindowReply>,
     frame_id: u64,
     rendered_revision: u64,
     rendered_generation: u64,
@@ -625,6 +659,70 @@ impl ViewerEguiApp {
                 GuiDebugCommand::PerformAction { request, reply } => {
                     self.pending_actions.push((request, reply));
                 }
+                GuiDebugCommand::ResizeWindow { request, reply } => {
+                    let min_w = self.config.window.min_width_pt.max(380) as f32;
+                    let min_h = self.config.window.min_height_pt.max(300) as f32;
+                    let spec = WindowCommandSpec::Resize(WindowResizeSpec {
+                        width: request.width,
+                        height: request.height,
+                        unit: match request.unit {
+                            ResizeUnit::Px => WindowResizeUnit::PhysicalPx,
+                            ResizeUnit::Pt => WindowResizeUnit::LogicalPt,
+                        },
+                        unmaximize: request.unmaximize,
+                        allow_below_min: request.allow_below_min,
+                        min_inner_size_pt: [min_w, min_h],
+                        timeout: Duration::from_millis(request.timeout_ms.clamp(50, 30_000)),
+                    });
+                    if let Some(WindowCommandOutcome::Failed { code, message }) =
+                        self.window_ctl.enqueue(spec)
+                    {
+                        let _ = reply.send(Err(ProtocolError::new(code, message)));
+                    } else {
+                        self.startup_fit_done = true;
+                        self.pending_window_cmd = Some(PendingWindowReply::Geometry {
+                            request_id: request.request_id,
+                            reply,
+                        });
+                    }
+                }
+                GuiDebugCommand::WindowControl { request, reply } => {
+                    if matches!(
+                        request.action,
+                        WindowControlAction::WakeUp | WindowControlAction::Restore
+                    ) {
+                        if let Some(tok) =
+                            request.activation_token.as_ref().filter(|t| !t.is_empty())
+                            && let Ok(mut g) = self.pending_activation_token.lock()
+                        {
+                            *g = Some(tok.clone());
+                        }
+                        self.focus_seq.fetch_add(1, Ordering::Relaxed);
+                        if matches!(request.action, WindowControlAction::Restore) {
+                            self.startup_fit_done = true;
+                        }
+                    }
+                    let spec = WindowCommandSpec::Control {
+                        kind: match request.action {
+                            WindowControlAction::WakeUp => WindowControlKind::WakeUp,
+                            WindowControlAction::Restore => WindowControlKind::Restore,
+                            WindowControlAction::Unmaximize => WindowControlKind::Unmaximize,
+                            WindowControlAction::Maximize => WindowControlKind::Maximize,
+                            WindowControlAction::Minimize => WindowControlKind::Minimize,
+                        },
+                        timeout: Duration::from_millis(request.timeout_ms.clamp(50, 30_000)),
+                    };
+                    if let Some(WindowCommandOutcome::Failed { code, message }) =
+                        self.window_ctl.enqueue(spec)
+                    {
+                        let _ = reply.send(Err(ProtocolError::new(code, message)));
+                    } else {
+                        self.pending_window_cmd = Some(PendingWindowReply::Geometry {
+                            request_id: request.request_id,
+                            reply,
+                        });
+                    }
+                }
             }
         }
     }
@@ -633,14 +731,117 @@ impl ViewerEguiApp {
         !self.pending_screenshots.is_empty()
             || !self.pending_ui_trees.is_empty()
             || !self.pending_actions.is_empty()
+            || self.pending_window_cmd.is_some()
     }
 
     fn process_pending_actions(&mut self, ctx: &egui::Context) {
+        if let Some(outcome) = self.window_ctl.step(ctx)
+            && let Some(pending) = self.pending_window_cmd.take()
+        {
+            match (outcome, pending) {
+                (
+                    WindowCommandOutcome::Completed(snap),
+                    PendingWindowReply::Geometry { request_id, reply },
+                ) => {
+                    let _ = reply.send(Ok(WindowGeometryReport {
+                        request_id,
+                        window_id: "root".to_owned(),
+                        width_px: snap.width_px,
+                        height_px: snap.height_px,
+                        width_pt: snap.width_pt,
+                        height_pt: snap.height_pt,
+                        pixels_per_point: snap.pixels_per_point,
+                        visible: snap.visible,
+                        minimized: snap.minimized,
+                        maximized: snap.maximized,
+                        fullscreen: snap.fullscreen,
+                        focused: snap.focused,
+                        elapsed_ms: snap.elapsed_ms,
+                    }));
+                }
+                (WindowCommandOutcome::Completed(_), PendingWindowReply::Action { reply }) => {
+                    let _ = reply.send(Ok(true));
+                }
+                (
+                    WindowCommandOutcome::Failed { code, message },
+                    PendingWindowReply::Geometry { reply, .. },
+                ) => {
+                    let _ = reply.send(Err(ProtocolError::new(code, message)));
+                }
+                (
+                    WindowCommandOutcome::Failed { code, message },
+                    PendingWindowReply::Action { reply },
+                ) => {
+                    let _ = reply.send(Err(ProtocolError::new(code, message)));
+                }
+            }
+        }
+
         if self.pending_actions.is_empty() {
             return;
         }
         let actions = std::mem::take(&mut self.pending_actions);
         for (req, reply) in actions {
+            if req.target_id == "window-root" || req.target_id == "root" {
+                let min_w = self.config.window.min_width_pt.max(380) as f32;
+                let min_h = self.config.window.min_height_pt.max(300) as f32;
+                let spec = if let Some(rest) = req.action.strip_prefix("resize_pt:") {
+                    parse_resize_spec(
+                        rest,
+                        WindowResizeUnit::LogicalPt,
+                        [min_w, min_h],
+                        req.timeout_ms,
+                    )
+                } else if let Some(rest) = req
+                    .action
+                    .strip_prefix("resize_px:")
+                    .or_else(|| req.action.strip_prefix("resize:"))
+                {
+                    parse_resize_spec(
+                        rest,
+                        WindowResizeUnit::PhysicalPx,
+                        [min_w, min_h],
+                        req.timeout_ms,
+                    )
+                } else {
+                    match req.action.as_str() {
+                        "wake_up" => Some(WindowCommandSpec::Control {
+                            kind: WindowControlKind::WakeUp,
+                            timeout: Duration::from_millis(req.timeout_ms.clamp(50, 30_000)),
+                        }),
+                        "restore" => Some(WindowCommandSpec::Control {
+                            kind: WindowControlKind::Restore,
+                            timeout: Duration::from_millis(req.timeout_ms.clamp(50, 30_000)),
+                        }),
+                        "unmaximize" => Some(WindowCommandSpec::Control {
+                            kind: WindowControlKind::Unmaximize,
+                            timeout: Duration::from_millis(req.timeout_ms.clamp(50, 30_000)),
+                        }),
+                        _ => None,
+                    }
+                };
+                match spec {
+                    Some(spec) => {
+                        if let Some(WindowCommandOutcome::Failed { code, message }) =
+                            self.window_ctl.enqueue(spec)
+                        {
+                            let _ = reply.send(Err(ProtocolError::new(code, message)));
+                        } else {
+                            self.startup_fit_done = true;
+                            self.pending_window_cmd = Some(PendingWindowReply::Action { reply });
+                            ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
+                            ctx.request_repaint();
+                        }
+                    }
+                    None => {
+                        let _ = reply.send(Err(ProtocolError::new(
+                            ERR_INVALID_REQUEST,
+                            format!("unsupported window action: {}", req.action),
+                        )));
+                    }
+                }
+                continue;
+            }
             // Idempotent Filmstrip visibility bridge (`photon-image-viewerctl filmstrip --visible <bool>`)
             if req.target_id == "filmstrip" {
                 match req.action.as_str() {
@@ -3108,6 +3309,8 @@ fn main() -> ExitCode {
                 pending_screenshots: VecDeque::new(),
                 pending_ui_trees: Vec::new(),
                 pending_actions: Vec::new(),
+                window_ctl: WindowCommandController::new(),
+                pending_window_cmd: None,
                 frame_id: 0,
                 rendered_revision: 0,
                 rendered_generation: 0,

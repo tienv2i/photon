@@ -34,18 +34,26 @@ def split_sections(text: str) -> tuple[str, list[tuple[str, str]]]:
     return preamble, sections
 
 
-def archive_if_needed(walkthrough_path: Path, archive_dir: Path, max_lines: int, keep_phases: int) -> int:
+def archive_if_needed(
+    walkthrough_path: Path,
+    archive_dir: Path,
+    max_lines: int,
+    max_bytes: int,
+    keep_phases: int,
+) -> int:
     if not walkthrough_path.is_file():
         print(f"Walkthrough file not found: {walkthrough_path} (nothing to archive)")
         return 0
 
     raw = walkthrough_path.read_text(encoding="utf-8")
     total_lines = raw.count("\n") + 1
+    total_bytes = len(raw.encode("utf-8"))
     preamble, sections = split_sections(raw)
 
-    if total_lines <= max_lines or len(sections) <= keep_phases:
+    if (total_lines <= max_lines and total_bytes <= max_bytes) or len(sections) <= keep_phases:
         print(
-            f"Walkthrough within threshold ({total_lines}/{max_lines} lines, {len(sections)} phase sections) — no rotation needed."
+            f"Walkthrough within threshold ({total_lines}/{max_lines} lines, {total_bytes}/{max_bytes} B, "
+            f"{len(sections)} phase sections) — no rotation needed."
         )
         return 0
 
@@ -69,7 +77,7 @@ def archive_if_needed(walkthrough_path: Path, archive_dir: Path, max_lines: int,
     if archive_file.is_file():
         existing = archive_file.read_text(encoding="utf-8").rstrip() + "\n\n"
     else:
-        existing = "# Photon Framework — Walkthrough Archive\n\nLưu trữ chi tiết các giai đoạn trước của dự án.\n\n"
+        existing = "# Photon Image Suite — Walkthrough Archive\n\nLưu trữ chi tiết các giai đoạn trước của dự án.\n\n"
     archive_file.write_text(existing + "".join(archived_chunks), encoding="utf-8")
 
     if ARCHIVE_LINK_LINE not in preamble:
@@ -89,10 +97,11 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Archive old phases from docs/WALKTHROUGH.md when too long.")
     parser.add_argument("--file", type=Path, default=DEFAULT_WALKTHROUGH)
     parser.add_argument("--archive-dir", type=Path, default=DEFAULT_ARCHIVE_DIR)
-    parser.add_argument("--max-lines", type=int, default=220)
+    parser.add_argument("--max-lines", type=int, default=120)
+    parser.add_argument("--max-bytes", type=int, default=6000)
     parser.add_argument("--keep-phases", type=int, default=2)
     args = parser.parse_args()
-    return archive_if_needed(args.file, args.archive_dir, args.max_lines, args.keep_phases)
+    return archive_if_needed(args.file, args.archive_dir, args.max_lines, args.max_bytes, args.keep_phases)
 
 
 if __name__ == "__main__":

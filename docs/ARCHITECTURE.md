@@ -5,8 +5,8 @@
 ## 1. Mô hình Ba Tầng & Ranh giới Crate
 
 ### L1 & L2 — Nền tảng từ `tienv2i/photon-framework`
-- **L1 (`fw-*`, 8 crates)**: `fw-protocol`, `fw-storage`, `fw-runtime`, `fw-observe`, `fw-ipc`, `fw-cli`, `fw-shell`, `fw-automation` *(đặc tả chi tiết tại repository [`tienv2i/photon-framework`](https://github.com/tienv2i/photon-framework))*.
-- **L2 (`comp-*`, 5 crates)**: `comp-image` (24+ codecs, `.cbz`/`.zip`/`.pdf`, `.ora`/`.psd`, lazy `libheif.so.1`/`libturbojpeg.so.0`, `DecodeBudget` 3-tier, QOI `.phth` disk cache), `comp-dir-scan` (`name-first` `0` eager `stat()`, `SSD/HDD/FUSE/Network` probe, `browser`, `fs_ops`), `comp-open` (`48` MIME, `.cbz`/`.zip`/`.pdf`/`.ora`, `VirtualEntryRef`, magic sniffer, `file://` URI), `comp-egui-viewport` (`AutoFit`, `TiledViewportPool`, `ThumbnailTexturePool`, FPS-invariant `compute_scroll_zoom_factor`, `reader`), và `comp-egui-kit` (DPI, built-in `NotoSans-Regular.ttf`, Studio theme, icons, `dialogs::{system, custom, color_picker}` với `DialogFooterSpec`, `sidebar` dock/floating).
+- **L1 (`fw-*`, 8 crates)**: `fw-protocol`, `fw-storage`, `fw-runtime`, `fw-observe` (kèm `ResizeWindow`, `WindowControl`), `fw-ipc` (gồm child readiness/shutdown), `fw-cli` (kèm MCP window tools), `fw-shell` (kèm `fw_shell::child`), `fw-automation` *(đặc tả chi tiết tại repository [`tienv2i/photon-framework`](https://github.com/tienv2i/photon-framework))*.
+- **L2 (`comp-*`, 5 crates)**: `comp-image` (24+ codecs, `.cbz`/`.zip`/`.pdf`, `.ora`/`.psd`, lazy `libheif.so.1`/`libturbojpeg.so.0`, `DecodeBudget` 3-tier, QOI `.phth` disk cache), `comp-dir-scan` (`name-first` `0` eager `stat()`, `SSD/HDD/FUSE/Network` probe, `browser`, `fs_ops`), `comp-open` (`48` MIME, `.cbz`/`.zip`/`.pdf`/`.ora`, `VirtualEntryRef`, magic sniffer, `file://` URI), `comp-egui-viewport` (`AutoFit`, `TiledViewportPool`, `ThumbnailTexturePool`, FPS-invariant `compute_scroll_zoom_factor`, `reader`, `window_control::WindowCommandController`), và `comp-egui-kit` (DPI, built-in `NotoSans-Regular.ttf`, Studio theme, icons, `dialogs::{system, custom, color_picker}` với `DialogFooterSpec`, `sidebar` dock/floating/tabbed/spring).
 
 ### L3 — Applications, Per-App Config & App-Local Components (`crates/apps/*`)
 - **`viewer-protocol`**: Định nghĩa `ViewerCommand`, `ViewerQuery` (gồm `ViewportDiagnostics`), `ViewerEvent`, `ViewerState`, cùng cấu hình độc lập **`ViewerConfig` (`config.json` với `DecodeConfig::ram_budget_mib`, `CacheConfig::gpu_single_tex_max_edge` & `gpu_tile_budget_mib`, `WindowConfig`)**, **`ViewerUiState` (`ui_state.json`)**, `IoDiagnostics`, `FilmstripDiagnostics` và **`ViewportDiagnostics`**.
@@ -25,10 +25,11 @@
 
 ---
 
-## 2. Cơ chế Build, Install, `install-dev` Song Song & Config Riêng Từng App
+## 2. Cơ chế Command Wrapper (`justfile` + `scripts/app.py`), Build, Install, `install-dev` Song Song & Config Riêng Từng App
 
-1. **Biên dịch chọn lọc (`justfile` + `scripts/app.py`)**:
-   - Mỗi ứng dụng (`viewer`, `manager`, `editor`) khai báo danh sách package riêng trong `scripts/app.py`. Lệnh `just build viewer` hoặc `just build-headless viewer` chỉ biên dịch đúng các crate của `viewer`, không bao giờ kéo code của ứng dụng khác hay kéo GUI vào bản headless/CLI.
+1. **Command Wrapper & Scaffold (`justfile` + `scripts/app.py` + `scripts/check_deps.py`)**:
+   - `just new-app <name>`: tự động tạo ứng dụng L3 6-crate mới (`crates/apps/<name>/{protocol,core,host,headless,cli,gui}`), đăng ký vào `Cargo.toml` và được `scripts/app.py` / `scripts/check_deps.py` tự động nhận diện.
+   - `just build`, `just test`, `just run`, `just dev`, `just check`: thao tác chọn lọc theo từng app (`viewer`, `manager`, `editor`, app mới hoặc `all`), giữ nguyên nguyên tắc không kéo code ứng dụng khác hay kéo GUI vào bản `headless`/`cli`.
 2. **Cài đặt Prod vs `install-dev` Song Song Không Xung Đột**:
    - **Kênh Prod (`just install viewer` / `just install-user viewer`)**: Biên dịch `--release`, cài `photon-image-viewer`, `photon-image-viewerctl` và `io.github.tienv2i.Photon.ImageViewer.desktop` chạy với `--profile prod` (`~/.config/photon-image-viewer/config.json`).
    - **Kênh Dev (`just install-dev viewer`)**: Mặc định cài vào `~/.local` (không cần `sudo`), tạo bộ wrapper hậu tố `-dev` (`photon-image-viewer-dev`, `photon-image-viewerctl-dev`) tự gán `PHOTON_VIEWER_PROFILE=dev` liên kết trực tiếp tới `target/debug` (hoặc `--copy` sang `libexec/`), đi kèm `io.github.tienv2i.Photon.ImageViewer.Dev.desktop` (`StartupWMClass=io.github.tienv2i.Photon.ImageViewer.Dev` + icon gắn nhãn `DEV`). Bản Prod và bản Dev chạy đồng thời với icon taskbar, socket IPC, log và `config.json` tách rời 100%.

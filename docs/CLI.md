@@ -80,11 +80,15 @@ photon-image-viewerctl filmstrip --visible true         # Hiện Filmstrip idemp
 photon-image-viewerctl filmstrip --visible false        # Ẩn Filmstrip & giải phóng ngay GPU textures
 photon-image-viewerctl filmstrip --clear-cache          # Xoá RAM + GPU thumbnail cache
 
-# 4. Gỡ lỗi, chụp Screenshot OpenGL (hỗ trợ chờ visible thumbnails ổn định) & thao tác UI
+# 4. Gỡ lỗi, điều khiển cửa sổ (Resize / Wake-Up / Restore), Screenshot OpenGL & thao tác UI
 photon-image-viewerctl debug screenshot --min-generation 1 --wait-thumbnails --output shot.png
 photon-image-viewerctl debug ui-tree
 photon-image-viewerctl debug inspect
 photon-image-viewerctl debug action --target-id filmstrip-tile-2 --action click
+photon-image-viewerctl debug resize --width 1200 --height 775 --unit px
+photon-image-viewerctl debug wake-up
+photon-image-viewerctl debug restore
+photon-image-viewerctl debug unmaximize
 
 # 5. Nhật ký, dấu vết khởi động, xuất/phát lại journal, automation, MCP & thoát sạch
 photon-image-viewerctl logs --last 50
@@ -105,6 +109,8 @@ photon-image-viewerctl quit
 - `viewer_filmstrip`: Xem `FilmstripDiagnostics` hoặc bật/tắt idempotent `visible: true|false` (trả `unsupported` khi nối vào instance headless).
 - `viewer_screenshot`: Chụp khung hình OpenGL thật (hỗ trợ `min_revision`, `min_generation`, `wait_thumbnails`).
 - `viewer_ui_tree`: Trả về cây ngữ nghĩa (`SemanticNode`) của các phần tử đang hiển thị trong viewport.
+- `viewer_resize_window`: Resize cửa sổ an toàn qua Wayland/X11 (`width`, `height`, `unit`: `px|pt`, `unmaximize`, `allow_below_min`).
+- `viewer_window_control`: Gửi `wake_up`, `restore`, `unmaximize`, `maximize`, `minimize` tới cửa sổ GUI.
 - `viewer_diagnostics`: Tổng hợp trạng thái runtime, IPC, readiness milestones và lỗi gần nhất.
 
 ---
@@ -127,8 +133,11 @@ photon-image-managerctl sort name|modified|size|kind --order asc|desc
 photon-image-managerctl thumb-size xs|s|m|l|xl
 photon-image-managerctl debug ui-tree
 photon-image-managerctl debug action --target-id btn-settings --action click
+photon-image-managerctl debug resize --width 1200 --height 775 --unit px
+photon-image-managerctl debug wake-up
+photon-image-managerctl debug restore
 photon-image-managerctl debug screenshot --output shot.png
-photon-image-managerctl mcp     # MCP 2024-11-05 tools: manager_status, manager_query, manager_dispatch, manager_screenshot, manager_ui_tree, manager_diagnostics
+photon-image-managerctl mcp     # MCP 2024-11-05 tools: manager_status, manager_query, manager_dispatch, manager_screenshot, manager_ui_tree, manager_resize_window, manager_window_control, manager_diagnostics
 photon-image-managerctl quit
 ```
 
@@ -181,10 +190,13 @@ photon-image-editorctl jump-history 1
 photon-image-editorctl debug ui-tree
 photon-image-editorctl debug ui-action --target editor-canvas-stage --action zoom_by:1.33
 photon-image-editorctl debug ui-action --target editor-canvas-stage --action pan:110,-65
+photon-image-editorctl debug resize --width 1200 --height 775 --unit px
+photon-image-editorctl debug wake-up
+photon-image-editorctl debug restore
 photon-image-editorctl debug screenshot --output shot.png
 photon-image-editorctl journal export --output session.jsonl
 photon-image-editorctl journal replay --input session.jsonl --stop-on-error
 photon-image-editorctl run-scenario scenarios/editor.json
-photon-image-editorctl mcp     # MCP 2024-11-05 tools: editor_status, editor_query, editor_dispatch, editor_screenshot, editor_ui_tree, editor_diagnostics
+photon-image-editorctl mcp     # MCP 2024-11-05 tools: editor_status, editor_state, editor_diagnostics, editor_dispatch, editor_resize_window, editor_window_control
 photon-image-editorctl shutdown
 ```

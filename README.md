@@ -23,25 +23,29 @@ photon-framework (L1 fw-* 8 crates + L2 comp-* 5 crates)
 - **Local Co-Development**: Để thử nghiệm đồng thời thay đổi trong `../photon-framework`, bỏ comment block `[patch."https://github.com/tienv2i/photon-framework.git"]` trong [`.cargo/config.toml`](.cargo/config.toml).
 - **Nhánh Legacy**: Mã nguồn kiến trúc cũ (`iced`/`wgpu`) trước khi tách framework được bảo toàn tại nhánh `legacy` (`wip-legacy` cho trạng thái local trước tách).
 
-## Lệnh Build, Cài đặt & Kiểm thử
+## Lệnh Build, Chạy, Test, Tạo App & Cài đặt
 
 ```bash
 # 1. Xem danh sách ứng dụng, packages, binaries và đường dẫn config riêng
 just apps
 
-# 2. Build chọn lọc từng ứng dụng (mặc định dev nhanh; thêm build-release khi phát hành/benchmark)
-just build viewer --with-headless
-just build manager --with-headless
-just build editor --with-headless
+# 2. Tạo app L3 6-crate mới (protocol/core/host/headless/cli/gui)
+just new-app <name>
 
-# 3. Cài đặt Prod hoặc kênh Dev song song (-dev + .Dev.desktop) vào ~/.local
+# 3. Build / Test / Run / Dev theo app (mặc định dev nhanh; thêm build-release khi phát hành)
+just build viewer --with-headless
+just test editor
+just run viewer -- /path/to/photo.png
+just dev manager
+
+# 4. Cài đặt Prod hoặc kênh Dev song song (-dev + .Dev.desktop) vào ~/.local
 just install-user viewer
 just install-dev viewer        # tạo photon-image-viewer-dev
 just install-dev manager       # tạo photon-image-manager-dev
 just install-dev editor        # tạo photon-image-editor-dev
 just relink-dev viewer
 
-# 4. Cổng kiểm tra kiến trúc, clippy, tests & E2E OpenGL verification
+# 5. Cổng kiểm tra kiến trúc, clippy, tests & E2E OpenGL verification
 just check
 python3 scripts/verify_e2e_and_bench.py
 python3 scripts/verify_phase6_ux_reader_modes.py

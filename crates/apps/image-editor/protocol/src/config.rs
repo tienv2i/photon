@@ -166,6 +166,28 @@ impl EditorQuickActionId {
             Self::ToggleGrid => "Toggle Grid (Ctrl+')",
         }
     }
+
+    /// Plain action name without the shortcut suffix, for space-constrained lists such as the
+    /// Quick Actions organizer where `label()` would be truncated mid-shortcut.
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::Separator => "Separator",
+            Self::NewDocument => "New Document",
+            Self::OpenFile => "Open File",
+            Self::Save => "Save",
+            Self::Export => "Export",
+            Self::Undo => "Undo",
+            Self::Redo => "Redo",
+            Self::AddLayer => "New Layer",
+            Self::ZoomOut => "Zoom Out",
+            Self::ZoomIn => "Zoom In",
+            Self::FitView => "Fit to View",
+            Self::ActualSize => "Actual Size 1:1",
+            Self::ToggleRulers => "Toggle Rulers",
+            Self::ToggleGuides => "Toggle Guides",
+            Self::ToggleGrid => "Toggle Grid",
+        }
+    }
 }
 
 fn default_editor_quick_order() -> Vec<EditorQuickActionId> {

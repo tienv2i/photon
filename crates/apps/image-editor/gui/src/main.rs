@@ -66,6 +66,8 @@ use components::{ColorPickerTarget, EditorMenuKind, EditorUiIntent};
 use ui_prefs::{EditorUiPrefs, load_editor_ui_state, save_editor_ui_state};
 
 const MAX_SCREENSHOT_ARTIFACT_BYTES: usize = 32 * 1024 * 1024;
+/// Outer width of the left tool rail panel: 36pt content + 2×5pt frame margin + 2×1pt stroke.
+const RAIL_PANEL_WIDTH: f32 = 48.0;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -822,6 +824,10 @@ impl EditorEguiApp {
 }
 
 impl eframe::App for EditorEguiApp {
+    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
+        visuals.extreme_bg_color.to_normalized_gamma_f32()
+    }
+
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
         if !self.injected_events.is_empty() {
             raw_input.events.append(&mut self.injected_events);
@@ -1012,8 +1018,9 @@ impl eframe::App for EditorEguiApp {
             .height();
 
         egui::Panel::left("editor_tool_rail")
-            .frame(egui::Frame::NONE)
+            .frame(egui::Frame::NONE.fill(comp_egui_kit::active_palette(&ctx).bg_surface))
             .resizable(false)
+            .exact_size(RAIL_PANEL_WIDTH)
             .show(ui, |ui| {
                 let rail_intents = render_tool_rail(
                     &ctx,

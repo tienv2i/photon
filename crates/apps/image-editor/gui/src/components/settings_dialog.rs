@@ -400,8 +400,8 @@ pub fn render_editor_settings_dialog(
                     let all_items: Vec<OrganizerItem<'_>> = EditorQuickActionId::ALL
                         .iter()
                         .map(|&id| OrganizerItem {
-                            id: id.label(),
-                            label: id.label(),
+                            id: id.short_label(),
+                            label: id.short_label(),
                             icon: Some(quick_action_icon(id)),
                             repeatable: id == EditorQuickActionId::Separator,
                         })

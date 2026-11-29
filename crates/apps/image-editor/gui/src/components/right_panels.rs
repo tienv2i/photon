@@ -786,9 +786,13 @@ fn render_history_body(
             intents.push(EditorUiIntent::Command(EditorCommand::Redo));
         }
         ui.label(
-            egui::RichText::new(format!("{} step(s)", doc.history.len()))
-                .size(DesignTokens::TEXT_CAPTION)
-                .color(pal.text_muted),
+            egui::RichText::new(format!(
+                "{} step{}",
+                doc.history.len(),
+                if doc.history.len() == 1 { "" } else { "s" }
+            ))
+            .size(DesignTokens::TEXT_CAPTION)
+            .color(pal.text_muted),
         );
     });
     ui.add_space(4.0);

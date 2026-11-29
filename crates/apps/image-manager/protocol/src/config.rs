@@ -217,6 +217,20 @@ impl ManagerQuickActionId {
             Self::Refresh => "Refresh (F5)",
         }
     }
+
+    /// Plain action name without the shortcut suffix, for space-constrained lists such as the
+    /// Quick Actions organizer where `label()` would be truncated mid-shortcut.
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::Separator => "Separator",
+            Self::OpenFolder => "Open Folder",
+            Self::Copy => "Copy",
+            Self::Paste => "Paste",
+            Self::Rename => "Rename",
+            Self::Trash => "Move to Trash",
+            Self::Refresh => "Refresh",
+        }
+    }
 }
 
 fn default_manager_quick_order() -> Vec<ManagerQuickActionId> {

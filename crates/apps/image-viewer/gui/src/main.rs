@@ -1137,8 +1137,18 @@ impl eframe::App for ViewerEguiApp {
                     intents.push(ViewerUiIntent::OpenFolderDialogRequested);
                 } else if input.modifiers.command && input.key_pressed(Key::O) {
                     intents.push(ViewerUiIntent::OpenDialogRequested);
-                } else if input.key_pressed(Key::Escape) && self.canvas_context_menu_open {
+                } else if input.key_pressed(Key::Escape)
+                    && (self.canvas_context_menu_open
+                        || self.reader_options_open
+                        || self.workspace_menu_open
+                        || self.toolbar_overflow_open)
+                {
+                    // Dismiss the topmost popover first; quitting must never be the result of
+                    // closing a menu the user just opened.
                     self.canvas_context_menu_open = false;
+                    self.reader_options_open = false;
+                    self.workspace_menu_open = false;
+                    self.toolbar_overflow_open = false;
                 } else if input.key_pressed(Key::Escape) && is_fullscreen_now {
                     intents.push(ViewerUiIntent::ToggleFullscreen);
                 } else if input.key_pressed(Key::Escape)
@@ -1414,6 +1424,12 @@ impl eframe::App for ViewerEguiApp {
                         let mut dragged_dropped: Option<(&'static str, egui::Pos2)> = None;
                         let total_vis = docked_ids.len();
                         let dock_avail_h = ui.available_height().max(90.0);
+                        let expanded_count = docked_ids
+                            .iter()
+                            .filter(|pid| !self.sidebar_dock.is_collapsed(pid))
+                            .count()
+                            .max(1) as f32;
+                        let fair_share_h = (dock_avail_h / expanded_count).max(120.0);
 
                         for (idx, &pid) in docked_ids.iter().enumerate() {
                             let can_up = self.sidebar_dock.can_move_step(&docked_ids, idx, -1);
@@ -1426,8 +1442,10 @@ impl eframe::App for ViewerEguiApp {
                             } else if has_below {
                                 let rem_reserve = ((total_vis - 1 - idx) as f32) * 140.0;
                                 let default_cap = (dock_avail_h - rem_reserve).max(120.0);
-                                let raw_h =
-                                    self.sidebar_dock.split_height(pid).unwrap_or(default_cap);
+                                let raw_h = self
+                                    .sidebar_dock
+                                    .split_height(pid)
+                                    .unwrap_or_else(|| default_cap.min(fair_share_h));
                                 let nat_cap = self
                                     .sidebar_dock
                                     .natural_height(pid)
@@ -1647,6 +1665,11 @@ impl eframe::App for ViewerEguiApp {
                     ),
                 );
                 let def_w = 276.0_f32.min(constrain_rect.width().max(240.0));
+                let stack_gap = 8.0;
+                let slot_h = ((constrain_rect.height()
+                    - stack_gap * (floating_ids.len().saturating_sub(1) as f32))
+                    / floating_ids.len().max(1) as f32)
+                    .max(180.0);
                 let mut stack_next_y = constrain_rect.top();
 
                 for &pid in &floating_ids {
@@ -1664,7 +1687,11 @@ impl eframe::App for ViewerEguiApp {
                         default_pos,
                         default_width: def_w,
                         min_width: 240.0,
-                        max_height: constrain_rect.height().max(180.0),
+                        max_height: if collapsed {
+                            constrain_rect.height().max(180.0)
+                        } else {
+                            slot_h
+                        },
                         constrain_rect,
                     };
 

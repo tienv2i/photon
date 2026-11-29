@@ -579,7 +579,7 @@ pub fn render_settings_dialog(
                                 ViewerQuickActionId::Inspector => "qa-inspector",
                                 ViewerQuickActionId::BackToManager => "qa-back-manager",
                             },
-                            label: id.label(),
+                            label: id.short_label(),
                             icon: Some(viewer_quick_icon(id)),
                             repeatable: id == ViewerQuickActionId::Separator,
                         })

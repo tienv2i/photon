@@ -24,6 +24,7 @@ pub fn render_doc_tabs_and_tool_options(
         .inner_margin(Margin::symmetric(8, 3))
         .stroke(Stroke::new(1.0, pal.border))
         .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
             ui.set_min_height(26.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
@@ -123,6 +124,7 @@ pub fn render_doc_tabs_and_tool_options(
         .inner_margin(Margin::symmetric(10, 4))
         .stroke(Stroke::new(1.0, pal.border))
         .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
             ui.set_min_height(26.0);
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;

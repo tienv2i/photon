@@ -637,7 +637,7 @@ fn render_desktop_menu(
             PopupMenuEntry::Separator,
             PopupMenuEntry::Item(PopupMenuItem {
                 id: "save",
-                label: "Save (.ora)…",
+                label: "Save…",
                 shortcut: "Ctrl+S",
                 icon: Some(Icon::Save),
                 enabled: has_doc,
@@ -646,7 +646,7 @@ fn render_desktop_menu(
             }),
             PopupMenuEntry::Item(PopupMenuItem {
                 id: "save-as",
-                label: "Save As (.ora)…",
+                label: "Save As…",
                 shortcut: "Ctrl+Shift+S",
                 icon: Some(Icon::Save),
                 enabled: has_doc,

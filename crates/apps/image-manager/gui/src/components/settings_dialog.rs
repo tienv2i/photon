@@ -535,7 +535,7 @@ pub fn render_manager_settings_dialog(
                                 ManagerQuickActionId::Trash => "qa-trash",
                                 ManagerQuickActionId::Refresh => "qa-refresh",
                             },
-                            label: id.label(),
+                            label: id.short_label(),
                             icon: Some(manager_quick_icon(id)),
                             repeatable: id == ManagerQuickActionId::Separator,
                         })

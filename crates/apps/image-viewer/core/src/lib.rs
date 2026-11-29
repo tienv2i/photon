@@ -1433,6 +1433,8 @@ impl AppCore for ViewerCore {
                 CommandResponse::completed(envelope.id, self.state.revision)
             }
             ViewerCommand::SetViewMode { mode } => {
+                let left_strip = self.state.view_mode == ViewerViewMode::Vertical
+                    && mode != ViewerViewMode::Vertical;
                 if self.state.view_mode != mode {
                     self.state.view_mode = mode;
                     self.state.fit_to_window = true;
@@ -1440,6 +1442,26 @@ impl AppCore for ViewerCore {
                     self.state.pan_x = 0.0;
                     self.state.pan_y = 0.0;
                     self.state.revision += 1;
+                }
+                // Manhwa scrolling updates `current_index` via `SyncActiveIndex` without decoding,
+                // so the single/dual canvas would otherwise keep painting the page that was visible
+                // before entering the strip. Re-anchor the frame to the active page on exit.
+                if left_strip
+                    && let Some(index) = self.state.current_index
+                    && let Some(entry) = self.entries.get(index).cloned()
+                    && self
+                        .frames
+                        .latest()
+                        .and_then(|f| f.item_id)
+                        .is_none_or(|id| id != entry.id)
+                {
+                    let job_id = self.schedule_decode(&entry);
+                    self.state.revision += 1;
+                    return CommandResponse::accepted(
+                        envelope.id,
+                        self.state.revision,
+                        format!("decode-{job_id}"),
+                    );
                 }
                 CommandResponse::completed(envelope.id, self.state.revision)
             }
@@ -2233,6 +2255,79 @@ mod tests {
 
         handle.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leaving_manhwa_strip_redecodes_the_active_page() {
+        let frames = SharedFrameStore::new();
+        let mut core = ViewerCore::new(DecodeLimits::default(), frames.clone(), None);
+
+        core.dispatch(Envelope::new(
+            "open",
+            ClientKind::Cli,
+            ViewerCommand::OpenFiles {
+                paths: vec!["a.png".to_owned(), "b.png".to_owned()],
+            },
+        ));
+        let first = core.pending_decode.take().unwrap();
+        let fake = |w: u32| DecodedImage {
+            width: w,
+            height: 2,
+            overview_width: w,
+            overview_height: 2,
+            orientation: 1,
+            format: comp_image::ImageFormatKind::Png,
+            file_bytes: 32,
+            rgba8: Arc::new(vec![255; 16]),
+            pyramid: None,
+            is_streamed_overview: false,
+        };
+        let _ = core.apply_decode_outcome(
+            first.job_id,
+            first.item_id,
+            first.display_path,
+            0.0,
+            Ok(fake(2)),
+        );
+        assert_eq!(frames.latest().unwrap().item_id, Some(first.item_id));
+
+        // Entering the strip must not queue a redundant decode.
+        core.dispatch(Envelope::new(
+            "manhwa",
+            ClientKind::Gui,
+            ViewerCommand::SetViewMode {
+                mode: ViewerViewMode::Vertical,
+            },
+        ));
+        assert!(core.pending_decode.is_none());
+
+        // Scrolling the strip only moves the cursor, it never decodes.
+        core.dispatch(Envelope::new(
+            "scroll",
+            ClientKind::Gui,
+            ViewerCommand::SyncActiveIndex { index: 1 },
+        ));
+        assert!(core.pending_decode.is_none());
+        let second_id = core.state().active_item_id.unwrap();
+
+        // Leaving the strip must re-anchor the canvas to the page under the cursor.
+        core.dispatch(Envelope::new(
+            "single",
+            ClientKind::Gui,
+            ViewerCommand::SetViewMode {
+                mode: ViewerViewMode::Single,
+            },
+        ));
+        let job = core
+            .pending_decode
+            .take()
+            .expect("leaving manhwa must schedule a decode for the active page");
+        assert_eq!(job.item_id, second_id);
+        let _ =
+            core.apply_decode_outcome(job.job_id, job.item_id, job.display_path, 0.0, Ok(fake(3)));
+        let latest = frames.latest().unwrap();
+        assert_eq!(latest.item_id, Some(second_id));
+        assert_eq!(latest.image.width, 3);
     }
 
     #[tokio::test]

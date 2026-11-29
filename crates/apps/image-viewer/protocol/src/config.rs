@@ -544,6 +544,37 @@ impl ViewerQuickActionId {
             Self::BackToManager => "Back to Manager",
         }
     }
+
+    /// Plain action name without the shortcut suffix, for space-constrained lists such as the
+    /// Quick Actions organizer where `label()` would be truncated mid-shortcut.
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::Separator => "Separator",
+            Self::OpenFile => "Open File",
+            Self::OpenFolder => "Open Folder",
+            Self::Refresh => "Refresh",
+            Self::ZoomIn => "Zoom In",
+            Self::ZoomOut => "Zoom Out",
+            Self::ActualSize => "Actual Size 1:1",
+            Self::FitWindow => "Fit Window",
+            Self::FlipH => "Flip Horizontal",
+            Self::FlipV => "Flip Vertical",
+            Self::Prev => "Previous Image",
+            Self::Fullscreen => "Fullscreen",
+            Self::Next => "Next Image",
+            Self::RotateLeft => "Rotate Left",
+            Self::RotateRight => "Rotate Right",
+            Self::ResetRotate => "Reset Transform",
+            Self::ViewSingle => "Single Page",
+            Self::ViewDual => "Dual Spread",
+            Self::ViewManhwa => "Manhwa Strip",
+            Self::ReaderOptions => "Reader Options",
+            Self::Filmstrip => "Filmstrip Toggle",
+            Self::ColorAdjust => "Color & Light",
+            Self::Inspector => "Image Inspector",
+            Self::BackToManager => "Back to Manager",
+        }
+    }
 }
 
 fn default_viewer_quick_order() -> Vec<ViewerQuickActionId> {

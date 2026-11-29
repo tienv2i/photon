@@ -85,12 +85,10 @@ pub fn render_tool_rail(
     let mut intents = Vec::new();
     let pal = active_palette(ctx);
 
-    Frame::new()
-        .fill(pal.bg_surface)
+    Frame::NONE
         .inner_margin(Margin::symmetric(5, 8))
-        .stroke(Stroke::new(1.0, pal.border))
         .show(ui, |ui| {
-            ui.set_min_width(36.0);
+            ui.set_min_width(ui.available_width());
             ui.vertical_centered(|ui| {
                 ui.spacing_mut().item_spacing.y = 4.0;
 

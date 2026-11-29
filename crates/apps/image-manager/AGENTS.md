@@ -18,7 +18,8 @@
    - **Nguồn chuẩn**: primitive/style nằm ở `photon-framework/crates/components/AGENTS.md`; mục này chỉ ghi phần áp dụng cho Manager.
    - **Card, không Seamless**: Left Dock (`Quick Access`, `Explorer`) và Right Dock (`Preview`, `Info & Inspector`) là các đơn vị độc lập, luôn có gutter `>= DesignTokens::SPACE_SM` (`8pt`) giữa hai panel; không tile sát, không collapse border.
    - **Bất biến**: `lower.top() >= upper.bottom() + SPACE_SM`; splitter nằm trong gutter và không đè border panel; `padding` (`SPACE_SM`) chỉ dùng bên trong panel, không dùng để giả lập gap và ngược lại.
-   - **Chrome theo phong cách dashboard hiện có**: panel giữ kiểu trong suốt/nền card + radius; nếu bỏ border thì vẫn **phải** giữ gutter — không dùng việc "bỏ viền" để thay khoảng cách.
+   - **Chrome theo phong cách dashboard hiện có**: nền gốc cửa sổ dùng `PaletteTokens::app_clear_color` (`bg_app`); wrapper `CentralPanel` và outer Left/Right Dock (`SidebarDockStyle::CardTransparent`) không tô nền riêng (`Color32::TRANSPARENT`) nên trùng hoàn toàn `bg_app`. Chỉ các khối chức năng (Cards, `TopBar`, `StatusBar`, `Address+Stage`) giữ màu `bg_surface` + radius, và vẫn luôn giữ gutter `>= SPACE_SM`.
+   - **`Explorer` full-height spring**: `render_explorer_body` dùng `sidebar_spring` ở đáy và `min_height_pt`/`max_height_pt` tính theo phần chiều cao dư của Left Dock để `Explorer` luôn bung vừa hết phần dư (cây thư mục dài cuộn nội bộ, không tràn scrollbar toàn sidebar).
    - **Inset một lần**: `sidebar_container_side` nhận `top_inset`/`bottom_inset` đúng một lần theo vùng cửa sổ; panel đã nằm trong vùng central thì truyền `0`, không trừ lặp `top bar`/`status bar`.
    - **Floating = Card**: floating panel giữ border/radius/shadow; spring chỉ hấp thụ dư trong body, không thay panel gap.
    - **Kiểm chứng hình học**: `just check`, `verify_phase7_manager.py`, screenshot Dark/Light + `ui-tree` rect ở DPI `1.25×`, kiểm tra cả docked/collapsed/floating và kéo splitter.

@@ -3,7 +3,7 @@
 use comp_dir_scan::browser::format_bytes;
 use comp_egui_kit::{ScaleState, active_palette, truncated_label};
 use comp_egui_viewport::SemanticCollector;
-use egui::{Align, Frame, Layout, Margin, Stroke, Ui};
+use egui::{Align, Frame, Layout, Margin, Ui};
 use manager_protocol::{ManagerState, ThumbDiagnostics};
 
 pub fn render_status_bar(
@@ -19,7 +19,6 @@ pub fn render_status_bar(
     Frame::NONE
         .fill(pal.bg_surface)
         .inner_margin(Margin::symmetric(10, 4))
-        .stroke(Stroke::new(1.0, pal.border))
         .show(ui, |ui| {
             let folder_count = state.entries.iter().filter(|e| e.is_dir).count();
             let image_count = state.entries.iter().filter(|e| e.is_image).count();

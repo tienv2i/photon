@@ -43,7 +43,7 @@
 
 ## 5. Trạng thái Build/Test & Lệnh Kiểm chứng
 
-- **Kết quả thực tế (`0.1.7-dev`, `Cargo.lock` khóa `photon-framework#e0abfe1`, bản `dev`)**:
+- **Kết quả thực tế (`0.1.7-dev`, `Cargo.lock` khóa `photon-framework#e898bae`, bản `dev`)**:
   - `just check` + `cargo check --locked --workspace --all-targets`: **PASS** (`18` L3 crates, `0` warnings).
   - `just build viewer --with-headless`, `just build manager --with-headless`, `just build editor --with-headless`: **PASS**.
   - Đủ **8 script kiểm thử & benchmark đệ qui**: `bench_phase3_storage.py`, `verify_phase4_open_and_formats.py`, `verify_phase5_glow_tiled_lod.py`, `verify_phase6_ux_reader_modes.py`, `verify_phase7_manager.py`, `verify_phase8_containers_and_streaming.py`, `verify_phase9_editor.py`, `verify_e2e_and_bench.py`: **ALL PASS**.

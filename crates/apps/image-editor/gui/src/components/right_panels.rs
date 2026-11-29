@@ -589,6 +589,7 @@ fn render_layers_body(
 
     egui::ScrollArea::vertical()
         .id_salt("editor_layers_scroll")
+        .auto_shrink([false, true])
         .max_height(ui.available_height().max(120.0))
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 3.0;
@@ -619,6 +620,7 @@ fn render_layers_body(
                     .corner_radius(CornerRadius::same(4))
                     .inner_margin(Margin::symmetric(6, 4))
                     .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 5.0;
 
@@ -676,83 +678,95 @@ fn render_layers_body(
                                 *layers_ui.drag_reorder_layer = Some(layer.id);
                             }
 
-                            let name_str = if layer.clipped_to_below {
-                                format!("↳ {}", layer.name)
-                            } else {
-                                layer.name.clone()
-                            };
-                            let name_w = (ui.available_width() - 44.0).max(40.0);
-                            let lbl_resp = truncated_label(
-                                ui,
-                                egui::RichText::new(&name_str)
-                                    .size(DesignTokens::TEXT_CONTROL)
-                                    .color(if layer.visible {
-                                        pal.text_primary
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.x = 5.0;
+                                    let lock_icon = if layer.locked {
+                                        Icon::Lock
                                     } else {
-                                        pal.text_muted
-                                    }),
-                                name_w,
-                            )
-                            .interact(Sense::click_and_drag());
-                            if lbl_resp.drag_started() {
-                                *layers_ui.drag_reorder_layer = Some(layer.id);
-                            } else if lbl_resp.double_clicked() {
-                                intents.push(EditorUiIntent::StartRenameLayer(
-                                    layer.id,
-                                    layer.name.clone(),
-                                ));
-                            } else if lbl_resp.clicked() {
-                                select_layer_click(ui, doc, layer.id, intents);
-                            }
-
-                            if layer.has_mask {
-                                let (mr, mresp) =
-                                    ui.allocate_exact_size(Vec2::splat(15.0), Sense::click());
-                                paint_icon(
-                                    ui.painter(),
-                                    mr,
-                                    Icon::Mask,
-                                    if layer.mask_enabled {
-                                        pal.accent
-                                    } else {
-                                        pal.text_muted
-                                    },
-                                );
-                                if mresp.on_hover_text("Toggle layer mask").clicked() {
-                                    intents.push(EditorUiIntent::Command(
-                                        EditorCommand::SetLayerMaskEnabled {
-                                            layer_id: layer.id,
-                                            enabled: !layer.mask_enabled,
+                                        Icon::Unlock
+                                    };
+                                    let (lr, lresp) =
+                                        ui.allocate_exact_size(Vec2::splat(15.0), Sense::click());
+                                    paint_icon(
+                                        ui.painter(),
+                                        lr,
+                                        lock_icon,
+                                        if layer.locked {
+                                            pal.accent
+                                        } else {
+                                            pal.text_muted
                                         },
-                                    ));
-                                }
-                            }
+                                    );
+                                    if lresp.on_hover_text("Toggle layer lock").clicked() {
+                                        intents.push(EditorUiIntent::Command(
+                                            EditorCommand::SetLayerLocked {
+                                                layer_id: layer.id,
+                                                locked: !layer.locked,
+                                            },
+                                        ));
+                                    }
 
-                            let lock_icon = if layer.locked {
-                                Icon::Lock
-                            } else {
-                                Icon::Unlock
-                            };
-                            let (lr, lresp) =
-                                ui.allocate_exact_size(Vec2::splat(15.0), Sense::click());
-                            paint_icon(
-                                ui.painter(),
-                                lr,
-                                lock_icon,
-                                if layer.locked {
-                                    pal.accent
-                                } else {
-                                    pal.text_muted
+                                    if layer.has_mask {
+                                        let (mr, mresp) = ui
+                                            .allocate_exact_size(Vec2::splat(15.0), Sense::click());
+                                        paint_icon(
+                                            ui.painter(),
+                                            mr,
+                                            Icon::Mask,
+                                            if layer.mask_enabled {
+                                                pal.accent
+                                            } else {
+                                                pal.text_muted
+                                            },
+                                        );
+                                        if mresp.on_hover_text("Toggle layer mask").clicked() {
+                                            intents.push(EditorUiIntent::Command(
+                                                EditorCommand::SetLayerMaskEnabled {
+                                                    layer_id: layer.id,
+                                                    enabled: !layer.mask_enabled,
+                                                },
+                                            ));
+                                        }
+                                    }
+
+                                    let name_str = if layer.clipped_to_below {
+                                        format!("↳ {}", layer.name)
+                                    } else {
+                                        layer.name.clone()
+                                    };
+                                    let name_w = ui.available_width().max(40.0);
+                                    ui.allocate_ui_with_layout(
+                                        Vec2::new(name_w, 20.0),
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            let lbl_resp = truncated_label(
+                                                ui,
+                                                egui::RichText::new(&name_str)
+                                                    .size(DesignTokens::TEXT_CONTROL)
+                                                    .color(if layer.visible {
+                                                        pal.text_primary
+                                                    } else {
+                                                        pal.text_muted
+                                                    }),
+                                                name_w,
+                                            )
+                                            .interact(Sense::click_and_drag());
+                                            if lbl_resp.drag_started() {
+                                                *layers_ui.drag_reorder_layer = Some(layer.id);
+                                            } else if lbl_resp.double_clicked() {
+                                                intents.push(EditorUiIntent::StartRenameLayer(
+                                                    layer.id,
+                                                    layer.name.clone(),
+                                                ));
+                                            } else if lbl_resp.clicked() {
+                                                select_layer_click(ui, doc, layer.id, intents);
+                                            }
+                                        },
+                                    );
                                 },
                             );
-                            if lresp.on_hover_text("Toggle layer lock").clicked() {
-                                intents.push(EditorUiIntent::Command(
-                                    EditorCommand::SetLayerLocked {
-                                        layer_id: layer.id,
-                                        locked: !layer.locked,
-                                    },
-                                ));
-                            }
                         });
                     })
                     .response;
@@ -1054,6 +1068,7 @@ fn render_history_body(
 
     egui::ScrollArea::vertical()
         .id_salt("editor_history_scroll")
+        .auto_shrink([false, true])
         .max_height(ui.available_height().max(120.0))
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
@@ -1068,8 +1083,11 @@ fn render_history_body(
                     .corner_radius(CornerRadius::same(3))
                     .inner_margin(Margin::symmetric(6, 3))
                     .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        let lbl_w = ui.available_width().max(40.0);
                         ui.horizontal(|ui| {
-                            ui.label(
+                            truncated_label(
+                                ui,
                                 egui::RichText::new(&entry.label)
                                     .size(DesignTokens::TEXT_CAPTION)
                                     .color(if entry.is_current {
@@ -1077,6 +1095,7 @@ fn render_history_body(
                                     } else {
                                         pal.text_secondary
                                     }),
+                                lbl_w,
                             );
                         });
                     })

@@ -12,10 +12,10 @@ use std::path::Path;
 use comp_dir_scan::browser::{format_bytes, format_modified_ms};
 use comp_egui_kit::sidebar::MIN_SIDEBAR_PANEL_HEIGHT;
 use comp_egui_kit::{
-    ButtonVariant, FloatingPanelPlacement, Icon, ListRowSpec, SidebarPanelOutcome,
-    SidebarPanelSpec, SidebarSide, active_palette, button, floating_panel, key_value_row, list_row,
-    section_heading, sidebar_container_side, sidebar_panel, sidebar_splitter, toolbar_icon_button,
-    truncated_label,
+    ButtonVariant, DesignTokens, FloatingPanelPlacement, Icon, ListRowSpec, SidebarDockStyle,
+    SidebarPanelOutcome, SidebarPanelSpec, SidebarSide, active_palette, button, floating_panel,
+    key_value_row, list_row, section_heading, sidebar_container_side_styled, sidebar_panel,
+    sidebar_splitter, sidebar_spring, toolbar_icon_button, truncated_label,
 };
 use comp_egui_viewport::{SemanticCollector, ViewportSemanticNode};
 use egui::{TextureId, Ui, Vec2};
@@ -62,11 +62,14 @@ pub fn render_left_sidebar(
     let mut drop_hover: Option<(String, bool)> = None;
     let mut drop_commit = false;
 
+    let dock_h = (ui.available_height() - top_inset_pt - bottom_inset_pt).max(120.0);
+
     let docked_w = if !docked_left.is_empty() {
-        let panel_resp = sidebar_container_side(
+        let panel_resp = sidebar_container_side_styled(
             ui,
             "manager_left_sidebar",
             SidebarSide::Left,
+            SidebarDockStyle::CardTransparent,
             top_inset_pt,
             bottom_inset_pt,
             default_width,
@@ -113,6 +116,32 @@ pub fn render_left_sidebar(
                         None
                     };
 
+                    // Explorer always expands via `sidebar_spring` to fill the remaining height of
+                    // the left sidebar while staying strictly inside `dock_h` (no outer scrollbar).
+                    let (min_height_pt, max_height_pt) = if id == "explorer" && !collapsed {
+                        let used_above = card_rects.iter().map(|(_, r)| r.height()).sum::<f32>()
+                            + (idx as f32) * DesignTokens::SPACE_SM;
+                        let reserve_below: f32 = ordered[idx + 1..]
+                            .iter()
+                            .map(|&below_id| {
+                                DesignTokens::SPACE_SM
+                                    + if dock.is_collapsed(below_id) {
+                                        MIN_SIDEBAR_PANEL_HEIGHT + 2.0
+                                    } else {
+                                        dock.split_height(below_id)
+                                            .or_else(|| dock.natural_height(below_id))
+                                            .unwrap_or(140.0)
+                                    }
+                            })
+                            .sum();
+                        let avail_h = (dock_h - used_above - reserve_below)
+                            .max(MIN_SIDEBAR_PANEL_HEIGHT + 24.0);
+                        let target_h = split_h.map_or(avail_h, |sh| sh.min(avail_h));
+                        (Some(target_h), Some(target_h))
+                    } else {
+                        (None, split_h)
+                    };
+
                     let spec = match id {
                         "quick_access" => SidebarPanelSpec {
                             id,
@@ -124,7 +153,8 @@ pub fn render_left_sidebar(
                             pinned,
                             allow_floating: MANAGER_ALLOW_FLOATING_PANELS,
                             floating: false,
-                            max_height_pt: split_h,
+                            min_height_pt,
+                            max_height_pt,
                             ..Default::default()
                         },
                         _ => SidebarPanelSpec {
@@ -140,7 +170,8 @@ pub fn render_left_sidebar(
                             pinned,
                             allow_floating: MANAGER_ALLOW_FLOATING_PANELS,
                             floating: false,
-                            max_height_pt: split_h,
+                            min_height_pt,
+                            max_height_pt,
                             ..Default::default()
                         },
                     };
@@ -170,9 +201,23 @@ pub fn render_left_sidebar(
                     );
 
                     dock.set_collapsed(id, collapsed);
-                    if split_h.is_none() {
+                    if split_h.is_none() && id != "explorer" {
                         dock.record_natural_height(id, outcome.natural_height_pt);
                     }
+                    semantics.push(ViewportSemanticNode {
+                        id: format!("panel-{id}"),
+                        role: "panel".to_owned(),
+                        label: if id == "quick_access" {
+                            "Quick Access".to_owned()
+                        } else {
+                            "Explorer".to_owned()
+                        },
+                        rect: Some(outcome.response.rect),
+                        enabled: true,
+                        selected: false,
+                        visible: true,
+                        value: None,
+                    });
                     if id == "explorer" {
                         semantics.push(ViewportSemanticNode {
                             id: "btn-explorer-root-toggle".to_owned(),
@@ -408,10 +453,11 @@ pub fn render_right_sidebar(
     let mut drop_commit = false;
 
     let docked_w = if !docked_right.is_empty() {
-        let panel_resp = sidebar_container_side(
+        let panel_resp = sidebar_container_side_styled(
             ui,
             "manager_right_sidebar",
             SidebarSide::Right,
+            SidebarDockStyle::CardTransparent,
             top_inset_pt,
             bottom_inset_pt,
             default_width,
@@ -767,28 +813,26 @@ fn render_explorer_body(
                 }
             }
         }
-        return;
-    }
-
-    let Some(root) = &state.root_folder else {
+    } else if let Some(root) = &state.root_folder {
+        let root_name = Path::new(root)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(root.as_str());
+        render_tree_node(
+            ui,
+            state,
+            root,
+            root_name,
+            0,
+            expanded_folders,
+            folder_children,
+            intents,
+        );
+    } else {
         ui.label("No folder open.");
-        return;
-    };
-    let root_name = Path::new(root)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or(root.as_str());
-    render_tree_node(
-        ui,
-        state,
-        root,
-        root_name,
-        0,
-        expanded_folders,
-        folder_children,
-        intents,
-    );
+    }
+    sidebar_spring(ui);
 }
 
 #[allow(clippy::too_many_arguments)]

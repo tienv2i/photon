@@ -1262,7 +1262,7 @@ impl ManagerEguiApp {
 
 impl eframe::App for ManagerEguiApp {
     fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
-        visuals.extreme_bg_color.to_normalized_gamma_f32()
+        comp_egui_kit::PaletteTokens::app_clear_color(visuals)
     }
 
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
@@ -1371,8 +1371,8 @@ impl eframe::App for ManagerEguiApp {
 
         // Bottom Status Bar first so Sidebars & Central Panel respect exact bottom bounds
         egui::Panel::bottom("manager_status_panel")
-            .frame(egui::Frame::NONE)
-            .show_separator_line(false)
+            .frame(egui::Frame::NONE.fill(comp_egui_kit::active_palette(&ctx).bg_surface))
+            .show_separator_line(true)
             .show(ui, |ui| {
                 render_status_bar(
                     ui,
@@ -1471,10 +1471,12 @@ impl eframe::App for ManagerEguiApp {
             top: sidebar_top_inset as i8,
             bottom: 8,
         };
+        // Structural outer wrapper stays transparent over `bg_app` so it matches surrounding
+        // sidebar gutters; only the inner workspace card carries `pal.bg_surface`.
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::NONE
-                    .fill(pal.bg_canvas)
+                    .fill(egui::Color32::TRANSPARENT)
                     .inner_margin(center_margin),
             )
             .show(ui, |ui| {

@@ -70,8 +70,8 @@ impl ViewerUiPrefs {
             use_svg_icons: cfg.appearance.use_svg_icons,
             hardware_acceleration: cfg.appearance.hardware_acceleration,
             anti_aliasing: to_kit_aa(cfg.appearance.anti_aliasing),
-            window_width: ui_state.window_width.clamp(480, 7680),
-            window_height: ui_state.window_height.clamp(360, 4320),
+            window_width: ui_state.window_width.clamp(380, 7680),
+            window_height: ui_state.window_height.clamp(300, 4320),
             show_inspector: if cfg.window.remember_ui_state {
                 ui_state.show_inspector
             } else {

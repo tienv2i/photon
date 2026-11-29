@@ -877,8 +877,8 @@ impl ViewerUiState {
     }
 
     pub fn sanitized(mut self) -> Self {
-        self.window_width = self.window_width.clamp(480, 7680);
-        self.window_height = self.window_height.clamp(360, 4320);
+        self.window_width = self.window_width.clamp(380, 7680);
+        self.window_height = self.window_height.clamp(300, 4320);
         self
     }
 }

@@ -21,10 +21,11 @@ use clap::{Parser, ValueEnum};
 use comp_egui_kit::{
     ActiveFontInfo, ClipboardService, DesignTokens, DpiController, FileFilterSpec,
     FloatingPanelPlacement, FontManager, Icon, PendingDialog, PopupMenuEntry, PopupMenuItem,
-    PopupMenuOptions, SegmentOption, SidebarDockState, SidebarPanelOutcome, SidebarPanelSpec,
-    ThemeController, ThemeMode, confirm_dialog, copy_file_to_dir, delete_file_permanently,
-    floating_panel, move_file_to_dir, move_to_trash, paint_modal_lock_scrim, poll_file_drop,
-    popup_menu, popup_menu_with_options, sidebar_container, sidebar_panel, sidebar_splitter,
+    PopupMenuOptions, SegmentOption, SidebarDockState, SidebarDockStyle, SidebarPanelOutcome,
+    SidebarPanelSpec, SidebarSide, ThemeController, ThemeMode, confirm_dialog, copy_file_to_dir,
+    delete_file_permanently, floating_panel, move_file_to_dir, move_to_trash,
+    paint_modal_lock_scrim, poll_file_drop, popup_menu, popup_menu_with_options,
+    sidebar_container_side_styled, sidebar_panel, sidebar_splitter_styled,
 };
 use comp_egui_viewport::{
     GenerationTextureCache, SemanticCollector, StartupWindowFitInput, TiledViewportPool,
@@ -1411,32 +1412,21 @@ impl eframe::App for ViewerEguiApp {
                         _ => egui::Vec2::new(1280.0, 820.0),
                     };
                 let mon = reported_mon.unwrap_or(fallback_mon);
-                let inspector_w = if self.prefs.show_inspector {
-                    260.0
-                } else {
-                    0.0
-                };
-                let filmstrip_h = if self.prefs.show_filmstrip {
-                    f32::from(self.prefs.tile_height_pt) + 20.0
-                } else {
-                    0.0
-                };
+                let chrome_size_pt = viewer_startup_chrome_size_pt(
+                    self.prefs.show_inspector,
+                    self.show_color_panel,
+                    &mut self.sidebar_dock,
+                    self.prefs.show_filmstrip,
+                    self.config.filmstrip.overlay,
+                    self.prefs.tile_height_pt,
+                );
                 let fit = compute_startup_window_fit(StartupWindowFitInput {
                     image_size_px: [info.width, info.height],
                     monitor_size_pt: [mon.x, mon.y],
                     pixels_per_point: scale_state.effective_pixels_per_point,
-                    chrome_size_pt: [
-                        inspector_w,
-                        DesignTokens::TOOLBAR_HEIGHT
-                            + DesignTokens::STATUSBAR_HEIGHT
-                            + filmstrip_h
-                            + 4.0,
-                    ],
+                    chrome_size_pt,
                     max_screen_fraction: f32::from(self.config.window.max_screen_pct) / 100.0,
-                    min_window_pt: [
-                        (self.config.window.min_width_pt.max(680)) as f32,
-                        (self.config.window.min_height_pt.max(440)) as f32,
-                    ],
+                    min_window_pt: viewer_min_window_pt(&self.config),
                 });
                 let cur_size = ctx.content_rect().size();
                 let diff_w = (cur_size.x - fit.target_window_pt[0]).abs();
@@ -1613,12 +1603,15 @@ impl eframe::App for ViewerEguiApp {
                 let ptr_drop_pos =
                     ctx.input(|i| i.pointer.latest_pos().or(i.pointer.interact_pos()));
 
-                let sb_resp = sidebar_container(
+                let sb_resp = sidebar_container_side_styled(
                     ui,
                     "viewer_right_sidebar",
+                    SidebarSide::Right,
+                    SidebarDockStyle::CardTransparent,
                     top_inset,
                     bot_inset,
-                    276.0,
+                    VIEWER_DEFAULT_SIDEBAR_WIDTH_PT,
+                    235.0..=400.0,
                     |ui| {
                         let mut panel_rects: Vec<(&'static str, egui::Rect)> =
                             Vec::with_capacity(docked_ids.len());
@@ -1810,8 +1803,11 @@ impl eframe::App for ViewerEguiApp {
                             // Resize handle ONLY between adjacent docked panels (lower covers upper).
                             if has_below {
                                 let next_pid = docked_ids[idx + 1];
-                                let (split_dy, reset_split) =
-                                    sidebar_splitter(ui, &format!("{pid}__{next_pid}"));
+                                let (split_dy, reset_split) = sidebar_splitter_styled(
+                                    ui,
+                                    &format!("{pid}__{next_pid}"),
+                                    SidebarDockStyle::CardTransparent,
+                                );
                                 if reset_split {
                                     self.sidebar_dock.clear_split_height(pid);
                                     ctx.request_repaint();
@@ -2908,8 +2904,8 @@ impl eframe::App for ViewerEguiApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        self.prefs.window_width = self.last_window_size[0].clamp(480, 7680);
-        self.prefs.window_height = self.last_window_size[1].clamp(360, 4320);
+        self.prefs.window_width = self.last_window_size[0].clamp(380, 7680);
+        self.prefs.window_height = self.last_window_size[1].clamp(300, 4320);
         self.prefs.show_color_panel = self.show_color_panel;
         self.prefs.sidebar_order = self.sidebar_dock.order_snapshot();
         self.prefs.sidebar_collapsed = self.sidebar_dock.collapsed_snapshot();
@@ -3101,6 +3097,21 @@ fn main() -> ExitCode {
     let dpi_ctl = DpiController::detect_host();
     let rt_handle = rt.handle().clone();
 
+    let init_show_color_panel = initial_prefs.show_color_panel;
+    let mut init_sidebar_dock = SidebarDockState::new_with_floating(
+        &["inspector", "color_adjust"],
+        &["inspector", "color_adjust"],
+    );
+    init_sidebar_dock.restore_session(
+        &initial_prefs.sidebar_order,
+        &initial_prefs.sidebar_collapsed,
+    );
+    init_sidebar_dock.restore_floating_session(
+        initial_prefs.sidebar_floating.as_deref(),
+        &initial_prefs.sidebar_floating_rects,
+    );
+
+    let [min_w, min_h] = viewer_min_window_pt(&app_config);
     let (init_w, init_h) = match app_config.window.startup_fit {
         StartupWindowFitMode::AutoFit => {
             let pre_dims = if let Some(frame0) = app_frame_rx.borrow().as_ref() {
@@ -3134,39 +3145,25 @@ fn main() -> ExitCode {
                     .unwrap_or(1.0);
                 let est_ppp = (host_native_ppp * f32::from(initial_prefs.ui_scale_pct) / 100.0)
                     .clamp(0.75, 4.0);
-                let inspector_w = if initial_prefs.show_inspector {
-                    260.0
-                } else {
-                    0.0
-                };
-                let filmstrip_h = if initial_prefs.show_filmstrip {
-                    f32::from(initial_prefs.tile_height_pt) + 20.0
-                } else {
-                    0.0
-                };
+                let chrome_size_pt = viewer_startup_chrome_size_pt(
+                    initial_prefs.show_inspector,
+                    init_show_color_panel,
+                    &mut init_sidebar_dock,
+                    initial_prefs.show_filmstrip,
+                    app_config.filmstrip.overlay,
+                    initial_prefs.tile_height_pt,
+                );
                 let fit = compute_startup_window_fit(StartupWindowFitInput {
                     image_size_px,
                     monitor_size_pt: est_mon,
                     pixels_per_point: est_ppp,
-                    chrome_size_pt: [
-                        inspector_w,
-                        DesignTokens::TOOLBAR_HEIGHT
-                            + DesignTokens::STATUSBAR_HEIGHT
-                            + filmstrip_h
-                            + 4.0,
-                    ],
+                    chrome_size_pt,
                     max_screen_fraction: f32::from(app_config.window.max_screen_pct) / 100.0,
-                    min_window_pt: [
-                        (app_config.window.min_width_pt.max(680)) as f32,
-                        (app_config.window.min_height_pt.max(440)) as f32,
-                    ],
+                    min_window_pt: [min_w, min_h],
                 });
                 (fit.target_window_pt[0], fit.target_window_pt[1])
             } else {
-                (
-                    (app_config.window.min_width_pt.max(680)) as f32,
-                    (app_config.window.min_height_pt.max(440)) as f32,
-                )
+                (min_w, min_h)
             }
         }
         StartupWindowFitMode::RememberLastSize => (
@@ -3178,8 +3175,6 @@ fn main() -> ExitCode {
             app_config.window.fixed_height_pt as f32,
         ),
     };
-    let min_w = app_config.window.min_width_pt.max(380) as f32;
-    let min_h = app_config.window.min_height_pt.max(300) as f32;
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(format!(
@@ -3230,18 +3225,6 @@ fn main() -> ExitCode {
             );
 
             let init_show_color_panel = initial_prefs.show_color_panel;
-            let mut init_sidebar_dock = SidebarDockState::new_with_floating(
-                &["inspector", "color_adjust"],
-                &["inspector", "color_adjust"],
-            );
-            init_sidebar_dock.restore_session(
-                &initial_prefs.sidebar_order,
-                &initial_prefs.sidebar_collapsed,
-            );
-            init_sidebar_dock.restore_floating_session(
-                initial_prefs.sidebar_floating.as_deref(),
-                &initial_prefs.sidebar_floating_rects,
-            );
 
             Ok(Box::new(ViewerEguiApp {
                 rt_handle,
@@ -3391,4 +3374,109 @@ fn launch_manager_sibling(target: Option<&str>) {
     let mut cmd = std::process::Command::new(candidates[0]);
     configure_cmd(&mut cmd);
     let _ = cmd.spawn();
+}
+
+const VIEWER_DEFAULT_SIDEBAR_WIDTH_PT: f32 = 276.0;
+
+fn viewer_min_window_pt(cfg: &ViewerConfig) -> [f32; 2] {
+    [
+        cfg.window.min_width_pt.max(380) as f32,
+        cfg.window.min_height_pt.max(300) as f32,
+    ]
+}
+
+fn viewer_startup_chrome_size_pt(
+    show_inspector: bool,
+    show_color_panel: bool,
+    sidebar_dock: &mut SidebarDockState,
+    show_filmstrip: bool,
+    filmstrip_overlay: bool,
+    tile_height_pt: u16,
+) -> [f32; 2] {
+    let mut active_panel_ids: Vec<&'static str> = Vec::with_capacity(2);
+    if show_inspector {
+        active_panel_ids.push("inspector");
+    }
+    if show_color_panel {
+        active_panel_ids.push("color_adjust");
+    }
+    let sidebar_w = if sidebar_dock
+        .docked_visible_ids(&active_panel_ids)
+        .is_empty()
+    {
+        0.0
+    } else {
+        VIEWER_DEFAULT_SIDEBAR_WIDTH_PT
+    };
+    let filmstrip_h = if show_filmstrip && !filmstrip_overlay {
+        f32::from(tile_height_pt.clamp(64, 180))
+    } else {
+        0.0
+    };
+    [
+        sidebar_w,
+        DesignTokens::TOOLBAR_HEIGHT + DesignTokens::STATUSBAR_HEIGHT + filmstrip_h + 4.0,
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn startup_chrome_tracks_docked_sidebar_and_filmstrip_mode_accurately() {
+        let mut dock = SidebarDockState::new_with_floating(
+            &["inspector", "color_adjust"],
+            &["inspector", "color_adjust"],
+        );
+        // Floating panels and overlay filmstrip reserve zero outer width/height chrome.
+        assert_eq!(
+            viewer_startup_chrome_size_pt(true, false, &mut dock, true, true, 96),
+            [
+                0.0,
+                DesignTokens::TOOLBAR_HEIGHT + DesignTokens::STATUSBAR_HEIGHT + 4.0
+            ]
+        );
+        // Docked panel + docked filmstrip reserve exact sidebar width (276pt) and filmstrip height (96pt).
+        dock.set_floating("inspector", false);
+        assert_eq!(
+            viewer_startup_chrome_size_pt(true, false, &mut dock, true, false, 96),
+            [
+                VIEWER_DEFAULT_SIDEBAR_WIDTH_PT,
+                DesignTokens::TOOLBAR_HEIGHT + DesignTokens::STATUSBAR_HEIGHT + 96.0 + 4.0
+            ]
+        );
+    }
+
+    #[test]
+    fn startup_fit_respects_configured_min_window_for_portrait_and_small_images() {
+        let mut cfg = ViewerConfig::default();
+        cfg.window.min_width_pt = 380;
+        cfg.window.min_height_pt = 300;
+        let mut dock = SidebarDockState::new_with_floating(
+            &["inspector", "color_adjust"],
+            &["inspector", "color_adjust"],
+        );
+        let chrome = viewer_startup_chrome_size_pt(false, false, &mut dock, false, false, 96);
+
+        let portrait = compute_startup_window_fit(StartupWindowFitInput {
+            image_size_px: [800, 1600],
+            monitor_size_pt: [1920.0, 1080.0],
+            pixels_per_point: 1.0,
+            chrome_size_pt: chrome,
+            max_screen_fraction: 0.85,
+            min_window_pt: viewer_min_window_pt(&cfg),
+        });
+        assert_eq!(portrait.target_window_pt, [427.0, 918.0]);
+
+        let small = compute_startup_window_fit(StartupWindowFitInput {
+            image_size_px: [480, 320],
+            monitor_size_pt: [1920.0, 1080.0],
+            pixels_per_point: 1.0,
+            chrome_size_pt: chrome,
+            max_screen_fraction: 0.85,
+            min_window_pt: viewer_min_window_pt(&cfg),
+        });
+        assert_eq!(small.target_window_pt, [480.0, 384.0]);
+    }
 }

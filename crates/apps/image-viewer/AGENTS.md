@@ -31,7 +31,7 @@
 
 > Chi tiết primitive/style nằm ở `photon-framework/crates/components/AGENTS.md`. Mục này chỉ ghi phần áp dụng cho Viewer.
 
-1. **Card, không Seamless**: mỗi panel/sidebar là một đơn vị độc lập; giữa hai panel độc lập luôn có gutter nền `bg_app` `>= DesignTokens::SPACE_SM` (`8pt`). Không tile sát, không collapse border.
+1. **CardTransparent, không Seamless**: mỗi panel trong sidebar là một card độc lập dùng `SidebarDockStyle::CardTransparent` (`sidebar_container_side_styled` + `sidebar_splitter_styled`) — wrapper/gutter trong suốt để đồng nhất với nền viewport (`clear_color` / `viewport_bg`), không tô nền riêng cho wrapper sidebar; giữa hai panel độc lập luôn có gutter `>= DesignTokens::SPACE_SM` (`8pt`). Không tile sát, không collapse border.
 2. **Bất biến**: `lower.top() >= upper.bottom() + SPACE_SM`; content `>= border + padding`. Splitter nằm trong gutter, pill + hit area, **không** đè lên border card.
 3. **Padding chỉ ở trong**: `SPACE_SM` là padding nội bộ card/panel; không nới padding để giả lập gap, không tăng stroke để "tách" hai card.
 4. **Inset tính đúng một lần**: `sidebar_container` kiểu overlay toàn cửa sổ truyền `top_inset`/`bot_inset` (top bar + status bar) **một lần**; panel nằm trong vùng central thì truyền `0`.

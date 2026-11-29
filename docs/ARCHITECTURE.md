@@ -28,7 +28,7 @@
 ## 2. Cơ chế Build, Install, `install-dev` Song Song & Config Riêng Từng App
 
 1. **Biên dịch chọn lọc (`justfile` + `scripts/app.py`)**:
-   - Mỗi ứng dụng (`viewer`, tương lai `browser`, `editor`) khai báo danh sách package riêng trong `scripts/app.py`. Lệnh `just build viewer` hoặc `just build-headless viewer` chỉ biên dịch đúng các crate của `viewer`, không bao giờ kéo code của ứng dụng khác hay kéo GUI vào bản headless/CLI.
+   - Mỗi ứng dụng (`viewer`, `manager`, `editor`) khai báo danh sách package riêng trong `scripts/app.py`. Lệnh `just build viewer` hoặc `just build-headless viewer` chỉ biên dịch đúng các crate của `viewer`, không bao giờ kéo code của ứng dụng khác hay kéo GUI vào bản headless/CLI.
 2. **Cài đặt Prod vs `install-dev` Song Song Không Xung Đột**:
    - **Kênh Prod (`just install viewer` / `just install-user viewer`)**: Biên dịch `--release`, cài `photon-image-viewer`, `photon-image-viewerctl` và `io.github.tienv2i.Photon.ImageViewer.desktop` chạy với `--profile prod` (`~/.config/photon-image-viewer/config.json`).
    - **Kênh Dev (`just install-dev viewer`)**: Mặc định cài vào `~/.local` (không cần `sudo`), tạo bộ wrapper hậu tố `-dev` (`photon-image-viewer-dev`, `photon-image-viewerctl-dev`) tự gán `PHOTON_VIEWER_PROFILE=dev` liên kết trực tiếp tới `target/debug` (hoặc `--copy` sang `libexec/`), đi kèm `io.github.tienv2i.Photon.ImageViewer.Dev.desktop` (`StartupWMClass=io.github.tienv2i.Photon.ImageViewer.Dev` + icon gắn nhãn `DEV`). Bản Prod và bản Dev chạy đồng thời với icon taskbar, socket IPC, log và `config.json` tách rời 100%.
@@ -42,3 +42,9 @@
 2. Trên X11 và Windows, cố định `os_text_scale = 1.0`.
 3. Trên GNOME Wayland thuần, chỉ áp dụng `text-scaling-factor` vào `os_text_scale` khi chưa bị gộp vào `native_pixels_per_point`.
 4. Không nhân tích lũy `Style.text_styles` qua từng frame.
+
+## 4. Tự động hóa CI & Tính sẵn sàng Đa nền tảng
+
+- [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) chạy 2 job:
+  - `linux-check` (`ubuntu-24.04`): `scripts/check_deps.py`, `cargo fmt --check`, `clippy --locked -D warnings`, `cargo test --locked --workspace`, `scripts/app.py build all --role headless` và offline CLI smoke checks.
+  - `windows-core-cli-check` (`windows-latest`): `cargo check/test --locked` cho 9 crates `{viewer,manager,editor}-{protocol,core,cli}`. Các crate `*-{host,gui,headless}` đang chờ bổ sung `fw_ipc::server` cho `not(unix)` tại `photon-framework`.

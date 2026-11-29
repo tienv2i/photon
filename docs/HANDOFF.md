@@ -6,10 +6,10 @@
 
 - **Mục tiêu hiện tại**: Tạm dừng triển khai tính năng mới để bàn giao sạch bộ **3 ứng dụng L3 (`photon-image-viewer`, `photon-image-manager`, `photon-image-editor`)** sau khi tách khỏi `photon-framework` và hoàn tất Phase 10 (`0.1.7-dev`).
 - **Repository chính**: `/home/huynhat/Projects/photon` (`origin`: `git@github.com:tienv2i/photon`)
-  - `main`: baseline code **`4cc209b`** (`0.1.7-dev`, chuẩn bị thêm commit docs-only cho cross-agent handoff & `opencode.json`)
+  - `main`: `0.1.7-dev` (đã đồng bộ `Cargo.lock` tới `photon-framework#6a437ade`, bổ sung `.github/workflows/ci.yml`, `Application-Driven Parallel Development`, kiểm thử đệ qui Phase 3–9 + X11/KDE/GNOME sim)
   - `legacy`: **`8422969`** (pushed lên `origin/legacy` — bảo toàn mã nguồn `iced`/`wgpu` cũ)
   - `wip-legacy`: **`db98bf6`** (nhánh local bảo toàn dirty edits cũ trước khi tách)
-- **Repository nền tảng (sibling)**: `/home/huynhat/Projects/photon-framework` (`main` `659ce66`, `0.1.7-dev`, thuần 8 L1 + 5 L2 crates).
+- **Repository nền tảng (sibling)**: `/home/huynhat/Projects/photon-framework` (`main` `6a437ad`, `0.1.7-dev`, thuần 8 L1 + 5 L2 crates + CI Linux/Windows).
 - **Working tree**: Đang chỉ chỉnh sửa tài liệu & `opencode.json` (không chạm application code).
 
 ## 2. Việc đã hoàn thành
@@ -38,14 +38,16 @@
 | **P1 (Cần chọn hướng)** | **Editor Post-9E Tools** (Brush, Eraser, Paint/Gradient/Eyedropper, Selection/Crop/Free Transform, Vector/Text, Filters) | `crates/apps/image-editor/{protocol,core,gui}`, `comp-image`, `comp-egui-kit` | Mở phase mới cho Editor; tái sử dụng `TiledSurface`, `TilePixelDelta`, `gesture_id` Undo/Redo, `CompositorWorker`; pass `just check` + `verify_phase9_editor.py` |
 | **P2** | **Image Manager Batch & Plugins** | `crates/apps/image-manager/{protocol,core,gui}`, `comp-dir-scan::fs_ops` | Tạm hoãn có chủ đích từ Phase 7; không phá cô lập `manager-headless`/`managerctl`; pass `verify_phase7_manager.py` |
 | **P3** | **L1 Child Process Supervisor & Flow Control** (Backlog #3, phối hợp với `photon-framework`) | `docs/plans/post-phase-9-backlog.md` #3, `photon-framework/crates/framework/*`, `manager <-> viewer <-> editor` | Bắt buộc viết RFC `l1-process-supervisor-rfc.md` ở `photon-framework` trước khi sửa API L1 |
-| **P4** | **Kiểm chứng Native GNOME & Windows 10/11** | `comp-egui-kit` (`photon-framework`), packaging `.desktop`/Win32 | Chạy binary trực tiếp trên GNOME Wayland/X11 & Windows thật (hiện mới test GUI trực tiếp trên KDE Plasma Wayland 125%) |
+| **P4** | **Hoàn thiện Windows IPC (`fw_ipc::server`) & kiểm chứng Native GNOME / Windows 10/11** | `photon-framework/crates/framework/fw-ipc`, `comp-egui-kit`, `.github/workflows/ci.yml` | KDE Wayland, X11 (Xwayland), GNOME `GDK_SCALE=2` sim đã chạy GUI sống; 9 crate `*-{protocol,core,cli}` có CI `windows-latest`; `*-host` chờ `fw_ipc::server` cho `not(unix)` |
+| **P5 (Bug nhỏ)** | **`editor-gui` idle `shutdown` trên X11** | `crates/apps/image-editor/gui/src/main.rs` | Khi idle trên X11, luồng IPC set `quit_tx` nhưng chưa gọi `ctx.request_repaint()` để đánh thức `ViewportCommand::Close` |
 
 ## 5. Trạng thái Build/Test & Lệnh Kiểm chứng
 
-- **Kết quả thực tế tại `4cc209b` (`0.1.7-dev`, bản `dev`)**:
-  - `just check`: **PASS** (`18` L3 crates, `0` warnings; resolve `photon-framework#659ce668`).
+- **Kết quả thực tế (`0.1.7-dev`, `Cargo.lock` khóa `photon-framework#6a437ade`, bản `dev`)**:
+  - `just check` + `cargo check --locked --workspace --all-targets`: **PASS** (`18` L3 crates, `0` warnings).
   - `just build viewer --with-headless`, `just build manager --with-headless`, `just build editor --with-headless`: **PASS**.
-  - `verify_phase6_ux_reader_modes.py`, `verify_phase7_manager.py`, `verify_phase8_containers_and_streaming.py`, `verify_phase9_editor.py`, `verify_e2e_and_bench.py`: **ALL PASS**.
+  - Đủ **8 script kiểm thử & benchmark đệ qui**: `bench_phase3_storage.py`, `verify_phase4_open_and_formats.py`, `verify_phase5_glow_tiled_lod.py`, `verify_phase6_ux_reader_modes.py`, `verify_phase7_manager.py`, `verify_phase8_containers_and_streaming.py`, `verify_phase9_editor.py`, `verify_e2e_and_bench.py`: **ALL PASS**.
+  - Kiểm chứng live backend: **KDE Plasma Wayland**, **X11 via Xwayland** (Viewer/Manager/Editor), **GNOME X11/Wayland `GDK_SCALE=2` sim** (**0** double scaling); **Windows** có CI `windows-latest` cho 9 crates `*-{protocol,core,cli}`.
 - **Lệnh kiểm chứng chuẩn**:
   - `just check`
   - `just build <viewer|manager|editor|all> --with-headless`

@@ -18,7 +18,7 @@
 | Brush, Eraser, Paint/Gradient/Eyedropper, Selection/Crop/Free Transform, Liquify, Healing, AI Plugins | **Deferred (Post-Phase 9)** | Nằm ngoài milestone 9E; UI hiển thị rõ tooltip/placeholder |
 | Vector/Text Editing (`VectorPlaceholder`, `TextPlaceholder`), Group/Adjustment Layers, Filters | **Deferred (Post-Phase 9)** | Bảo toàn `LayerKind` trong protocol cho giai đoạn mở rộng tiếp theo |
 | L1 Child Process Supervisor & Cross-System Flow Control (Backlog #3) | **Deferred (RFC Next)** | Cần viết RFC trước khi đụng tầng L1 (`docs/plans/post-phase-9-backlog.md` #3) |
-| Refactor toàn diện `image-browser` -> `Photon Image Manager` & tách 2 repo (`photon-framework` + `photon`) (`0.1.7-dev`) | **Implemented & Verified** | `just check` pass (`18` L3 crates phụ thuộc `photon-framework#659ce668`), build + 5 script E2E PASS trực tiếp tại `tienv2i/photon` |
+| Refactor toàn diện `image-browser` -> `Photon Image Manager` & tách 2 repo (`photon-framework` + `photon`) (`0.1.7-dev`) | **Implemented & Verified** | `just check` + `cargo check --locked` (`18` L3 crates lock `photon-framework#6a437ade`), build + đủ 8 script kiểm thử/benchmark & CI `.github/workflows/ci.yml` PASS |
 
 ## Bảng phân loại Trạng thái (`Implemented` / `Verified` / `Planned` / `Deferred`)
 
@@ -39,5 +39,6 @@
 | L1 Process Supervisor & Cross-System Flow Control (`post-phase-9-backlog.md` #3) | **Deferred (RFC Next)** | Giữ nguyên L1 sạch sẽ chờ RFC riêng |
 
 ## Giới hạn hiện tại (Ghi nhận trung thực)
-1. **Môi trường OS đã kiểm chứng trực tiếp**: Đã kiểm chứng GUI OpenGL và ma trận lưu trữ vật lý trên Linux **KDE Plasma Wayland (125% fractional scale)**. GNOME Wayland/X11 và Windows 10/11 đã kiểm chứng logic DPI qua unit tests, chưa chạy trực tiếp binary trên máy Windows thật.
-2. **Định dạng nén đặc thù & Tier-3 Streaming**: Archive `.cbz`/`.zip` dùng chuẩn Zip deflate/store (`zip` crate), `.pdf` rasterize từng trang không file tạm qua Poppler (`pdfinfo` + `pdftoppm`); một số định dạng nén block phức tạp (`WebP`/`AVIF`/`JXL`/`EXR`) vượt `ram_budget_mib` vẫn giữ cơ chế báo lỗi có cấu trúc `RamBudgetExceeded` thay vì tự động downscale OOM.
+1. **Môi trường OS & Backend đã kiểm chứng**: Đã kiểm chứng trực tiếp GUI OpenGL và ma trận lưu trữ vật lý trên Linux **KDE Plasma Wayland (`1.25×`)**, **X11 via Xwayland (`1.25×`, 3 apps)**, và **mô phỏng biến môi trường GNOME X11/Wayland (`GDK_SCALE=2`, `0` double scaling)**. **Windows** (đã cấu hình CI `windows-latest` cho 9 crates `*-{protocol,core,cli}`; riêng `*-{host,gui,headless}` còn chờ transport/stub `fw_ipc::server` cho `not(unix)`) và **GNOME Shell thật** chưa chạy trực tiếp trên máy vật lý.
+2. **Known Debt vừa ghi nhận khi kiểm thử X11**: `photon-image-editor` khi nhận `shutdown` qua IPC ở trạng thái idle trên X11 chưa gọi `ctx.request_repaint()` để đánh thức vòng lặp đóng cửa sổ (test harness `stop_proc` rơi về `terminate()`).
+3. **Định dạng nén đặc thù & Tier-3 Streaming**: Archive `.cbz`/`.zip` dùng chuẩn Zip deflate/store (`zip` crate), `.pdf` rasterize từng trang không file tạm qua Poppler (`pdfinfo` + `pdftoppm`); một số định dạng nén block phức tạp (`WebP`/`AVIF`/`JXL`/`EXR`) vượt `ram_budget_mib` vẫn giữ cơ chế báo lỗi có cấu trúc `RamBudgetExceeded` thay vì tự động downscale OOM.

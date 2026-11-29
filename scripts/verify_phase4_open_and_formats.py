@@ -238,10 +238,20 @@ def main() -> int:
         fmt_info = run_cli(tmp / "sb-fmt", "formats")
         assert fmt_info["format_count"] == 21, fmt_info
         mimes = fmt_info["desktop_mime_types"]
-        for expected_mime in ("image/heic;", "image/heif;", "image/avif;", "image/webp;", "image/jxl;", "image/svg+xml;"):
+        for expected_mime in (
+            "image/heic;",
+            "image/heif;",
+            "image/avif;",
+            "image/webp;",
+            "image/jxl;",
+            "image/svg+xml;",
+            "application/vnd.comicbook+zip;",
+            "application/x-cbz;",
+            "application/zip;",
+            "application/pdf;",
+        ):
             assert expected_mime in mimes, f"Missing {expected_mime}"
-        for excluded_mime in ("application/pdf", "application/zip", "comicbook"):
-            assert excluded_mime not in mimes, f"Archive/doc MIME leaked: {excluded_mime}"
+        assert "image/openraster" not in mimes, "Editor-only .ora MIME leaked into Viewer!"
 
         # 2. Strace proof: 0 OS font cache opens + 0 eager libheif dlopen on PNG!
         strace_proof = verify_strace_zero_font_cache_and_lazy_heif(fixtures["png"], tmp)

@@ -1,0 +1,68 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux-check:
+    name: Linux L3 Suite Check, Build & Smoke
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Linux system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config clang lld \
+            libgtk-3-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev \
+            libheif-dev libturbojpeg0-dev poppler-utils nasm xvfb
+      - name: Dependency boundary gate
+        run: python3 scripts/check_deps.py
+      - name: Format check
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Workspace tests
+        run: cargo test --locked --workspace
+      - name: Build headless & CLI for all apps
+        run: python3 scripts/app.py build all --role headless
+      - name: Offline CLI smoke checks
+        run: |
+          ./target/debug/photon-image-viewerctl --sandbox-dir /tmp/ci-sb formats
+          ./target/debug/photon-image-viewerctl --sandbox-dir /tmp/ci-sb config init
+          ./target/debug/photon-image-viewerctl --sandbox-dir /tmp/ci-sb config validate
+          ./target/debug/photon-image-managerctl --sandbox-dir /tmp/ci-sb config init
+          ./target/debug/photon-image-managerctl --sandbox-dir /tmp/ci-sb config validate
+          ./target/debug/photon-image-editorctl --sandbox-dir /tmp/ci-sb config init
+          ./target/debug/photon-image-editorctl --sandbox-dir /tmp/ci-sb config validate
+
+  windows-core-cli-check:
+    name: Windows Protocol, Core & CLI Check
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Check Windows-compatible L3 crates
+        run: |
+          cargo check --locked `
+            -p viewer-protocol -p viewer-core -p viewer-cli `
+            -p manager-protocol -p manager-core -p manager-cli `
+            -p editor-protocol -p editor-core -p editor-cli `
+            --all-targets
+      - name: Test Windows-compatible L3 crates
+        run: |
+          cargo test --locked `
+            -p viewer-protocol -p viewer-core -p viewer-cli `
+            -p manager-protocol -p manager-core -p manager-cli `
+            -p editor-protocol -p editor-core -p editor-cli

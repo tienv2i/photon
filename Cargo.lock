@@ -155,7 +155,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "parking_lot",
  "percent-encoding",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
  "wl-clipboard-rs",
  "x11rb",
 ]
@@ -490,7 +490,7 @@ dependencies = [
 [[package]]
 name = "comp-dir-scan"
 version = "0.1.7-dev"
-source = "git+https://github.com/tienv2i/photon-framework.git#6a437ade964e9de4711c1909990df2e5a73b60c0"
+source = "git+https://github.com/tienv2i/photon-framework.git#46384ffae51e12333f7fc1e23a4b804bd8dbc651"
 dependencies = [
  "libc",
  "regex-automata",
@@ -499,7 +499,7 @@ dependencies = [
 [[package]]
 name = "comp-egui-kit"
 version = "0.1.7-dev"
-source = "git+https://github.com/tienv2i/photon-framework.git#6a437ade964e9de4711c1909990df2e5a73b60c0"
+source = "git+https://github.com/tienv2i/photon-framework.git#46384ffae51e12333f7fc1e23a4b804bd8dbc651"
 dependencies = [
  "arboard",
  "comp-dir-scan",
@@ -514,7 +514,7 @@ dependencies = [
 [[package]]
 name = "comp-egui-viewport"
 version = "0.1.7-dev"
-source = "git+https://github.com/tienv2i/photon-framework.git#6a437ade964e9de4711c1909990df2e5a73b60c0"
+source = "git+https://github.com/tienv2i/photon-framework.git#46384ffae51e12333f7fc1e23a4b804bd8dbc651"
 dependencies = [
  "egui",
 ]
@@ -522,7 +522,7 @@ dependencies = [
 [[package]]
 name = "comp-image"
 version = "0.1.7-dev"
-source = "git+https://github.com/tienv2i/photon-framework.git#6a437ade964e9de4711c1909990df2e5a73b60c0"
+source = "git+https://github.com/tienv2i/photon-framework.git#46384ffae51e12333f7fc1e23a4b804bd8dbc651"
 dependencies = [
  "comp-open",
  "flate2",
@@ -541,7 +541,7 @@ dependencies = [
 [[package]]
 name = "comp-open"
 version = "0.1.7-dev"
-source = "git+https://github.com/tienv2i/photon-framework.git#6a437ade964e9de4711c1909990df2e5a73b60c0"
+source = "git+https://github.com/tienv2i/photon-framework.git#46384ffae51e12333f7fc1e23a4b804bd8dbc651"
 dependencies = [
  "comp-dir-scan",
  "serde",
@@ -1039,7 +1039,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1229,7 +1229,7 @@ dependencies = [
 [[package]]
 name = "fw-automation"
 version = "0.1.7-dev"
-source = "git+https://github.com/tienv2i/photon-framework.git#6a437ade964e9de4711c1909990df2e5a73b60c0"
+source = "git+https://github.com/tienv2i/photon-framework.git#46384ffae51e12333f7fc1e23a4b804bd8dbc651"
 dependencies = [
  "fw-ipc",
  "fw-observe",
@@ -1243,7 +1243,7 @@ dependencies = [
 [[package]]
 name = "fw-cli"
 version = "0.1.7-dev"
-source = "git+https://github.com/tienv2i/photon-framework.git#6a437ade964e9de4711c1909990df2e5a73b60c0"
+source = "git+https://github.com/tienv2i/photon-framework.git#46384ffae51e12333f7fc1e23a4b804bd8dbc651"
 dependencies = [
  "fw-ipc",
  "fw-observe",
@@ -1256,7 +1256,7 @@ dependencies = [
 [[package]]
 name = "fw-ipc"
 version = "0.1.7-dev"
-source = "git+https://github.com/tienv2i/photon-framework.git#6a437ade964e9de4711c1909990df2e5a73b60c0"
+source = "git+https://github.com/tienv2i/photon-framework.git#46384ffae51e12333f7fc1e23a4b804bd8dbc651"
 dependencies = [
  "fw-observe",
  "fw-protocol",
@@ -1271,7 +1271,7 @@ dependencies = [
 [[package]]
 name = "fw-observe"
 version = "0.1.7-dev"
-source = "git+https://github.com/tienv2i/photon-framework.git#6a437ade964e9de4711c1909990df2e5a73b60c0"
+source = "git+https://github.com/tienv2i/photon-framework.git#46384ffae51e12333f7fc1e23a4b804bd8dbc651"
 dependencies = [
  "fw-protocol",
  "fw-storage",
@@ -1287,7 +1287,7 @@ dependencies = [
 [[package]]
 name = "fw-protocol"
 version = "0.1.7-dev"
-source = "git+https://github.com/tienv2i/photon-framework.git#6a437ade964e9de4711c1909990df2e5a73b60c0"
+source = "git+https://github.com/tienv2i/photon-framework.git#46384ffae51e12333f7fc1e23a4b804bd8dbc651"
 dependencies = [
  "schemars",
  "serde",
@@ -1297,7 +1297,7 @@ dependencies = [
 [[package]]
 name = "fw-runtime"
 version = "0.1.7-dev"
-source = "git+https://github.com/tienv2i/photon-framework.git#6a437ade964e9de4711c1909990df2e5a73b60c0"
+source = "git+https://github.com/tienv2i/photon-framework.git#46384ffae51e12333f7fc1e23a4b804bd8dbc651"
 dependencies = [
  "fw-protocol",
  "serde",
@@ -1308,7 +1308,7 @@ dependencies = [
 [[package]]
 name = "fw-shell"
 version = "0.1.7-dev"
-source = "git+https://github.com/tienv2i/photon-framework.git#6a437ade964e9de4711c1909990df2e5a73b60c0"
+source = "git+https://github.com/tienv2i/photon-framework.git#46384ffae51e12333f7fc1e23a4b804bd8dbc651"
 dependencies = [
  "fw-storage",
  "libc",
@@ -1319,7 +1319,7 @@ dependencies = [
 [[package]]
 name = "fw-storage"
 version = "0.1.7-dev"
-source = "git+https://github.com/tienv2i/photon-framework.git#6a437ade964e9de4711c1909990df2e5a73b60c0"
+source = "git+https://github.com/tienv2i/photon-framework.git#46384ffae51e12333f7fc1e23a4b804bd8dbc651"
 dependencies = [
  "fw-protocol",
  "serde",
@@ -2283,7 +2283,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2690,7 +2690,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7d8fae84b431384b68627d0f9b3b1245fcf9f46f6c0e3dc902e9dce64edd1967"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3155,7 +3155,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4432,7 +4432,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

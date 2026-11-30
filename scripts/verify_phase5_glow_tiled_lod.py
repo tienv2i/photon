@@ -197,7 +197,7 @@ def main() -> int:
             wait_status_ready(sb)
             st_1080 = wait_load_ready(sb, 1920, 1080)
             # Open Inspector so screenshots display live Glow Viewport & LOD diagnostics
-            run_cli(sb, "debug", "action", "--target-id", "btn-info", "--action", "click")
+            run_cli(sb, "debug", "action", "--target-id", "btn-inspector", "--action", "click")
             run_cli(
                 sb,
                 "debug",

@@ -46,7 +46,7 @@ use components::{
         FilmstripRenderCtx, FilmstripViewState, filmstrip_overlay_rect_with_top,
         render_filmstrip_panel,
     },
-    inspector_panel::{InspectorPanelCtx, render_inspector_body},
+    inspector_panel::{InspectorPanelCtx, render_info_body, render_inspector_body},
     region_overlay::{layout_overlay, paint_overlay},
     region_panel::{RegionDraft, RegionPanelCtx, render_region_panel, render_region_panel_tracked},
     region_tool::RegionSelection,
@@ -82,8 +82,9 @@ use viewer_host::{
     resolve_gui_launch_decision,
 };
 use viewer_protocol::{
-    FilmstripDiagnostics, IoModeSetting, LoadStatus, ManhwaFitMode, StartupWindowFitMode,
-    ViewerCommand, ViewerConfig, ViewerState, ViewerViewMode, ViewportDiagnostics,
+    FilmstripDiagnostics, IoModeSetting, LoadStatus, ManhwaFitMode, StartupOpenMode,
+    StartupWindowFitMode, ViewerCommand, ViewerConfig, ViewerState, ViewerViewMode,
+    ViewportDiagnostics,
 };
 
 const MAX_SCREENSHOT_ARTIFACT_BYTES: usize = 32 * 1024 * 1024;
@@ -597,6 +598,7 @@ impl ViewerEguiApp {
                 ViewerUiIntent::ToggleAppearance => {
                     self.prefs.show_settings_dialog = !self.prefs.show_settings_dialog;
                 }
+                ViewerUiIntent::ToggleInfo => self.prefs.show_info = !self.prefs.show_info,
                 ViewerUiIntent::ToggleInspector => {
                     self.prefs.show_inspector = !self.prefs.show_inspector;
                 }
@@ -606,13 +608,11 @@ impl ViewerEguiApp {
                         .sync_into_config_and_save(&mut self.config, &self.config_file_path);
                 }
                 ViewerUiIntent::ResetLayoutRequested => {
+                    self.prefs.show_info = false;
                     self.prefs.show_inspector = false;
                     self.prefs.show_filmstrip = false;
                     self.show_color_panel = false;
-                    self.sidebar_dock = SidebarDockState::new_with_floating(
-                        &["inspector", "color_adjust"],
-                        &["inspector", "color_adjust"],
-                    );
+                    self.sidebar_dock = SidebarDockState::new(VIEWER_SIDEBAR_PANELS);
                 }
                 ViewerUiIntent::EditImageRequested => {
                     let target = self
@@ -1548,8 +1548,10 @@ impl eframe::App for ViewerEguiApp {
                     };
                 let mon = reported_mon.unwrap_or(fallback_mon);
                 let chrome_size_pt = viewer_startup_chrome_size_with_toolbar_pt(
+                    self.prefs.show_info,
                     self.prefs.show_inspector,
                     self.show_color_panel,
+                    self.show_region_panel,
                     &mut self.sidebar_dock,
                     self.prefs.show_filmstrip,
                     self.config.filmstrip.overlay,
@@ -1643,6 +1645,7 @@ impl eframe::App for ViewerEguiApp {
             ptr_pos.is_some_and(|p| status_zone.expand2(egui::vec2(0.0, 4.0)).contains(p));
         let floating_hovered = ptr_pos.is_some_and(|p| {
             [
+                ("info", self.prefs.show_info),
                 ("inspector", self.prefs.show_inspector),
                 ("color_adjust", self.show_color_panel),
                 ("region_ocr", self.show_region_panel),
@@ -1691,8 +1694,7 @@ impl eframe::App for ViewerEguiApp {
                 .map(|g| g.clone())
                 .unwrap_or_default();
 
-            // 2. Unified right Sidebar container hosting reorderable/collapsible panels
-            //    (`Image Inspector` without options, session-only `Color & Light` with options)
+            // 2. Right sidebar with reorderable, collapsible panels.
             if state.content_generation != self.last_color_content_gen {
                 self.last_color_content_gen = state.content_generation;
                 if !self.color_params.is_identity() {
@@ -1702,7 +1704,11 @@ impl eframe::App for ViewerEguiApp {
             }
 
             let mut region_intents: Vec<ViewerUiIntent> = Vec::new();
-            let mut active_panel_ids: Vec<&'static str> = Vec::with_capacity(3);
+            let mut active_panel_ids: Vec<&'static str> =
+                Vec::with_capacity(VIEWER_SIDEBAR_PANELS.len());
+            if self.prefs.show_info {
+                active_panel_ids.push("info");
+            }
             if self.prefs.show_inspector {
                 active_panel_ids.push("inspector");
             }
@@ -1792,12 +1798,16 @@ impl eframe::App for ViewerEguiApp {
                             };
 
                             let outcome: SidebarPanelOutcome = match pid {
-                                "inspector" => sidebar_panel(
+                                "info" | "inspector" => sidebar_panel(
                                     ui,
                                     SidebarPanelSpec {
                                         id: pid,
-                                        title: "Image Inspector",
-                                        icon: Some(Icon::Info),
+                                        title: if pid == "info" { "Info" } else { "Inspector" },
+                                        icon: Some(if pid == "info" {
+                                            Icon::Info
+                                        } else {
+                                            Icon::Search
+                                        }),
                                         has_options: false,
                                         pinned: is_pinned,
                                         allow_floating: VIEWER_ALLOW_FLOATING_PANELS,
@@ -1809,17 +1819,21 @@ impl eframe::App for ViewerEguiApp {
                                     can_up,
                                     can_down,
                                     |ui| {
-                                        render_inspector_body(
-                                            ui,
-                                            InspectorPanelCtx {
-                                                state: &state,
-                                                scale: &scale_state,
-                                                font_info: &self.active_font,
-                                                io_diag: &io_diag,
-                                                strip_diag: &strip_diag,
-                                                viewport_diag: &prev_viewport_diag,
-                                            },
-                                        );
+                                        if pid == "info" {
+                                            render_info_body(ui, &state);
+                                        } else {
+                                            render_inspector_body(
+                                                ui,
+                                                InspectorPanelCtx {
+                                                    scale: &scale_state,
+                                                    font_info: &self.active_font,
+                                                    io_diag: &io_diag,
+                                                    strip_diag: &strip_diag,
+                                                    viewport_diag: &prev_viewport_diag,
+                                                },
+                                                &state,
+                                            );
+                                        }
                                     },
                                 ),
                                 "color_adjust" => sidebar_panel(
@@ -1888,11 +1902,21 @@ impl eframe::App for ViewerEguiApp {
                             panel_rects.push((pid, outcome.response.rect));
 
                             match pid {
+                                "info" => {
+                                    self.semantics.record_response(
+                                        "info-panel",
+                                        "region",
+                                        "Info",
+                                        &outcome.response,
+                                        true,
+                                        None,
+                                    );
+                                }
                                 "inspector" => {
                                     self.semantics.record_response(
                                         "inspector-panel",
                                         "region",
-                                        "Image & DPI Inspector",
+                                        "Inspector",
                                         &outcome.response,
                                         true,
                                         Some(format!(
@@ -1937,6 +1961,7 @@ impl eframe::App for ViewerEguiApp {
 
                             if outcome.close_clicked {
                                 match pid {
+                                    "info" => intents.push(ViewerUiIntent::ToggleInfo),
                                     "inspector" => intents.push(ViewerUiIntent::ToggleInspector),
                                     "color_adjust" => {
                                         intents.push(ViewerUiIntent::ToggleColorPanel)
@@ -2037,10 +2062,18 @@ impl eframe::App for ViewerEguiApp {
                         }
                     },
                 );
+                self.semantics.record_response(
+                    "viewer-sidebar",
+                    "region",
+                    "Sidebar",
+                    &sb_resp,
+                    true,
+                    None,
+                );
                 docked_sidebar_rect = Some(sb_resp.rect);
             }
 
-            // Detached Floating Panels (default mode for Image Inspector & Color & Light)
+            // Panels explicitly detached from the sidebar.
             let mut floating_panel_rects: Vec<egui::Rect> = Vec::with_capacity(floating_ids.len());
             if !floating_ids.is_empty() {
                 let right_dock_reserve = docked_sidebar_rect
@@ -2085,12 +2118,16 @@ impl eframe::App for ViewerEguiApp {
                     };
 
                     let outcome: SidebarPanelOutcome = match pid {
-                        "inspector" => floating_panel(
+                        "info" | "inspector" => floating_panel(
                             &ctx,
                             SidebarPanelSpec {
                                 id: pid,
-                                title: "Image Inspector",
-                                icon: Some(Icon::Info),
+                                title: if pid == "info" { "Info" } else { "Inspector" },
+                                icon: Some(if pid == "info" {
+                                    Icon::Info
+                                } else {
+                                    Icon::Search
+                                }),
                                 has_options: false,
                                 allow_floating: VIEWER_ALLOW_FLOATING_PANELS,
                                 floating: true,
@@ -2100,17 +2137,21 @@ impl eframe::App for ViewerEguiApp {
                             Some(&mut rect_slot),
                             &mut collapsed,
                             |ui| {
-                                render_inspector_body(
-                                    ui,
-                                    InspectorPanelCtx {
-                                        state: &state,
-                                        scale: &scale_state,
-                                        font_info: &self.active_font,
-                                        io_diag: &io_diag,
-                                        strip_diag: &strip_diag,
-                                        viewport_diag: &prev_viewport_diag,
-                                    },
-                                );
+                                if pid == "info" {
+                                    render_info_body(ui, &state);
+                                } else {
+                                    render_inspector_body(
+                                        ui,
+                                        InspectorPanelCtx {
+                                            scale: &scale_state,
+                                            font_info: &self.active_font,
+                                            io_diag: &io_diag,
+                                            strip_diag: &strip_diag,
+                                            viewport_diag: &prev_viewport_diag,
+                                        },
+                                        &state,
+                                    );
+                                }
                             },
                         ),
                         "color_adjust" => floating_panel(
@@ -2179,11 +2220,21 @@ impl eframe::App for ViewerEguiApp {
                         .min((constrain_rect.bottom() - 96.0).max(constrain_rect.top()));
 
                     match pid {
+                        "info" => {
+                            self.semantics.record_response(
+                                "info-panel",
+                                "region",
+                                "Info",
+                                &outcome.response,
+                                true,
+                                None,
+                            );
+                        }
                         "inspector" => {
                             self.semantics.record_response(
                                 "inspector-panel",
                                 "region",
-                                "Image & DPI Inspector",
+                                "Inspector",
                                 &outcome.response,
                                 true,
                                 Some(format!("ppp={:.2}", scale_state.effective_pixels_per_point)),
@@ -2218,6 +2269,7 @@ impl eframe::App for ViewerEguiApp {
 
                     if outcome.close_clicked {
                         match pid {
+                            "info" => intents.push(ViewerUiIntent::ToggleInfo),
                             "inspector" => intents.push(ViewerUiIntent::ToggleInspector),
                             "color_adjust" => intents.push(ViewerUiIntent::ToggleColorPanel),
                             "region_ocr" => intents.push(ViewerUiIntent::ToggleRegionPanel),
@@ -2748,12 +2800,19 @@ impl eframe::App for ViewerEguiApp {
                     .iter()
                     .position(|&m| m == self.prefs.theme_mode)
                     .unwrap_or(0);
-                let ws_specs: [(&'static str, &'static str, &'static str, Icon, bool); 6] = [
+                let ws_specs: [(&'static str, &'static str, &'static str, Icon, bool); 7] = [
+                    (
+                        "ws-panel-info",
+                        "Info",
+                        "",
+                        Icon::Info,
+                        self.prefs.show_info,
+                    ),
                     (
                         "ws-panel-inspector",
-                        "Image Inspector",
+                        "Inspector",
                         "I",
-                        Icon::Info,
+                        Icon::Search,
                         self.prefs.show_inspector,
                     ),
                     (
@@ -2814,10 +2873,11 @@ impl eframe::App for ViewerEguiApp {
                     ws_item(1),
                     ws_item(2),
                     ws_item(3),
-                    PopupMenuEntry::Separator,
                     ws_item(4),
                     PopupMenuEntry::Separator,
                     ws_item(5),
+                    PopupMenuEntry::Separator,
+                    ws_item(6),
                 ];
                 let ws_out = popup_menu_with_options(
                     &ctx,
@@ -2828,15 +2888,7 @@ impl eframe::App for ViewerEguiApp {
                     PopupMenuOptions {
                         trigger_rect: self.workspace_btn_rect,
                         trailing_check: true,
-                        stay_open_ids: &[
-                            "ws-theme-dark",
-                            "ws-theme-light",
-                            "ws-theme-system",
-                            "ws-panel-inspector",
-                            "ws-panel-color",
-                            "ws-panel-region",
-                            "ws-panel-filmstrip",
-                        ],
+                        stay_open_ids: &[],
                     },
                 );
                 for (id, rect) in &ws_out.item_rects {
@@ -2881,6 +2933,7 @@ impl eframe::App for ViewerEguiApp {
                         "ws-theme-system" => {
                             intents.push(ViewerUiIntent::SetThemeMode(ThemeMode::System))
                         }
+                        "ws-panel-info" => intents.push(ViewerUiIntent::ToggleInfo),
                         "ws-panel-inspector" => intents.push(ViewerUiIntent::ToggleInspector),
                         "ws-panel-color" => intents.push(ViewerUiIntent::ToggleColorPanel),
                         "ws-panel-region" => intents.push(ViewerUiIntent::ToggleRegionPanel),
@@ -3350,6 +3403,23 @@ fn main() -> ExitCode {
         }
     };
 
+    let decode_before_show = initial_open_hint.is_some()
+        && host.config.window.startup_open == StartupOpenMode::DecodeFirst;
+    if decode_before_show {
+        let mut state = host.core.subscribe_state();
+        let mut quit = host.quit_rx.clone();
+        rt.block_on(async {
+            tokio::select! {
+                _ = state.wait_for(|state| state.load_status != LoadStatus::Loading) => {}
+                _ = quit.wait_for(|quit| *quit) => {}
+            }
+        });
+        if *host.quit_rx.borrow() {
+            rt.block_on(host.shutdown());
+            return ExitCode::SUCCESS;
+        }
+    }
+
     let mut state_watch = host.core.subscribe_state();
     let mut frame_watch = host.frames.subscribe();
     let mut quit_watch = host.quit_rx.clone();
@@ -3386,6 +3456,8 @@ fn main() -> ExitCode {
     let app_config_path = host.config_file_path.clone();
     let app_config = host.config.clone();
     let app_limits = host.limits;
+    let first_frame_prepared =
+        decode_before_show && app_state_rx.borrow().load_status == LoadStatus::Ready;
 
     let initial_prefs = ViewerUiPrefs::load(&app_paths.ui_state_file(), &app_config);
     let ram_budget_bytes = usize::from(app_config.cache.thumbnail_ram_mib) * 1024 * 1024;
@@ -3408,10 +3480,7 @@ fn main() -> ExitCode {
     let rt_handle = rt.handle().clone();
 
     let init_show_color_panel = initial_prefs.show_color_panel;
-    let mut init_sidebar_dock = SidebarDockState::new_with_floating(
-        &["inspector", "color_adjust"],
-        &["inspector", "color_adjust"],
-    );
+    let mut init_sidebar_dock = SidebarDockState::new(VIEWER_SIDEBAR_PANELS);
     init_sidebar_dock.restore_session(
         &initial_prefs.sidebar_order,
         &initial_prefs.sidebar_collapsed,
@@ -3426,7 +3495,8 @@ fn main() -> ExitCode {
         StartupWindowFitMode::AutoFit => {
             let pre_dims = if let Some(frame0) = app_frame_rx.borrow().as_ref() {
                 Some([frame0.image.width, frame0.image.height])
-            } else if let Some(hint) = initial_open_hint.as_deref()
+            } else if !decode_before_show
+                && let Some(hint) = initial_open_hint.as_deref()
                 && let Some(candidate) = decode_uri_or_path(hint)
                 && candidate.is_file()
             {
@@ -3456,8 +3526,10 @@ fn main() -> ExitCode {
                 let est_ppp = (host_native_ppp * f32::from(initial_prefs.ui_scale_pct) / 100.0)
                     .clamp(0.75, 4.0);
                 let chrome_size_pt = viewer_startup_chrome_size_with_toolbar_pt(
+                    initial_prefs.show_info,
                     initial_prefs.show_inspector,
                     init_show_color_panel,
+                    initial_prefs.show_region_panel,
                     &mut init_sidebar_dock,
                     initial_prefs.show_filmstrip,
                     app_config.filmstrip.overlay,
@@ -3625,7 +3697,8 @@ fn main() -> ExitCode {
                 focus_helper: window_focus::WindowFocusHelper::new(),
                 last_monitor_saved: false,
                 startup_fit_attempts: 0,
-                startup_fit_done: false,
+                // Decode First already sized the window from the decoded image.
+                startup_fit_done: first_frame_prepared,
                 close_sent: false,
                 show_region_panel: false,
                 region_draft: None,
@@ -3709,6 +3782,7 @@ fn launch_viewer_companion_manager(
     )
 }
 
+const VIEWER_SIDEBAR_PANELS: &[&str] = &["info", "inspector", "color_adjust", "region_ocr"];
 const VIEWER_DEFAULT_SIDEBAR_WIDTH_PT: f32 = 276.0;
 
 fn viewer_min_window_pt(cfg: &ViewerConfig) -> [f32; 2] {
@@ -3720,21 +3794,27 @@ fn viewer_min_window_pt(cfg: &ViewerConfig) -> [f32; 2] {
 
 #[allow(clippy::too_many_arguments)]
 fn viewer_startup_chrome_size_with_toolbar_pt(
+    show_info: bool,
     show_inspector: bool,
     show_color_panel: bool,
+    show_region_panel: bool,
     sidebar_dock: &mut SidebarDockState,
     show_filmstrip: bool,
     filmstrip_overlay: bool,
     tile_height_pt: u16,
     toolbar_bar_height_pt: f32,
 ) -> [f32; 2] {
-    let mut active_panel_ids: Vec<&'static str> = Vec::with_capacity(2);
-    if show_inspector {
-        active_panel_ids.push("inspector");
-    }
-    if show_color_panel {
-        active_panel_ids.push("color_adjust");
-    }
+    let active_panel_ids: Vec<_> = VIEWER_SIDEBAR_PANELS
+        .iter()
+        .copied()
+        .zip([
+            show_info,
+            show_inspector,
+            show_color_panel,
+            show_region_panel,
+        ])
+        .filter_map(|(id, visible)| visible.then_some(id))
+        .collect();
     let sidebar_w = if sidebar_dock
         .docked_visible_ids(&active_panel_ids)
         .is_empty()
@@ -3770,7 +3850,9 @@ mod tests {
         // Floating panels and overlay filmstrip reserve zero outer width/height chrome.
         assert_eq!(
             viewer_startup_chrome_size_with_toolbar_pt(
+                false,
                 true,
+                false,
                 false,
                 &mut dock,
                 true,
@@ -3787,7 +3869,9 @@ mod tests {
         dock.set_floating("inspector", false);
         assert_eq!(
             viewer_startup_chrome_size_with_toolbar_pt(
+                false,
                 true,
+                false,
                 false,
                 &mut dock,
                 true,
@@ -3803,9 +3887,11 @@ mod tests {
     }
 
     #[test]
-    fn startup_chrome_grows_with_a_larger_toolbar_icon_preset() {
+    fn startup_chrome_grows_with_larger_toolbar_buttons() {
         let mut dock = SidebarDockState::new(&["inspector"]);
         let base = viewer_startup_chrome_size_with_toolbar_pt(
+            false,
+            false,
             false,
             false,
             &mut dock,
@@ -3814,9 +3900,11 @@ mod tests {
             96,
             DesignTokens::TOOLBAR_HEIGHT,
         );
-        let large = ToolbarMetrics::from_icon_size(viewer_protocol::ToolbarIconSize::XLarge);
+        let large = ToolbarMetrics::from_icon_size(viewer_protocol::ToolbarIconSize::new(256));
         assert!(large.bar_height > DesignTokens::TOOLBAR_HEIGHT);
         let grown = viewer_startup_chrome_size_with_toolbar_pt(
+            false,
+            false,
             false,
             false,
             &mut dock,
@@ -3839,6 +3927,8 @@ mod tests {
             &["inspector", "color_adjust"],
         );
         let chrome = viewer_startup_chrome_size_with_toolbar_pt(
+            false,
+            false,
             false,
             false,
             &mut dock,

@@ -20,7 +20,7 @@ const TOOLBAR_GAP: f32 = 2.0;
 const TOOLBAR_SEP_W: f32 = 4.0;
 const TOOLBAR_SEP_H: f32 = 16.0;
 
-/// Derived toolbar geometry for one icon-size preset. Single source of truth so the bar height,
+/// Derived toolbar geometry for one configured size. Single source of truth so the bar height,
 /// button side, overflow math and every `DesignTokens::TOOLBAR_HEIGHT` consumer move together.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ToolbarMetrics {
@@ -37,7 +37,7 @@ pub struct ToolbarMetrics {
 impl ToolbarMetrics {
     pub const fn from_icon_size(size: ToolbarIconSize) -> Self {
         let button_side = size.button_side_pt();
-        // Bar height keeps the shipped 36 pt look for `Default` and only grows for larger presets.
+        // Bar height keeps the shipped 36 pt look at the default size and grows for larger buttons.
         let needed = button_side + 8.0;
         let bar_height = if needed > DesignTokens::TOOLBAR_HEIGHT {
             needed
@@ -85,6 +85,7 @@ pub enum ToolbarAction {
     ReaderOptions,
     Filmstrip,
     ColorAdjust,
+    Info,
     Inspector,
     Edit,
     BackToManager,
@@ -93,9 +94,10 @@ pub enum ToolbarAction {
 
 // Progressive 1-by-1 demotion priority order (unpinned actions collapse first in this order,
 // followed by prioritized (`pinned`) actions if extreme narrow widths require further hiding).
-const DEMOTION_ORDER: [ToolbarAction; 24] = [
+const DEMOTION_ORDER: [ToolbarAction; 25] = [
     ToolbarAction::ReaderOptions,
     ToolbarAction::Inspector,
+    ToolbarAction::Info,
     ToolbarAction::Refresh,
     ToolbarAction::FlipV,
     ToolbarAction::FlipH,
@@ -145,6 +147,7 @@ const fn action_to_quick_id(act: ToolbarAction) -> Option<ViewerQuickActionId> {
         ToolbarAction::ReaderOptions => Some(ViewerQuickActionId::ReaderOptions),
         ToolbarAction::Filmstrip => Some(ViewerQuickActionId::Filmstrip),
         ToolbarAction::ColorAdjust => Some(ViewerQuickActionId::ColorAdjust),
+        ToolbarAction::Info => Some(ViewerQuickActionId::Info),
         ToolbarAction::Inspector => Some(ViewerQuickActionId::Inspector),
         ToolbarAction::Edit => Some(ViewerQuickActionId::Edit),
         ToolbarAction::BackToManager => Some(ViewerQuickActionId::BackToManager),
@@ -222,6 +225,7 @@ const fn quick_id_to_actions(id: ViewerQuickActionId) -> &'static [ToolbarAction
         ViewerQuickActionId::ReaderOptions => &[ToolbarAction::ReaderOptions],
         ViewerQuickActionId::Filmstrip => &[ToolbarAction::Filmstrip],
         ViewerQuickActionId::ColorAdjust => &[ToolbarAction::ColorAdjust],
+        ViewerQuickActionId::Info => &[ToolbarAction::Info],
         ViewerQuickActionId::Inspector => &[ToolbarAction::Inspector],
         ViewerQuickActionId::Edit => &[ToolbarAction::Edit],
         ViewerQuickActionId::BackToManager => &[ToolbarAction::BackToManager],
@@ -294,7 +298,7 @@ fn ordered_toolbar_slots(
 /// Width of everything in the row except the flexible springs.
 fn fixed_slot_width(
     slots: &[ToolbarSlot],
-    has_overflow_btn: bool,
+    overflow_button_side: Option<f32>,
     btn_w: f32,
     gap: f32,
     sep_w: f32,
@@ -320,13 +324,19 @@ fn fixed_slot_width(
         }
     }
     flush(&mut run, &mut total);
-    if has_overflow_btn {
+    if let Some(overflow_button_side) = overflow_button_side {
         if total > 0.0 {
             total += gap + sep_w + gap;
         }
-        total += btn_w;
+        total += overflow_button_side;
     }
     total
+}
+
+/// Keep Settings and overflow reachable on narrow windows with oversized action buttons.
+fn menu_button_side(row_width: f32, button_side: f32) -> f32 {
+    let available_side = (row_width - button_side - 16.0) * 0.5;
+    button_side.min(available_side.max(f32::from(ToolbarIconSize::DEFAULT_PT)))
 }
 
 /// Choose which enabled buttons auto-collapse 1-by-1 into the inline `...` overflow menu so the
@@ -341,13 +351,14 @@ pub fn resolve_toolbar_overflow_count(
     resolve_toolbar_overflow_count_with(row_width, quick_cfg, ToolbarMetrics::default())
 }
 
-/// Same as [`resolve_toolbar_overflow_count`] for an explicit icon-size metrics preset.
+/// Same as [`resolve_toolbar_overflow_count`] for explicit toolbar metrics.
 pub fn resolve_toolbar_overflow_count_with(
     row_width: f32,
     quick_cfg: &ViewerQuickActionConfig,
     metrics: ToolbarMetrics,
 ) -> Vec<ToolbarAction> {
     let btn_w = metrics.button_side;
+    let menu_side = menu_button_side(row_width, btn_w);
     let gap = metrics.gap;
     let sep_w = metrics.sep_w;
     let mut unpinned_pool: Vec<ToolbarAction> = Vec::new();
@@ -370,12 +381,12 @@ pub fn resolve_toolbar_overflow_count_with(
     for k in 0..=demotion_pool.len() {
         let hidden = &demotion_pool[..k];
         let slots = ordered_toolbar_slots(quick_cfg, hidden);
-        let center_w = fixed_slot_width(&slots, k > 0, btn_w, gap, sep_w);
+        let center_w = fixed_slot_width(&slots, (k > 0).then_some(menu_side), btn_w, gap, sep_w);
         let rs_cnt = RIGHT_SETTINGS_GROUP
             .iter()
             .filter(|a| is_quick_action_visible(**a, quick_cfg) && !hidden.contains(a))
             .count();
-        let right_w = group_width(rs_cnt, btn_w, gap);
+        let right_w = group_width(rs_cnt, menu_side, gap);
 
         // The far-right Settings group is separated from the flexible strip by 8 pt; springs
         // themselves add no width.
@@ -632,11 +643,20 @@ fn describe_action(
             enabled: true,
             value: None,
         },
-        ToolbarAction::Inspector => ActionMeta {
+        ToolbarAction::Info => ActionMeta {
             semantic_id: "btn-info",
-            label: "Image Inspector",
-            shortcut: "I",
+            label: "Info",
+            shortcut: "",
             icon: Icon::Info,
+            active: prefs.show_info,
+            enabled: true,
+            value: None,
+        },
+        ToolbarAction::Inspector => ActionMeta {
+            semantic_id: "btn-inspector",
+            label: "Inspector",
+            shortcut: "I",
+            icon: Icon::Search,
             active: prefs.show_inspector,
             enabled: true,
             value: None,
@@ -739,6 +759,7 @@ fn emit_intent(
             button_rect,
         }),
         ToolbarAction::ColorAdjust => intents.push(ViewerUiIntent::ToggleColorPanel),
+        ToolbarAction::Info => intents.push(ViewerUiIntent::ToggleInfo),
         ToolbarAction::Inspector => intents.push(ViewerUiIntent::ToggleInspector),
         ToolbarAction::Edit => intents.push(ViewerUiIntent::EditImageRequested),
         ToolbarAction::BackToManager => intents.push(ViewerUiIntent::BackToManagerRequested),
@@ -859,6 +880,7 @@ pub fn render_top_bar(
                 ui.set_min_size(egui::vec2(inner_w, inner_h));
                 ui.set_max_size(egui::vec2(inner_w, inner_h));
                 let row_rect = ui.available_rect_before_wrap();
+                let menu_side = menu_button_side(row_rect.width(), metrics.button_side);
 
                 hidden_actions =
                     resolve_toolbar_overflow_count_with(row_rect.width(), quick_cfg, metrics);
@@ -881,15 +903,14 @@ pub fn render_top_bar(
                         .filter(|a| is_visible(*a))
                         .collect();
                     visible_settings.retain(|a| !hidden_actions.contains(a));
-                    let settings_w =
-                        group_width(visible_settings.len(), metrics.button_side, metrics.gap);
+                    let settings_w = group_width(visible_settings.len(), menu_side, metrics.gap);
                     let settings_gap = if settings_w > 0.0 { 8.0 } else { 0.0 };
 
                     let slots = ordered_toolbar_slots(quick_cfg, &hidden_actions);
                     let has_overflow = !hidden_actions.is_empty();
                     let strip_w = fixed_slot_width(
                         &slots,
-                        has_overflow,
+                        has_overflow.then_some(menu_side),
                         metrics.button_side,
                         metrics.gap,
                         metrics.sep_w,
@@ -979,7 +1000,7 @@ pub fn render_top_bar(
                                     *overflow_open,
                                     !dialog_open,
                                     "More Toolbar Controls",
-                                    metrics.button_side,
+                                    menu_side,
                                 );
                                 semantics.record_response(
                                     "btn-overflow",
@@ -1018,7 +1039,7 @@ pub fn render_top_bar(
                                         is_fullscreen,
                                         dialog_open,
                                         effective_pixel_scale,
-                                        metrics.button_side,
+                                        menu_side,
                                         semantics,
                                         intents,
                                     );
@@ -1085,6 +1106,7 @@ pub fn render_top_bar(
                     "btn-filmstrip",
                     "btn-color-adjust",
                     "btn-info",
+                    "btn-inspector",
                 ],
             },
         );
@@ -1235,10 +1257,10 @@ mod tests {
         ];
         // Two runs of one button separated by a spring: the inter-run spring gap is not part of
         // the fixed width (it is the flexible slack itself).
-        let w = fixed_slot_width(&slots, false, 24.0, 2.0, 4.0);
+        let w = fixed_slot_width(&slots, None, 24.0, 2.0, 4.0);
         assert_eq!(w, 24.0 + 24.0);
         // The overflow button joins the final run and gets one separator before it.
-        let with_overflow = fixed_slot_width(&slots, true, 24.0, 2.0, 4.0);
+        let with_overflow = fixed_slot_width(&slots, Some(24.0), 24.0, 2.0, 4.0);
         assert_eq!(with_overflow, 24.0 + 24.0 + (2.0 + 4.0 + 2.0) + 24.0);
 
         let same_run = vec![
@@ -1246,16 +1268,16 @@ mod tests {
             ToolbarSlot::Group(vec![ToolbarAction::Inspector]),
         ];
         assert_eq!(
-            fixed_slot_width(&same_run, false, 24.0, 2.0, 4.0),
+            fixed_slot_width(&same_run, None, 24.0, 2.0, 4.0),
             group_width(2, 24.0, 2.0) + (2.0 + 4.0 + 2.0)
         );
     }
 
     #[test]
-    fn larger_icon_presets_grow_the_bar_and_overflow_sooner() {
+    fn larger_buttons_grow_the_bar_and_overflow_sooner() {
         let cfg = ViewerQuickActionConfig::default();
-        let compact = ToolbarMetrics::from_icon_size(ToolbarIconSize::Compact);
-        let xlarge = ToolbarMetrics::from_icon_size(ToolbarIconSize::XLarge);
+        let compact = ToolbarMetrics::from_icon_size(ToolbarIconSize::new(20));
+        let xlarge = ToolbarMetrics::from_icon_size(ToolbarIconSize::new(32));
         assert_eq!(compact.button_side, 20.0);
         assert_eq!(xlarge.button_side, 32.0);
         assert_eq!(compact.bar_height, DesignTokens::TOOLBAR_HEIGHT);

@@ -150,7 +150,7 @@ def main() -> None:
             "btn-view-manhwa",
             "btn-reader-options",
             "btn-color-adjust",
-            "btn-info",
+            "btn-inspector",
             "btn-back-manager",
             "btn-appearance",
             "status-bar",
@@ -182,7 +182,7 @@ def main() -> None:
         )
         # Color & Inspector + Back-to-Browser sit in center cluster strictly to the left of Settings
         assert (
-            nodes["btn-info"]["bounds"]["x"]
+            nodes["btn-inspector"]["bounds"]["x"]
             < nodes["btn-back-manager"]["bounds"]["x"]
             < nodes["btn-appearance"]["bounds"]["x"]
         )
@@ -214,7 +214,7 @@ def main() -> None:
         time.sleep(0.12)
 
         # 3. Toggle Sidebar panels: Inspector & Color & Light + Flip H + screenshot
-        assert ctl(sb, "p6", ["debug", "action", "--target-id", "btn-info", "--action", "click"])[0] == 0
+        assert ctl(sb, "p6", ["debug", "action", "--target-id", "btn-inspector", "--action", "click"])[0] == 0
         time.sleep(0.08)
         assert ctl(sb, "p6", ["debug", "action", "--target-id", "btn-color-adjust", "--action", "click"])[0] == 0
         time.sleep(0.08)
@@ -228,7 +228,7 @@ def main() -> None:
         shot_side = ARTIFACTS_DIR / "verified_phase6_sidebar_color.png"
         assert ctl(sb, "p6", ["debug", "screenshot", "--output", str(shot_side)])[0] == 0
         # Close panels before testing Dual & Manhwa
-        assert ctl(sb, "p6", ["debug", "action", "--target-id", "btn-info", "--action", "click"])[0] == 0
+        assert ctl(sb, "p6", ["debug", "action", "--target-id", "btn-inspector", "--action", "click"])[0] == 0
         time.sleep(0.08)
         assert ctl(sb, "p6", ["debug", "action", "--target-id", "btn-color-adjust", "--action", "click"])[0] == 0
         time.sleep(0.08)

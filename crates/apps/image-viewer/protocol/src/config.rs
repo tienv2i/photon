@@ -134,12 +134,25 @@ pub enum StartupWindowFitMode {
     FixedSize,
 }
 
+/// Controls when a new Viewer window opened with an image is shown.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum StartupOpenMode {
+    /// Start the window while the first image is decoding.
+    #[default]
+    Immediate,
+    /// Decode the first image and calculate the initial size before showing the window.
+    DecodeFirst,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct WindowConfig {
     #[serde(default)]
     pub instance_mode: WindowInstanceMode,
     #[serde(default)]
     pub startup_fit: StartupWindowFitMode,
+    #[serde(default)]
+    pub startup_open: StartupOpenMode,
     #[serde(default = "default_max_screen_pct")]
     pub max_screen_pct: u8,
     #[serde(default = "default_min_window_w")]
@@ -159,6 +172,7 @@ impl Default for WindowConfig {
         Self {
             instance_mode: WindowInstanceMode::MultiWindow,
             startup_fit: StartupWindowFitMode::AutoFit,
+            startup_open: StartupOpenMode::Immediate,
             max_screen_pct: default_max_screen_pct(),
             min_width_pt: default_min_window_w(),
             min_height_pt: default_min_window_h(),
@@ -369,7 +383,7 @@ impl Default for AppearanceConfig {
             viewport_bg: ViewportBackground::ThemeDefault,
             viewport_custom_rgb: default_viewport_bg_rgb(),
             use_svg_icons: false,
-            toolbar_icon_size: ToolbarIconSize::Default,
+            toolbar_icon_size: ToolbarIconSize::default(),
             hardware_acceleration: true,
             anti_aliasing: ConfigAntiAliasingMode::Smooth,
         }
@@ -451,55 +465,63 @@ pub enum LegacyToolbarAlign {
     Right,
 }
 
-/// Toolbar button size preset (pt). Drives both button side and icon side (`0.56 ×` side).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+/// Toolbar button side in points. The shared icon renderer derives the glyph size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(from = "StoredToolbarIconSize")]
+#[schemars(with = "StoredToolbarIconSize")]
+pub struct ToolbarIconSize(u16);
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(untagged)]
+enum StoredToolbarIconSize {
+    Points(u16),
+    Preset(LegacyToolbarIconSize),
+}
+
+#[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
-pub enum ToolbarIconSize {
+enum LegacyToolbarIconSize {
     Compact,
-    #[default]
     Default,
     Large,
     XLarge,
 }
 
+impl From<StoredToolbarIconSize> for ToolbarIconSize {
+    fn from(size: StoredToolbarIconSize) -> Self {
+        Self::new(match size {
+            StoredToolbarIconSize::Points(points) => points,
+            StoredToolbarIconSize::Preset(preset) => match preset {
+                LegacyToolbarIconSize::Compact => 20,
+                LegacyToolbarIconSize::Default => Self::DEFAULT_PT,
+                LegacyToolbarIconSize::Large => 28,
+                LegacyToolbarIconSize::XLarge => 32,
+            },
+        })
+    }
+}
+
+impl Default for ToolbarIconSize {
+    fn default() -> Self {
+        Self::new(Self::DEFAULT_PT)
+    }
+}
+
 impl ToolbarIconSize {
-    pub const ALL: [Self; 4] = [Self::Compact, Self::Default, Self::Large, Self::XLarge];
+    pub const MIN_PT: u16 = 20;
+    pub const MAX_PT: u16 = 256;
+    pub const DEFAULT_PT: u16 = 24;
 
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Compact => "Compact (20 pt)",
-            Self::Default => "Default (24 pt)",
-            Self::Large => "Large (28 pt)",
-            Self::XLarge => "Extra Large (32 pt)",
-        }
+    pub fn new(points: u16) -> Self {
+        Self(points.clamp(Self::MIN_PT, Self::MAX_PT))
     }
 
-    /// Button side in points. Icon side is derived by `comp-egui-kit` as `0.56 ×` this value.
+    pub const fn points(self) -> u16 {
+        self.0
+    }
+
     pub const fn button_side_pt(self) -> f32 {
-        match self {
-            Self::Compact => 20.0,
-            Self::Default => 24.0,
-            Self::Large => 28.0,
-            Self::XLarge => 32.0,
-        }
-    }
-
-    pub const fn index(self) -> usize {
-        match self {
-            Self::Compact => 0,
-            Self::Default => 1,
-            Self::Large => 2,
-            Self::XLarge => 3,
-        }
-    }
-
-    pub const fn from_index(idx: usize) -> Self {
-        match idx {
-            0 => Self::Compact,
-            2 => Self::Large,
-            3 => Self::XLarge,
-            _ => Self::Default,
-        }
+        self.0 as f32
     }
 }
 
@@ -536,6 +558,7 @@ pub enum ViewerQuickActionId {
     ReaderOptions,
     Filmstrip,
     ColorAdjust,
+    Info,
     Inspector,
     Edit,
     #[serde(alias = "back_to_browser")]
@@ -543,7 +566,7 @@ pub enum ViewerQuickActionId {
 }
 
 impl ViewerQuickActionId {
-    pub const ALL: [Self; 30] = [
+    pub const ALL: [Self; 31] = [
         Self::Separator,
         Self::Spring,
         Self::OpenFile,
@@ -571,6 +594,7 @@ impl ViewerQuickActionId {
         Self::ReaderOptions,
         Self::Filmstrip,
         Self::ColorAdjust,
+        Self::Info,
         Self::Inspector,
         Self::Edit,
         Self::BackToManager,
@@ -605,7 +629,8 @@ impl ViewerQuickActionId {
             Self::ReaderOptions => "Reader Options",
             Self::Filmstrip => "Filmstrip Toggle (F)",
             Self::ColorAdjust => "Color & Light (A)",
-            Self::Inspector => "Image Inspector (I)",
+            Self::Info => "Info",
+            Self::Inspector => "Inspector (I)",
             Self::Edit => "Edit Image (E)",
             Self::BackToManager => "Back to Manager",
         }
@@ -642,7 +667,8 @@ impl ViewerQuickActionId {
             Self::ReaderOptions => "Reader Options",
             Self::Filmstrip => "Filmstrip Toggle",
             Self::ColorAdjust => "Color & Light",
-            Self::Inspector => "Image Inspector",
+            Self::Info => "Info",
+            Self::Inspector => "Inspector",
             Self::Edit => "Edit Image",
             Self::BackToManager => "Back to Manager",
         }
@@ -666,6 +692,7 @@ fn default_viewer_quick_order() -> Vec<ViewerQuickActionId> {
         ViewerQuickActionId::Spring,
         ViewerQuickActionId::Filmstrip,
         ViewerQuickActionId::ColorAdjust,
+        ViewerQuickActionId::Info,
         ViewerQuickActionId::Inspector,
         ViewerQuickActionId::Separator,
         ViewerQuickActionId::Edit,
@@ -856,9 +883,10 @@ impl ViewerQuickActionConfig {
         }
         // Trailing utility cluster first, then the nav group: both used to live on the side that
         // `Center`/`Right` pushed away from the reading controls.
-        const TRAILING_GROUP: [ViewerQuickActionId; 8] = [
+        const TRAILING_GROUP: [ViewerQuickActionId; 9] = [
             ViewerQuickActionId::Filmstrip,
             ViewerQuickActionId::ColorAdjust,
+            ViewerQuickActionId::Info,
             ViewerQuickActionId::Inspector,
             ViewerQuickActionId::Edit,
             ViewerQuickActionId::BackToManager,
@@ -1144,6 +1172,8 @@ pub struct ViewerUiState {
     #[serde(default = "default_window_h")]
     pub window_height: u32,
     #[serde(default)]
+    pub show_info: bool,
+    #[serde(default)]
     pub show_inspector: bool,
     #[serde(default)]
     pub show_filmstrip: bool,
@@ -1156,7 +1186,7 @@ pub struct ViewerUiState {
     pub sidebar_order: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sidebar_collapsed: Vec<String>,
-    /// `None` lets Viewer apply built-in defaults (`inspector` + `color_adjust` float by default).
+    /// `None` lets Viewer apply built-in defaults (panels dock by default).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sidebar_floating: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -1174,6 +1204,7 @@ impl Default for ViewerUiState {
         Self {
             window_width: default_window_w(),
             window_height: default_window_h(),
+            show_info: false,
             show_inspector: false,
             show_filmstrip: false,
             show_color_panel: false,
@@ -1372,7 +1403,10 @@ mod tests {
                 .quick_actions
                 .contains(ViewerQuickActionId::ViewSingle)
         );
-        assert_eq!(clean.appearance.toolbar_icon_size, ToolbarIconSize::Default);
+        assert_eq!(
+            clean.appearance.toolbar_icon_size,
+            ToolbarIconSize::default()
+        );
 
         let written = serde_json::to_string_pretty(&clean).unwrap();
         assert!(!written.contains("\"align\""), "{written}");
@@ -1451,22 +1485,39 @@ mod tests {
     }
 
     #[test]
-    fn toolbar_icon_size_presets_round_trip_and_default_is_24pt() {
-        assert_eq!(ToolbarIconSize::default(), ToolbarIconSize::Default);
-        assert_eq!(ToolbarIconSize::Default.button_side_pt(), 24.0);
-        for (idx, size) in ToolbarIconSize::ALL.iter().enumerate() {
-            assert_eq!(size.index(), idx);
-            assert_eq!(ToolbarIconSize::from_index(idx), *size);
+    fn toolbar_icon_size_reads_legacy_presets_and_round_trips_points() {
+        for (preset, points) in [
+            ("compact", 20),
+            ("default", 24),
+            ("large", 28),
+            ("x_large", 32),
+        ] {
+            let size: ToolbarIconSize = serde_json::from_value(serde_json::json!(preset)).unwrap();
+            assert_eq!(size.points(), points);
         }
-        let cfg: AppearanceConfig =
-            serde_json::from_str(r#"{"toolbar_icon_size": "x_large"}"#).unwrap();
-        assert_eq!(cfg.toolbar_icon_size, ToolbarIconSize::XLarge);
-        let missing: AppearanceConfig = serde_json::from_str(r#"{"ui_scale_pct": 110}"#).unwrap();
-        assert_eq!(missing.toolbar_icon_size, ToolbarIconSize::Default);
-        assert!(
-            serde_json::from_str::<AppearanceConfig>(r#"{"toolbar_icon_size": "gigantic"}"#)
-                .is_err()
+        for points in [20, 24, 53, 256] {
+            let size = ToolbarIconSize::new(points);
+            let encoded = serde_json::to_value(size).unwrap();
+            assert_eq!(encoded, serde_json::json!(points));
+            assert_eq!(
+                serde_json::from_value::<ToolbarIconSize>(encoded).unwrap(),
+                size
+            );
+        }
+        assert_eq!(
+            serde_json::from_str::<ToolbarIconSize>("1000")
+                .unwrap()
+                .points(),
+            256
         );
+        assert_eq!(
+            serde_json::from_str::<ToolbarIconSize>("0")
+                .unwrap()
+                .points(),
+            20
+        );
+        assert_eq!(AppearanceConfig::default().toolbar_icon_size.points(), 24);
+        assert!(serde_json::from_str::<ToolbarIconSize>(r#""gigantic""#).is_err());
     }
 
     #[test]

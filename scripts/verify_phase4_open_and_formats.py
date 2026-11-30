@@ -352,7 +352,7 @@ def main() -> int:
                 st_active = st_folder
 
             run_cli(sb_gui, "filmstrip", "--visible", "true")
-            run_cli(sb_gui, "debug", "action", "--target-id", "btn-info", "--action", "click")
+            run_cli(sb_gui, "debug", "action", "--target-id", "btn-inspector", "--action", "click")
 
             shot_out = ARTIFACTS_DIR / "verified_phase4_noto_multiformat.png"
             shot_meta = run_cli(

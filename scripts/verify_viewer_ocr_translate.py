@@ -369,12 +369,8 @@ def gui_checks(tmp: Path, results: dict) -> None:
         assert rc == 0, "View menu `OCR & Translate` entry missing"
         time.sleep(0.3)
         nodes = wait_node(sandbox, "ocr", "region_ocr")
-        assert "btn-ocr-tool-ocr" in nodes, sorted(nodes)[:40]
-        # The View menu stays open after a panel toggle (stay-open item): close it so the
-        # next click reaches the sidebar instead of the popup.
-        rc, _ = ctl(sandbox, "ocr", ["debug", "action", "--target-id", "btn-appearance", "--action", "click"])
-        assert rc == 0
-        time.sleep(0.2)
+        assert "btn-ocr-tool-ocr" in nodes and "viewer-sidebar" in nodes, sorted(nodes)[:40]
+        assert "ws-panel-region" not in nodes, "choosing a panel should close the View menu"
         rc, ack = ctl(sandbox, "ocr", ["debug", "action", "--target-id", "btn-ocr-tool-ocr", "--action", "click"])
         assert rc == 0, ack
         time.sleep(0.2)

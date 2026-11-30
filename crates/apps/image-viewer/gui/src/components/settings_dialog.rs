@@ -5,8 +5,8 @@
 
 use comp_egui_kit::{
     AntiAliasingMode, ColorPresetOption, DesignTokens, DialogAction, DialogFooterSpec,
-    FONT_SCALE_PCT_MAX, FONT_SCALE_PCT_MIN, FontChoice, Icon, OrganizerItem, ScrubberSpec,
-    SegmentOption, ThemeMode, UI_SCALE_PCT_MAX, UI_SCALE_PCT_MIN, active_palette,
+    FONT_SCALE_PCT_MAX, FONT_SCALE_PCT_MIN, FontChoice, Icon, OrganizerHeight, OrganizerItem,
+    ScrubberSpec, SegmentOption, ThemeMode, UI_SCALE_PCT_MAX, UI_SCALE_PCT_MIN, active_palette,
     color_picker_dialog, dual_list_organizer_with_priority, labeled_scrubber,
     preset_color_dropdown, section_heading, segmented_control_sized, setting_companion_app_row,
     setting_dimensions_row, setting_row, setting_toggle_row, settings_dialog,
@@ -15,8 +15,8 @@ use comp_egui_viewport::{SemanticCollector, ViewportSemanticNode};
 use egui::{ComboBox, Context, Id};
 use fw_protocol::CompanionAppMode;
 use viewer_protocol::{
-    IoModeSetting, StartupWindowFitMode, ToolbarIconSize, ViewerConfig, ViewerQuickActionId,
-    ViewportBackground, WindowInstanceMode,
+    IoModeSetting, StartupOpenMode, StartupWindowFitMode, ToolbarIconSize, ViewerConfig,
+    ViewerQuickActionId, ViewportBackground, WindowInstanceMode,
 };
 
 use crate::ui_prefs::ViewerUiPrefs;
@@ -30,6 +30,7 @@ struct ViewerSettingsDraft {
 fn normalized_viewer_cfg(prefs: &ViewerUiPrefs, cfg: &ViewerConfig) -> ViewerConfig {
     let mut out = cfg.clone();
     out.filmstrip.tile_height_pt = prefs.tile_height_pt.clamp(64, 180);
+    out.appearance.toolbar_icon_size = prefs.toolbar_icon_size;
     out.sanitized()
 }
 
@@ -47,7 +48,6 @@ fn draft_differs_from_live(
         || draft.prefs.viewport_bg != live_prefs.viewport_bg
         || draft.prefs.viewport_custom_rgb != live_prefs.viewport_custom_rgb
         || draft.prefs.use_svg_icons != live_prefs.use_svg_icons
-        || draft.prefs.toolbar_icon_size != live_prefs.toolbar_icon_size
         || draft.prefs.hardware_acceleration != live_prefs.hardware_acceleration
         || draft.prefs.anti_aliasing != live_prefs.anti_aliasing;
     appearance_changed
@@ -150,7 +150,8 @@ fn viewer_quick_icon(id: ViewerQuickActionId) -> Icon {
         ViewerQuickActionId::ReaderOptions => Icon::Sliders,
         ViewerQuickActionId::Filmstrip => Icon::Filmstrip,
         ViewerQuickActionId::ColorAdjust => Icon::ColorTune,
-        ViewerQuickActionId::Inspector => Icon::Info,
+        ViewerQuickActionId::Info => Icon::Info,
+        ViewerQuickActionId::Inspector => Icon::Search,
         ViewerQuickActionId::Edit => Icon::Edit,
         ViewerQuickActionId::BackToManager => Icon::ArrowLeft,
     }
@@ -413,29 +414,31 @@ pub fn render_settings_dialog(
                     ui.add_space(8.0);
                     section_heading(ui, "Icons & Graphics");
                     ui.add_space(4.0);
-                    setting_row(ui, "Toolbar Icon Size", |ui, ctrl_w| {
-                        let labels: Vec<String> = ToolbarIconSize::ALL
-                            .iter()
-                            .map(|size| size.label().to_owned())
-                            .collect();
-                        let mut sel = prefs.toolbar_icon_size.index();
-                        let out = ComboBox::from_id_salt("viewer_toolbar_icon_size")
-                            .selected_text(&labels[sel])
-                            .width(ctrl_w)
-                            .show_ui(ui, |ui| {
-                                for (idx, label) in labels.iter().enumerate() {
-                                    ui.selectable_value(&mut sel, idx, label);
-                                }
-                            });
-                        semantics.record_response(
-                            "select-toolbar-icon-size",
-                            "combobox",
-                            "Toolbar Icon Size",
-                            &out.response,
-                            false,
-                            Some(ToolbarIconSize::ALL[sel].label().to_owned()),
-                        );
-                        prefs.toolbar_icon_size = ToolbarIconSize::ALL[sel];
+                    let mut points = prefs.toolbar_icon_size.button_side_pt();
+                    let response = labeled_scrubber(
+                        ui,
+                        &mut points,
+                        &ScrubberSpec {
+                            id_salt: "viewer_toolbar_icon_size",
+                            label: "Toolbar Icon Size",
+                            min: f32::from(ToolbarIconSize::MIN_PT),
+                            max: f32::from(ToolbarIconSize::MAX_PT),
+                            default_value: f32::from(ToolbarIconSize::DEFAULT_PT),
+                            step: 1.0,
+                            decimals: 0,
+                            suffix: " pt",
+                        },
+                    );
+                    prefs.toolbar_icon_size = ToolbarIconSize::new(points.round() as u16);
+                    semantics.push(ViewportSemanticNode {
+                        id: "select-toolbar-icon-size".to_owned(),
+                        role: "slider".to_owned(),
+                        label: "Toolbar Icon Size".to_owned(),
+                        rect: Some(response.rect),
+                        enabled: response.enabled(),
+                        selected: false,
+                        visible: ui.is_rect_visible(response.rect),
+                        value: Some(format!("{} pt", prefs.toolbar_icon_size.points())),
                     });
                     setting_toggle_row(ui, "SVG Icons", &mut prefs.use_svg_icons, "Lucide vectors");
                     setting_toggle_row(
@@ -455,6 +458,49 @@ pub fn render_settings_dialog(
                 1 => {
                     section_heading(ui, "Window & Startup");
                     ui.add_space(6.0);
+                    setting_row(ui, "Open Image", |ui, ctrl_w| {
+                        let modes = [StartupOpenMode::Immediate, StartupOpenMode::DecodeFirst];
+                        let options = [
+                            SegmentOption {
+                                id: "startup-open-immediate",
+                                label: "Immediate",
+                                icon: None,
+                                tooltip: "Show the new window while the first image loads",
+                            },
+                            SegmentOption {
+                                id: "startup-open-decode-first",
+                                label: "Decode First",
+                                icon: None,
+                                tooltip: "Decode the first image and size the new window before showing it",
+                            },
+                        ];
+                        let selected =
+                            usize::from(config.window.startup_open == StartupOpenMode::DecodeFirst);
+                        let out = segmented_control_sized(
+                            ui,
+                            &options,
+                            selected,
+                            ctrl_w,
+                            DesignTokens::CONTROL_HEIGHT,
+                        );
+                        if let Some(index) = out.clicked_index {
+                            config.window.startup_open = modes[index];
+                        }
+                        for (index, (option, rect)) in
+                            options.iter().zip(&out.item_rects).enumerate()
+                        {
+                            semantics.push(ViewportSemanticNode {
+                                id: option.id.to_owned(),
+                                role: "button".to_owned(),
+                                label: option.label.to_owned(),
+                                rect: Some(*rect),
+                                enabled: true,
+                                selected: config.window.startup_open == modes[index],
+                                visible: ui.is_rect_visible(*rect),
+                                value: None,
+                            });
+                        }
+                    });
                     setting_row(ui, "Startup Sizing", |ui, ctrl_w| {
                         let modes = [
                             StartupWindowFitMode::AutoFit,
@@ -605,6 +651,13 @@ pub fn render_settings_dialog(
                         .size(DesignTokens::TEXT_CAPTION)
                         .color(pal.text_muted),
                     );
+                    ui.label(
+                        egui::RichText::new(
+                            "Pin actions to keep them visible longer when the toolbar runs out of space.",
+                        )
+                        .size(DesignTokens::TEXT_CAPTION)
+                        .color(pal.text_muted),
+                    );
                     ui.add_space(6.0);
                     let all_items: Vec<OrganizerItem<'_>> = ViewerQuickActionId::ALL
                         .iter()
@@ -637,6 +690,7 @@ pub fn render_settings_dialog(
                                 ViewerQuickActionId::ReaderOptions => "qa-reader-options",
                                 ViewerQuickActionId::Filmstrip => "qa-filmstrip",
                                 ViewerQuickActionId::ColorAdjust => "qa-color",
+                                ViewerQuickActionId::Info => "qa-info",
                                 ViewerQuickActionId::Inspector => "qa-inspector",
                                 ViewerQuickActionId::Edit => "qa-edit",
                                 ViewerQuickActionId::BackToManager => "qa-back-manager",
@@ -669,7 +723,7 @@ pub fn render_settings_dialog(
                         &all_items,
                         &mut active_indices,
                         Some(&mut pinned_indices),
-                        220.0,
+                        OrganizerHeight::Fill,
                     ) {
                         config.quick_actions.active = active_indices
                             .into_iter()
@@ -680,14 +734,6 @@ pub fn render_settings_dialog(
                             .filter_map(|i| ViewerQuickActionId::ALL.get(i).copied())
                             .collect();
                     }
-                    ui.add_space(6.0);
-                    ui.label(
-                    egui::RichText::new(
-                        "Click the pin icon beside any active button to prioritize keeping it visible ahead of overflowing controls.",
-                    )
-                    .size(DesignTokens::TEXT_CAPTION)
-                    .color(pal.text_muted),
-                );
                 }
                 _ => {
                     section_heading(ui, "Storage I/O & Filmstrip");
@@ -787,6 +833,7 @@ pub fn render_settings_dialog(
     if dlg_resp.restore_default_clicked {
         let keep_w = draft.prefs.window_width;
         let keep_h = draft.prefs.window_height;
+        let keep_info = draft.prefs.show_info;
         let keep_inspector = draft.prefs.show_inspector;
         let keep_filmstrip = draft.prefs.show_filmstrip;
         let defaults = ViewerConfig::default();
@@ -794,6 +841,7 @@ pub fn render_settings_dialog(
         draft.prefs = ViewerUiPrefs {
             window_width: keep_w,
             window_height: keep_h,
+            show_info: keep_info,
             show_inspector: keep_inspector,
             show_filmstrip: keep_filmstrip,
             tile_height_pt: defaults.filmstrip.tile_height_pt,
@@ -1037,54 +1085,103 @@ mod tests {
         // Cancel keeps the live value, Apply persists into `config.json`.
         assert_eq!(
             config.appearance.toolbar_icon_size,
-            ToolbarIconSize::Default
+            ToolbarIconSize::default()
         );
-        let mut draft_like = prefs.clone();
-        draft_like.toolbar_icon_size = ToolbarIconSize::Large;
-        assert!(draft_differs_from_live(
-            &ViewerSettingsDraft {
-                prefs: draft_like.clone(),
-                config: config.clone(),
-            },
-            &prefs,
-            &config
-        ));
+        let slider = node_rect(&sem_apply, "select-toolbar-icon-size");
+        let scroll_pos = slider.center() - Vec2::new(0.0, 150.0);
+        run_frame(
+            vec![egui::Event::PointerMoved(scroll_pos)],
+            &mut prefs,
+            &mut config,
+        );
+        run_frame(
+            vec![egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Line,
+                delta: Vec2::new(0.0, -6.0),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Wheel,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            &mut prefs,
+            &mut config,
+        );
+        let (_, slider_sem) = run_frame(Vec::new(), &mut prefs, &mut config);
+        let slider = slider_sem
+            .nodes()
+            .iter()
+            .find(|n| n.id == "select-toolbar-icon-size")
+            .unwrap();
+        assert!(slider.visible, "{slider:?}");
+        let slider = slider.rect.unwrap();
+        let start_drag = slider.center();
+        let end_drag = Pos2::new(slider.right() - 2.0, slider.center().y);
+        run_frame(
+            click_events(start_drag).into_iter().take(2).collect(),
+            &mut prefs,
+            &mut config,
+        );
+        run_frame(
+            vec![egui::Event::PointerMoved(end_drag)],
+            &mut prefs,
+            &mut config,
+        );
+        let (_, changed_sem) = run_frame(
+            click_events(end_drag).into_iter().skip(2).collect(),
+            &mut prefs,
+            &mut config,
+        );
+        assert_eq!(
+            changed_sem
+                .nodes()
+                .iter()
+                .find(|n| n.id == "select-toolbar-icon-size")
+                .unwrap()
+                .value
+                .as_deref(),
+            Some("256 pt")
+        );
+        assert_eq!(prefs.toolbar_icon_size, ToolbarIconSize::default());
         let mut committed_prefs = prefs.clone();
         let mut committed_cfg = config.clone();
-        let staged = ViewerSettingsDraft {
-            prefs: draft_like,
-            config: config.clone(),
-        };
-        commit_viewer_draft(&mut committed_prefs, &mut committed_cfg, &staged);
-        assert_eq!(committed_prefs.toolbar_icon_size, ToolbarIconSize::Large);
-        // `commit_viewer_draft` alone does not touch `appearance`; the persisted path
-        // (`sync_into_config_and_save`) is what writes the durable field.
+        let apply = node_rect(&changed_sem, "settings-btn-apply").center();
+        let (res_size, _) = run_frame(
+            click_events(apply),
+            &mut committed_prefs,
+            &mut committed_cfg,
+        );
+        assert!(res_size.config_changed);
+        assert_eq!(committed_prefs.toolbar_icon_size, ToolbarIconSize::new(256));
+        // Persist through the same path used after Apply in the live app.
         let cfg_path = config_path_in_temp_dir();
         committed_prefs.sync_into_config_and_save(&mut committed_cfg, &cfg_path);
         assert_eq!(
             committed_cfg.appearance.toolbar_icon_size,
-            ToolbarIconSize::Large
+            ToolbarIconSize::new(256)
         );
         let reloaded = viewer_host::load_viewer_config(&cfg_path);
         assert_eq!(
             reloaded.appearance.toolbar_icon_size,
-            ToolbarIconSize::Large
+            ToolbarIconSize::new(256)
         );
         assert_eq!(
             ViewerUiPrefs::from_config_and_state(&reloaded, &ViewerUiState::default())
                 .toolbar_icon_size,
-            ToolbarIconSize::Large
+            ToolbarIconSize::new(256)
         );
         // The live config was untouched until Apply (staged draft semantics).
         assert_eq!(
             config.appearance.toolbar_icon_size,
-            ToolbarIconSize::Default
+            ToolbarIconSize::default()
         );
 
         // OK closes cleanly
         let ok_pos = node_rect(&sem_apply, "settings-btn-ok").center();
-        let (res_ok, _) = run_frame(click_events(ok_pos), &mut prefs, &mut config);
+        let (res_ok, _) = run_frame(
+            click_events(ok_pos),
+            &mut committed_prefs,
+            &mut committed_cfg,
+        );
         assert!(!res_ok.config_changed);
-        assert!(!prefs.show_settings_dialog);
+        assert!(!committed_prefs.show_settings_dialog);
     }
 }

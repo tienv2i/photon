@@ -25,12 +25,13 @@ pub struct ViewerUiPrefs {
     pub viewport_bg: ViewportBackground,
     pub viewport_custom_rgb: [u8; 3],
     pub use_svg_icons: bool,
-    /// Toolbar button/icon size preset (durable `appearance.toolbar_icon_size`).
+    /// Toolbar button size in points (durable `appearance.toolbar_icon_size`).
     pub toolbar_icon_size: ToolbarIconSize,
     pub hardware_acceleration: bool,
     pub anti_aliasing: AntiAliasingMode,
     pub window_width: u32,
     pub window_height: u32,
+    pub show_info: bool,
     pub show_inspector: bool,
     pub show_filmstrip: bool,
     pub show_color_panel: bool,
@@ -79,6 +80,7 @@ impl ViewerUiPrefs {
             anti_aliasing: to_kit_aa(cfg.appearance.anti_aliasing),
             window_width: ui_state.window_width.clamp(380, 7680),
             window_height: ui_state.window_height.clamp(300, 4320),
+            show_info: cfg.window.remember_ui_state && ui_state.show_info,
             show_inspector: if cfg.window.remember_ui_state {
                 ui_state.show_inspector
             } else {
@@ -150,6 +152,7 @@ impl ViewerUiPrefs {
             ViewerUiState {
                 window_width: self.window_width,
                 window_height: self.window_height,
+                show_info: self.show_info,
                 show_inspector: self.show_inspector,
                 show_filmstrip: self.show_filmstrip,
                 show_color_panel: self.show_color_panel,
@@ -166,6 +169,7 @@ impl ViewerUiPrefs {
             ViewerUiState {
                 window_width: self.window_width,
                 window_height: self.window_height,
+                show_info: false,
                 show_inspector: false,
                 show_filmstrip: false,
                 show_color_panel: false,

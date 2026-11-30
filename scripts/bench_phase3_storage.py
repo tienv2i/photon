@@ -446,7 +446,7 @@ def verify_gui_filmstrip_and_screenshots() -> dict:
         )
         try:
             wait_ready(sb, "light", require_gui=True, min_gen=1, wait_scan_done=True)
-            ctl(sb, "light", ["debug", "action", "--target-id", "btn-info", "--action", "click"])
+            ctl(sb, "light", ["debug", "action", "--target-id", "btn-inspector", "--action", "click"])
             time.sleep(0.08)
             shot_light = ARTIFACTS_DIR / "verified_phase3_light_hidpi.png"
             assert (

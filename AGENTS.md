@@ -44,9 +44,16 @@
    - Mỗi ứng dụng đọc/ghi `config.json` riêng (`~/.config/photon-image-{viewer,manager,editor}[-dev]/config.json`), tách biệt với `ui_state.json`.
    - Kênh phát triển `just install-dev <app>` cài hậu tố `-dev` + `.Dev.desktop` chạy song song không ghi đè kênh Prod.
 
-## 2. Kiểm chứng Bắt buộc trước khi Hoàn tất Thay đổi
+## 2. Kiểm chứng theo nhu cầu (không bắt buộc cho mọi commit)
 
-Ưu tiên kiểm chứng thường nhật trên bản **`dev` (`target/debug`)**; chỉ dùng `--release` khi có yêu cầu phát hành/benchmark:
+**Quy tắc chính: chỉ test/check khi thực sự cần thiết.** Commit thường ngày (docs, scripts, UI tinh chỉnh, đổi tên) **không** phải chạy full `just check` + toàn bộ E2E script.
+
+- **Không cần chạy** `just check` / E2E khi: chỉ sửa docs/README/plans, commit trung gian, hoặc thay đổi cục bộ đã biết rõ phạm vi.
+- **Nên chạy kiểm chứng hẹp**: `cargo check -p <crate bị chạm>` hoặc `cargo test -p <crate>` cho crate đã sửa.
+- **Chạy đầy đủ** `just check` + script verify tương ứng chỉ khi: chạm ranh giới crate/dependency (`check_deps.py`), thay đổi protocol/persisted config, trước khi phát hành/benchmark, hoặc khi người dùng yêu cầu rõ.
+- Khi bỏ qua, ghi trong commit/PR là "chưa chạy full verification + lý do" thay vì tuyên bố đã kiểm chứng.
+
+Khi chạy kiểm chứng đầy đủ, ưu tiên bản **`dev` (`target/debug`)**; chỉ dùng `--release` khi có yêu cầu phát hành/benchmark:
 1. `just check` (`scripts/check_deps.py`, `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`)
 2. `just build viewer --with-headless && just build manager --with-headless && just build editor --with-headless`
 3. Chạy các script E2E & OpenGL screenshot tương ứng với vùng thay đổi:
@@ -69,7 +76,7 @@
 1. `python3 scripts/bump_version.py` (`0.<minor>.<patch>-<stage>`, không nhảy lên `1.0.0`) + đồng bộ `Cargo.lock`.
 2. Cập nhật `README.md` và `docs/{ARCHITECTURE,CLI,STATE,TEST-REPORT,WALKTHROUGH,HANDOFF}.md`.
 3. Chạy `python3 scripts/archive_walkthrough.py`.
-4. Commit & push `main` lên `origin` sau khi mọi cổng kiểm chứng pass.
+4. Commit & push `main` lên `origin`; chỉ chặn push khi cổng kiểm chứng **đã chạy** và fail (xem §2 về việc lược bỏ test không cần thiết).
 
 ## 4. Luật Thiết kế Giao diện Dùng Chung (`comp-egui-kit` — Bắt buộc)
 

@@ -1,5 +1,4 @@
-//! App-local collapsible right-side Inspector displaying image metadata, Adaptive I/O
-//! admission telemetry, Filmstrip cache stats, and live DPI diagnostics.
+//! Viewer panel bodies for image metadata and runtime diagnostics.
 
 use std::path::Path;
 
@@ -8,7 +7,6 @@ use egui::Ui;
 use viewer_protocol::{FilmstripDiagnostics, IoDiagnostics, ViewerState, ViewportDiagnostics};
 
 pub struct InspectorPanelCtx<'a> {
-    pub state: &'a ViewerState,
     pub scale: &'a ScaleState,
     pub font_info: &'a ActiveFontInfo,
     pub io_diag: &'a IoDiagnostics,
@@ -16,15 +14,7 @@ pub struct InspectorPanelCtx<'a> {
     pub viewport_diag: &'a ViewportDiagnostics,
 }
 
-pub fn render_inspector_body(ui: &mut Ui, info: InspectorPanelCtx<'_>) {
-    let InspectorPanelCtx {
-        state,
-        scale,
-        font_info,
-        io_diag,
-        strip_diag,
-        viewport_diag,
-    } = info;
+pub fn render_info_body(ui: &mut Ui, state: &ViewerState) {
     section_heading(ui, "Image Metadata");
     ui.add_space(4.0);
 
@@ -66,6 +56,18 @@ pub fn render_inspector_body(ui: &mut Ui, info: InspectorPanelCtx<'_>) {
     } else {
         key_value_row(ui, "Status", &format!("{:?}", state.load_status));
     }
+}
+
+pub fn render_inspector_body(ui: &mut Ui, info: InspectorPanelCtx<'_>, state: &ViewerState) {
+    let InspectorPanelCtx {
+        scale,
+        font_info,
+        io_diag,
+        strip_diag,
+        viewport_diag,
+    } = info;
+    section_heading(ui, "Image State");
+    ui.add_space(4.0);
     key_value_row(ui, "Generation", &state.content_generation.to_string());
     key_value_row(ui, "Revision", &state.revision.to_string());
 

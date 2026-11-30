@@ -3,7 +3,7 @@
 1. CBZ/ZIP container open -> natural order, Filmstrip virtual captions, Dual & Manhwa modes, Color & Light.
 2. PDF container open -> zero-temp-file page rendering & Filmstrip thumbnails.
 3. Non-PNG large-image O(width) Tier-3 streaming (tight RAM budget -> StreamedOverview).
-4. Appearance & Settings toggle popover (stay-open toggle, 2nd-click close, trailing checkmark).
+4. Appearance & Settings toggle popover (close on selection, 2nd-click close, trailing checkmark).
 5. Settings -> Quick Actions tab (ungrouped actions + per-item keep-visible priority pins + removal of nav lock).
 """
 
@@ -277,18 +277,25 @@ def main() -> None:
         shot_qoi = ARTIFACTS_DIR / "verified_phase8_nonpng_streaming.png"
         assert ctl(sb, "p8", ["debug", "screenshot", "--output", str(shot_qoi)])[0] == 0
 
-        # 6. Test Appearance & Settings toggle popover (1st click open, stay open on toggle, 2nd click close)
+        # 6. Settings menu closes on selection and can be toggled from the same button.
         assert ctl(sb, "p8", ["debug", "action", "--target-id", "btn-appearance", "--action", "click"])[0] == 0
-        nodes_ws = wait_node(sb, "p8", "ws-panel-inspector")
-        # Clicking `Image Inspector` toggle MUST keep popover open while opening Inspector!
-        assert ctl(sb, "p8", ["debug", "action", "--target-id", "ws-panel-inspector", "--action", "click"])[0] == 0
-        time.sleep(0.15)
-        nodes_after_toggle = wait_node(sb, "p8", "ws-panel-inspector")
-        assert nodes_after_toggle["ws-panel-inspector"]["selected"] is True
-        assert "inspector-panel" in nodes_after_toggle and nodes_after_toggle["inspector-panel"]["visible"]
+        wait_node(sb, "p8", "ws-panel-info")
         shot_ws = ARTIFACTS_DIR / "verified_phase8_appearance_popover.png"
         assert ctl(sb, "p8", ["debug", "screenshot", "--output", str(shot_ws)])[0] == 0
-        # 2nd click on `btn-appearance` MUST close popover cleanly!
+        assert ctl(sb, "p8", ["debug", "action", "--target-id", "ws-panel-info", "--action", "click"])[0] == 0
+        nodes_info = wait_node(sb, "p8", "info-panel")
+        assert "ws-panel-info" not in nodes_info, nodes_info
+        assert "inspector-panel" not in nodes_info, nodes_info
+
+        assert ctl(sb, "p8", ["debug", "action", "--target-id", "btn-appearance", "--action", "click"])[0] == 0
+        assert wait_node(sb, "p8", "ws-panel-info")["ws-panel-info"]["selected"] is True
+        assert ctl(sb, "p8", ["debug", "action", "--target-id", "ws-panel-inspector", "--action", "click"])[0] == 0
+        nodes_inspector = wait_node(sb, "p8", "inspector-panel")
+        assert "info-panel" in nodes_inspector and "ws-panel-inspector" not in nodes_inspector
+        assert "viewer-sidebar" in nodes_inspector, nodes_inspector
+
+        assert ctl(sb, "p8", ["debug", "action", "--target-id", "btn-appearance", "--action", "click"])[0] == 0
+        assert wait_node(sb, "p8", "ws-panel-inspector")["ws-panel-inspector"]["selected"] is True
         assert ctl(sb, "p8", ["debug", "action", "--target-id", "btn-appearance", "--action", "click"])[0] == 0
         time.sleep(0.15)
         _, tree_closed = ctl(sb, "p8", ["debug", "ui-tree"])

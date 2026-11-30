@@ -489,7 +489,7 @@ def run_scenario_a_and_c_gui(red_png: Path, cyan_jpg: Path, headless_norm: dict)
             "btn-reset-view",
             "btn-filmstrip",
             "btn-appearance",
-            "btn-info",
+            "btn-inspector",
             "image-viewport",
             "status-bar",
             "dpi-badge",
@@ -514,7 +514,7 @@ def run_scenario_a_and_c_gui(red_png: Path, cyan_jpg: Path, headless_norm: dict)
         )
 
         # Phase 2 Inspector toggle via real GUI click -> verify `inspector-panel` appears in UI tree & capture screenshot
-        rc_info, info_ack = ctl(sb, "demo", ["debug", "action", "--target-id", "btn-info", "--action", "click"])
+        rc_info, info_ack = ctl(sb, "demo", ["debug", "action", "--target-id", "btn-inspector", "--action", "click"])
         assert rc_info == 0 and info_ack["handled"] is True
         time.sleep(0.08)
         shot_inspector = ARTIFACTS_DIR / "verified_phase2_inspector.png"

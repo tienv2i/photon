@@ -71,6 +71,7 @@ pub enum ViewerUiIntent {
     ToggleFilmstripOverlay,
     ToggleColorPanel,
     ToggleAppearance,
+    ToggleInfo,
     ToggleInspector,
     SetThemeMode(comp_egui_kit::ThemeMode),
     ResetLayoutRequested,

@@ -49,6 +49,24 @@ pub fn filmstrip_overlay_rect(
     status_bar_visible: bool,
     max_right_x: Option<f32>,
 ) -> Rect {
+    filmstrip_overlay_rect_with_top(
+        screen_rect,
+        strip_height_pt,
+        status_bar_visible,
+        max_right_x,
+        DesignTokens::TOOLBAR_HEIGHT,
+    )
+}
+
+/// Same as [`filmstrip_overlay_rect`] with an explicit reserved top strip height (the toolbar may
+/// grow when the user picks a larger icon preset).
+pub fn filmstrip_overlay_rect_with_top(
+    screen_rect: Rect,
+    strip_height_pt: u16,
+    status_bar_visible: bool,
+    max_right_x: Option<f32>,
+    top_inset_pt: f32,
+) -> Rect {
     let panel_h = f32::from(strip_height_pt.clamp(64, 180));
     let bot_gap = if status_bar_visible {
         DesignTokens::STATUSBAR_HEIGHT
@@ -56,7 +74,7 @@ pub fn filmstrip_overlay_rect(
         0.0
     };
     let bottom_y = (screen_rect.bottom() - bot_gap).max(screen_rect.top());
-    let top_y = (bottom_y - panel_h).max(screen_rect.top() + DesignTokens::TOOLBAR_HEIGHT);
+    let top_y = (bottom_y - panel_h).max(screen_rect.top() + top_inset_pt.max(0.0));
     let right_x = max_right_x
         .map_or(screen_rect.right(), |r| r.min(screen_rect.right()))
         .max((screen_rect.left() + 140.0).min(screen_rect.right()));

@@ -349,6 +349,8 @@ pub struct AppearanceConfig {
     pub viewport_custom_rgb: [u8; 3],
     #[serde(default)]
     pub use_svg_icons: bool,
+    #[serde(default)]
+    pub toolbar_icon_size: ToolbarIconSize,
     #[serde(default = "default_true")]
     pub hardware_acceleration: bool,
     #[serde(default)]
@@ -367,6 +369,7 @@ impl Default for AppearanceConfig {
             viewport_bg: ViewportBackground::ThemeDefault,
             viewport_custom_rgb: default_viewport_bg_rgb(),
             use_svg_icons: false,
+            toolbar_icon_size: ToolbarIconSize::Default,
             hardware_acceleration: true,
             anti_aliasing: ConfigAntiAliasingMode::Smooth,
         }
@@ -437,23 +440,65 @@ impl Default for ReaderConfig {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+/// Legacy `Left | Center | Right` quick-toolbar alignment (replaced by explicit `Spring` items).
+/// Kept only so pre-spring `config.json` files migrate instead of losing their layout intent.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
-pub enum QuickToolbarAlign {
+pub enum LegacyToolbarAlign {
     Left,
-    #[default]
     Center,
     Right,
 }
 
-impl QuickToolbarAlign {
-    pub const ALL: [Self; 3] = [Self::Left, Self::Center, Self::Right];
+/// Toolbar button size preset (pt). Drives both button side and icon side (`0.56 ×` side).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolbarIconSize {
+    Compact,
+    #[default]
+    Default,
+    Large,
+    XLarge,
+}
+
+impl ToolbarIconSize {
+    pub const ALL: [Self; 4] = [Self::Compact, Self::Default, Self::Large, Self::XLarge];
 
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Left => "Float Left",
-            Self::Center => "Center",
-            Self::Right => "Float Right",
+            Self::Compact => "Compact (20 pt)",
+            Self::Default => "Default (24 pt)",
+            Self::Large => "Large (28 pt)",
+            Self::XLarge => "Extra Large (32 pt)",
+        }
+    }
+
+    /// Button side in points. Icon side is derived by `comp-egui-kit` as `0.56 ×` this value.
+    pub const fn button_side_pt(self) -> f32 {
+        match self {
+            Self::Compact => 20.0,
+            Self::Default => 24.0,
+            Self::Large => 28.0,
+            Self::XLarge => 32.0,
+        }
+    }
+
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Compact => 0,
+            Self::Default => 1,
+            Self::Large => 2,
+            Self::XLarge => 3,
+        }
+    }
+
+    pub const fn from_index(idx: usize) -> Self {
+        match idx {
+            0 => Self::Compact,
+            2 => Self::Large,
+            3 => Self::XLarge,
+            _ => Self::Default,
         }
     }
 }
@@ -462,6 +507,9 @@ impl QuickToolbarAlign {
 #[serde(rename_all = "snake_case")]
 pub enum ViewerQuickActionId {
     Separator,
+    /// Horizontal flexible spacer: absorbs the leftover width and pushes everything after it to
+    /// the trailing edge of the toolbar. Repeatable.
+    Spring,
     #[serde(alias = "open")]
     OpenFile,
     OpenFolder,
@@ -481,6 +529,7 @@ pub enum ViewerQuickActionId {
     RotateLeft,
     RotateRight,
     ResetRotate,
+    ViewModeGroup,
     ViewSingle,
     ViewDual,
     ViewManhwa,
@@ -494,8 +543,9 @@ pub enum ViewerQuickActionId {
 }
 
 impl ViewerQuickActionId {
-    pub const ALL: [Self; 28] = [
+    pub const ALL: [Self; 30] = [
         Self::Separator,
+        Self::Spring,
         Self::OpenFile,
         Self::OpenFolder,
         Self::Refresh,
@@ -514,6 +564,7 @@ impl ViewerQuickActionId {
         Self::RotateLeft,
         Self::RotateRight,
         Self::ResetRotate,
+        Self::ViewModeGroup,
         Self::ViewSingle,
         Self::ViewDual,
         Self::ViewManhwa,
@@ -528,6 +579,7 @@ impl ViewerQuickActionId {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Separator => "--- Separator ---",
+            Self::Spring => "--- Horizontal Spring ---",
             Self::OpenFile => "Open File (Ctrl+O)",
             Self::OpenFolder => "Open Folder (Ctrl+Shift+O)",
             Self::Refresh => "Refresh (F5)",
@@ -546,6 +598,7 @@ impl ViewerQuickActionId {
             Self::RotateLeft => "Rotate Left (L)",
             Self::RotateRight => "Rotate Right (R)",
             Self::ResetRotate => "Reset Transform (Shift+R)",
+            Self::ViewModeGroup => "View Mode Group (Single / Manhwa / Dual / Options)",
             Self::ViewSingle => "Single Page (1)",
             Self::ViewDual => "Dual Spread (2)",
             Self::ViewManhwa => "Manhwa Strip (3)",
@@ -563,6 +616,7 @@ impl ViewerQuickActionId {
     pub const fn short_label(self) -> &'static str {
         match self {
             Self::Separator => "Separator",
+            Self::Spring => "Spring (push right)",
             Self::OpenFile => "Open File",
             Self::OpenFolder => "Open Folder",
             Self::Refresh => "Refresh",
@@ -581,6 +635,7 @@ impl ViewerQuickActionId {
             Self::RotateLeft => "Rotate Left",
             Self::RotateRight => "Rotate Right",
             Self::ResetRotate => "Reset Transform",
+            Self::ViewModeGroup => "View Mode Group",
             Self::ViewSingle => "Single Page",
             Self::ViewDual => "Dual Spread",
             Self::ViewManhwa => "Manhwa Strip",
@@ -596,6 +651,9 @@ impl ViewerQuickActionId {
 
 fn default_viewer_quick_order() -> Vec<ViewerQuickActionId> {
     vec![
+        // `Open File` is an ordinary quick action (the old separate left-edge pin is gone), so it
+        // leads the first group exactly where users expect the file entry point.
+        ViewerQuickActionId::OpenFile,
         ViewerQuickActionId::Refresh,
         ViewerQuickActionId::Separator,
         ViewerQuickActionId::ZoomGroup,
@@ -604,11 +662,8 @@ fn default_viewer_quick_order() -> Vec<ViewerQuickActionId> {
         ViewerQuickActionId::Separator,
         ViewerQuickActionId::NavGroup,
         ViewerQuickActionId::Separator,
-        ViewerQuickActionId::ViewSingle,
-        ViewerQuickActionId::ViewDual,
-        ViewerQuickActionId::ViewManhwa,
-        ViewerQuickActionId::ReaderOptions,
-        ViewerQuickActionId::Separator,
+        ViewerQuickActionId::ViewModeGroup,
+        ViewerQuickActionId::Spring,
         ViewerQuickActionId::Filmstrip,
         ViewerQuickActionId::ColorAdjust,
         ViewerQuickActionId::Inspector,
@@ -697,10 +752,19 @@ where
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct ViewerQuickActionConfig {
-    #[serde(default)]
-    pub align: QuickToolbarAlign,
-    #[serde(default = "default_true")]
-    pub show_left_open: bool,
+    /// Legacy `Left | Center | Right` toolbar alignment (pre-spring layouts). Read once for
+    /// migration only (`Left` -> no spring, `Center`/`Right` -> one trailing `Spring`); never
+    /// written back.
+    #[serde(rename = "align", default, skip_serializing_if = "Option::is_none")]
+    pub legacy_align: Option<LegacyToolbarAlign>,
+    /// Legacy separate left-edge Open button toggle (pre-spring layouts). Read once for
+    /// migration only; never written back.
+    #[serde(
+        rename = "show_left_open",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub legacy_show_left_open: Option<bool>,
     #[serde(
         default = "default_viewer_quick_order",
         deserialize_with = "deserialize_quick_action_list"
@@ -715,8 +779,8 @@ pub struct ViewerQuickActionConfig {
 impl Default for ViewerQuickActionConfig {
     fn default() -> Self {
         Self {
-            align: QuickToolbarAlign::Center,
-            show_left_open: true,
+            legacy_align: None,
+            legacy_show_left_open: None,
             active: default_viewer_quick_order(),
             pinned: default_viewer_quick_pinned(),
         }
@@ -725,16 +789,50 @@ impl Default for ViewerQuickActionConfig {
 
 impl ViewerQuickActionConfig {
     pub fn sanitized(mut self) -> Self {
-        let mut dedup = Vec::with_capacity(self.active.len());
+        self.active = Self::apply_legacy_migration(self.active, self.legacy_align.take());
+        self.legacy_show_left_open = None;
+        let mut seen_separator_in_run = false;
+        let mut dedup: Vec<ViewerQuickActionId> = Vec::with_capacity(self.active.len());
         for id in self.active.drain(..) {
-            if id == ViewerQuickActionId::Separator || !dedup.contains(&id) {
-                dedup.push(id);
+            match id {
+                // A spring may repeat (several flexible gaps), but two adjacent springs or a
+                // spring at either end carry no layout meaning.
+                ViewerQuickActionId::Spring => {
+                    if dedup.is_empty() || dedup.last() == Some(&ViewerQuickActionId::Spring) {
+                        continue;
+                    }
+                    seen_separator_in_run = false;
+                    dedup.push(id);
+                }
+                ViewerQuickActionId::Separator => {
+                    if seen_separator_in_run {
+                        continue;
+                    }
+                    seen_separator_in_run = true;
+                    dedup.push(id);
+                }
+                _ => {
+                    seen_separator_in_run = false;
+                    if !dedup.contains(&id) {
+                        dedup.push(id);
+                    }
+                }
             }
+        }
+        while dedup.last() == Some(&ViewerQuickActionId::Spring) {
+            dedup.pop();
+        }
+        while dedup.first() == Some(&ViewerQuickActionId::Separator) {
+            dedup.remove(0);
         }
         self.active = dedup;
         let mut dedup_pin = Vec::with_capacity(self.pinned.len());
         for id in self.pinned.drain(..) {
-            if id != ViewerQuickActionId::Separator && !dedup_pin.contains(&id) {
+            if !matches!(
+                id,
+                ViewerQuickActionId::Separator | ViewerQuickActionId::Spring
+            ) && !dedup_pin.contains(&id)
+            {
                 dedup_pin.push(id);
             }
         }
@@ -742,12 +840,55 @@ impl ViewerQuickActionConfig {
         self
     }
 
+    /// Pre-spring configs carried a global alignment instead of explicit `Spring` items.
+    /// Reproduce the same visual result: `Left` keeps the strip flush left, `Center`/`Right`
+    /// insert one flexible spring before the trailing panel group (or at the end when no such
+    /// group exists).
+    fn apply_legacy_migration(
+        active: Vec<ViewerQuickActionId>,
+        legacy: Option<LegacyToolbarAlign>,
+    ) -> Vec<ViewerQuickActionId> {
+        let Some(legacy) = legacy else {
+            return active;
+        };
+        if legacy == LegacyToolbarAlign::Left || active.contains(&ViewerQuickActionId::Spring) {
+            return active;
+        }
+        // Trailing utility cluster first, then the nav group: both used to live on the side that
+        // `Center`/`Right` pushed away from the reading controls.
+        const TRAILING_GROUP: [ViewerQuickActionId; 8] = [
+            ViewerQuickActionId::Filmstrip,
+            ViewerQuickActionId::ColorAdjust,
+            ViewerQuickActionId::Inspector,
+            ViewerQuickActionId::Edit,
+            ViewerQuickActionId::BackToManager,
+            ViewerQuickActionId::Prev,
+            ViewerQuickActionId::Fullscreen,
+            ViewerQuickActionId::Next,
+        ];
+        let insert_at = active
+            .iter()
+            .position(|id| TRAILING_GROUP.contains(id))
+            .unwrap_or(active.len());
+        let mut out = active;
+        // Never place a spring immediately before a trailing separator: it would orphan it.
+        let mut at = insert_at;
+        while at > 0 && out[at - 1] == ViewerQuickActionId::Separator {
+            at -= 1;
+        }
+        out.insert(at, ViewerQuickActionId::Spring);
+        out
+    }
+
     pub fn contains(&self, id: ViewerQuickActionId) -> bool {
         self.active.contains(&id)
     }
 
     pub fn is_pinned(&self, id: ViewerQuickActionId) -> bool {
-        id != ViewerQuickActionId::Separator && self.pinned.contains(&id)
+        !matches!(
+            id,
+            ViewerQuickActionId::Separator | ViewerQuickActionId::Spring
+        ) && self.pinned.contains(&id)
     }
 
     pub fn is_effectively_pinned(&self, id: ViewerQuickActionId) -> bool {
@@ -1150,8 +1291,28 @@ mod tests {
         let parsed: ViewerQuickActionConfig =
             serde_json::from_str(json).expect("legacy config deserializes");
         let sanitized = parsed.sanitized();
-        assert_eq!(sanitized.align, QuickToolbarAlign::Right);
-        assert!(!sanitized.show_left_open);
+        // `align: right` migrates to one flexible spring so the trailing group stays flush right.
+        assert_eq!(sanitized.legacy_align, None);
+        assert_eq!(sanitized.legacy_show_left_open, None);
+        let spring_at = sanitized
+            .active
+            .iter()
+            .position(|id| *id == ViewerQuickActionId::Spring)
+            .unwrap_or_else(|| panic!("no spring in {:?}", sanitized.active));
+        let back_at = sanitized
+            .active
+            .iter()
+            .position(|id| *id == ViewerQuickActionId::BackToManager)
+            .unwrap();
+        assert!(spring_at < back_at, "{:?}", sanitized.active);
+        assert_eq!(
+            sanitized
+                .active
+                .iter()
+                .filter(|id| **id == ViewerQuickActionId::Spring)
+                .count(),
+            1
+        );
         assert!(sanitized.contains(ViewerQuickActionId::OpenFile));
         assert!(sanitized.contains(ViewerQuickActionId::ZoomIn));
         assert!(sanitized.contains(ViewerQuickActionId::ZoomOut));
@@ -1174,6 +1335,138 @@ mod tests {
         assert!(def_cfg.contains(ViewerQuickActionId::Edit));
         assert!(def_cfg.is_pinned(ViewerQuickActionId::Edit));
         assert!(def_cfg.is_pinned(ViewerQuickActionId::NavGroup));
+    }
+
+    #[test]
+    fn full_viewer_config_from_a_pre_spring_file_rewrites_clean_and_keeps_layout_intent() {
+        // A real pre-spring `config.json`: toolbar alignment + left-Open pin + loose view modes.
+        let json = r#"{
+            "version": 1,
+            "appearance": {"theme_mode": "light"},
+            "quick_actions": {
+                "align": "center",
+                "show_left_open": true,
+                "active": ["open", "refresh", "separator", "view_single", "view_dual", "view_manhwa", "reader_options", "inspector"],
+                "pinned": ["inspector", "back_to_browser"]
+            }
+        }"#;
+        let loaded: ViewerConfig = serde_json::from_str(json).expect("legacy config loads");
+        let clean = loaded.clone().sanitized();
+        // Migration is consumed and must not re-trigger on the next load.
+        assert_eq!(clean.quick_actions.legacy_align, None);
+        assert_eq!(clean.quick_actions.legacy_show_left_open, None);
+        assert_eq!(
+            clean
+                .quick_actions
+                .active
+                .iter()
+                .filter(|id| **id == ViewerQuickActionId::Spring)
+                .count(),
+            1,
+            "{:?}",
+            clean.quick_actions.active
+        );
+        assert!(clean.quick_actions.contains(ViewerQuickActionId::OpenFile));
+        assert!(
+            clean
+                .quick_actions
+                .contains(ViewerQuickActionId::ViewSingle)
+        );
+        assert_eq!(clean.appearance.toolbar_icon_size, ToolbarIconSize::Default);
+
+        let written = serde_json::to_string_pretty(&clean).unwrap();
+        assert!(!written.contains("\"align\""), "{written}");
+        assert!(!written.contains("show_left_open"), "{written}");
+        assert!(!written.contains("legacy_"), "{written}");
+        // Reloading the rewritten file is a fixed point.
+        let reparsed: ViewerConfig = serde_json::from_str(&written).unwrap();
+        assert_eq!(reparsed.sanitized(), clean);
+    }
+
+    #[test]
+    fn legacy_left_align_migrates_without_a_spring() {
+        let json =
+            r#"{"align": "left", "show_left_open": true, "active": ["refresh", "inspector"]}"#;
+        let parsed: ViewerQuickActionConfig =
+            serde_json::from_str(json).expect("legacy config deserializes");
+        let sanitized = parsed.sanitized();
+        assert!(!sanitized.contains(ViewerQuickActionId::Spring));
+        assert_eq!(
+            sanitized.active,
+            vec![ViewerQuickActionId::Refresh, ViewerQuickActionId::Inspector]
+        );
+    }
+
+    #[test]
+    fn springs_are_repeatable_but_collapse_at_edges_and_in_runs() {
+        let cfg = ViewerQuickActionConfig {
+            active: vec![
+                ViewerQuickActionId::Spring,
+                ViewerQuickActionId::Refresh,
+                ViewerQuickActionId::Spring,
+                ViewerQuickActionId::Spring,
+                ViewerQuickActionId::Inspector,
+                ViewerQuickActionId::Spring,
+            ],
+            ..ViewerQuickActionConfig::default()
+        }
+        .sanitized();
+        assert_eq!(
+            cfg.active,
+            vec![
+                ViewerQuickActionId::Refresh,
+                ViewerQuickActionId::Spring,
+                ViewerQuickActionId::Inspector
+            ]
+        );
+        assert!(
+            cfg.pinned
+                .iter()
+                .all(|id| *id != ViewerQuickActionId::Spring)
+        );
+    }
+
+    #[test]
+    fn default_quick_order_has_one_spring_between_reading_and_panel_groups() {
+        let cfg = ViewerQuickActionConfig::default();
+        let springs: Vec<usize> = cfg
+            .active
+            .iter()
+            .enumerate()
+            .filter(|(_, id)| **id == ViewerQuickActionId::Spring)
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(springs.len(), 1, "{:?}", cfg.active);
+        assert!(cfg.contains(ViewerQuickActionId::ViewModeGroup));
+        assert!(!cfg.contains(ViewerQuickActionId::ViewSingle));
+        assert_eq!(cfg.legacy_align, None);
+    }
+
+    #[test]
+    fn serialized_quick_config_drops_legacy_layout_keys() {
+        let json = serde_json::to_string(&ViewerQuickActionConfig::default()).unwrap();
+        assert!(!json.contains("legacy_align"), "{json}");
+        assert!(!json.contains("show_left_open"), "{json}");
+        assert!(!json.contains("\"align\""), "{json}");
+    }
+
+    #[test]
+    fn toolbar_icon_size_presets_round_trip_and_default_is_24pt() {
+        assert_eq!(ToolbarIconSize::default(), ToolbarIconSize::Default);
+        assert_eq!(ToolbarIconSize::Default.button_side_pt(), 24.0);
+        for (idx, size) in ToolbarIconSize::ALL.iter().enumerate() {
+            assert_eq!(size.index(), idx);
+            assert_eq!(ToolbarIconSize::from_index(idx), *size);
+        }
+        let cfg: AppearanceConfig =
+            serde_json::from_str(r#"{"toolbar_icon_size": "x_large"}"#).unwrap();
+        assert_eq!(cfg.toolbar_icon_size, ToolbarIconSize::XLarge);
+        let missing: AppearanceConfig = serde_json::from_str(r#"{"ui_scale_pct": 110}"#).unwrap();
+        assert_eq!(missing.toolbar_icon_size, ToolbarIconSize::Default);
+        assert!(
+            serde_json::from_str::<AppearanceConfig>(r#"{"toolbar_icon_size": "gigantic"}"#)
+                .is_err()
+        );
     }
 
     #[test]

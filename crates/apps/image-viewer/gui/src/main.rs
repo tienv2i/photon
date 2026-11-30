@@ -43,7 +43,8 @@ use components::{
     canvas_stage::{CanvasStageCtx, ReaderTextureCache, render_canvas_stage},
     color_panel::render_color_body,
     filmstrip::{
-        FilmstripRenderCtx, FilmstripViewState, filmstrip_overlay_rect, render_filmstrip_panel,
+        FilmstripRenderCtx, FilmstripViewState, filmstrip_overlay_rect_with_top,
+        render_filmstrip_panel,
     },
     inspector_panel::{InspectorPanelCtx, render_inspector_body},
     region_overlay::{layout_overlay, paint_overlay},
@@ -53,7 +54,7 @@ use components::{
         ViewerCompanionRole, apply_picked_companion_command_to_draft, render_settings_dialog,
     },
     status_bar::render_status_bar,
-    top_bar::render_top_bar,
+    top_bar::{ToolbarMetrics, render_top_bar},
 };
 use egui::{Key, PointerButton};
 use fw_observe::{
@@ -1546,13 +1547,14 @@ impl eframe::App for ViewerEguiApp {
                         _ => egui::Vec2::new(1280.0, 820.0),
                     };
                 let mon = reported_mon.unwrap_or(fallback_mon);
-                let chrome_size_pt = viewer_startup_chrome_size_pt(
+                let chrome_size_pt = viewer_startup_chrome_size_with_toolbar_pt(
                     self.prefs.show_inspector,
                     self.show_color_panel,
                     &mut self.sidebar_dock,
                     self.prefs.show_filmstrip,
                     self.config.filmstrip.overlay,
                     self.prefs.tile_height_pt,
+                    ToolbarMetrics::from_icon_size(self.prefs.toolbar_icon_size).bar_height,
                 );
                 let fit = compute_startup_window_fit(StartupWindowFitInput {
                     image_size_px: [info.width, info.height],
@@ -1612,11 +1614,12 @@ impl eframe::App for ViewerEguiApp {
         });
 
         let any_dialog_open = ui_locked;
+        let toolbar_metrics = ToolbarMetrics::from_icon_size(self.prefs.toolbar_icon_size);
         let top_zone = egui::Rect::from_min_max(
             screen_rect.left_top(),
             egui::Pos2::new(
                 screen_rect.right(),
-                (screen_rect.top() + DesignTokens::TOOLBAR_HEIGHT).min(screen_rect.bottom()),
+                (screen_rect.top() + toolbar_metrics.bar_height).min(screen_rect.bottom()),
             ),
         );
         let status_zone = egui::Rect::from_min_max(
@@ -1729,7 +1732,7 @@ impl eframe::App for ViewerEguiApp {
                     0.12,
                 )
             };
-            let top_inset = 8.0 + top_bar_factor * DesignTokens::TOOLBAR_HEIGHT;
+            let top_inset = 8.0 + top_bar_factor * toolbar_metrics.bar_height;
             let bot_inset = 8.0 + bottom_bar_factor * DesignTokens::STATUSBAR_HEIGHT;
 
             let docked_ids: Vec<&'static str> =
@@ -2342,7 +2345,7 @@ impl eframe::App for ViewerEguiApp {
             let strip_bot_y =
                 (screen_rect.bottom() - DesignTokens::STATUSBAR_HEIGHT).max(screen_rect.top());
             let strip_top_y =
-                (strip_bot_y - strip_h).max(screen_rect.top() + DesignTokens::TOOLBAR_HEIGHT);
+                (strip_bot_y - strip_h).max(screen_rect.top() + toolbar_metrics.bar_height);
             let mut filmstrip_right_limit = screen_rect.right();
             if let Some(dock_r) = docked_sidebar_rect {
                 filmstrip_right_limit = filmstrip_right_limit.min(dock_r.left());
@@ -2380,11 +2383,12 @@ impl eframe::App for ViewerEguiApp {
 
             let overlay_filmstrip_rect =
                 (self.prefs.show_filmstrip && filmstrip_overlay).then(|| {
-                    filmstrip_overlay_rect(
+                    filmstrip_overlay_rect_with_top(
                         screen_rect,
                         self.prefs.tile_height_pt,
                         true,
                         Some(filmstrip_right_limit),
+                        toolbar_metrics.bar_height,
                     )
                 });
             let overlay_filmstrip_hovered =
@@ -2413,7 +2417,7 @@ impl eframe::App for ViewerEguiApp {
             let gl_max_tex = ctx.input(|i| i.max_texture_side).clamp(512, 65_536) as u32;
             self.gpu_max_texture_side_slot
                 .store(gl_max_tex, Ordering::Relaxed);
-            let fit_top_inset_pt = DesignTokens::TOOLBAR_HEIGHT + 2.0;
+            let fit_top_inset_pt = toolbar_metrics.bar_height + 2.0;
             let fit_bottom_inset_pt = if self.prefs.show_filmstrip && !filmstrip_overlay {
                 2.0
             } else {
@@ -2552,6 +2556,7 @@ impl eframe::App for ViewerEguiApp {
                 is_fullscreen_now,
                 any_dialog_open,
                 self.last_effective_pixel_scale,
+                toolbar_metrics,
                 top_zone,
                 top_visible,
                 &mut self.toolbar_overflow_open,
@@ -3450,13 +3455,14 @@ fn main() -> ExitCode {
                     .unwrap_or(1.0);
                 let est_ppp = (host_native_ppp * f32::from(initial_prefs.ui_scale_pct) / 100.0)
                     .clamp(0.75, 4.0);
-                let chrome_size_pt = viewer_startup_chrome_size_pt(
+                let chrome_size_pt = viewer_startup_chrome_size_with_toolbar_pt(
                     initial_prefs.show_inspector,
                     init_show_color_panel,
                     &mut init_sidebar_dock,
                     initial_prefs.show_filmstrip,
                     app_config.filmstrip.overlay,
                     initial_prefs.tile_height_pt,
+                    ToolbarMetrics::from_icon_size(initial_prefs.toolbar_icon_size).bar_height,
                 );
                 let fit = compute_startup_window_fit(StartupWindowFitInput {
                     image_size_px,
@@ -3712,13 +3718,15 @@ fn viewer_min_window_pt(cfg: &ViewerConfig) -> [f32; 2] {
     ]
 }
 
-fn viewer_startup_chrome_size_pt(
+#[allow(clippy::too_many_arguments)]
+fn viewer_startup_chrome_size_with_toolbar_pt(
     show_inspector: bool,
     show_color_panel: bool,
     sidebar_dock: &mut SidebarDockState,
     show_filmstrip: bool,
     filmstrip_overlay: bool,
     tile_height_pt: u16,
+    toolbar_bar_height_pt: f32,
 ) -> [f32; 2] {
     let mut active_panel_ids: Vec<&'static str> = Vec::with_capacity(2);
     if show_inspector {
@@ -3742,7 +3750,10 @@ fn viewer_startup_chrome_size_pt(
     };
     [
         sidebar_w,
-        DesignTokens::TOOLBAR_HEIGHT + DesignTokens::STATUSBAR_HEIGHT + filmstrip_h + 4.0,
+        toolbar_bar_height_pt.max(DesignTokens::TOOLBAR_HEIGHT)
+            + DesignTokens::STATUSBAR_HEIGHT
+            + filmstrip_h
+            + 4.0,
     ]
 }
 
@@ -3758,7 +3769,15 @@ mod tests {
         );
         // Floating panels and overlay filmstrip reserve zero outer width/height chrome.
         assert_eq!(
-            viewer_startup_chrome_size_pt(true, false, &mut dock, true, true, 96),
+            viewer_startup_chrome_size_with_toolbar_pt(
+                true,
+                false,
+                &mut dock,
+                true,
+                true,
+                96,
+                DesignTokens::TOOLBAR_HEIGHT,
+            ),
             [
                 0.0,
                 DesignTokens::TOOLBAR_HEIGHT + DesignTokens::STATUSBAR_HEIGHT + 4.0
@@ -3767,12 +3786,47 @@ mod tests {
         // Docked panel + docked filmstrip reserve exact sidebar width (276pt) and filmstrip height (96pt).
         dock.set_floating("inspector", false);
         assert_eq!(
-            viewer_startup_chrome_size_pt(true, false, &mut dock, true, false, 96),
+            viewer_startup_chrome_size_with_toolbar_pt(
+                true,
+                false,
+                &mut dock,
+                true,
+                false,
+                96,
+                DesignTokens::TOOLBAR_HEIGHT,
+            ),
             [
                 VIEWER_DEFAULT_SIDEBAR_WIDTH_PT,
                 DesignTokens::TOOLBAR_HEIGHT + DesignTokens::STATUSBAR_HEIGHT + 96.0 + 4.0
             ]
         );
+    }
+
+    #[test]
+    fn startup_chrome_grows_with_a_larger_toolbar_icon_preset() {
+        let mut dock = SidebarDockState::new(&["inspector"]);
+        let base = viewer_startup_chrome_size_with_toolbar_pt(
+            false,
+            false,
+            &mut dock,
+            false,
+            false,
+            96,
+            DesignTokens::TOOLBAR_HEIGHT,
+        );
+        let large = ToolbarMetrics::from_icon_size(viewer_protocol::ToolbarIconSize::XLarge);
+        assert!(large.bar_height > DesignTokens::TOOLBAR_HEIGHT);
+        let grown = viewer_startup_chrome_size_with_toolbar_pt(
+            false,
+            false,
+            &mut dock,
+            false,
+            false,
+            96,
+            large.bar_height,
+        );
+        assert_eq!(grown[0], base[0]);
+        assert!(grown[1] > base[1]);
     }
 
     #[test]
@@ -3784,7 +3838,15 @@ mod tests {
             &["inspector", "color_adjust"],
             &["inspector", "color_adjust"],
         );
-        let chrome = viewer_startup_chrome_size_pt(false, false, &mut dock, false, false, 96);
+        let chrome = viewer_startup_chrome_size_with_toolbar_pt(
+            false,
+            false,
+            &mut dock,
+            false,
+            false,
+            96,
+            DesignTokens::TOOLBAR_HEIGHT,
+        );
 
         let portrait = compute_startup_window_fit(StartupWindowFitInput {
             image_size_px: [800, 1600],

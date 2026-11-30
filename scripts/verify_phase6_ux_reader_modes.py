@@ -158,15 +158,27 @@ def main() -> None:
             assert req in nodes and nodes[req]["visible"], f"missing/hidden {req} in {list(nodes)}"
         assert nodes["viewer-toolbar"]["value"] == "overflow=0", nodes["viewer-toolbar"]
         assert "btn-overflow" not in nodes, "no overflow trigger expected at startup"
+        # `Open File` is now an ordinary quick action at the head of the first group.
         assert (
             nodes["btn-open"]["bounds"]["x"]
             < nodes["btn-refresh"]["bounds"]["x"]
             < nodes["btn-zoom-in"]["bounds"]["x"]
         )
+        # View-mode cluster is adjacent and precedes the right-floated panel group.
         assert (
-            nodes["btn-view-manhwa"]["bounds"]["x"]
+            nodes["btn-view-single"]["bounds"]["x"]
+            < nodes["btn-view-manhwa"]["bounds"]["x"]
+            < nodes["btn-view-dual"]["bounds"]["x"]
+            < nodes["btn-reader-options"]["bounds"]["x"]
             < nodes["btn-filmstrip"]["bounds"]["x"]
             < nodes["btn-color-adjust"]["bounds"]["x"]
+        )
+        # The default single spring pushes the reading controls away from the first cluster, so a
+        # clear flexible gap must exist between the last left item and the trailing panel group.
+        assert (
+            nodes["btn-filmstrip"]["bounds"]["x"]
+            - (nodes["btn-reader-options"]["bounds"]["x"] + nodes["btn-reader-options"]["bounds"]["width"])
+            > 24.0
         )
         # Color & Inspector + Back-to-Browser sit in center cluster strictly to the left of Settings
         assert (

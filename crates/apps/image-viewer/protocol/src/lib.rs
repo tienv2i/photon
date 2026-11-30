@@ -15,10 +15,11 @@ use serde::{Deserialize, Serialize};
 pub use config::{
     AppearanceConfig, CacheConfig, ConfigAntiAliasingMode, ConfigFontChoice, ConfigThemeMode,
     DecodeConfig, FilmstripConfig, FilmstripDiagnostics, IoDiagnostics, IoModeSetting,
-    IoPolicyConfig, ManhwaFitMode, QuickToolbarAlign, ReaderConfig, RegionOcrConfig,
-    StartupWindowFitMode, TranslateLivePolicy, VIEWER_CONFIG_VERSION, ViewerCompanionAppsConfig,
-    ViewerConfig, ViewerQuickActionConfig, ViewerQuickActionId, ViewerUiState, ViewerViewMode,
-    ViewportBackground, ViewportDiagnostics, WindowConfig, WindowInstanceMode,
+    IoPolicyConfig, LegacyToolbarAlign, ManhwaFitMode, ReaderConfig, RegionOcrConfig,
+    StartupWindowFitMode, ToolbarIconSize, TranslateLivePolicy, VIEWER_CONFIG_VERSION,
+    ViewerCompanionAppsConfig, ViewerConfig, ViewerQuickActionConfig, ViewerQuickActionId,
+    ViewerUiState, ViewerViewMode, ViewportBackground, ViewportDiagnostics, WindowConfig,
+    WindowInstanceMode,
 };
 pub use plugin::{
     MAX_SNAPSHOT_BYTES, MAX_SNAPSHOT_EDGE, MIN_REGION_EDGE_PT, PREVIEW_DEBOUNCE_MS,

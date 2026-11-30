@@ -11,7 +11,7 @@ use comp_egui_kit::{
 use viewer_host::{load_viewer_ui_state, save_viewer_config, save_viewer_ui_state};
 use viewer_protocol::{
     AppearanceConfig, ConfigAntiAliasingMode, ConfigFontChoice, ConfigThemeMode, RegionOcrConfig,
-    ViewerConfig, ViewerUiState, ViewportBackground,
+    ToolbarIconSize, ViewerConfig, ViewerUiState, ViewportBackground,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -25,6 +25,8 @@ pub struct ViewerUiPrefs {
     pub viewport_bg: ViewportBackground,
     pub viewport_custom_rgb: [u8; 3],
     pub use_svg_icons: bool,
+    /// Toolbar button/icon size preset (durable `appearance.toolbar_icon_size`).
+    pub toolbar_icon_size: ToolbarIconSize,
     pub hardware_acceleration: bool,
     pub anti_aliasing: AntiAliasingMode,
     pub window_width: u32,
@@ -72,6 +74,7 @@ impl ViewerUiPrefs {
             viewport_bg: cfg.appearance.viewport_bg,
             viewport_custom_rgb: cfg.appearance.viewport_custom_rgb,
             use_svg_icons: cfg.appearance.use_svg_icons,
+            toolbar_icon_size: cfg.appearance.toolbar_icon_size,
             hardware_acceleration: cfg.appearance.hardware_acceleration,
             anti_aliasing: to_kit_aa(cfg.appearance.anti_aliasing),
             window_width: ui_state.window_width.clamp(380, 7680),
@@ -199,6 +202,7 @@ impl ViewerUiPrefs {
             viewport_bg: self.viewport_bg,
             viewport_custom_rgb: self.viewport_custom_rgb,
             use_svg_icons: self.use_svg_icons,
+            toolbar_icon_size: self.toolbar_icon_size,
             hardware_acceleration: self.hardware_acceleration,
             anti_aliasing: from_kit_aa(self.anti_aliasing),
         };

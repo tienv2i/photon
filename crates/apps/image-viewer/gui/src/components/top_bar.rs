@@ -3,23 +3,64 @@
 //! button, and inline `...` overflow menu.
 
 use comp_egui_kit::{
-    Icon, PopupMenuEntry, PopupMenuItem, PopupMenuOptions, active_palette, popup_menu_with_options,
-    toolbar_icon_button, toolbar_separator_sized,
+    DesignTokens, Icon, PopupMenuEntry, PopupMenuItem, PopupMenuOptions, active_palette,
+    popup_menu_with_options, toolbar_icon_button, toolbar_separator_sized,
 };
 use comp_egui_viewport::{SemanticCollector, ViewportSemanticNode};
-use egui::{Align, Frame, Id, Layout, Margin, Order, Pos2, Rect, Stroke, Ui, UiBuilder};
+use egui::{Frame, Id, Margin, Order, Pos2, Rect, Sense, Stroke, Ui, UiBuilder};
 use viewer_protocol::{
-    QuickToolbarAlign, ViewerCommand, ViewerQuickActionConfig, ViewerQuickActionId, ViewerState,
+    ToolbarIconSize, ViewerCommand, ViewerQuickActionConfig, ViewerQuickActionId, ViewerState,
     ViewerViewMode,
 };
 
 use super::ViewerUiIntent;
 use crate::ui_prefs::ViewerUiPrefs;
 
-pub const TOOLBAR_BTN_SIZE: f32 = 24.0;
 const TOOLBAR_GAP: f32 = 2.0;
 const TOOLBAR_SEP_W: f32 = 4.0;
 const TOOLBAR_SEP_H: f32 = 16.0;
+
+/// Derived toolbar geometry for one icon-size preset. Single source of truth so the bar height,
+/// button side, overflow math and every `DesignTokens::TOOLBAR_HEIGHT` consumer move together.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ToolbarMetrics {
+    pub button_side: f32,
+    pub bar_height: f32,
+    pub gap: f32,
+    pub sep_w: f32,
+    pub sep_h: f32,
+    /// Outer frame inset on each side (`Margin::symmetric(10, 4)`).
+    pub h_pad: f32,
+    pub v_pad: f32,
+}
+
+impl ToolbarMetrics {
+    pub const fn from_icon_size(size: ToolbarIconSize) -> Self {
+        let button_side = size.button_side_pt();
+        // Bar height keeps the shipped 36 pt look for `Default` and only grows for larger presets.
+        let needed = button_side + 8.0;
+        let bar_height = if needed > DesignTokens::TOOLBAR_HEIGHT {
+            needed
+        } else {
+            DesignTokens::TOOLBAR_HEIGHT
+        };
+        Self {
+            button_side,
+            bar_height,
+            gap: TOOLBAR_GAP,
+            sep_w: TOOLBAR_SEP_W,
+            sep_h: TOOLBAR_SEP_H,
+            h_pad: 10.0,
+            v_pad: 4.0,
+        }
+    }
+}
+
+impl Default for ToolbarMetrics {
+    fn default() -> Self {
+        Self::from_icon_size(ToolbarIconSize::default())
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolbarAction {
@@ -79,7 +120,6 @@ const DEMOTION_ORDER: [ToolbarAction; 24] = [
     ToolbarAction::Open,
 ];
 
-const LEFT_GROUP: [ToolbarAction; 1] = [ToolbarAction::Open];
 const RIGHT_SETTINGS_GROUP: [ToolbarAction; 1] = [ToolbarAction::Settings];
 
 const fn action_to_quick_id(act: ToolbarAction) -> Option<ViewerQuickActionId> {
@@ -126,13 +166,17 @@ const fn action_enclosing_group(act: ToolbarAction) -> Option<ViewerQuickActionI
         ToolbarAction::Prev | ToolbarAction::Fullscreen | ToolbarAction::Next => {
             Some(ViewerQuickActionId::NavGroup)
         }
+        ToolbarAction::ViewSingle
+        | ToolbarAction::ViewDual
+        | ToolbarAction::ViewManhwa
+        | ToolbarAction::ReaderOptions => Some(ViewerQuickActionId::ViewModeGroup),
         _ => None,
     }
 }
 
 const fn quick_id_to_actions(id: ViewerQuickActionId) -> &'static [ToolbarAction] {
     match id {
-        ViewerQuickActionId::Separator => &[],
+        ViewerQuickActionId::Separator | ViewerQuickActionId::Spring => &[],
         ViewerQuickActionId::OpenFile => &[ToolbarAction::Open],
         ViewerQuickActionId::OpenFolder => &[ToolbarAction::OpenFolder],
         ViewerQuickActionId::Refresh => &[ToolbarAction::Refresh],
@@ -166,6 +210,12 @@ const fn quick_id_to_actions(id: ViewerQuickActionId) -> &'static [ToolbarAction
         ViewerQuickActionId::RotateLeft => &[ToolbarAction::RotateLeft],
         ViewerQuickActionId::RotateRight => &[ToolbarAction::RotateRight],
         ViewerQuickActionId::ResetRotate => &[ToolbarAction::ResetRotate],
+        ViewerQuickActionId::ViewModeGroup => &[
+            ToolbarAction::ViewSingle,
+            ToolbarAction::ViewManhwa,
+            ToolbarAction::ViewDual,
+            ToolbarAction::ReaderOptions,
+        ],
         ViewerQuickActionId::ViewSingle => &[ToolbarAction::ViewSingle],
         ViewerQuickActionId::ViewDual => &[ToolbarAction::ViewDual],
         ViewerQuickActionId::ViewManhwa => &[ToolbarAction::ViewManhwa],
@@ -186,36 +236,8 @@ fn group_width(btn_count: usize, btn_w: f32, gap: f32) -> f32 {
     }
 }
 
-fn center_cluster_width(
-    sub_counts: &[usize],
-    has_overflow_btn: bool,
-    btn_w: f32,
-    gap: f32,
-    sep_w: f32,
-) -> f32 {
-    let non_empty: Vec<usize> = sub_counts.iter().copied().filter(|&c| c > 0).collect();
-    if non_empty.is_empty() && !has_overflow_btn {
-        return 0.0;
-    }
-    let mut w = 0.0;
-    for (idx, cnt) in non_empty.iter().enumerate() {
-        if idx > 0 {
-            w += gap + sep_w + gap;
-        }
-        w += group_width(*cnt, btn_w, gap);
-    }
-    if has_overflow_btn {
-        if !non_empty.is_empty() {
-            w += gap + sep_w + gap;
-        }
-        w += btn_w;
-    }
-    w
-}
-
 pub fn is_quick_action_visible(act: ToolbarAction, cfg: &ViewerQuickActionConfig) -> bool {
     match act {
-        ToolbarAction::Open => cfg.show_left_open || cfg.contains(ViewerQuickActionId::OpenFile),
         ToolbarAction::Settings => true,
         _ => {
             action_to_quick_id(act).is_some_and(|qid| cfg.contains(qid))
@@ -224,69 +246,110 @@ pub fn is_quick_action_visible(act: ToolbarAction, cfg: &ViewerQuickActionConfig
     }
 }
 
-/// Arrange visible center-cluster quick controls strictly following the user's `quick_cfg.active`
-/// sequence, expandable Group items, and explicit `Separator` items.
-fn ordered_center_groups(
+/// One item of the resolved toolbar row: either a separator-delimited button group or a flexible
+/// horizontal spring that absorbs leftover width.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ToolbarSlot {
+    Group(Vec<ToolbarAction>),
+    Spring,
+}
+
+/// Resolve `quick_cfg.active` into render slots following the user's exact order: `Separator`
+/// closes the current group, `Spring` becomes a flexible gap, groups expand to their buttons.
+fn ordered_toolbar_slots(
     quick_cfg: &ViewerQuickActionConfig,
     hidden_actions: &[ToolbarAction],
-) -> Vec<Vec<ToolbarAction>> {
-    let mut out: Vec<Vec<ToolbarAction>> = Vec::new();
+) -> Vec<ToolbarSlot> {
+    let mut out: Vec<ToolbarSlot> = Vec::new();
     let mut cur: Vec<ToolbarAction> = Vec::new();
+    let flush = |out: &mut Vec<ToolbarSlot>, cur: &mut Vec<ToolbarAction>| {
+        if !cur.is_empty() {
+            out.push(ToolbarSlot::Group(std::mem::take(cur)));
+        }
+    };
     for &id in &quick_cfg.active {
-        if id == ViewerQuickActionId::Separator {
-            if !cur.is_empty() {
-                out.push(cur);
-                cur = Vec::new();
+        match id {
+            ViewerQuickActionId::Separator => flush(&mut out, &mut cur),
+            ViewerQuickActionId::Spring => {
+                flush(&mut out, &mut cur);
+                // Two adjacent springs would just split the same leftover twice; the config
+                // sanitizer already collapses them, this keeps the math total-safe.
+                if !matches!(out.last(), Some(ToolbarSlot::Spring)) {
+                    out.push(ToolbarSlot::Spring);
+                }
             }
-            continue;
-        }
-        for &act in quick_id_to_actions(id) {
-            if act == ToolbarAction::Open && quick_cfg.show_left_open {
-                continue;
-            }
-            if !hidden_actions.contains(&act) {
-                cur.push(act);
+            _ => {
+                for &act in quick_id_to_actions(id) {
+                    if !hidden_actions.contains(&act) {
+                        cur.push(act);
+                    }
+                }
             }
         }
     }
-    if !cur.is_empty() {
-        out.push(cur);
-    }
+    flush(&mut out, &mut cur);
     out
 }
 
-fn compute_quick_strip_x(
-    row_rect: Rect,
-    left_end_x: f32,
-    right_start_x: f32,
-    strip_w: f32,
-    has_left: bool,
-    align: QuickToolbarAlign,
+/// Width of everything in the row except the flexible springs.
+fn fixed_slot_width(
+    slots: &[ToolbarSlot],
+    has_overflow_btn: bool,
+    btn_w: f32,
+    gap: f32,
+    sep_w: f32,
 ) -> f32 {
-    let min_x = if has_left {
-        left_end_x + 4.0
-    } else {
-        row_rect.left()
+    // A `Separator` only draws between two groups that sit next to each other in the same flow,
+    // so width is accumulated per contiguous run between springs and no separator is counted
+    // across a flexible gap.
+    let mut total = 0.0;
+    let mut run: Vec<usize> = Vec::new();
+    let flush = |run: &mut Vec<usize>, total: &mut f32| {
+        if !run.is_empty() {
+            let w = group_width(run.iter().sum(), btn_w, gap)
+                + ((run.len() - 1) as f32) * (gap + sep_w + gap);
+            *total += w;
+            run.clear();
+        }
     };
-    let max_x = (right_start_x - 4.0 - strip_w).max(min_x);
-    match align {
-        QuickToolbarAlign::Left => min_x,
-        QuickToolbarAlign::Center => (row_rect.center().x - strip_w * 0.5).clamp(min_x, max_x),
-        QuickToolbarAlign::Right => max_x,
+    for slot in slots {
+        match slot {
+            ToolbarSlot::Group(actions) if !actions.is_empty() => run.push(actions.len()),
+            ToolbarSlot::Spring => flush(&mut run, &mut total),
+            ToolbarSlot::Group(_) => {}
+        }
     }
+    flush(&mut run, &mut total);
+    if has_overflow_btn {
+        if total > 0.0 {
+            total += gap + sep_w + gap;
+        }
+        total += btn_w;
+    }
+    total
 }
 
 /// Choose which enabled buttons auto-collapse 1-by-1 into the inline `...` overflow menu so the
 /// remaining toolbar fits inside `row_width`. Unpinned items always collapse before prioritized
 /// (`pinned`) items, while extreme narrow widths gracefully collapse prioritized items too so
 /// nothing is rigidly locked or clipped off-screen.
+#[cfg(test)]
 pub fn resolve_toolbar_overflow_count(
     row_width: f32,
     quick_cfg: &ViewerQuickActionConfig,
 ) -> Vec<ToolbarAction> {
-    let btn_w = TOOLBAR_BTN_SIZE;
-    let gap = TOOLBAR_GAP;
-    let sep_w = TOOLBAR_SEP_W;
+    resolve_toolbar_overflow_count_with(row_width, quick_cfg, ToolbarMetrics::default())
+}
+
+/// Same as [`resolve_toolbar_overflow_count`] for an explicit icon-size metrics preset.
+pub fn resolve_toolbar_overflow_count_with(
+    row_width: f32,
+    quick_cfg: &ViewerQuickActionConfig,
+    metrics: ToolbarMetrics,
+) -> Vec<ToolbarAction> {
+    let btn_w = metrics.button_side;
+    let gap = metrics.gap;
+    let sep_w = metrics.sep_w;
     let mut unpinned_pool: Vec<ToolbarAction> = Vec::new();
     let mut pinned_pool: Vec<ToolbarAction> = Vec::new();
     for &act in &DEMOTION_ORDER {
@@ -306,33 +369,23 @@ pub fn resolve_toolbar_overflow_count(
 
     for k in 0..=demotion_pool.len() {
         let hidden = &demotion_pool[..k];
-        let left_cnt = if quick_cfg.show_left_open && !hidden.contains(&ToolbarAction::Open) {
-            1
-        } else {
-            0
-        };
-        let center_groups = ordered_center_groups(quick_cfg, hidden);
-        let center_counts: Vec<usize> = center_groups.iter().map(Vec::len).collect();
+        let slots = ordered_toolbar_slots(quick_cfg, hidden);
+        let center_w = fixed_slot_width(&slots, k > 0, btn_w, gap, sep_w);
         let rs_cnt = RIGHT_SETTINGS_GROUP
             .iter()
             .filter(|a| is_quick_action_visible(**a, quick_cfg) && !hidden.contains(a))
             .count();
-
-        let left_w = group_width(left_cnt, btn_w, gap);
-        let center_w = center_cluster_width(&center_counts, k > 0, btn_w, gap, sep_w);
         let right_w = group_width(rs_cnt, btn_w, gap);
 
-        let inter_gaps = (if left_w > 0.0 && center_w > 0.0 {
+        // The far-right Settings group is separated from the flexible strip by 8 pt; springs
+        // themselves add no width.
+        let inter_gaps = if center_w > 0.0 && right_w > 0.0 {
             8.0
         } else {
             0.0
-        }) + (if (left_w > 0.0 || center_w > 0.0) && right_w > 0.0 {
-            8.0
-        } else {
-            0.0
-        });
+        };
 
-        if left_w + center_w + right_w + inter_gaps <= row_width {
+        if center_w + right_w + inter_gaps <= row_width {
             return hidden.to_vec();
         }
     }
@@ -708,6 +761,7 @@ fn render_toolbar_btn(
     is_fullscreen: bool,
     dialog_open: bool,
     effective_pixel_scale: f32,
+    button_side: f32,
     semantics: &mut SemanticCollector,
     intents: &mut Vec<ViewerUiIntent>,
 ) -> egui::Response {
@@ -732,7 +786,7 @@ fn render_toolbar_btn(
         meta.active,
         meta.enabled,
         &tooltip,
-        TOOLBAR_BTN_SIZE,
+        button_side.max(18.0),
     );
     semantics.record_response(
         meta.semantic_id,
@@ -760,6 +814,7 @@ pub fn render_top_bar(
     is_fullscreen: bool,
     dialog_open: bool,
     effective_pixel_scale: f32,
+    metrics: ToolbarMetrics,
     zone: Rect,
     visible: bool,
     overflow_open: &mut bool,
@@ -785,7 +840,7 @@ pub fn render_top_bar(
     let pal = active_palette(&ctx);
     let frame = Frame::NONE
         .fill(pal.bg_surface.gamma_multiply(0.97))
-        .inner_margin(Margin::symmetric(10, 4))
+        .inner_margin(Margin::symmetric(metrics.h_pad as i8, metrics.v_pad as i8))
         .stroke(Stroke::new(1.0, pal.border));
 
     let mut overflow_anchor: Option<Pos2> = None;
@@ -799,13 +854,14 @@ pub fn render_top_bar(
         .movable(false)
         .show(&ctx, |ui| {
             frame.show(ui, |ui| {
-                let inner_w = (zone.width() - 20.0).max(1.0);
-                let inner_h = (zone.height() - 8.0).max(1.0);
+                let inner_w = (zone.width() - metrics.h_pad * 2.0).max(1.0);
+                let inner_h = (zone.height() - metrics.v_pad * 2.0).max(1.0);
                 ui.set_min_size(egui::vec2(inner_w, inner_h));
                 ui.set_max_size(egui::vec2(inner_w, inner_h));
                 let row_rect = ui.available_rect_before_wrap();
 
-                hidden_actions = resolve_toolbar_overflow_count(row_rect.width(), quick_cfg);
+                hidden_actions =
+                    resolve_toolbar_overflow_count_with(row_rect.width(), quick_cfg, metrics);
                 let is_visible = |act: ToolbarAction| {
                     is_quick_action_visible(act, quick_cfg) && !hidden_actions.contains(&act)
                 };
@@ -815,50 +871,145 @@ pub fn render_top_bar(
                 }
 
                 ui.add_enabled_ui(!dialog_open, |ui| {
-                    ui.spacing_mut().item_spacing.x = TOOLBAR_GAP;
+                    ui.spacing_mut().item_spacing.x = metrics.gap;
 
-                    // 1. Optional Pinned Left Open File button
-                    let mut left_end_x = row_rect.left();
-                    let show_left =
-                        quick_cfg.show_left_open && !hidden_actions.contains(&ToolbarAction::Open);
-                    if show_left {
-                        ui.scope_builder(UiBuilder::new().max_rect(row_rect), |ui| {
-                            ui.horizontal_centered(|ui| {
-                                for act in LEFT_GROUP {
-                                    let r = render_toolbar_btn(
-                                        ui,
-                                        act,
-                                        state,
-                                        prefs,
-                                        show_color_panel,
-                                        reader_options_open,
-                                        workspace_menu_open,
-                                        is_fullscreen,
-                                        dialog_open,
-                                        effective_pixel_scale,
-                                        semantics,
-                                        intents,
-                                    );
-                                    left_end_x = r.rect.right();
-                                }
-                            });
-                        });
-                    }
-
-                    // 2. Right: Only Settings stays pinned on the far right edge!
-                    let mut right_start_x = row_rect.right();
-                    let visible_settings: Vec<ToolbarAction> = RIGHT_SETTINGS_GROUP
+                    // Settings always occupies the far-right edge; everything else flows left to
+                    // right through the user's ordered slots, with springs absorbing the slack.
+                    let mut visible_settings: Vec<ToolbarAction> = RIGHT_SETTINGS_GROUP
                         .iter()
                         .copied()
                         .filter(|a| is_visible(*a))
                         .collect();
+                    visible_settings.retain(|a| !hidden_actions.contains(a));
+                    let settings_w =
+                        group_width(visible_settings.len(), metrics.button_side, metrics.gap);
+                    let settings_gap = if settings_w > 0.0 { 8.0 } else { 0.0 };
+
+                    let slots = ordered_toolbar_slots(quick_cfg, &hidden_actions);
+                    let has_overflow = !hidden_actions.is_empty();
+                    let strip_w = fixed_slot_width(
+                        &slots,
+                        has_overflow,
+                        metrics.button_side,
+                        metrics.gap,
+                        metrics.sep_w,
+                    );
+                    let spring_count = slots
+                        .iter()
+                        .filter(|slot| matches!(slot, ToolbarSlot::Spring))
+                        .count();
+                    let available_w =
+                        (row_rect.width() - strip_w - settings_w - settings_gap).max(0.0);
+                    let spring_w = if spring_count > 0 {
+                        available_w / spring_count as f32
+                    } else {
+                        0.0
+                    };
+
+                    let strip_rect = Rect::from_min_max(
+                        row_rect.left_top(),
+                        Pos2::new(
+                            (row_rect.right() - settings_w - settings_gap).max(row_rect.left()),
+                            row_rect.bottom(),
+                        ),
+                    );
+
+                    ui.scope_builder(UiBuilder::new().max_rect(strip_rect), |ui| {
+                        ui.horizontal_centered(|ui| {
+                            let mut need_sep = false;
+                            let mut last_was_spring = false;
+                            let slot_count = slots.len();
+                            for (idx, slot) in slots.iter().enumerate() {
+                                match slot {
+                                    ToolbarSlot::Spring => {
+                                        let w = if idx + 1 == slot_count {
+                                            // A trailing spring already has its slack reserved by
+                                            // the Settings gap; nothing left to absorb.
+                                            0.0
+                                        } else {
+                                            spring_w
+                                        };
+                                        if w > 0.5 {
+                                            ui.allocate_exact_size(
+                                                egui::vec2(w, metrics.button_side),
+                                                Sense::hover(),
+                                            );
+                                        }
+                                        need_sep = false;
+                                        last_was_spring = true;
+                                    }
+                                    ToolbarSlot::Group(actions) if !actions.is_empty() => {
+                                        if need_sep {
+                                            toolbar_separator_sized(
+                                                ui,
+                                                metrics.sep_w,
+                                                metrics.sep_h,
+                                            );
+                                        }
+                                        for &act in actions {
+                                            render_toolbar_btn(
+                                                ui,
+                                                act,
+                                                state,
+                                                prefs,
+                                                show_color_panel,
+                                                reader_options_open,
+                                                workspace_menu_open,
+                                                is_fullscreen,
+                                                dialog_open,
+                                                effective_pixel_scale,
+                                                metrics.button_side,
+                                                semantics,
+                                                intents,
+                                            );
+                                        }
+                                        need_sep = true;
+                                        last_was_spring = false;
+                                    }
+                                    ToolbarSlot::Group(_) => {}
+                                }
+                            }
+                            if has_overflow {
+                                if need_sep && !last_was_spring {
+                                    toolbar_separator_sized(ui, metrics.sep_w, metrics.sep_h);
+                                }
+                                let more_r = toolbar_icon_button(
+                                    ui,
+                                    Icon::MoreHorizontal,
+                                    *overflow_open,
+                                    !dialog_open,
+                                    "More Toolbar Controls",
+                                    metrics.button_side,
+                                );
+                                semantics.record_response(
+                                    "btn-overflow",
+                                    "button",
+                                    "More Toolbar Controls",
+                                    &more_r,
+                                    *overflow_open,
+                                    Some(format!("{}", hidden_actions.len())),
+                                );
+                                if more_r.clicked() {
+                                    *overflow_open = !*overflow_open;
+                                }
+                                overflow_trigger_rect = Some(more_r.rect);
+                                overflow_anchor =
+                                    Some(Pos2::new(more_r.rect.left(), more_r.rect.bottom() + 4.0));
+                            }
+                        });
+                    });
+
                     if !visible_settings.is_empty() {
-                        ui.scope_builder(UiBuilder::new().max_rect(row_rect), |ui| {
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                for act in visible_settings.into_iter().rev() {
-                                    let r = render_toolbar_btn(
+                        let settings_rect = Rect::from_min_max(
+                            Pos2::new(row_rect.right() - settings_w, row_rect.top()),
+                            row_rect.right_bottom(),
+                        );
+                        ui.scope_builder(UiBuilder::new().max_rect(settings_rect), |ui| {
+                            ui.horizontal_centered(|ui| {
+                                for act in &visible_settings {
+                                    render_toolbar_btn(
                                         ui,
-                                        act,
+                                        *act,
                                         state,
                                         prefs,
                                         show_color_panel,
@@ -867,98 +1018,10 @@ pub fn render_top_bar(
                                         is_fullscreen,
                                         dialog_open,
                                         effective_pixel_scale,
+                                        metrics.button_side,
                                         semantics,
                                         intents,
                                     );
-                                    right_start_x = r.rect.left();
-                                }
-                            });
-                        });
-                    }
-
-                    // 3. Center Quick Controls following `quick_cfg.active` order around `Nav` (`Prev | Fullscreen | Next`)
-                    let center_groups = ordered_center_groups(quick_cfg, &hidden_actions);
-                    let center_counts: Vec<usize> = center_groups.iter().map(Vec::len).collect();
-                    let has_overflow = !hidden_actions.is_empty();
-                    let center_w = center_cluster_width(
-                        &center_counts,
-                        has_overflow,
-                        TOOLBAR_BTN_SIZE,
-                        TOOLBAR_GAP,
-                        TOOLBAR_SEP_W,
-                    );
-                    if center_w > 0.0 {
-                        let ideal_x = compute_quick_strip_x(
-                            row_rect,
-                            left_end_x,
-                            right_start_x,
-                            center_w,
-                            show_left,
-                            quick_cfg.align,
-                        );
-                        let center_rect = Rect::from_min_max(
-                            Pos2::new(ideal_x, row_rect.top()),
-                            Pos2::new(
-                                (ideal_x + center_w).min(row_rect.right()),
-                                row_rect.bottom(),
-                            ),
-                        );
-                        ui.scope_builder(UiBuilder::new().max_rect(center_rect), |ui| {
-                            ui.horizontal_centered(|ui| {
-                                let mut need_sep = false;
-                                for grp in &center_groups {
-                                    if grp.is_empty() {
-                                        continue;
-                                    }
-                                    if need_sep {
-                                        toolbar_separator_sized(ui, TOOLBAR_SEP_W, TOOLBAR_SEP_H);
-                                    }
-                                    for &act in grp {
-                                        render_toolbar_btn(
-                                            ui,
-                                            act,
-                                            state,
-                                            prefs,
-                                            show_color_panel,
-                                            reader_options_open,
-                                            workspace_menu_open,
-                                            is_fullscreen,
-                                            dialog_open,
-                                            effective_pixel_scale,
-                                            semantics,
-                                            intents,
-                                        );
-                                    }
-                                    need_sep = true;
-                                }
-                                if has_overflow {
-                                    if need_sep {
-                                        toolbar_separator_sized(ui, TOOLBAR_SEP_W, TOOLBAR_SEP_H);
-                                    }
-                                    let more_r = toolbar_icon_button(
-                                        ui,
-                                        Icon::MoreHorizontal,
-                                        *overflow_open,
-                                        !dialog_open,
-                                        "More Toolbar Controls",
-                                        TOOLBAR_BTN_SIZE,
-                                    );
-                                    semantics.record_response(
-                                        "btn-overflow",
-                                        "button",
-                                        "More Toolbar Controls",
-                                        &more_r,
-                                        *overflow_open,
-                                        Some(format!("{}", hidden_actions.len())),
-                                    );
-                                    if more_r.clicked() {
-                                        *overflow_open = !*overflow_open;
-                                    }
-                                    overflow_trigger_rect = Some(more_r.rect);
-                                    overflow_anchor = Some(Pos2::new(
-                                        more_r.rect.left(),
-                                        more_r.rect.bottom() + 4.0,
-                                    ));
                                 }
                             });
                         });
@@ -1088,43 +1151,119 @@ mod tests {
     }
 
     #[test]
-    fn ordered_center_groups_follow_quick_action_order_without_hardcoded_locks() {
+    fn ordered_slots_follow_quick_action_order_with_springs_and_separators() {
         let cfg = ViewerQuickActionConfig {
-            align: QuickToolbarAlign::Right,
-            show_left_open: false,
             active: vec![
                 ViewerQuickActionId::OpenFile,
                 ViewerQuickActionId::OpenFolder,
                 ViewerQuickActionId::Separator,
                 ViewerQuickActionId::Inspector,
+                ViewerQuickActionId::Spring,
                 ViewerQuickActionId::Refresh,
                 ViewerQuickActionId::BackToManager,
             ],
             pinned: vec![ViewerQuickActionId::BackToManager],
+            ..ViewerQuickActionConfig::default()
         };
         assert!(!is_quick_action_visible(ToolbarAction::Prev, &cfg));
         assert!(!is_quick_action_visible(ToolbarAction::Fullscreen, &cfg));
         assert!(!is_quick_action_visible(ToolbarAction::Next, &cfg));
-        let groups = ordered_center_groups(&cfg, &[]);
-        assert_eq!(groups.len(), 2);
-        let flat: Vec<ToolbarAction> = groups.into_iter().flatten().collect();
+        assert!(!is_quick_action_visible(ToolbarAction::ViewSingle, &cfg));
+
+        let slots = ordered_toolbar_slots(&cfg, &[]);
         assert_eq!(
-            flat,
+            slots,
             vec![
-                ToolbarAction::Open,
-                ToolbarAction::OpenFolder,
-                ToolbarAction::Inspector,
-                ToolbarAction::Refresh,
-                ToolbarAction::BackToManager,
+                ToolbarSlot::Group(vec![ToolbarAction::Open, ToolbarAction::OpenFolder]),
+                ToolbarSlot::Group(vec![ToolbarAction::Inspector]),
+                ToolbarSlot::Spring,
+                ToolbarSlot::Group(vec![ToolbarAction::Refresh, ToolbarAction::BackToManager]),
             ]
         );
 
-        let row = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 32.0));
-        let lx = compute_quick_strip_x(row, 40.0, 760.0, 200.0, false, QuickToolbarAlign::Left);
-        let cx = compute_quick_strip_x(row, 40.0, 760.0, 200.0, true, QuickToolbarAlign::Center);
-        let rx = compute_quick_strip_x(row, 40.0, 760.0, 200.0, true, QuickToolbarAlign::Right);
-        assert_eq!(lx, 0.0);
-        assert_eq!(cx, 300.0);
-        assert_eq!(rx, 556.0);
+        // Hidden actions are dropped from their group but keep the spring in place.
+        let hidden = [ToolbarAction::Refresh];
+        let slots = ordered_toolbar_slots(&cfg, &hidden);
+        assert_eq!(
+            slots.last(),
+            Some(&ToolbarSlot::Group(vec![ToolbarAction::BackToManager]))
+        );
+        assert_eq!(
+            slots
+                .iter()
+                .filter(|slot| matches!(slot, ToolbarSlot::Spring))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn view_mode_group_is_one_slot_with_the_four_reader_buttons_in_order() {
+        let cfg = ViewerQuickActionConfig {
+            active: vec![ViewerQuickActionId::ViewModeGroup],
+            ..ViewerQuickActionConfig::default()
+        };
+        let slots = ordered_toolbar_slots(&cfg, &[]);
+        assert_eq!(
+            slots,
+            vec![ToolbarSlot::Group(vec![
+                ToolbarAction::ViewSingle,
+                ToolbarAction::ViewManhwa,
+                ToolbarAction::ViewDual,
+                ToolbarAction::ReaderOptions,
+            ])]
+        );
+        for act in [
+            ToolbarAction::ViewSingle,
+            ToolbarAction::ViewManhwa,
+            ToolbarAction::ViewDual,
+            ToolbarAction::ReaderOptions,
+        ] {
+            assert_eq!(
+                action_enclosing_group(act),
+                Some(ViewerQuickActionId::ViewModeGroup)
+            );
+        }
+    }
+
+    #[test]
+    fn fixed_slot_width_ignores_springs_and_does_not_separate_across_them() {
+        let slots = vec![
+            ToolbarSlot::Group(vec![ToolbarAction::Refresh]),
+            ToolbarSlot::Spring,
+            ToolbarSlot::Group(vec![ToolbarAction::Inspector]),
+        ];
+        // Two runs of one button separated by a spring: the inter-run spring gap is not part of
+        // the fixed width (it is the flexible slack itself).
+        let w = fixed_slot_width(&slots, false, 24.0, 2.0, 4.0);
+        assert_eq!(w, 24.0 + 24.0);
+        // The overflow button joins the final run and gets one separator before it.
+        let with_overflow = fixed_slot_width(&slots, true, 24.0, 2.0, 4.0);
+        assert_eq!(with_overflow, 24.0 + 24.0 + (2.0 + 4.0 + 2.0) + 24.0);
+
+        let same_run = vec![
+            ToolbarSlot::Group(vec![ToolbarAction::Refresh]),
+            ToolbarSlot::Group(vec![ToolbarAction::Inspector]),
+        ];
+        assert_eq!(
+            fixed_slot_width(&same_run, false, 24.0, 2.0, 4.0),
+            group_width(2, 24.0, 2.0) + (2.0 + 4.0 + 2.0)
+        );
+    }
+
+    #[test]
+    fn larger_icon_presets_grow_the_bar_and_overflow_sooner() {
+        let cfg = ViewerQuickActionConfig::default();
+        let compact = ToolbarMetrics::from_icon_size(ToolbarIconSize::Compact);
+        let xlarge = ToolbarMetrics::from_icon_size(ToolbarIconSize::XLarge);
+        assert_eq!(compact.button_side, 20.0);
+        assert_eq!(xlarge.button_side, 32.0);
+        assert_eq!(compact.bar_height, DesignTokens::TOOLBAR_HEIGHT);
+        assert!(xlarge.bar_height > DesignTokens::TOOLBAR_HEIGHT);
+        let w = 520.0;
+        assert!(
+            resolve_toolbar_overflow_count_with(w, &cfg, compact).len()
+                <= resolve_toolbar_overflow_count_with(w, &cfg, xlarge).len()
+        );
     }
 }

@@ -15,7 +15,7 @@ use comp_egui_viewport::{SemanticCollector, ViewportSemanticNode};
 use egui::{ComboBox, Context, Id};
 use fw_protocol::CompanionAppMode;
 use viewer_protocol::{
-    IoModeSetting, QuickToolbarAlign, StartupWindowFitMode, ViewerConfig, ViewerQuickActionId,
+    IoModeSetting, StartupWindowFitMode, ToolbarIconSize, ViewerConfig, ViewerQuickActionId,
     ViewportBackground, WindowInstanceMode,
 };
 
@@ -47,6 +47,7 @@ fn draft_differs_from_live(
         || draft.prefs.viewport_bg != live_prefs.viewport_bg
         || draft.prefs.viewport_custom_rgb != live_prefs.viewport_custom_rgb
         || draft.prefs.use_svg_icons != live_prefs.use_svg_icons
+        || draft.prefs.toolbar_icon_size != live_prefs.toolbar_icon_size
         || draft.prefs.hardware_acceleration != live_prefs.hardware_acceleration
         || draft.prefs.anti_aliasing != live_prefs.anti_aliasing;
     appearance_changed
@@ -67,6 +68,7 @@ fn commit_viewer_draft(
     prefs.viewport_bg = draft.prefs.viewport_bg;
     prefs.viewport_custom_rgb = draft.prefs.viewport_custom_rgb;
     prefs.use_svg_icons = draft.prefs.use_svg_icons;
+    prefs.toolbar_icon_size = draft.prefs.toolbar_icon_size;
     prefs.hardware_acceleration = draft.prefs.hardware_acceleration;
     prefs.anti_aliasing = draft.prefs.anti_aliasing;
     prefs.tile_height_pt = draft.prefs.tile_height_pt.clamp(64, 180);
@@ -124,6 +126,8 @@ fn io_mode_label(mode: IoModeSetting) -> &'static str {
 fn viewer_quick_icon(id: ViewerQuickActionId) -> Icon {
     match id {
         ViewerQuickActionId::Separator => Icon::Separator,
+        ViewerQuickActionId::Spring => Icon::Move,
+        ViewerQuickActionId::ViewModeGroup => Icon::ViewGrid,
         ViewerQuickActionId::OpenFile => Icon::OpenFile,
         ViewerQuickActionId::OpenFolder => Icon::FolderOpen,
         ViewerQuickActionId::Refresh => Icon::Refresh,
@@ -409,6 +413,30 @@ pub fn render_settings_dialog(
                     ui.add_space(8.0);
                     section_heading(ui, "Icons & Graphics");
                     ui.add_space(4.0);
+                    setting_row(ui, "Toolbar Icon Size", |ui, ctrl_w| {
+                        let labels: Vec<String> = ToolbarIconSize::ALL
+                            .iter()
+                            .map(|size| size.label().to_owned())
+                            .collect();
+                        let mut sel = prefs.toolbar_icon_size.index();
+                        let out = ComboBox::from_id_salt("viewer_toolbar_icon_size")
+                            .selected_text(&labels[sel])
+                            .width(ctrl_w)
+                            .show_ui(ui, |ui| {
+                                for (idx, label) in labels.iter().enumerate() {
+                                    ui.selectable_value(&mut sel, idx, label);
+                                }
+                            });
+                        semantics.record_response(
+                            "select-toolbar-icon-size",
+                            "combobox",
+                            "Toolbar Icon Size",
+                            &out.response,
+                            false,
+                            Some(ToolbarIconSize::ALL[sel].label().to_owned()),
+                        );
+                        prefs.toolbar_icon_size = ToolbarIconSize::ALL[sel];
+                    });
                     setting_toggle_row(ui, "SVG Icons", &mut prefs.use_svg_icons, "Lucide vectors");
                     setting_toggle_row(
                         ui,
@@ -569,48 +597,13 @@ pub fn render_settings_dialog(
                 }
                 2 => {
                     section_heading(ui, "Toolbar Layout & Quick Actions");
-                    ui.add_space(6.0);
-                    setting_row(ui, "Toolbar Position", |ui, ctrl_w| {
-                        let segs = [
-                            SegmentOption {
-                                id: "qa-align-left",
-                                label: "Left",
-                                icon: None,
-                                tooltip: "Float quick toolbar to the left",
-                            },
-                            SegmentOption {
-                                id: "qa-align-center",
-                                label: "Center",
-                                icon: None,
-                                tooltip: "Center quick toolbar in top bar",
-                            },
-                            SegmentOption {
-                                id: "qa-align-right",
-                                label: "Right",
-                                icon: None,
-                                tooltip: "Float quick toolbar to the right",
-                            },
-                        ];
-                        let sel = QuickToolbarAlign::ALL
-                            .iter()
-                            .position(|&a| a == config.quick_actions.align)
-                            .unwrap_or(1);
-                        let out = segmented_control_sized(
-                            ui,
-                            &segs,
-                            sel,
-                            ctrl_w,
-                            DesignTokens::CONTROL_HEIGHT,
-                        );
-                        if let Some(idx) = out.clicked_index {
-                            config.quick_actions.align = QuickToolbarAlign::ALL[idx];
-                        }
-                    });
-                    setting_toggle_row(
-                        ui,
-                        "Left Open Button",
-                        &mut config.quick_actions.show_left_open,
-                        "Separate Open File button on left edge",
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new(
+                            "Add one or more Spring items between actions to push the trailing buttons to the right edge; the spring absorbs the leftover width.",
+                        )
+                        .size(DesignTokens::TEXT_CAPTION)
+                        .color(pal.text_muted),
                     );
                     ui.add_space(6.0);
                     let all_items: Vec<OrganizerItem<'_>> = ViewerQuickActionId::ALL
@@ -618,6 +611,7 @@ pub fn render_settings_dialog(
                         .map(|&id| OrganizerItem {
                             id: match id {
                                 ViewerQuickActionId::Separator => "qa-separator",
+                                ViewerQuickActionId::Spring => "qa-spring",
                                 ViewerQuickActionId::OpenFile => "qa-open-file",
                                 ViewerQuickActionId::OpenFolder => "qa-open-folder",
                                 ViewerQuickActionId::Refresh => "qa-refresh",
@@ -636,6 +630,7 @@ pub fn render_settings_dialog(
                                 ViewerQuickActionId::RotateLeft => "qa-rotate-left",
                                 ViewerQuickActionId::RotateRight => "qa-rotate-right",
                                 ViewerQuickActionId::ResetRotate => "qa-reset-rotate",
+                                ViewerQuickActionId::ViewModeGroup => "qa-view-mode-group",
                                 ViewerQuickActionId::ViewSingle => "qa-view-single",
                                 ViewerQuickActionId::ViewDual => "qa-view-dual",
                                 ViewerQuickActionId::ViewManhwa => "qa-view-manhwa",
@@ -648,7 +643,10 @@ pub fn render_settings_dialog(
                             },
                             label: id.short_label(),
                             icon: Some(viewer_quick_icon(id)),
-                            repeatable: id == ViewerQuickActionId::Separator,
+                            repeatable: matches!(
+                                id,
+                                ViewerQuickActionId::Separator | ViewerQuickActionId::Spring
+                            ),
                         })
                         .collect();
                     let mut active_indices: Vec<usize> = config
@@ -898,6 +896,17 @@ pub fn render_settings_dialog(
 mod tests {
     use super::*;
     use egui::{Pos2, Rect, Vec2};
+    use viewer_protocol::ViewerUiState;
+
+    fn config_path_in_temp_dir() -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "photon-settings-test-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        dir.join("config.json")
+    }
 
     #[test]
     fn settings_dialog_uses_staged_draft_and_restore_apply_ok_cancel() {
@@ -1022,6 +1031,54 @@ mod tests {
                 .find(|n| n.id == "settings-btn-apply")
                 .unwrap()
                 .enabled
+        );
+
+        // Toolbar icon size goes through the persisted appearance path: dirty detection,
+        // Cancel keeps the live value, Apply persists into `config.json`.
+        assert_eq!(
+            config.appearance.toolbar_icon_size,
+            ToolbarIconSize::Default
+        );
+        let mut draft_like = prefs.clone();
+        draft_like.toolbar_icon_size = ToolbarIconSize::Large;
+        assert!(draft_differs_from_live(
+            &ViewerSettingsDraft {
+                prefs: draft_like.clone(),
+                config: config.clone(),
+            },
+            &prefs,
+            &config
+        ));
+        let mut committed_prefs = prefs.clone();
+        let mut committed_cfg = config.clone();
+        let staged = ViewerSettingsDraft {
+            prefs: draft_like,
+            config: config.clone(),
+        };
+        commit_viewer_draft(&mut committed_prefs, &mut committed_cfg, &staged);
+        assert_eq!(committed_prefs.toolbar_icon_size, ToolbarIconSize::Large);
+        // `commit_viewer_draft` alone does not touch `appearance`; the persisted path
+        // (`sync_into_config_and_save`) is what writes the durable field.
+        let cfg_path = config_path_in_temp_dir();
+        committed_prefs.sync_into_config_and_save(&mut committed_cfg, &cfg_path);
+        assert_eq!(
+            committed_cfg.appearance.toolbar_icon_size,
+            ToolbarIconSize::Large
+        );
+        let reloaded = viewer_host::load_viewer_config(&cfg_path);
+        assert_eq!(
+            reloaded.appearance.toolbar_icon_size,
+            ToolbarIconSize::Large
+        );
+        assert_eq!(
+            ViewerUiPrefs::from_config_and_state(&reloaded, &ViewerUiState::default())
+                .toolbar_icon_size,
+            ToolbarIconSize::Large
+        );
+        // The live config was untouched until Apply (staged draft semantics).
+        assert_eq!(
+            config.appearance.toolbar_icon_size,
+            ToolbarIconSize::Default
         );
 
         // OK closes cleanly

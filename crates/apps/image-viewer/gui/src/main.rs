@@ -46,6 +46,9 @@ use components::{
         FilmstripRenderCtx, FilmstripViewState, filmstrip_overlay_rect, render_filmstrip_panel,
     },
     inspector_panel::{InspectorPanelCtx, render_inspector_body},
+    region_overlay::{layout_overlay, paint_overlay},
+    region_panel::{RegionDraft, RegionPanelCtx, render_region_panel, render_region_panel_tracked},
+    region_tool::RegionSelection,
     settings_dialog::{
         ViewerCompanionRole, apply_picked_companion_command_to_draft, render_settings_dialog,
     },
@@ -282,6 +285,14 @@ struct ViewerEguiApp {
     startup_fit_attempts: u8,
     startup_fit_done: bool,
     close_sent: bool,
+    /// OCR & Translate sidebar visibility (session state, opened from the View menu).
+    show_region_panel: bool,
+    /// Staged Tool Options draft; `None` = nothing staged.
+    region_draft: Option<RegionDraft>,
+    /// Plugin parameter values (key → JSON) edited in Tool Options.
+    region_params: std::collections::BTreeMap<String, serde_json::Value>,
+    /// Last committed selection (normalized source rect + canvas rect) for `Retry`.
+    last_region_rect: Option<RegionSelection>,
 }
 
 impl ViewerEguiApp {
@@ -572,6 +583,16 @@ impl ViewerEguiApp {
                 ViewerUiIntent::ToggleColorPanel => {
                     self.show_color_panel = !self.show_color_panel;
                 }
+                ViewerUiIntent::ToggleRegionPanel => {
+                    self.show_region_panel = !self.show_region_panel;
+                    if self.show_region_panel {
+                        // Lazy: discovering plugins is the first thing that touches disk.
+                        self.submit_command(ViewerCommand::PluginList { refresh: false });
+                    } else {
+                        self.submit_command(ViewerCommand::CancelRegionJob { job_id: None });
+                    }
+                    ctx.request_repaint();
+                }
                 ViewerUiIntent::ToggleAppearance => {
                     self.prefs.show_settings_dialog = !self.prefs.show_settings_dialog;
                 }
@@ -612,6 +633,77 @@ impl ViewerEguiApp {
                     ) {
                         self.set_notice(e);
                     }
+                }
+                ViewerUiIntent::RegionToolToggled(_disarmed) => {
+                    ctx.request_repaint();
+                }
+                ViewerUiIntent::ApplyRegionOptions(cfg) => {
+                    self.config.region = cfg.clone().sanitized();
+                    self.prefs
+                        .sync_into_config_and_save(&mut self.config, &self.config_file_path);
+                    self.submit_command(ViewerCommand::SetRegionOptions { config: Some(cfg) });
+                }
+                ViewerUiIntent::ToggleRegionOverlay { ocr, translation } => {
+                    let mut cfg = self.config.region.clone();
+                    if let Some(v) = ocr {
+                        cfg.show_ocr_overlay = v;
+                    }
+                    if let Some(v) = translation {
+                        cfg.show_translation_overlay = v;
+                    }
+                    self.config.region = cfg.clone().sanitized();
+                    self.prefs
+                        .sync_into_config_and_save(&mut self.config, &self.config_file_path);
+                    self.submit_command(ViewerCommand::SetRegionOptions { config: Some(cfg) });
+                }
+                ViewerUiIntent::RetryRegionJob => {
+                    if let Some(last) = self.last_region_rect {
+                        let preferred = self.config.region.preferred_plugin.trim().to_owned();
+                        let request = last.request(
+                            self.state_rx.borrow().region_tool_kind.operation(),
+                            if preferred.is_empty() {
+                                None
+                            } else {
+                                Some(preferred)
+                            },
+                            &self.config.region,
+                            &self.region_params,
+                        );
+                        self.submit_command(ViewerCommand::RunRegionJob { request });
+                    } else {
+                        self.set_notice("No previous region to retry");
+                    }
+                }
+                ViewerUiIntent::CopyRegionText => {
+                    let text = self.state_rx.borrow().region_result.as_ref().map(|r| {
+                        let mut parts: Vec<String> = Vec::new();
+                        if self.state_rx.borrow().region_show_ocr {
+                            parts.extend(r.ocr_blocks.iter().map(|b| b.text.clone()));
+                        }
+                        if self.state_rx.borrow().region_show_translation {
+                            if !parts.is_empty() && !r.translations.is_empty() {
+                                parts.push(String::new());
+                            }
+                            parts.extend(r.translations.iter().map(|t| t.translated_text.clone()));
+                        }
+                        parts.join("\n")
+                    });
+                    match text {
+                        Some(text) if !text.is_empty() => {
+                            if let Err(e) = self.clipboard.copy_text(ctx, &text) {
+                                self.set_notice(format!("Copy failed: {e}"));
+                            } else {
+                                self.set_notice("Copied OCR text");
+                            }
+                        }
+                        _ => self.set_notice("No OCR text to copy"),
+                    }
+                }
+                ViewerUiIntent::RegionSelectionTooSmall => {
+                    self.set_notice("Selection is too small — drag a larger region");
+                }
+                ViewerUiIntent::RegionSelectionUnsupported => {
+                    self.set_notice("Region OCR is available in Single page view");
                 }
                 ViewerUiIntent::QuitRequested => {
                     self.thumb_coord.shutdown();
@@ -1350,6 +1442,8 @@ impl eframe::App for ViewerEguiApp {
                     intents.push(ViewerUiIntent::EditImageRequested);
                 } else if input.key_pressed(Key::F) && !input.modifiers.command {
                     intents.push(ViewerUiIntent::ToggleFilmstrip);
+                } else if input.key_pressed(Key::T) && !input.modifiers.command {
+                    intents.push(ViewerUiIntent::ToggleRegionPanel);
                 } else if input.key_pressed(Key::I) && !input.modifiers.command {
                     intents.push(ViewerUiIntent::ToggleInspector);
                 } else if input.modifiers.command && input.key_pressed(Key::Comma) {
@@ -1384,6 +1478,13 @@ impl eframe::App for ViewerEguiApp {
                     self.reader_options_open = false;
                     self.workspace_menu_open = false;
                     self.toolbar_overflow_open = false;
+                } else if input.key_pressed(Key::Escape)
+                    && !self.state_rx.borrow().region_tool.is_inactive()
+                    && let Some(cmd) =
+                        components::region_tool::escape_command(&self.state_rx.borrow())
+                {
+                    // Escape walks the region tool state machine: drag → job → armed → result.
+                    intents.push(ViewerUiIntent::Domain(cmd));
                 } else if input.key_pressed(Key::Escape) && is_fullscreen_now {
                     intents.push(ViewerUiIntent::ToggleFullscreen);
                 } else if input.key_pressed(Key::Escape)
@@ -1541,6 +1642,7 @@ impl eframe::App for ViewerEguiApp {
             [
                 ("inspector", self.prefs.show_inspector),
                 ("color_adjust", self.show_color_panel),
+                ("region_ocr", self.show_region_panel),
             ]
             .into_iter()
             .any(|(pid, visible)| {
@@ -1596,12 +1698,16 @@ impl eframe::App for ViewerEguiApp {
                 }
             }
 
-            let mut active_panel_ids: Vec<&'static str> = Vec::with_capacity(2);
+            let mut region_intents: Vec<ViewerUiIntent> = Vec::new();
+            let mut active_panel_ids: Vec<&'static str> = Vec::with_capacity(3);
             if self.prefs.show_inspector {
                 active_panel_ids.push("inspector");
             }
             if self.show_color_panel {
                 active_panel_ids.push("color_adjust");
+            }
+            if self.show_region_panel {
+                active_panel_ids.push("region_ocr");
             }
             if !self.show_color_panel {
                 self.color_options_open = false;
@@ -1738,6 +1844,38 @@ impl eframe::App for ViewerEguiApp {
                                         );
                                     },
                                 ),
+                                "region_ocr" => sidebar_panel(
+                                    ui,
+                                    SidebarPanelSpec {
+                                        id: pid,
+                                        title: "OCR & Translate",
+                                        icon: Some(Icon::SelectRect),
+                                        has_options: false,
+                                        pinned: is_pinned,
+                                        allow_floating: VIEWER_ALLOW_FLOATING_PANELS,
+                                        floating: false,
+                                        max_height_pt,
+                                        ..Default::default()
+                                    },
+                                    &mut collapsed,
+                                    can_up,
+                                    can_down,
+                                    |ui| {
+                                        let catalog = state.plugin_catalog.clone();
+                                        render_region_panel_tracked(
+                                            ui,
+                                            RegionPanelCtx {
+                                                state: &state,
+                                                catalog: catalog.as_ref(),
+                                                draft: &mut self.region_draft,
+                                                params: &mut self.region_params,
+                                                config: &self.config.region,
+                                            },
+                                            &mut region_intents,
+                                            &mut self.semantics,
+                                        );
+                                    },
+                                ),
                                 _ => continue,
                             };
 
@@ -1774,6 +1912,23 @@ impl eframe::App for ViewerEguiApp {
                                         }),
                                     );
                                 }
+                                "region_ocr" => {
+                                    self.semantics.record_response(
+                                        pid,
+                                        "region",
+                                        "OCR & Translate",
+                                        &outcome.response,
+                                        true,
+                                        Some(match &state.region_job {
+                                            Some(viewer_protocol::RegionJobStatus::Running {
+                                                stage,
+                                                ..
+                                            }) => stage.clone(),
+                                            Some(_) => "busy".to_owned(),
+                                            None => "idle".to_owned(),
+                                        }),
+                                    );
+                                }
                                 _ => {}
                             }
 
@@ -1783,6 +1938,7 @@ impl eframe::App for ViewerEguiApp {
                                     "color_adjust" => {
                                         intents.push(ViewerUiIntent::ToggleColorPanel)
                                     }
+                                    "region_ocr" => intents.push(ViewerUiIntent::ToggleRegionPanel),
                                     _ => {}
                                 }
                             }
@@ -1977,6 +2133,37 @@ impl eframe::App for ViewerEguiApp {
                                 );
                             },
                         ),
+                        "region_ocr" => floating_panel(
+                            &ctx,
+                            SidebarPanelSpec {
+                                id: pid,
+                                title: "OCR & Translate",
+                                icon: Some(Icon::SelectRect),
+                                has_options: false,
+                                allow_floating: VIEWER_ALLOW_FLOATING_PANELS,
+                                floating: true,
+                                ..Default::default()
+                            },
+                            placement,
+                            Some(&mut rect_slot),
+                            &mut collapsed,
+                            |ui| {
+                                let catalog = state.plugin_catalog.clone();
+                                let mut region_draft = self.region_draft.clone();
+                                let mut region_params = self.region_params.clone();
+                                render_region_panel(
+                                    ui,
+                                    RegionPanelCtx {
+                                        state: &state,
+                                        catalog: catalog.as_ref(),
+                                        draft: &mut region_draft,
+                                        params: &mut region_params,
+                                        config: &self.config.region,
+                                    },
+                                    &mut region_intents,
+                                );
+                            },
+                        ),
                         _ => continue,
                     };
 
@@ -2013,6 +2200,16 @@ impl eframe::App for ViewerEguiApp {
                                 }),
                             );
                         }
+                        "region_ocr" => {
+                            self.semantics.record_response(
+                                pid,
+                                "region",
+                                "OCR & Translate",
+                                &outcome.response,
+                                true,
+                                Some("idle".to_owned()),
+                            );
+                        }
                         _ => {}
                     }
 
@@ -2020,6 +2217,7 @@ impl eframe::App for ViewerEguiApp {
                         match pid {
                             "inspector" => intents.push(ViewerUiIntent::ToggleInspector),
                             "color_adjust" => intents.push(ViewerUiIntent::ToggleColorPanel),
+                            "region_ocr" => intents.push(ViewerUiIntent::ToggleRegionPanel),
                             _ => {}
                         }
                     }
@@ -2131,6 +2329,11 @@ impl eframe::App for ViewerEguiApp {
                         _ => {}
                     }
                 }
+            }
+
+            if !region_intents.is_empty() {
+                let pending = std::mem::take(&mut region_intents);
+                intents.extend(pending);
             }
 
             // Compute Filmstrip right-edge boundary AFTER both docked and floating sidebars have
@@ -2248,7 +2451,48 @@ impl eframe::App for ViewerEguiApp {
                 &mut intents,
             );
 
+            // Region overlay: painted above the page texture, never baked into pixels.
+            let mut region_layout =
+                layout_overlay(&state, stage_out.page_transform.as_ref()).unwrap_or_default();
+            if let Some((a, b)) = stage_out.region_drag {
+                // In-progress marquee (state only flips to `Dragging` after commit).
+                region_layout.selection = Some(egui::Rect::from_two_pos(a, b));
+            }
+            // Marquee (armed/dragging or a live drag) or any committed layer needs a paint
+            // pass; an empty layout with no badge draws nothing.
+            if state.region_tool.is_capturing()
+                || region_layout.selection.is_some()
+                || region_layout.badge.is_some()
+                || !region_layout.ocr.is_empty()
+                || !region_layout.translations.is_empty()
+            {
+                paint_overlay(ui.painter(), &region_layout, ctx.pixels_per_point());
+            }
+            // Click an OCR box on the canvas to focus its result line in the sidebar.
+            if !state
+                .region_result
+                .as_ref()
+                .is_none_or(|r| r.ocr_blocks.is_empty())
+                && let Some(pos) = ctx.input(|i| i.pointer.interact_pos())
+                && ctx.input(|i| i.pointer.primary_clicked())
+                && let Some(layout) = layout_overlay(&state, stage_out.page_transform.as_ref())
+                && components::region_overlay::hit_test(&layout, pos).is_some()
+                && !self.show_region_panel
+            {
+                intents.push(ViewerUiIntent::ToggleRegionPanel);
+            }
+
             self.rendered_generation = stage_out.painted_generation;
+            if let Some(ViewerCommand::RunRegionJob { request }) =
+                intents.iter().rev().find_map(|intent| match intent {
+                    ViewerUiIntent::Domain(cmd @ ViewerCommand::RunRegionJob { .. }) => {
+                        Some(cmd.clone())
+                    }
+                    _ => None,
+                })
+            {
+                self.last_region_rect = Some(RegionSelection::from_request(&request));
+            }
             self.last_pending_more_tiles = stage_out.pending_more_tiles;
             self.last_effective_pixel_scale = stage_out.effective_pixel_scale;
             let mut vp_diag = stage_out.diagnostics;
@@ -2499,7 +2743,7 @@ impl eframe::App for ViewerEguiApp {
                     .iter()
                     .position(|&m| m == self.prefs.theme_mode)
                     .unwrap_or(0);
-                let ws_specs: [(&'static str, &'static str, &'static str, Icon, bool); 5] = [
+                let ws_specs: [(&'static str, &'static str, &'static str, Icon, bool); 6] = [
                     (
                         "ws-panel-inspector",
                         "Image Inspector",
@@ -2513,6 +2757,13 @@ impl eframe::App for ViewerEguiApp {
                         "A",
                         Icon::ColorTune,
                         self.show_color_panel,
+                    ),
+                    (
+                        "ws-panel-region",
+                        "OCR & Translate",
+                        "T",
+                        Icon::SelectRect,
+                        self.show_region_panel,
                     ),
                     (
                         "ws-panel-filmstrip",
@@ -2557,10 +2808,11 @@ impl eframe::App for ViewerEguiApp {
                     ws_item(0),
                     ws_item(1),
                     ws_item(2),
-                    PopupMenuEntry::Separator,
                     ws_item(3),
                     PopupMenuEntry::Separator,
                     ws_item(4),
+                    PopupMenuEntry::Separator,
+                    ws_item(5),
                 ];
                 let ws_out = popup_menu_with_options(
                     &ctx,
@@ -2577,6 +2829,7 @@ impl eframe::App for ViewerEguiApp {
                             "ws-theme-system",
                             "ws-panel-inspector",
                             "ws-panel-color",
+                            "ws-panel-region",
                             "ws-panel-filmstrip",
                         ],
                     },
@@ -2625,6 +2878,7 @@ impl eframe::App for ViewerEguiApp {
                         }
                         "ws-panel-inspector" => intents.push(ViewerUiIntent::ToggleInspector),
                         "ws-panel-color" => intents.push(ViewerUiIntent::ToggleColorPanel),
+                        "ws-panel-region" => intents.push(ViewerUiIntent::ToggleRegionPanel),
                         "ws-panel-filmstrip" => intents.push(ViewerUiIntent::ToggleFilmstrip),
                         "ws-reset-layout" => intents.push(ViewerUiIntent::ResetLayoutRequested),
                         "ws-open-settings" => intents.push(ViewerUiIntent::ToggleAppearance),
@@ -3367,6 +3621,10 @@ fn main() -> ExitCode {
                 startup_fit_attempts: 0,
                 startup_fit_done: false,
                 close_sent: false,
+                show_region_panel: false,
+                region_draft: None,
+                region_params: std::collections::BTreeMap::new(),
+                last_region_rect: None,
             }))
         }),
     );

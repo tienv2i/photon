@@ -490,7 +490,7 @@ dependencies = [
 [[package]]
 name = "comp-dir-scan"
 version = "0.1.7-dev"
-source = "git+https://github.com/tienv2i/photon-framework.git#8b4546fd531b045a84f61eb35d24a9a66c96c3f6"
+source = "git+https://github.com/tienv2i/photon-framework.git#2a9a67ab361cc890e27e41791d4b03733d2ee07d"
 dependencies = [
  "libc",
  "regex-automata",
@@ -499,7 +499,7 @@ dependencies = [
 [[package]]
 name = "comp-egui-kit"
 version = "0.1.7-dev"
-source = "git+https://github.com/tienv2i/photon-framework.git#8b4546fd531b045a84f61eb35d24a9a66c96c3f6"
+source = "git+https://github.com/tienv2i/photon-framework.git#2a9a67ab361cc890e27e41791d4b03733d2ee07d"
 dependencies = [
  "arboard",
  "comp-dir-scan",
@@ -508,13 +508,14 @@ dependencies = [
  "resvg",
  "rfd",
  "serde",
+ "serde_json",
  "usvg",
 ]
 
 [[package]]
 name = "comp-egui-viewport"
 version = "0.1.7-dev"
-source = "git+https://github.com/tienv2i/photon-framework.git#8b4546fd531b045a84f61eb35d24a9a66c96c3f6"
+source = "git+https://github.com/tienv2i/photon-framework.git#2a9a67ab361cc890e27e41791d4b03733d2ee07d"
 dependencies = [
  "egui",
 ]
@@ -522,7 +523,7 @@ dependencies = [
 [[package]]
 name = "comp-image"
 version = "0.1.7-dev"
-source = "git+https://github.com/tienv2i/photon-framework.git#8b4546fd531b045a84f61eb35d24a9a66c96c3f6"
+source = "git+https://github.com/tienv2i/photon-framework.git#2a9a67ab361cc890e27e41791d4b03733d2ee07d"
 dependencies = [
  "comp-open",
  "flate2",
@@ -541,7 +542,7 @@ dependencies = [
 [[package]]
 name = "comp-open"
 version = "0.1.7-dev"
-source = "git+https://github.com/tienv2i/photon-framework.git#8b4546fd531b045a84f61eb35d24a9a66c96c3f6"
+source = "git+https://github.com/tienv2i/photon-framework.git#2a9a67ab361cc890e27e41791d4b03733d2ee07d"
 dependencies = [
  "comp-dir-scan",
  "serde",
@@ -1229,7 +1230,7 @@ dependencies = [
 [[package]]
 name = "fw-automation"
 version = "0.1.7-dev"
-source = "git+https://github.com/tienv2i/photon-framework.git#8b4546fd531b045a84f61eb35d24a9a66c96c3f6"
+source = "git+https://github.com/tienv2i/photon-framework.git#2a9a67ab361cc890e27e41791d4b03733d2ee07d"
 dependencies = [
  "fw-ipc",
  "fw-observe",
@@ -1243,7 +1244,7 @@ dependencies = [
 [[package]]
 name = "fw-cli"
 version = "0.1.7-dev"
-source = "git+https://github.com/tienv2i/photon-framework.git#8b4546fd531b045a84f61eb35d24a9a66c96c3f6"
+source = "git+https://github.com/tienv2i/photon-framework.git#2a9a67ab361cc890e27e41791d4b03733d2ee07d"
 dependencies = [
  "fw-ipc",
  "fw-observe",
@@ -1256,7 +1257,7 @@ dependencies = [
 [[package]]
 name = "fw-ipc"
 version = "0.1.7-dev"
-source = "git+https://github.com/tienv2i/photon-framework.git#8b4546fd531b045a84f61eb35d24a9a66c96c3f6"
+source = "git+https://github.com/tienv2i/photon-framework.git#2a9a67ab361cc890e27e41791d4b03733d2ee07d"
 dependencies = [
  "fw-observe",
  "fw-protocol",
@@ -1271,7 +1272,7 @@ dependencies = [
 [[package]]
 name = "fw-observe"
 version = "0.1.7-dev"
-source = "git+https://github.com/tienv2i/photon-framework.git#8b4546fd531b045a84f61eb35d24a9a66c96c3f6"
+source = "git+https://github.com/tienv2i/photon-framework.git#2a9a67ab361cc890e27e41791d4b03733d2ee07d"
 dependencies = [
  "fw-protocol",
  "fw-storage",
@@ -1287,7 +1288,7 @@ dependencies = [
 [[package]]
 name = "fw-protocol"
 version = "0.1.7-dev"
-source = "git+https://github.com/tienv2i/photon-framework.git#8b4546fd531b045a84f61eb35d24a9a66c96c3f6"
+source = "git+https://github.com/tienv2i/photon-framework.git#2a9a67ab361cc890e27e41791d4b03733d2ee07d"
 dependencies = [
  "schemars",
  "serde",
@@ -1297,7 +1298,7 @@ dependencies = [
 [[package]]
 name = "fw-runtime"
 version = "0.1.7-dev"
-source = "git+https://github.com/tienv2i/photon-framework.git#8b4546fd531b045a84f61eb35d24a9a66c96c3f6"
+source = "git+https://github.com/tienv2i/photon-framework.git#2a9a67ab361cc890e27e41791d4b03733d2ee07d"
 dependencies = [
  "fw-protocol",
  "serde",
@@ -1308,8 +1309,9 @@ dependencies = [
 [[package]]
 name = "fw-shell"
 version = "0.1.7-dev"
-source = "git+https://github.com/tienv2i/photon-framework.git#8b4546fd531b045a84f61eb35d24a9a66c96c3f6"
+source = "git+https://github.com/tienv2i/photon-framework.git#2a9a67ab361cc890e27e41791d4b03733d2ee07d"
 dependencies = [
+ "fw-protocol",
  "fw-storage",
  "libc",
  "serde",
@@ -1319,7 +1321,7 @@ dependencies = [
 [[package]]
 name = "fw-storage"
 version = "0.1.7-dev"
-source = "git+https://github.com/tienv2i/photon-framework.git#8b4546fd531b045a84f61eb35d24a9a66c96c3f6"
+source = "git+https://github.com/tienv2i/photon-framework.git#2a9a67ab361cc890e27e41791d4b03733d2ee07d"
 dependencies = [
  "fw-protocol",
  "serde",
@@ -4020,6 +4022,7 @@ dependencies = [
  "comp-open",
  "fw-protocol",
  "fw-runtime",
+ "fw-shell",
  "serde",
  "serde_json",
  "tokio",

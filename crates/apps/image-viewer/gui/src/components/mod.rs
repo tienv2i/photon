@@ -8,6 +8,10 @@ pub mod canvas_stage;
 pub mod color_panel;
 pub mod filmstrip;
 pub mod inspector_panel;
+pub mod region_mapper;
+pub mod region_overlay;
+pub mod region_panel;
+pub mod region_tool;
 pub mod settings_dialog;
 pub mod status_bar;
 pub mod top_bar;
@@ -15,7 +19,7 @@ pub mod top_bar;
 use egui::{Pos2, Rect};
 use viewer_protocol::ViewerCommand;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum ViewerUiIntent {
     OpenDialogRequested,
     OpenFolderDialogRequested,
@@ -41,6 +45,25 @@ pub enum ViewerUiIntent {
         button_rect: Rect,
     },
     ManhwaVisibleIndexChanged(usize),
+    /// Arm/disarm confirmed by the sidebar (`true` = disarmed).
+    RegionToolToggled(bool),
+    /// Apply staged OCR/Translate options (languages, live policy).
+    ApplyRegionOptions(viewer_protocol::RegionOcrConfig),
+    /// Show/hide overlay layers without resubmitting the job.
+    ToggleRegionOverlay {
+        ocr: Option<bool>,
+        translation: Option<bool>,
+    },
+    /// Re-run the last committed region job.
+    RetryRegionJob,
+    /// Copy the projected OCR + translation text to the clipboard.
+    CopyRegionText,
+    /// Show/hide the OCR & Translate sidebar card stack.
+    ToggleRegionPanel,
+    /// Marquee drag was below the minimum edge (`24pt`); nothing was submitted.
+    RegionSelectionTooSmall,
+    /// The current layout (Dual / Vertical) has no region mapper yet.
+    RegionSelectionUnsupported,
     ManhwaScrollToIndex(usize),
     Domain(ViewerCommand),
     ToggleFullscreen,

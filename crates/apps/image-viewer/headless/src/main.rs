@@ -9,8 +9,29 @@ use std::process::ExitCode;
 use clap::{Parser, ValueEnum};
 use comp_image::DecodeLimits;
 use fw_observe::DebugRouter;
-use viewer_host::{HostLaunchConfig, StartedViewerHost, replay_journal_file};
-use viewer_protocol::IoModeSetting;
+use viewer_host::{
+    HeadlessRegionRequest, HostLaunchConfig, StartedViewerHost, replay_journal_file,
+    run_region_job_headless,
+};
+use viewer_protocol::{IoModeSetting, ViewerRegionOperation};
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliRegionOperation {
+    Ocr,
+    Translate,
+    #[value(name = "ocr-translate", alias = "both")]
+    OcrTranslate,
+}
+
+impl From<CliRegionOperation> for ViewerRegionOperation {
+    fn from(v: CliRegionOperation) -> Self {
+        match v {
+            CliRegionOperation::Ocr => Self::Ocr,
+            CliRegionOperation::Translate => Self::Translate,
+            CliRegionOperation::OcrTranslate => Self::OcrTranslate,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum CliIoMode {
@@ -60,6 +81,26 @@ struct Cli {
     #[arg(long)]
     replay: Option<PathBuf>,
 
+    /// Run one OCR/Translate job on `--region-rect` and print a JSON report (no IPC server).
+    #[arg(long, value_enum, requires = "region_rect")]
+    region_operation: Option<CliRegionOperation>,
+
+    /// Normalized source rectangle for `--region-operation`, as `x,y,w,h` (`0..1`).
+    #[arg(long)]
+    region_rect: Option<String>,
+
+    /// Preferred plugin id for the one-shot region job.
+    #[arg(long)]
+    region_plugin: Option<String>,
+
+    /// Target language for the one-shot region job.
+    #[arg(long)]
+    region_target_lang: Option<String>,
+
+    /// Source language for the one-shot region job (`auto` = detect).
+    #[arg(long)]
+    region_source_lang: Option<String>,
+
     #[arg(long)]
     stop_on_error: bool,
 
@@ -70,8 +111,108 @@ struct Cli {
     files: Vec<String>,
 }
 
+/// Parse `x,y,w,h` into a normalized source rectangle (`0..=1`).
+fn parse_region_rect(raw: &str) -> Result<[f32; 4], String> {
+    let parts: Vec<f32> = raw
+        .split(',')
+        .map(|p| p.trim().parse::<f32>())
+        .collect::<Result<_, _>>()
+        .map_err(|_| format!("invalid --region-rect '{raw}': expected 4 floats 'x,y,w,h'"))?;
+    if parts.len() != 4 {
+        return Err(format!(
+            "invalid --region-rect '{raw}': expected 4 values 'x,y,w,h', got {}",
+            parts.len()
+        ));
+    }
+    let [x, y, w, h] = [parts[0], parts[1], parts[2], parts[3]];
+    if !(0.0..=1.0).contains(&x)
+        || !(0.0..=1.0).contains(&y)
+        || w <= 0.0
+        || h <= 0.0
+        || x + w > 1.0001
+        || y + h > 1.0001
+    {
+        return Err(format!(
+            "invalid --region-rect '{raw}': values must satisfy 0<=x,y and x+w,y+h<=1"
+        ));
+    }
+    Ok([x, y, w, h])
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
+
+    if let Some(operation) = cli.region_operation {
+        let Some(raw_rect) = cli.region_rect.as_deref() else {
+            eprintln!(
+                "{}",
+                serde_json::json!({
+                    "code": "invalid_region_rect",
+                    "message": "--region-operation requires --region-rect x,y,w,h"
+                })
+            );
+            return ExitCode::FAILURE;
+        };
+        let rect = match parse_region_rect(raw_rect) {
+            Ok(rect) => rect,
+            Err(err) => {
+                eprintln!(
+                    "{}",
+                    serde_json::json!({ "code": "invalid_region_rect", "message": err })
+                );
+                return ExitCode::FAILURE;
+            }
+        };
+        let Some(path) = cli.files.first() else {
+            eprintln!(
+                "{}",
+                serde_json::json!({
+                    "code": "missing_input",
+                    "message": "--region-operation needs one image path"
+                })
+            );
+            return ExitCode::FAILURE;
+        };
+        let mut params = std::collections::BTreeMap::new();
+        if let Some(lang) = cli.region_source_lang {
+            params.insert("source_language".to_owned(), serde_json::json!(lang));
+        }
+        if let Some(lang) = cli.region_target_lang {
+            params.insert("target_language".to_owned(), serde_json::json!(lang));
+        }
+        let mut limits = DecodeLimits::default();
+        if let Some(max_dim) = cli.max_dimension {
+            limits.max_dimension = max_dim;
+            limits.max_pixels = u64::from(max_dim) * u64::from(max_dim);
+        }
+        return match run_region_job_headless(
+            cli.profile.as_deref(),
+            cli.sandbox_dir.clone(),
+            limits,
+            HeadlessRegionRequest {
+                path: PathBuf::from(path),
+                rect,
+                operation: operation.into(),
+                plugin_id: cli.region_plugin,
+                params,
+            },
+        ) {
+            Ok(report) => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".to_owned())
+                );
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!(
+                    "{}",
+                    serde_json::json!({ "code": "region_job_failed", "message": err })
+                );
+                ExitCode::FAILURE
+            }
+        };
+    }
 
     if let Some(replay_path) = cli.replay.as_deref() {
         let mut limits = DecodeLimits::default();

@@ -30,8 +30,9 @@ use fw_storage::{
 };
 use serde_json::{Value, json};
 use viewer_protocol::{
-    IoModeSetting, ManhwaFitMode, VIEWER_APP_ID_BASE, VIEWER_APP_SLUG, VIEWER_DISPLAY_NAME,
-    VIEWER_ENV_PREFIX, ViewerCommand, ViewerConfig, ViewerEvent, ViewerQuery, ViewerViewMode,
+    IoModeSetting, ManhwaFitMode, RegionJobRequest, VIEWER_APP_ID_BASE, VIEWER_APP_SLUG,
+    VIEWER_DISPLAY_NAME, VIEWER_ENV_PREFIX, ViewerCommand, ViewerConfig, ViewerEvent, ViewerQuery,
+    ViewerRegionOperation, ViewerViewMode,
 };
 
 const VIEWER_LOG_PREFIX: &str = "viewer.jsonl";
@@ -77,6 +78,7 @@ enum QueryTarget {
     IoDiagnostics,
     FilmstripStatus,
     ViewportDiagnostics,
+    Plugins,
     Config,
     SupportedFormats,
 }
@@ -244,8 +246,74 @@ enum SubCmd {
     },
     /// Run MCP JSON-RPC 2.0 server over stdio bridged to the running instance
     Mcp,
+    /// List discovered region plugins (lazy discovery; `--refresh` re-reads manifests)
+    Plugin {
+        #[command(subcommand)]
+        sub: PluginSub,
+    },
+    /// Run or cancel region OCR / Translate jobs through the shared core pipeline
+    RegionOcr {
+        #[command(subcommand)]
+        sub: RegionSub,
+    },
     /// Request clean cooperative shutdown of the running instance
     Quit,
+}
+
+#[derive(Debug, Subcommand)]
+enum PluginSub {
+    /// List plugins with availability, hooks, operations, and search directories
+    List {
+        #[arg(long)]
+        refresh: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliRegionOperation {
+    Ocr,
+    Translate,
+    #[value(name = "ocr-translate", alias = "both")]
+    OcrTranslate,
+}
+
+impl From<CliRegionOperation> for ViewerRegionOperation {
+    fn from(v: CliRegionOperation) -> Self {
+        match v {
+            CliRegionOperation::Ocr => Self::Ocr,
+            CliRegionOperation::Translate => Self::Translate,
+            CliRegionOperation::OcrTranslate => Self::OcrTranslate,
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+enum RegionSub {
+    /// Run a region job on a normalized source rectangle (`x,y,width,height` in `0..1`)
+    Run {
+        #[arg(value_enum, default_value = "ocr-translate")]
+        operation: CliRegionOperation,
+        /// Normalized source rectangle as `x,y,w,h` (e.g. `0.1,0.2,0.5,0.3`)
+        #[arg(long)]
+        rect: String,
+        /// Preferred plugin id (default: first plugin that supports the operation)
+        #[arg(long)]
+        plugin: Option<String>,
+        /// Source language override (`auto` = detect)
+        #[arg(long)]
+        source_lang: Option<String>,
+        /// Target language override
+        #[arg(long)]
+        target_lang: Option<String>,
+        /// Return immediately after queueing instead of waiting for the result
+        #[arg(long)]
+        no_wait: bool,
+    },
+    /// Cancel the active region job (`--job-id` omitted cancels whatever is running)
+    Cancel {
+        #[arg(long)]
+        job_id: Option<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -428,6 +496,88 @@ async fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// Extract the JSON payload of a successful IPC response, or the raw error text.
+fn resp_state_json(resp: &Resp) -> Option<Value> {
+    match resp {
+        IpcResponse::Query { data } => Some(data.clone()),
+        _ => serde_json::to_value(resp).ok(),
+    }
+}
+
+/// `true` when the dispatch response carried the region journal summary.
+///
+/// Errors and non-`Command` payloads must be printed as-is, so only a successful accepted
+/// dispatch (which has `data.checksum`) is worth waiting on.
+fn region_dispatch_queued(resp: &Resp) -> bool {
+    matches!(
+        resp,
+        IpcResponse::Command { response } if response.ok && response.data.is_some()
+    )
+}
+
+/// Wait for a region job and print the original dispatch response.
+///
+/// The dispatch response carries the journal summary + descriptor checksum (the automation
+/// contract); the terminal `state` is polled only to know *when* to emit it.
+async fn wait_region_result_keep_response(
+    cli: &Cli,
+    socket: &Path,
+    resp: IpcResponse<ViewerEvent>,
+    compact: bool,
+) -> Result<(), String> {
+    let deadline = std::time::Instant::now() + Duration::from_millis(cli.timeout_ms.max(30_000));
+    loop {
+        let poll = send_req(
+            socket,
+            &Req::Query {
+                query: ViewerQuery::State,
+            },
+            cli.timeout_ms,
+        )
+        .await
+        .map_err(|e| emit_client_err("ipc_error", e, compact))?;
+        let terminal = resp_state_json(&poll).is_some_and(|state| {
+            state
+                .get("region_job")
+                .and_then(|job| job.get("status"))
+                .and_then(Value::as_str)
+                .is_some_and(|s| matches!(s, "done" | "failed" | "cancelled"))
+        });
+        if terminal || std::time::Instant::now() >= deadline {
+            return print_ipc_response(&resp, compact);
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Parse `x,y,w,h` into a normalized source rectangle (`0..1`).
+fn parse_region_rect(raw: &str) -> Result<(f32, f32, f32, f32), String> {
+    let parts: Vec<f32> = raw
+        .split(',')
+        .map(|p| p.trim().parse::<f32>())
+        .collect::<Result<_, _>>()
+        .map_err(|_| format!("invalid --rect '{raw}': expected 4 floats 'x,y,w,h'"))?;
+    if parts.len() != 4 {
+        return Err(format!(
+            "invalid --rect '{raw}': expected 4 values 'x,y,w,h', got {}",
+            parts.len()
+        ));
+    }
+    let (x, y, w, h) = (parts[0], parts[1], parts[2], parts[3]);
+    if !(0.0..=1.0).contains(&x)
+        || !(0.0..=1.0).contains(&y)
+        || w <= 0.0
+        || h <= 0.0
+        || x + w > 1.000_1
+        || y + h > 1.000_1
+    {
+        return Err(format!(
+            "invalid --rect '{raw}': rectangle must be inside 0..1 with positive size"
+        ));
+    }
+    Ok((x, y, w, h))
+}
+
 async fn send_req(socket: &Path, req: &Req, timeout_ms: u64) -> Result<Resp, String> {
     let total = Duration::from_millis(timeout_ms.clamp(50, 60_000));
     let connect = total.min(Duration::from_secs(2));
@@ -485,6 +635,7 @@ async fn run(
                 QueryTarget::IoDiagnostics => ViewerQuery::IoDiagnostics,
                 QueryTarget::FilmstripStatus => ViewerQuery::FilmstripStatus,
                 QueryTarget::ViewportDiagnostics => ViewerQuery::ViewportDiagnostics,
+                QueryTarget::Plugins => ViewerQuery::Plugins,
                 QueryTarget::Config => ViewerQuery::Config,
                 QueryTarget::SupportedFormats => ViewerQuery::SupportedFormats,
             };
@@ -1107,6 +1258,99 @@ async fn run(
             }
         },
         SubCmd::Mcp => run_mcp_bridge(socket.to_path_buf(), cli.timeout_ms).await,
+        SubCmd::Plugin { sub } => match sub {
+            PluginSub::List { refresh } => {
+                // Dispatch the discovery command but print only the catalog: stdout stays a
+                // single JSON document so scripts can pipe `plugin list` directly.
+                let mut env = Envelope::new(
+                    next_req_id("cli"),
+                    ClientKind::Cli,
+                    ViewerCommand::PluginList { refresh: *refresh },
+                );
+                env.expected_revision = cli.expected_revision;
+                env.idempotency_key = cli.idempotency_key.clone();
+                let ack = send_req(socket, &Req::Dispatch { envelope: env }, cli.timeout_ms)
+                    .await
+                    .map_err(|e| emit_client_err("ipc_error", e, compact))?;
+                if let IpcResponse::Command { response } = &ack
+                    && !response.ok
+                {
+                    return print_ipc_response(&ack, compact);
+                }
+                let resp = send_req(
+                    socket,
+                    &Req::Query {
+                        query: ViewerQuery::Plugins,
+                    },
+                    cli.timeout_ms,
+                )
+                .await
+                .map_err(|e| emit_client_err("ipc_error", e, compact))?;
+                print_ipc_response(&resp, compact)
+            }
+        },
+        SubCmd::RegionOcr { sub } => match sub {
+            RegionSub::Run {
+                operation,
+                rect,
+                plugin,
+                source_lang,
+                target_lang,
+                no_wait,
+            } => {
+                let (x, y, width, height) = parse_region_rect(rect)?;
+                let mut params = serde_json::Map::new();
+                if let Some(lang) = source_lang {
+                    params.insert("source_language".to_owned(), json!(lang));
+                }
+                if let Some(lang) = target_lang {
+                    params.insert("target_language".to_owned(), json!(lang));
+                }
+                let request = RegionJobRequest {
+                    operation: ViewerRegionOperation::from(*operation),
+                    plugin_id: plugin.clone(),
+                    params: params.into_iter().collect(),
+                    x,
+                    y,
+                    width,
+                    height,
+                    layout: "single".to_owned(),
+                    canvas_x: 0.0,
+                    canvas_y: 0.0,
+                    canvas_width: 0.0,
+                    canvas_height: 0.0,
+                    preview: false,
+                }
+                .sanitized();
+                let resp = {
+                    let mut env = Envelope::new(
+                        next_req_id("cli"),
+                        ClientKind::Cli,
+                        ViewerCommand::RunRegionJob { request },
+                    );
+                    env.expected_revision = cli.expected_revision;
+                    env.idempotency_key = cli.idempotency_key.clone();
+                    send_req(socket, &Req::Dispatch { envelope: env }, cli.timeout_ms)
+                        .await
+                        .map_err(|e| emit_client_err("ipc_error", e, compact))?
+                };
+                if *no_wait || !region_dispatch_queued(&resp) {
+                    return print_ipc_response(&resp, compact);
+                }
+                wait_region_result_keep_response(cli, socket, resp, compact).await
+            }
+            RegionSub::Cancel { job_id } => {
+                dispatch_cmd(
+                    cli,
+                    socket,
+                    ViewerCommand::CancelRegionJob {
+                        job_id: job_id.clone(),
+                    },
+                    compact,
+                )
+                .await
+            }
+        },
         SubCmd::Quit => {
             let resp = send_req(socket, &Req::Quit, cli.timeout_ms)
                 .await
@@ -1198,7 +1442,7 @@ async fn run_mcp_bridge(socket: PathBuf, timeout_ms: u64) -> Result<(), String> 
                 "properties": {
                     "target": {
                         "type": "string",
-                        "enum": ["state", "normalized_state", "io_diagnostics", "filmstrip_status", "viewport_diagnostics", "config", "supported_formats", "schema"]
+                        "enum": ["state", "normalized_state", "io_diagnostics", "filmstrip_status", "viewport_diagnostics", "plugins", "config", "supported_formats", "schema"]
                     }
                 }
             }),
@@ -1252,6 +1496,39 @@ async fn run_mcp_bridge(socket: PathBuf, timeout_ms: u64) -> Result<(), String> 
             description: "Inspect status, recent errors, journal, and artifact paths".to_owned(),
             input_schema: json!({ "type": "object", "properties": {} }),
         },
+        McpToolDef {
+            name: "viewer_plugins".to_owned(),
+            description: "List discovered region plugins (lazy discovery; refresh re-reads manifests)".to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "refresh": { "type": "boolean" }
+                }
+            }),
+        },
+        McpToolDef {
+            name: "viewer_region_job".to_owned(),
+            description: "Run or cancel a region OCR/Translate job on a normalized 0..1 source rectangle".to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["run", "cancel"] },
+                    "operation": { "type": "string", "enum": ["ocr", "translate", "ocr_translate"] },
+                    "rect": {
+                        "type": "object",
+                        "properties": {
+                            "x": { "type": "number" },
+                            "y": { "type": "number" },
+                            "width": { "type": "number" },
+                            "height": { "type": "number" }
+                        }
+                    },
+                    "plugin_id": { "type": "string" },
+                    "params": { "type": "object" },
+                    "job_id": { "type": "string" }
+                }
+            }),
+        },
         window_resize_tool_def("viewer_resize_window"),
         window_control_tool_def("viewer_window_control"),
     ];
@@ -1279,6 +1556,7 @@ async fn run_mcp_bridge(socket: PathBuf, timeout_ms: u64) -> Result<(), String> 
                         "io_diagnostics" => ViewerQuery::IoDiagnostics,
                         "filmstrip_status" => ViewerQuery::FilmstripStatus,
                         "viewport_diagnostics" => ViewerQuery::ViewportDiagnostics,
+                        "plugins" => ViewerQuery::Plugins,
                         "config" => ViewerQuery::Config,
                         "supported_formats" => ViewerQuery::SupportedFormats,
                         "schema" => ViewerQuery::Schema,
@@ -1340,6 +1618,90 @@ async fn run_mcp_bridge(socket: PathBuf, timeout_ms: u64) -> Result<(), String> 
                             .await,
                         )
                     }
+                }
+                "viewer_plugins" => {
+                    if args
+                        .get("refresh")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                    {
+                        let cmd = ViewerCommand::PluginList { refresh: true };
+                        let env = Envelope::new(next_req_id("mcp-plugins"), ClientKind::Mcp, cmd);
+                        if let Err(e) =
+                            send_req(&sock, &Req::Dispatch { envelope: env }, timeout_ms).await
+                        {
+                            return mcp_text_result(e, true);
+                        }
+                    }
+                    mcp_ipc_result(
+                        send_req(
+                            &sock,
+                            &Req::Query {
+                                query: ViewerQuery::Plugins,
+                            },
+                            timeout_ms,
+                        )
+                        .await,
+                    )
+                }
+                "viewer_region_job" => {
+                    let action = args.get("action").and_then(Value::as_str).unwrap_or("run");
+                    if action == "cancel" {
+                        let cmd = ViewerCommand::CancelRegionJob {
+                            job_id: args
+                                .get("job_id")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned),
+                        };
+                        let env = Envelope::new(next_req_id("mcp-region"), ClientKind::Mcp, cmd);
+                        return mcp_ipc_result(
+                            send_req(&sock, &Req::Dispatch { envelope: env }, timeout_ms).await,
+                        );
+                    }
+                    let operation = match args
+                        .get("operation")
+                        .and_then(Value::as_str)
+                        .unwrap_or("ocr_translate")
+                    {
+                        "ocr" => ViewerRegionOperation::Ocr,
+                        "translate" => ViewerRegionOperation::Translate,
+                        _ => ViewerRegionOperation::OcrTranslate,
+                    };
+                    let rect = args.get("rect").cloned().unwrap_or_default();
+                    let num = |key: &str, default: f32| {
+                        rect.get(key)
+                            .and_then(Value::as_f64)
+                            .map(|v| v as f32)
+                            .unwrap_or(default)
+                    };
+                    let request = RegionJobRequest {
+                        operation,
+                        plugin_id: args
+                            .get("plugin_id")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
+                        params: args
+                            .get("params")
+                            .and_then(Value::as_object)
+                            .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+                            .unwrap_or_default(),
+                        x: num("x", 0.0),
+                        y: num("y", 0.0),
+                        width: num("width", 1.0),
+                        height: num("height", 1.0),
+                        layout: "single".to_owned(),
+                        canvas_x: 0.0,
+                        canvas_y: 0.0,
+                        canvas_width: 0.0,
+                        canvas_height: 0.0,
+                        preview: false,
+                    }
+                    .sanitized();
+                    let cmd = ViewerCommand::RunRegionJob { request };
+                    let env = Envelope::new(next_req_id("mcp-region"), ClientKind::Mcp, cmd);
+                    mcp_ipc_result(
+                        send_req(&sock, &Req::Dispatch { envelope: env }, timeout_ms).await,
+                    )
                 }
                 "viewer_screenshot" => {
                     let shot_timeout = args

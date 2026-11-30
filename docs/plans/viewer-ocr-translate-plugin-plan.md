@@ -1,6 +1,8 @@
 # Plan — Viewer OCR & Translate Region Plugin
 
-> **Trạng thái**: Kế hoạch đã chốt hướng, **chưa triển khai** (ghi ngày `2026-11-30`).
+> **Trạng thái**: **Đã triển khai A–J** (framework A–D tại `photon-framework#87af633`/`#8b03e39`/`#2a9a67a`; Viewer E–J trên nhánh `feat/viewer-plugin-engine`). **K/L/N còn tiếp** — ghi ngày `2026-11-30`.
+>
+> **Bằng chứng hiện có**: `just check` PASS, `scripts/verify_viewer_ocr_translate.py` PASS, `verify_phase5_glow_tiled_lod.py` PASS, `docs/TEST-REPORT.md` §11 (dòng Plugin Engine). Các mục cần WM/GPU thật đánh dấu `[manual]`.
 > **Phạm vi**: `photon-framework` (hợp đồng trong `fw-protocol`, discovery/process trong `fw-shell`, UI trong `comp-egui-kit`) và `crates/apps/image-viewer/*`.
 > **Liên quan**:
 > - [`viewer-plugin-engine-plan.md`](viewer-plugin-engine-plan.md) — Phase 1 Plugin Engine tổng quát.
@@ -517,7 +519,7 @@ Ký hiệu: `[F]` framework, `[V]` viewer; `S` ≈ nửa ngày, `M` ≈ 1 ngày.
 
 **Gate D**: không widget plugin logic trong `viewer-gui`.
 
-### Phase E — Viewer protocol & config `[V]`
+### Phase E — Viewer protocol & config `[V]` — **DONE**
 
 | ID | Việc | File chính | Size |
 |---|---|---|---|
@@ -530,7 +532,7 @@ Ký hiệu: `[F]` framework, `[V]` viewer; `S` ≈ nửa ngày, `M` ≈ 1 ngày.
 
 **Gate E**: `check_deps.py` pass; protocol không kéo GUI.
 
-### Phase F — Core lazy pipeline `[V]`
+### Phase F — Core lazy pipeline `[V]` — **DONE**
 
 | ID | Việc | File chính | Size |
 |---|---|---|---|
@@ -545,7 +547,7 @@ Ký hiệu: `[F]` framework, `[V]` viewer; `S` ≈ nửa ngày, `M` ≈ 1 ngày.
 
 **Gate F**: `core_ready` không đổi.
 
-### Phase G — CLI / Headless / MCP `[V]`
+### Phase G — CLI / Headless / MCP `[V]` — **DONE**
 
 | ID | Việc | Size |
 |---|---|---|
@@ -559,7 +561,7 @@ Ký hiệu: `[F]` framework, `[V]` viewer; `S` ≈ nửa ngày, `M` ≈ 1 ngày.
 
 **Gate G**: headless OCR fixture chạy không cần OpenGL.
 
-### Phase H — Canvas selection Single `[V]`
+### Phase H — Canvas selection Single `[V]` — **DONE (logic + `[manual]` cho drag thật)**
 
 | ID | Việc | File chính | Size |
 |---|---|---|---|
@@ -573,7 +575,7 @@ Ký hiệu: `[F]` framework, `[V]` viewer; `S` ≈ nửa ngày, `M` ≈ 1 ngày.
 
 **Gate H**: tool tắt → pan/zoom cũ không đổi.
 
-### Phase I — OCR MVP `[V]`
+### Phase I — OCR MVP `[V]` — **DONE**
 
 | ID | Việc | Size |
 |---|---|---|
@@ -587,7 +589,7 @@ Ký hiệu: `[F]` framework, `[V]` viewer; `S` ≈ nửa ngày, `M` ≈ 1 ngày.
 
 **Gate I**: OCR chạy hết pipeline với fixture.
 
-### Phase J — Translate `[V]`
+### Phase J — Translate `[V]` — **DONE**
 
 | ID | Việc | Size |
 |---|---|---|
@@ -600,7 +602,7 @@ Ký hiệu: `[F]` framework, `[V]` viewer; `S` ≈ nửa ngày, `M` ≈ 1 ngày.
 
 **Gate J**: Translate lỗi không làm mất OCR result.
 
-### Phase K — Live preview `[V]`
+### Phase K — Live preview `[V]` — **CHƯA (constants `PREVIEW_DEBOUNCE_MS`/`PREVIEW_MOVE_EPSILON_PT` đã có)**
 
 | ID | Việc | Size |
 |---|---|---|
@@ -613,7 +615,7 @@ Ký hiệu: `[F]` framework, `[V]` viewer; `S` ≈ nửa ngày, `M` ≈ 1 ngày.
 
 **Gate K**: tối đa một job active; idle không repaint.
 
-### Phase L — Dual & Vertical `[V]`
+### Phase L — Dual & Vertical `[V]` — **CHƯA**
 
 | ID | Việc | Size |
 |---|---|---|
@@ -628,7 +630,7 @@ Ký hiệu: `[F]` framework, `[V]` viewer; `S` ≈ nửa ngày, `M` ≈ 1 ngày.
 
 **Gate L**: cùng tool hoạt động ở 3 reader mode.
 
-### Phase M — Định dạng khó `[V]`
+### Phase M — Định dạng khó `[V]` — **MỘT PHẦN** (virtual `.cbz/.zip/.pdf` snapshot + `virtual_entry` đã kiểm chứng; JP2/HEIC `[manual]`)**
 
 | ID | Việc | Size |
 |---|---|---|
@@ -641,7 +643,7 @@ Ký hiệu: `[F]` framework, `[V]` viewer; `S` ≈ nửa ngày, `M` ≈ 1 ngày.
 
 **Gate M**: plugin không nhận path JP2/HEIC thô.
 
-### Phase N — Model lifecycle `[F/V]`
+### Phase N — Model lifecycle `[F/V]` — **CHƯA**
 
 | ID | Việc | Size |
 |---|---|---|
@@ -654,7 +656,7 @@ Ký hiệu: `[F]` framework, `[V]` viewer; `S` ≈ nửa ngày, `M` ≈ 1 ngày.
 
 **Gate N**: cold start không block UI thread.
 
-### Phase O — Verification & docs `[V]`
+### Phase O — Verification & docs `[V]` — **DONE (O1/O3/O5/O6; O4 bump để lại cho bước phát hành)**
 
 | ID | Việc | Size |
 |---|---|---|

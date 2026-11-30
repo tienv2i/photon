@@ -90,7 +90,18 @@ photon-image-viewerctl debug wake-up
 photon-image-viewerctl debug restore
 photon-image-viewerctl debug unmaximize
 
-# 5. Nhật ký, dấu vết khởi động, xuất/phát lại journal, automation, MCP & thoát sạch
+# 5. Region plugin OCR & Translate (lazy discovery, snapshot PNG + descriptor, journal chỉ ghi checksum)
+photon-image-viewerctl plugin list [--refresh]  # Liệt kê plugin đã phát hiện (stdout là 1 JSON duy nhất)
+photon-image-viewerctl region-ocr run <ocr|translate|ocr-translate> --rect 0.1,0.1,0.4,0.3 \
+    [--plugin <id>] [--source-lang auto] [--target-lang vi] [--no-wait]
+photon-image-viewerctl region-ocr cancel [--job-id <id>]
+
+# One-shot headless (cùng pipeline lõi, cùng journal/checksum)
+photon-image-viewer-headless --profile sandbox --sandbox-dir /tmp/sb \
+    --region-operation ocr-translate --region-rect 0.1,0.1,0.4,0.3 \
+    --region-target-lang vi page.png
+
+# 6. Nhật ký, dấu vết khởi động, xuất/phát lại journal, automation, MCP & thoát sạch
 photon-image-viewerctl logs --last 50
 photon-image-viewerctl trace startup
 photon-image-viewerctl journal export --output session.jsonl
@@ -100,7 +111,7 @@ photon-image-viewerctl mcp
 photon-image-viewerctl quit
 ```
 
-## 3. Công cụ MCP (`stdio` JSON-RPC 2.0 — Protocol `2024-11-05`, 8 Tools)
+## 3. Công cụ MCP (`stdio` JSON-RPC 2.0 — Protocol `2024-11-05`, 12 Tools)
 
 - `viewer_status`: Trả về readiness, instance metadata và revision hiện tại.
 - `viewer_capabilities`: Trả về `CapabilitySet` thực tế của instance.
@@ -112,6 +123,17 @@ photon-image-viewerctl quit
 - `viewer_resize_window`: Resize cửa sổ an toàn qua Wayland/X11 (`width`, `height`, `unit`: `px|pt`, `unmaximize`, `allow_below_min`).
 - `viewer_window_control`: Gửi `wake_up`, `restore`, `unmaximize`, `maximize`, `minimize` tới cửa sổ GUI.
 - `viewer_diagnostics`: Tổng hợp trạng thái runtime, IPC, readiness milestones và lỗi gần nhất.
+- `viewer_plugins`: Liệt kê plugin vùng đã phát hiện (lazy discovery; `refresh: true` đọc lại manifest).
+- `viewer_region_job`: Chạy/huỷ job OCR/Translate trên hình chữ nhật nguồn chuẩn hoá `0..1`
+  (`action`: `run|cancel`, `operation`: `ocr|translate|ocr_translate`, `rect`, `plugin_id`, `params`).
+
+> **Region plugin contract**: Mỗi job nhận **PNG snapshot đã crop** + descriptor (không bao giờ nhận
+> đường dẫn nguồn thô). Kết quả trả `ocr_blocks`/`translations` chuẩn hoá `0..1` và được vẽ overlay,
+> **không bake vào pixel**. `RunRegionJob` trả `data = { journal, checksum }` với checksum FNV-1a 64
+> chỉ trên descriptor (`fnv1a64:<16 hex>`) — journal không bao giờ chứa pixel. `PluginList`,
+> `RunRegionJob`, `CancelRegionJob` không replayable; các lệnh state vùng thuần thì có.
+> Plugin dirs: `PHOTON_PLUGIN_DIRS` → `~/.local/share/photon[-dev]/plugins`; trùng `id` bị từ chối
+> (`duplicate_id`). Khởi động **không** quét thư mục plugin, **không** đọc `plugin.json`, **không** spawn tiến trình.
 
 ---
 

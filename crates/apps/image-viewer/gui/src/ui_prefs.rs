@@ -10,8 +10,8 @@ use comp_egui_kit::{
 };
 use viewer_host::{load_viewer_ui_state, save_viewer_config, save_viewer_ui_state};
 use viewer_protocol::{
-    AppearanceConfig, ConfigAntiAliasingMode, ConfigFontChoice, ConfigThemeMode, ViewerConfig,
-    ViewerUiState, ViewportBackground,
+    AppearanceConfig, ConfigAntiAliasingMode, ConfigFontChoice, ConfigThemeMode, RegionOcrConfig,
+    ViewerConfig, ViewerUiState, ViewportBackground,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -32,6 +32,10 @@ pub struct ViewerUiPrefs {
     pub show_inspector: bool,
     pub show_filmstrip: bool,
     pub show_color_panel: bool,
+    /// OCR & Translate sidebar visibility (session-scoped like the Color panel).
+    pub show_region_panel: bool,
+    /// Staged OCR language/live-policy edits from the Tool Options card.
+    pub region: RegionOcrConfig,
     pub sidebar_order: Vec<String>,
     pub sidebar_collapsed: Vec<String>,
     pub sidebar_floating: Option<Vec<String>>,
@@ -87,6 +91,12 @@ impl ViewerUiPrefs {
             } else {
                 false
             },
+            show_region_panel: if cfg.window.remember_ui_state {
+                ui_state.show_region_panel
+            } else {
+                false
+            },
+            region: cfg.region.clone().sanitized(),
             sidebar_order: if cfg.window.remember_ui_state {
                 ui_state.sidebar_order.clone()
             } else {
@@ -140,6 +150,7 @@ impl ViewerUiPrefs {
                 show_inspector: self.show_inspector,
                 show_filmstrip: self.show_filmstrip,
                 show_color_panel: self.show_color_panel,
+                show_region_panel: self.show_region_panel,
                 sidebar_order: self.sidebar_order.clone(),
                 sidebar_collapsed: self.sidebar_collapsed.clone(),
                 sidebar_floating: self.sidebar_floating.clone(),
@@ -155,6 +166,7 @@ impl ViewerUiPrefs {
                 show_inspector: false,
                 show_filmstrip: false,
                 show_color_panel: false,
+                show_region_panel: false,
                 sidebar_order: Vec::new(),
                 sidebar_collapsed: Vec::new(),
                 sidebar_floating: None,
@@ -190,6 +202,9 @@ impl ViewerUiPrefs {
             hardware_acceleration: self.hardware_acceleration,
             anti_aliasing: from_kit_aa(self.anti_aliasing),
         };
+        // OCR & Translate options live in `config.region`; only overlay toggles + languages are
+        // staged in prefs so startup discovery stays untouched.
+        cfg.region = self.region.clone().sanitized();
         let _ = save_viewer_config(cfg, config_path);
     }
 }

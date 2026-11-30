@@ -4,18 +4,24 @@
 
 ## 1. Trạng thái & Git hiện tại
 
-- **Mục tiêu hiện tại**: Chuẩn hóa tài liệu `docs/`, thu gọn `WALKTHROUGH.md`, hoàn thiện command wrapper (`new-app`, `build`, `test`, `run`, `dev`), hạ tầng sơ bộ giao tiếp tiến trình con (`fw-shell::child`, `fw-ipc`) và lệnh `resize` / `wake-up` / `restore` cửa sổ từ CLI/IPC/MCP cho cả 3 app L3 (`photon-image-viewer`, `photon-image-manager`, `photon-image-editor`) trên nền `photon-framework` (`0.1.7-dev`).
+- **Mục tiêu hiện tại**: Viewer Plugin Engine + OCR & Translate region plugin (Phase A–J) trên nhánh `feat/viewer-plugin-engine`: L1/L2 plugin contracts + lazy process runner ở `photon-framework`, và `viewer-{protocol,core,host,headless,cli,gui}` tiêu thụ qua đúng ranh giới 6-crate (`0%` GUI ở `protocol/core/host/headless`, `0%` decoder + `fw-runtime` ở `cli`).
 - **Repository chính**: `/home/huynhat/Projects/photon` (`origin`: `git@github.com:tienv2i/photon`)
   - `main`: `0.1.7-dev` (đồng bộ `Cargo.lock` tới `photon-framework`, CI, `Application-Driven Parallel Development`)
+  - `feat/viewer-plugin-engine`: Phase E–J (region plugin) — `Cargo.lock` khóa `photon-framework#2a9a67ab`, `[patch]` đã tắt
   - `legacy`: **`8422969`** (pushed lên `origin/legacy` — bảo toàn mã nguồn `iced`/`wgpu` cũ)
   - `wip-legacy`: **`db98bf6`** (nhánh local bảo toàn dirty edits cũ trước khi tách)
-- **Repository nền tảng (sibling)**: `/home/huynhat/Projects/photon-framework` (`main`, `0.1.7-dev`, thuần 8 L1 + 5 L2 crates + CI Linux/Windows).
+- **Repository nền tảng (sibling)**: `/home/huynhat/Projects/photon-framework` (`main`, `0.1.7-dev`, thuần 8 L1 + 5 L2 crates + CI Linux/Windows), head `2a9a67a` (plugin contracts + `fw-shell` discovery/process + `comp-egui-kit::plugin_ui`).
 - **Working tree**: Đã chuẩn hóa đồng bộ `photon-framework` và `photon` (`.cargo/config.toml` giữ `[patch]` tắt mặc định, `Cargo.lock` khóa commit Git mới nhất của `photon-framework`).
 
 ## 2. Việc đã hoàn thành
 
 - **`photon-image-viewer`** (`crates/apps/image-viewer/*`):
   - Zero-wait single-file open, `VolumeIoGate`, Filmstrip ảo hóa `O(visible)`, `512×512` `TiledViewportPool`, Tier-3 streaming ngoài PNG (TIFF/JPEG `libturbojpeg`/QOI/BMP/TGA/PNM/Farbfeld/SVG), đọc `.cbz`/`.zip`/`.pdf`, Manga Dual RTL/LTR & Manhwa Vertical Strip, Color & Light phiên, 24 ungrouped Quick Actions + Pin priority, `Appearance & Settings` popover (`trailing_check` + `stay_open_ids`), `BackToManager` (`Back to Photon Manager`, giữ `#[serde(alias = "back_to_browser")]`), Settings footer `Restore Default --- OK | Cancel | Apply` + deferred staged draft.
+  - **Plugin Engine + OCR & Translate region (Phase E–J)**:
+    - `viewer-protocol::plugin` — `ViewerRegionOperation` (`ocr|translate|ocr_translate`), `RegionJobRequest/Materials`, `ViewerRegionResult`, `ViewerPluginCatalog`, `RegionToolKind/State`, `RegionJobJournalEntry::checksum()` (FNV-1a 64 trên descriptor), hằng `MIN_REGION_EDGE_PT=24`, `PREVIEW_MOVE_EPSILON_PT=8`, `PREVIEW_DEBOUNCE_MS=180`, `MAX_SNAPSHOT_EDGE=8192`, `MAX_SNAPSHOT_BYTES=64 MiB`.
+    - `viewer-core::plugin_host` — registry lazy (`catalog() == None` ở boot), negotiation capability, NDJSON stdio process, snapshot PNG cắt từ `FrameSnapshotSource` (TiledLod lấy mip vừa `MAX_SNAPSHOT_EDGE`), prune `<cache>/plugin-snapshots` sau `10 min`, `generation`/`content_generation` guard cho kết quả cũ, `wait()` không timer/polling. Virtual `.cbz/.zip/.pdf` **không bao giờ** có `file_path`.
+    - `viewer-{host,headless,cli}` — one-shot `--region-operation/--region-rect/--region-plugin/--region-target-lang/--region-source-lang`, `plugin list [--refresh]`, `region-ocr run|cancel`, MCP `viewer_plugins` + `viewer_region_job`. `RunRegionJob` trả `data = { journal, checksum }`.
+    - `viewer-gui` — sidebar `ocr-card-tools` / Tool Options / Results (gutter `>= 8pt`), `View → OCR & Translate` (`T`), docked + floating panel, overlay vẽ sau canvas (không bake pixel), Escape state machine, semantic node `btn-ocr-tool-{ocr,translate,both}`, `ui_prefs` round-trip `show_region_panel` + `config.region`.
 - **`photon-image-manager`** (`crates/apps/image-manager/*`):
   - Refactor hoàn chỉnh từ `image-browser` -> `image-manager` (`manager-*`, `photon-image-manager*`, `~/.config/photon-image-manager[-dev]/config.json`), `[Grid | List | Details]` `O(visible)`, QOI `.phth` disk cache, `Quick Access`, `Explorer` (`/`), `Preview`, `Info & Inspector` (dock + multi-edge floating), XDG Trash/Copy/Move/Rename, Settings staged draft.
 - **Display Names (3 Apps)**: Đã đổi tên hiển thị sang **Photon Viewer**, **Photon Manager**, **Photon Editor** trong `*-protocol`, `scripts/app.py`, `packaging/linux/*.{desktop.in,svg}` và UI/CLI/Headless (giữ nguyên binary `photon-image-*`, config dirs và tên crate).
@@ -44,8 +50,10 @@
 
 ## 5. Trạng thái Build/Test & Lệnh Kiểm chứng
 
-- **Kết quả thực tế (`0.1.7-dev`, `Cargo.lock` khóa `photon-framework#8b4546fd`, bản `dev`)**:
-  - `just check` + `cargo check --locked --workspace --all-targets`: **PASS** (`18` L3 crates, `55` unit tests, `0` warnings).
+- **Kết quả thực tế (`0.1.7-dev`, nhánh `feat/viewer-plugin-engine`, `Cargo.lock` khóa `photon-framework#2a9a67ab`, bản `dev`)**:
+  - `just check` + `cargo check --locked --workspace --all-targets`: **PASS** (`18` L3 crates, `viewer-core 22` / `viewer-gui 28` / `viewer-protocol 11` unit tests, `0` warnings).
+  - `scripts/verify_viewer_ocr_translate.py`: **PASS** — headless OCR/Translate/OCR+Translate/fixture-fail/no-plugin/virtual-CBZ + GUI lazy discovery → sidebar tool arm → run → cancel → journal checksum.
+  - `verify_phase5_glow_tiled_lod.py`: **PASS**. `verify_e2e_and_bench.py`, `verify_phase6_ux_reader_modes.py`, `verify_phase8_containers_and_streaming.py` fail **giống hệt bản `HEAD` sạch** trên VM này (cửa sổ bị WM thu về `529×414` → toolbar auto-hide/overflow, filmstrip không có texture) → **không phải hồi quy của nhánh**; cần chạy lại trên máy có WM đủ lớn. `verify_phase4_open_and_formats.py` cần binary `magick` (không có trên VM).
   - `just build viewer`, `just build manager`, `just build editor`: **PASS** + live GUI smoke verification (Viewer `Edit` + `ZoomGroup`/`ActionGroup`/`NavGroup`, 3-app Companion Apps settings, Editor File/Edit menus) PASS.
   - Đủ **8 script kiểm thử & benchmark đệ qui**: `bench_phase3_storage.py`, `verify_phase4_open_and_formats.py`, `verify_phase5_glow_tiled_lod.py`, `verify_phase6_ux_reader_modes.py`, `verify_phase7_manager.py`, `verify_phase8_containers_and_streaming.py`, `verify_phase9_editor.py`, `verify_e2e_and_bench.py`: **ALL PASS**.
   - Kiểm chứng live backend: **KDE Plasma Wayland**, **X11 via Xwayland** (Viewer/Manager/Editor), **GNOME X11/Wayland `GDK_SCALE=2` sim** (**0** double scaling); **Windows** có CI `windows-latest` cho 9 crates `*-{protocol,core,cli}`.
@@ -56,10 +64,10 @@
 
 ## 6. Việc đang làm dở & Vấn đề chờ User quyết định
 
-- **Việc đang làm dở**: Không có code feature hay bugfix đang làm dở (`git status` sạch trước đợt cập nhật docs).
-- **Kế hoạch đã ghi (chưa triển khai)**:
-  - [`docs/plans/viewer-plugin-engine-plan.md`](plans/viewer-plugin-engine-plan.md) — Plugin Engine Phase 1.
-  - [`docs/plans/viewer-ocr-translate-plugin-plan.md`](plans/viewer-ocr-translate-plugin-plan.md) — OCR & Translate region plugin Phase 2 (Sidebar + Overlay + Single/Dual/Vertical, lazy AI, snapshot cho JP2/HEIC/CBZ/PDF).
+- **Việc đang làm dở**: Nhánh `feat/viewer-plugin-engine` đã xanh ở `just check` + verify script riêng; còn lại các mục `[manual]` cần GUI thật (marquee drag trên canvas, progress badge, screenshot Dark/Light, DPI `1.25×`, mapping Dual/Vertical) và live preview debounce (Phase K/L).
+- **Kế hoạch đã ghi**:
+  - [`docs/plans/viewer-plugin-engine-plan.md`](plans/viewer-plugin-engine-plan.md) — Plugin Engine Phase 1 (**đã triển khai A–D ở `photon-framework`**).
+  - [`docs/plans/viewer-ocr-translate-plugin-plan.md`](plans/viewer-ocr-translate-plugin-plan.md) — OCR & Translate region plugin Phase 2 (**đã triển khai E–J**; K/L/N còn tiếp).
 - **Chờ user quyết định trước khi code tiếp**:
   1. Ưu tiên phase tiếp theo là hướng nào trong 3 nhánh chính: **(A) Editor Tools (Brush/Selection/Transform/Filters)**, **(B) Manager Batch & Plugins**, hay **(C) RFC L1 Process Supervisor (#3)** tại `photon-framework`?
   2. Có giữ quy ước `install-dev` + kiểm chứng trên Linux KDE Wayland hay mở rộng kiểm chứng sang GNOME/Windows ở bước kế tiếp?

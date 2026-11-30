@@ -518,6 +518,7 @@ impl StartedViewerHost {
                 focus_hook: cfg.focus_hook,
                 reader_hub: Some(reader_hub.clone()),
                 repaint_hook: cfg.repaint_hook,
+                plugin_snapshot_root: Some(paths.cache_dir.clone()),
             },
             frames.clone(),
             Some(settled_hook),
@@ -710,6 +711,183 @@ impl StartedViewerHost {
         );
         drop(self.log_guard.take());
     }
+}
+
+/// One-shot region OCR/Translate request for CLI-less runners (headless verification).
+#[derive(Debug, Clone)]
+pub struct HeadlessRegionRequest {
+    pub path: PathBuf,
+    /// Normalized `0..=1` source rectangle as `[x, y, width, height]`.
+    pub rect: [f32; 4],
+    pub operation: viewer_protocol::ViewerRegionOperation,
+    pub plugin_id: Option<String>,
+    pub params: std::collections::BTreeMap<String, serde_json::Value>,
+}
+
+/// Resolve the cache root used for plugin snapshots without starting a host/IPC server.
+fn headless_snapshot_root(profile: Option<&str>, sandbox_dir: Option<PathBuf>) -> Option<PathBuf> {
+    resolve_viewer_identity(profile, sandbox_dir, Some("default"))
+        .ok()
+        .map(|(_, paths)| paths.cache_dir.clone())
+}
+
+/// Decode `path` inside an isolated in-memory core and run one region job to completion.
+///
+/// Shares the exact dispatch + snapshot + plugin pipeline the GUI uses (`RunRegionJob` →
+/// `PluginHost`); only the trigger differs, so headless never forks the command path.
+/// Returns the JSON report printed by `photon-image-viewer-headless --region-*`.
+pub fn run_region_job_headless(
+    profile: Option<&str>,
+    sandbox_dir: Option<PathBuf>,
+    limits: DecodeLimits,
+    request: HeadlessRegionRequest,
+) -> Result<serde_json::Value, String> {
+    let frames = SharedFrameStore::new();
+    let mut opts = viewer_core::ViewerCoreOptions {
+        limits_override: Some(limits),
+        plugin_snapshot_root: headless_snapshot_root(profile, sandbox_dir.clone()),
+        ..Default::default()
+    };
+    opts.config = opts.config.sanitized();
+
+    let path_str = request.path.to_string_lossy().into_owned();
+    let [x, y, width, height] = request.rect;
+    let job_request = viewer_protocol::RegionJobRequest {
+        operation: request.operation,
+        plugin_id: request.plugin_id.clone(),
+        params: request.params.clone(),
+        x,
+        y,
+        width,
+        height,
+        layout: "single".to_owned(),
+        canvas_x: 0.0,
+        canvas_y: 0.0,
+        canvas_width: 0.0,
+        canvas_height: 0.0,
+        preview: false,
+    }
+    .sanitized();
+    if job_request.is_degenerate() {
+        return Err("region selection is empty".to_owned());
+    }
+
+    let mut core = ViewerCore::with_options(opts, frames.clone(), None);
+    let open = core.apply_sync_for_replay(Envelope::new(
+        "headless-open",
+        ClientKind::Cli,
+        ViewerCommand::Open {
+            path: path_str.clone(),
+        },
+    ));
+    if !open.ok {
+        return Err(format!(
+            "cannot open {path_str}: {}",
+            open.error
+                .map(|e| format!("{}: {}", e.code, e.message))
+                .unwrap_or_else(|| "unknown error".to_owned())
+        ));
+    }
+    let state = core.state().clone();
+    if state.load_status != viewer_protocol::LoadStatus::Ready {
+        return Err(format!(
+            "image is not ready: {:?}",
+            state
+                .last_error
+                .map(|e| format!("{}: {}", e.code, e.message))
+        ));
+    }
+
+    // Discovery + run are explicit here: boot never touched the plugin registry.
+    let catalog_probe = core.apply_sync_for_replay(Envelope::new(
+        "headless-plugin-list",
+        ClientKind::Cli,
+        ViewerCommand::PluginList { refresh: false },
+    ));
+    if !catalog_probe.ok {
+        return Err("plugin discovery failed".to_owned());
+    }
+    let catalog = core.plugin_host().catalog().cloned().unwrap_or_default();
+    match request.plugin_id.as_deref() {
+        Some(id) if catalog.find(id).is_none() => {
+            return Err(format!("plugin '{id}' was not discovered"));
+        }
+        Some(id)
+            if !catalog
+                .find(id)
+                .is_some_and(|p| p.supports(job_request.operation)) =>
+        {
+            return Err(format!(
+                "plugin '{id}' does not support '{}'",
+                job_request.operation
+            ));
+        }
+        None if catalog.available_for(job_request.operation).is_none() => {
+            return Err(format!(
+                "no installed plugin supports '{}' (search dirs: {})",
+                job_request.operation,
+                if catalog.search_dirs.is_empty() {
+                    "<none>".to_owned()
+                } else {
+                    catalog.search_dirs.join(", ")
+                }
+            ));
+        }
+        _ => {}
+    }
+
+    let journal_entry = viewer_protocol::plugin::RegionJobJournalEntry::from_request(
+        &job_request,
+        &state.current_path.clone().unwrap_or_default(),
+        state.current_index.unwrap_or(0),
+        state.content_generation,
+        core.current_entry_is_virtual(),
+    );
+    let run = core.apply_sync_for_replay(Envelope::new(
+        "headless-region-run",
+        ClientKind::Cli,
+        ViewerCommand::RunRegionJob {
+            request: job_request.clone(),
+        },
+    ));
+    if !run.ok {
+        return Err(format!(
+            "region job rejected: {}",
+            run.error
+                .map(|e| format!("{}: {}", e.code, e.message))
+                .unwrap_or_else(|| "unknown error".to_owned())
+        ));
+    }
+
+    let Some(frame) = frames.latest() else {
+        return Err("image content is not ready".to_owned());
+    };
+    let pyramid = frame.image.pyramid.as_ref().map(|levels| {
+        levels
+            .iter()
+            .map(|level| (level.width, level.height, level.rgba8.clone()))
+            .collect::<Vec<_>>()
+    });
+    let source = viewer_core::plugin_host::FrameSnapshotSource::new(
+        frame.image.width,
+        frame.image.height,
+        frame.image.rgba8.clone(),
+        pyramid,
+    );
+    let result = core.run_region_job_blocking(&job_request, &source)?;
+    let final_state = core.state().clone();
+    Ok(serde_json::json!({
+        "status": "done",
+        "path": path_str,
+        "virtual_entry": journal_entry.virtual_entry,
+        "checksum": journal_entry.checksum(),
+        "journal": journal_entry,
+        "plugin_catalog": catalog,
+        "result": result,
+        "region_job": final_state.region_job,
+        "revision": final_state.revision,
+        "content_generation": final_state.content_generation,
+    }))
 }
 
 /// Replay a recorded `commands.jsonl` file inside an isolated in-memory `ViewerCore`

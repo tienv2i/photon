@@ -30,6 +30,7 @@ use viewer_protocol::{
 };
 
 use super::ViewerUiIntent;
+use super::region_mapper::{MIN_REGION_EDGE_PT, RegionMapper};
 
 const MAX_READER_GPU_TEXTURES: usize = 16;
 
@@ -136,6 +137,10 @@ pub struct CanvasStageOutcome {
     pub active_image_rect: Option<Rect>,
     pub effective_pixel_scale: f32,
     pub diagnostics: ViewportDiagnostics,
+    /// Mapper for the painted single page (used by the region tool overlay/hit-testing).
+    pub page_transform: Option<RegionMapper>,
+    /// Marquee drag in progress (canvas points), already resolved against pan priority.
+    pub region_drag: Option<(Pos2, Pos2)>,
 }
 
 pub fn render_canvas_stage(
@@ -198,6 +203,8 @@ pub fn render_canvas_stage(
     };
 
     let mut active_image_rect: Option<Rect> = None;
+    let mut page_transform: Option<RegionMapper> = None;
+    let mut region_drag: Option<(Pos2, Pos2)> = None;
 
     egui::CentralPanel::default()
         .frame(Frame::NONE.fill(viewport_bg))
@@ -446,7 +453,30 @@ pub fn render_canvas_stage(
             let fit_rect =
                 compute_safe_fit_rect(canvas_rect, fit_top_inset_pt, fit_bottom_inset_pt);
 
-            if !block_canvas_pointer && resp.dragged() {
+            // Pointer priority: middle/space pan wins over the region marquee; with the tool
+            // inactive the legacy pan drag is byte-for-byte unchanged.
+            let mut drag_origin: Option<Pos2> = None;
+            let tool_capturing = state.region_tool.is_capturing();
+            let (space_down, middle_down) = ctx.input(|i| {
+                (
+                    i.key_down(egui::Key::Space),
+                    i.pointer.middle_down(),
+                )
+            });
+            let pointer_mode = super::region_tool::resolve_pointer(
+                tool_capturing,
+                middle_down,
+                space_down && tool_capturing,
+            );
+            if pointer_mode == super::region_tool::CanvasPointer::Select
+                && resp.drag_started()
+            {
+                drag_origin = resp.interact_pointer_pos();
+            }
+            if !block_canvas_pointer
+                && resp.dragged()
+                && pointer_mode != super::region_tool::CanvasPointer::Select
+            {
                 let delta = resp.drag_delta();
                 if delta.length_sq() > 0.0 {
                     intents.push(ViewerUiIntent::Domain(ViewerCommand::PanBy {
@@ -454,6 +484,31 @@ pub fn render_canvas_stage(
                         dy: delta.y,
                     }));
                 }
+            }
+            if !block_canvas_pointer
+                && pointer_mode == super::region_tool::CanvasPointer::Select
+                && let Some(current) = resp.interact_pointer_pos()
+            {
+                let origin = drag_origin.take().unwrap_or(current);
+                region_drag = Some((origin, current));
+                if resp.drag_stopped() {
+                    if let Some(mapper) = page_transform {
+                        if let Some(cmd) = super::region_tool::commit_command(
+                            state.region_tool_kind,
+                            &mapper,
+                            super::region_tool::drag_rect(origin, current),
+                            MIN_REGION_EDGE_PT,
+                        ) {
+                            intents.push(ViewerUiIntent::Domain(cmd));
+                        }
+                    } else {
+                        intents.push(ViewerUiIntent::RegionSelectionUnsupported);
+                    }
+                }
+            } else if pointer_mode == super::region_tool::CanvasPointer::Select
+                && resp.clicked()
+            {
+                intents.push(ViewerUiIntent::RegionSelectionTooSmall);
             }
 
             if !block_canvas_pointer && resp.hovered() {
@@ -919,6 +974,14 @@ pub fn render_canvas_stage(
                                 diagnostics.tiles_cached_gpu = tiled_pool.cached_count();
                                 diagnostics.tiles_gpu_bytes = 0;
                             }
+                            if let Some(rect) = active_image_rect {
+                                page_transform = Some(RegionMapper::new(
+                                    rect,
+                                    state.flip_h,
+                                    state.flip_v,
+                                    i32::from(state.rotation_deg),
+                                ));
+                            }
                             painted_generation = frame_data.content_generation;
                         }
                     }
@@ -1041,6 +1104,8 @@ pub fn render_canvas_stage(
         active_image_rect,
         effective_pixel_scale: effective_pixel_scale_out,
         diagnostics,
+        page_transform,
+        region_drag,
     }
 }
 

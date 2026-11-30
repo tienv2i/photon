@@ -780,6 +780,137 @@ pub struct ViewerCompanionAppsConfig {
     pub manager: CompanionAppSpec,
 }
 
+fn default_source_language() -> String {
+    "auto".to_owned()
+}
+fn default_target_language() -> String {
+    "vi".to_owned()
+}
+fn default_translate_policy() -> TranslateLivePolicy {
+    TranslateLivePolicy::Auto
+}
+fn default_max_region_pt() -> u16 {
+    4096
+}
+fn default_region_timeout_s() -> u16 {
+    120
+}
+
+/// When the Translate stage is allowed to run while the selection is still being dragged.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TranslateLivePolicy {
+    /// Translate live only when the local model is warm; otherwise translate on release.
+    #[default]
+    Auto,
+    /// Always translate live (may cold-start a local model).
+    Always,
+    /// Never translate live; translate committed selections only.
+    Never,
+}
+
+impl TranslateLivePolicy {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Always => "always",
+            Self::Never => "never",
+        }
+    }
+}
+
+/// Durable OCR & Translate region tool configuration (`config.json` -> `region`).
+///
+/// Forward/backward compatible: the struct is `#[serde(default)]` without
+/// `deny_unknown_fields`, so configs written by older or newer builds still load.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct RegionOcrConfig {
+    /// `auto` lets the plugin detect the language; otherwise a BCP-47-ish tag (`en`, `ja`, ...).
+    pub source_language: String,
+    pub target_language: String,
+    /// Preferred plugin id; empty means "first plugin that supports the operation".
+    pub preferred_plugin: String,
+    /// Live preview policy for the Translate stage (OCR preview is always live).
+    pub translate_live: TranslateLivePolicy,
+    pub show_ocr_overlay: bool,
+    pub show_translation_overlay: bool,
+    /// Draw translated text over the box (still an overlay, never baked into pixels).
+    pub fit_text_to_box: bool,
+    /// Upper bound for a selection edge in canvas points (`0` = only the pixel budget applies).
+    pub max_region_pt: u16,
+    /// Per-job timeout in seconds (child is killed after the grace window).
+    pub job_timeout_s: u16,
+}
+
+impl Default for RegionOcrConfig {
+    fn default() -> Self {
+        Self {
+            source_language: default_source_language(),
+            target_language: default_target_language(),
+            preferred_plugin: String::new(),
+            translate_live: default_translate_policy(),
+            show_ocr_overlay: true,
+            show_translation_overlay: true,
+            fit_text_to_box: false,
+            max_region_pt: default_max_region_pt(),
+            job_timeout_s: default_region_timeout_s(),
+        }
+    }
+}
+
+impl RegionOcrConfig {
+    pub fn sanitized(mut self) -> Self {
+        self.source_language = sanitize_language_tag(&self.source_language, "auto");
+        self.target_language = sanitize_language_tag(&self.target_language, "vi");
+        self.preferred_plugin = self
+            .preferred_plugin
+            .trim()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+            .take(128)
+            .collect();
+        self.max_region_pt = self.max_region_pt.clamp(64, 16_384);
+        self.job_timeout_s = self.job_timeout_s.clamp(5, 900);
+        self
+    }
+
+    pub fn plugin_choice(&self) -> Option<&str> {
+        (!self.preferred_plugin.is_empty()).then_some(self.preferred_plugin.as_str())
+    }
+}
+
+/// Normalize a language tag (`en`, `ja`, `zh-Hant`, or `auto`). Anything invalid falls back.
+pub fn sanitize_language_tag(raw: &str, fallback: &str) -> String {
+    let tag = raw.trim();
+    if tag.eq_ignore_ascii_case("auto") {
+        return "auto".to_owned();
+    }
+    let mut out = String::with_capacity(tag.len());
+    for (idx, part) in tag.split(['-', '_']).enumerate() {
+        if part.is_empty() || part.len() > 8 || !part.chars().all(|c| c.is_ascii_alphabetic()) {
+            return fallback.to_owned();
+        }
+        if idx > 0 {
+            out.push('-');
+        }
+        if idx == 0 {
+            out.push_str(&part.to_ascii_lowercase());
+        } else if part.len() == 4 {
+            // Script subtag (`Hant`, `Latn`) keeps title case.
+            out.push_str(&part[..1].to_ascii_uppercase());
+            out.push_str(&part[1..].to_ascii_lowercase());
+        } else {
+            out.push_str(&part.to_ascii_uppercase());
+        }
+    }
+    if out.is_empty() {
+        fallback.to_owned()
+    } else {
+        out
+    }
+}
+
 /// Durable user & policy configuration specific to `photon-image-viewer` (`config.json`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ViewerConfig {
@@ -803,6 +934,8 @@ pub struct ViewerConfig {
     pub quick_actions: ViewerQuickActionConfig,
     #[serde(default)]
     pub apps: ViewerCompanionAppsConfig,
+    #[serde(default)]
+    pub region: RegionOcrConfig,
 }
 
 impl Default for ViewerConfig {
@@ -818,6 +951,7 @@ impl Default for ViewerConfig {
             reader: ReaderConfig::default(),
             quick_actions: ViewerQuickActionConfig::default(),
             apps: ViewerCompanionAppsConfig::default(),
+            region: RegionOcrConfig::default(),
         }
     }
 }
@@ -855,6 +989,7 @@ impl ViewerConfig {
         self.quick_actions = self.quick_actions.sanitized();
         self.apps.editor = self.apps.editor.sanitized();
         self.apps.manager = self.apps.manager.sanitized();
+        self.region = self.region.sanitized();
         self
     }
 }
@@ -873,6 +1008,9 @@ pub struct ViewerUiState {
     pub show_filmstrip: bool,
     #[serde(default)]
     pub show_color_panel: bool,
+    /// OCR & Translate sidebar visibility (opt-in; opened from the `View` menu).
+    #[serde(default)]
+    pub show_region_panel: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sidebar_order: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -898,6 +1036,7 @@ impl Default for ViewerUiState {
             show_inspector: false,
             show_filmstrip: false,
             show_color_panel: false,
+            show_region_panel: false,
             sidebar_order: Vec::new(),
             sidebar_collapsed: Vec::new(),
             sidebar_floating: None,
@@ -1035,5 +1174,52 @@ mod tests {
         assert!(def_cfg.contains(ViewerQuickActionId::Edit));
         assert!(def_cfg.is_pinned(ViewerQuickActionId::Edit));
         assert!(def_cfg.is_pinned(ViewerQuickActionId::NavGroup));
+    }
+
+    #[test]
+    fn region_config_defaults_and_sanitization_are_stable() {
+        let cfg = RegionOcrConfig::default();
+        assert_eq!(cfg.source_language, "auto");
+        assert_eq!(cfg.target_language, "vi");
+        assert!(cfg.show_ocr_overlay && cfg.show_translation_overlay);
+        assert_eq!(cfg.translate_live, TranslateLivePolicy::Auto);
+        assert!(cfg.plugin_choice().is_none());
+
+        let cleaned = RegionOcrConfig {
+            source_language: " EN-us ".to_owned(),
+            target_language: "zh_hant".to_owned(),
+            preferred_plugin: " org.photon.ocr-translate ".to_owned(),
+            max_region_pt: 5,
+            job_timeout_s: 10_000,
+            ..RegionOcrConfig::default()
+        }
+        .sanitized();
+        assert_eq!(cleaned.source_language, "en-US");
+        assert_eq!(cleaned.target_language, "zh-Hant");
+        assert_eq!(cleaned.preferred_plugin, "org.photon.ocr-translate");
+        assert_eq!(cleaned.plugin_choice(), Some("org.photon.ocr-translate"));
+        assert_eq!(cleaned.max_region_pt, 64);
+        assert_eq!(cleaned.job_timeout_s, 900);
+    }
+
+    #[test]
+    fn region_config_is_absent_from_legacy_config_and_tolerates_unknown_keys() {
+        let legacy = r#"{"version": 1, "decode": {"max_dimension": 2048}}"#;
+        let parsed: ViewerConfig = serde_json::from_str(legacy).expect("legacy config loads");
+        assert_eq!(parsed.decode.max_dimension, 2048);
+        assert_eq!(parsed.region, RegionOcrConfig::default());
+
+        let future = r#"{"region": {"target_language": "ja", "future_field": true}}"#;
+        let parsed: ViewerConfig = serde_json::from_str(future).expect("unknown keys tolerated");
+        assert_eq!(parsed.region.target_language, "ja");
+    }
+
+    #[test]
+    fn invalid_language_tags_fall_back() {
+        assert_eq!(sanitize_language_tag("!!", "auto"), "auto");
+        assert_eq!(sanitize_language_tag("", "vi"), "vi");
+        assert_eq!(sanitize_language_tag("AUTO", "vi"), "auto");
+        assert_eq!(sanitize_language_tag("ja", "vi"), "ja");
+        assert_eq!(sanitize_language_tag("en-GB", "vi"), "en-GB");
     }
 }

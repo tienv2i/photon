@@ -4,6 +4,7 @@
 //! Zero runtime, image decoder, or GUI dependencies.
 
 pub mod config;
+pub mod plugin;
 
 use std::path::Path;
 
@@ -14,10 +15,17 @@ use serde::{Deserialize, Serialize};
 pub use config::{
     AppearanceConfig, CacheConfig, ConfigAntiAliasingMode, ConfigFontChoice, ConfigThemeMode,
     DecodeConfig, FilmstripConfig, FilmstripDiagnostics, IoDiagnostics, IoModeSetting,
-    IoPolicyConfig, ManhwaFitMode, QuickToolbarAlign, ReaderConfig, StartupWindowFitMode,
-    VIEWER_CONFIG_VERSION, ViewerCompanionAppsConfig, ViewerConfig, ViewerQuickActionConfig,
-    ViewerQuickActionId, ViewerUiState, ViewerViewMode, ViewportBackground, ViewportDiagnostics,
-    WindowConfig, WindowInstanceMode,
+    IoPolicyConfig, ManhwaFitMode, QuickToolbarAlign, ReaderConfig, RegionOcrConfig,
+    StartupWindowFitMode, TranslateLivePolicy, VIEWER_CONFIG_VERSION, ViewerCompanionAppsConfig,
+    ViewerConfig, ViewerQuickActionConfig, ViewerQuickActionId, ViewerUiState, ViewerViewMode,
+    ViewportBackground, ViewportDiagnostics, WindowConfig, WindowInstanceMode,
+};
+pub use plugin::{
+    MAX_SNAPSHOT_BYTES, MAX_SNAPSHOT_EDGE, MIN_REGION_EDGE_PT, PREVIEW_DEBOUNCE_MS,
+    PREVIEW_MOVE_EPSILON_PT, RegionJobRequest, RegionJobStatus, RegionToolKind, RegionToolState,
+    VIEWER_HOST_CAPABILITIES, ViewerOcrBlock, ViewerPluginCatalog, ViewerPluginParam,
+    ViewerPluginSummary, ViewerRegionOperation, ViewerRegionResult, ViewerRejectedPlugin,
+    ViewerTranslation,
 };
 
 pub const VIEWER_APP_SLUG: &str = "photon-image-viewer";
@@ -95,6 +103,29 @@ pub struct ViewerState {
     pub manga_page_gap_pt: u16,
     #[serde(default)]
     pub manhwa_fit_mode: ManhwaFitMode,
+    /// Region OCR/Translate tool state machine. `Inactive` keeps legacy input behavior.
+    #[serde(default)]
+    pub region_tool: RegionToolState,
+    #[serde(default)]
+    pub region_tool_kind: RegionToolKind,
+    /// Latest committed region result (cleared on image change).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region_result: Option<ViewerRegionResult>,
+    /// Live job status for the sidebar progress row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region_job: Option<RegionJobStatus>,
+    /// Overlay toggles mirrored from `ViewerConfig::region` for renderer convenience.
+    #[serde(default = "default_true_bool")]
+    pub region_show_ocr: bool,
+    #[serde(default = "default_true_bool")]
+    pub region_show_translation: bool,
+    /// Discovered plugin catalog; `None` until the first `PluginList` (keeps boot lazy).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin_catalog: Option<ViewerPluginCatalog>,
+}
+
+fn default_true_bool() -> bool {
+    true
 }
 
 impl Default for ViewerState {
@@ -124,6 +155,13 @@ impl Default for ViewerState {
             manga_cover_separate: true,
             manga_page_gap_pt: 8,
             manhwa_fit_mode: ManhwaFitMode::Auto,
+            region_tool: RegionToolState::Inactive,
+            region_tool_kind: RegionToolKind::default(),
+            region_result: None,
+            region_job: None,
+            region_show_ocr: true,
+            region_show_translation: true,
+            plugin_catalog: None,
         }
     }
 }
@@ -243,6 +281,32 @@ pub enum ViewerCommand {
     SetIoMode {
         mode: IoModeSetting,
     },
+    /// Lazy plugin discovery (`refresh` re-reads manifests; never runs at boot).
+    PluginList {
+        #[serde(default)]
+        refresh: bool,
+    },
+    /// Arm/disarm the canvas region tool. Input behavior is unchanged while `None`.
+    SetRegionTool {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool: Option<RegionToolKind>,
+    },
+    /// Run a region OCR/Translate job (`materials` are attached by the GUI runner).
+    RunRegionJob {
+        request: RegionJobRequest,
+    },
+    /// Cancel the active region job (`job_id` omitted cancels whatever is running).
+    CancelRegionJob {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        job_id: Option<String>,
+    },
+    /// Clear the committed result + overlay boxes.
+    ClearRegionResult,
+    /// Patch OCR/Translate options (languages, live policy, overlay toggles).
+    SetRegionOptions {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        config: Option<RegionOcrConfig>,
+    },
     FocusWindow,
     ActivateWindow {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -273,6 +337,12 @@ impl ProtocolCommand for ViewerCommand {
             Self::SetViewMode { .. } => "set_view_mode",
             Self::SetReaderOptions { .. } => "set_reader_options",
             Self::SetIoMode { .. } => "set_io_mode",
+            Self::PluginList { .. } => "plugin_list",
+            Self::SetRegionTool { .. } => "set_region_tool",
+            Self::RunRegionJob { .. } => "run_region_job",
+            Self::CancelRegionJob { .. } => "cancel_region_job",
+            Self::ClearRegionResult => "clear_region_result",
+            Self::SetRegionOptions { .. } => "set_region_options",
             Self::FocusWindow => "focus_window",
             Self::ActivateWindow { .. } => "activate_window",
         }
@@ -284,6 +354,17 @@ impl ProtocolCommand for ViewerCommand {
             Self::Open { path } => vec![path.as_str()],
             _ => Vec::new(),
         }
+    }
+
+    /// Plugin discovery and region jobs touch disk and out-of-process code, so sandbox replay
+    /// skips them instead of pretending a missing plugin produced the recorded outcome. Pure
+    /// region state edits (`set_region_tool`, `set_region_options`, `clear_region_result`)
+    /// stay replayable so a journal still reproduces the sidebar/overlay state.
+    fn is_replayable(&self) -> bool {
+        !matches!(
+            self,
+            Self::PluginList { .. } | Self::RunRegionJob { .. } | Self::CancelRegionJob { .. }
+        )
     }
 }
 
@@ -298,9 +379,11 @@ pub enum ViewerQuery {
     ViewportDiagnostics,
     Config,
     SupportedFormats,
+    /// Discovered plugin catalog (`None` until the first `PluginList`, keeps boot lazy).
+    Plugins,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum ViewerEvent {
     StateChanged {
@@ -326,6 +409,11 @@ pub enum ViewerEvent {
         total_items: usize,
         scan_in_progress: bool,
     },
+    RegionJobUpdated {
+        revision: u64,
+        job_id: String,
+        status: RegionJobStatus,
+    },
 }
 
 pub fn protocol_schemas() -> serde_json::Value {
@@ -338,6 +426,9 @@ pub fn protocol_schemas() -> serde_json::Value {
         "io_diagnostics": schemars::schema_for!(IoDiagnostics),
         "filmstrip_diagnostics": schemars::schema_for!(FilmstripDiagnostics),
         "viewport_diagnostics": schemars::schema_for!(ViewportDiagnostics),
+        "plugin_catalog": schemars::schema_for!(ViewerPluginCatalog),
+        "region_job_request": schemars::schema_for!(RegionJobRequest),
+        "region_result": schemars::schema_for!(ViewerRegionResult),
     })
 }
 

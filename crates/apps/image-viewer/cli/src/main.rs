@@ -31,8 +31,10 @@ use fw_storage::{
 use serde_json::{Value, json};
 use viewer_protocol::{
     IoModeSetting, ManhwaFitMode, RegionJobRequest, VIEWER_APP_ID_BASE, VIEWER_APP_SLUG,
-    VIEWER_DISPLAY_NAME, VIEWER_ENV_PREFIX, ViewerCommand, ViewerConfig, ViewerEvent, ViewerQuery,
-    ViewerRegionOperation, ViewerViewMode,
+    VIEWER_DISPLAY_NAME, VIEWER_ENV_PREFIX, ViewerCommand, ViewerConfig, ViewerEditOp,
+    ViewerEditRequest, ViewerEvent, ViewerExportFormat, ViewerExportRequest, ViewerPdfFit,
+    ViewerPdfLayout, ViewerPdfPaper, ViewerPrintRequest, ViewerQuery, ViewerRegionOperation,
+    ViewerResample, ViewerViewMode,
 };
 
 const VIEWER_LOG_PREFIX: &str = "viewer.jsonl";
@@ -81,6 +83,8 @@ enum QueryTarget {
     Plugins,
     Config,
     SupportedFormats,
+    Edits,
+    PrintDestinations,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -133,6 +137,190 @@ impl From<CliManhwaFitMode> for ManhwaFitMode {
             CliManhwaFitMode::Width => Self::Width,
             CliManhwaFitMode::Original => Self::Original,
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliExportFormat {
+    Png,
+    Jpeg,
+    Webp,
+    Tiff,
+    Bmp,
+    Tga,
+    Qoi,
+    Pdf,
+}
+
+impl From<CliExportFormat> for ViewerExportFormat {
+    fn from(v: CliExportFormat) -> Self {
+        match v {
+            CliExportFormat::Png => Self::Png,
+            CliExportFormat::Jpeg => Self::Jpeg,
+            CliExportFormat::Webp => Self::Webp,
+            CliExportFormat::Tiff => Self::Tiff,
+            CliExportFormat::Bmp => Self::Bmp,
+            CliExportFormat::Tga => Self::Tga,
+            CliExportFormat::Qoi => Self::Qoi,
+            CliExportFormat::Pdf => Self::Pdf,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliPdfPaper {
+    A4,
+    Letter,
+    #[value(name = "fit-to-image", alias = "fit")]
+    FitToImage,
+}
+
+impl From<CliPdfPaper> for ViewerPdfPaper {
+    fn from(v: CliPdfPaper) -> Self {
+        match v {
+            CliPdfPaper::A4 => Self::A4,
+            CliPdfPaper::Letter => Self::Letter,
+            CliPdfPaper::FitToImage => Self::FitToImage,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliPdfFit {
+    Contain,
+    Cover,
+    Stretch,
+}
+
+impl From<CliPdfFit> for ViewerPdfFit {
+    fn from(v: CliPdfFit) -> Self {
+        match v {
+            CliPdfFit::Contain => Self::Contain,
+            CliPdfFit::Cover => Self::Cover,
+            CliPdfFit::Stretch => Self::Stretch,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliResample {
+    Nearest,
+    Bilinear,
+    Bicubic,
+    Gaussian,
+    Lanczos,
+}
+
+impl From<CliResample> for ViewerResample {
+    fn from(v: CliResample) -> Self {
+        match v {
+            CliResample::Nearest => Self::Nearest,
+            CliResample::Bilinear => Self::Bilinear,
+            CliResample::Bicubic => Self::Bicubic,
+            CliResample::Gaussian => Self::Gaussian,
+            CliResample::Lanczos => Self::Lanczos,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliFlipAxis {
+    Horizontal,
+    Vertical,
+}
+
+/// Shared Quick Edit flags (`--rotate/--flip-h/--flip-v/--crop/--resize`).
+#[derive(Debug, Clone, clap::Args, Default)]
+struct QuickEditArgs {
+    /// Rotate the output clockwise by 90, 180, or 270 degrees
+    #[arg(long)]
+    rotate: Option<u16>,
+    /// Mirror horizontally
+    #[arg(long)]
+    flip_h: bool,
+    /// Mirror vertically
+    #[arg(long)]
+    flip_v: bool,
+    /// Crop to a normalized source rectangle `x,y,w,h` (`0..1`)
+    #[arg(long)]
+    crop: Option<String>,
+    /// Resize to `WxH` pixels
+    #[arg(long)]
+    resize: Option<String>,
+    /// Resample kernel for `--resize`
+    #[arg(long, value_enum)]
+    resample: Option<CliResample>,
+    /// Re-apply the viewer's display rotation/flip so the file matches the screen
+    #[arg(long, default_value_t = true, action = ArgAction::Set)]
+    include_view_transform: bool,
+}
+
+/// Shared PDF layout flags (`--paper/--pdf-fit/--pdf-margin`).
+#[derive(Debug, Clone, clap::Args, Default)]
+struct PdfLayoutArgs {
+    #[arg(long, value_enum)]
+    paper: Option<CliPdfPaper>,
+    #[arg(long, value_enum)]
+    pdf_fit: Option<CliPdfFit>,
+    /// PDF margin in points on every side
+    #[arg(long)]
+    pdf_margin: Option<f32>,
+}
+
+impl PdfLayoutArgs {
+    fn resolve(&self) -> ViewerPdfLayout {
+        let mut layout = ViewerPdfLayout::default();
+        if let Some(paper) = self.paper {
+            layout.paper = paper.into();
+        }
+        if let Some(fit) = self.pdf_fit {
+            layout.fit = fit.into();
+        }
+        if let Some(margin) = self.pdf_margin {
+            layout.margin_pt = margin;
+        }
+        layout.sanitized()
+    }
+}
+
+impl QuickEditArgs {
+    fn resolve(&self) -> Result<ViewerEditRequest, String> {
+        let mut ops = Vec::new();
+        if let Some(degrees) = self.rotate {
+            if !matches!(degrees, 0 | 90 | 180 | 270) {
+                return Err(format!(
+                    "invalid --rotate {degrees}: expected 90, 180, or 270"
+                ));
+            }
+            if degrees != 0 {
+                ops.push(ViewerEditOp::Rotate {
+                    quarters: (degrees / 90) as u8,
+                });
+            }
+        }
+        if self.flip_h {
+            ops.push(ViewerEditOp::FlipHorizontal);
+        }
+        if self.flip_v {
+            ops.push(ViewerEditOp::FlipVertical);
+        }
+        if let Some(raw) = self.crop.as_deref() {
+            ops.push(parse_crop_op(raw)?);
+        }
+        if let Some(raw) = self.resize.as_deref() {
+            let (width, height) = parse_resize_target(raw)?;
+            ops.push(ViewerEditOp::Resize {
+                width,
+                height,
+                resample: self.resample.unwrap_or(CliResample::Bilinear).into(),
+            });
+        }
+        Ok(ViewerEditRequest {
+            ops,
+            include_view_transform: self.include_view_transform,
+            include_color_adjust: true,
+            color: None,
+        })
     }
 }
 
@@ -256,8 +444,73 @@ enum SubCmd {
         #[command(subcommand)]
         sub: RegionSub,
     },
+    /// Build, undo, redo, or reset the non-destructive Quick Edit stack
+    Edit {
+        #[command(subcommand)]
+        sub: EditSub,
+    },
+    /// Export the current image (edits baked in) to a file; `.pdf` renders a PDF page
+    Export {
+        #[arg(long)]
+        output: PathBuf,
+        /// Override the container format (default: from the `--output` extension)
+        #[arg(long, value_enum)]
+        format: Option<CliExportFormat>,
+        /// JPEG / WebP quality (`10..=100`)
+        #[arg(long, default_value_t = 90)]
+        quality: u8,
+        #[command(flatten)]
+        edit: QuickEditArgs,
+        #[command(flatten)]
+        pdf: PdfLayoutArgs,
+    },
+    /// Render the current image to PDF and submit it to a CUPS queue via `lp`
+    Print {
+        /// CUPS queue name (default: the system default printer)
+        #[arg(long)]
+        printer: Option<String>,
+        /// Keep the generated PDF at this path instead of a temp file
+        #[arg(long)]
+        pdf_path: Option<PathBuf>,
+        #[command(flatten)]
+        edit: QuickEditArgs,
+        #[command(flatten)]
+        pdf: PdfLayoutArgs,
+    },
+    /// List CUPS print destinations discovered via `lpstat`
+    Printers {
+        #[arg(long)]
+        refresh: bool,
+    },
     /// Request clean cooperative shutdown of the running instance
     Quit,
+}
+
+#[derive(Debug, Subcommand)]
+enum EditSub {
+    /// Append one rotate step (`90`, `180`, or `270` degrees clockwise)
+    Rotate { degrees: u16 },
+    /// Append one mirror step
+    Flip { axis: CliFlipAxis },
+    /// Append one normalized crop step (`x,y,w,h` in `0..1`)
+    Crop { rect: String },
+    /// Append one absolute resize step (`WxH`)
+    Resize {
+        size: String,
+        #[arg(long, value_enum)]
+        resample: Option<CliResample>,
+    },
+    /// Undo the last committed step
+    Undo,
+    /// Redo the last undone step
+    Redo,
+    /// Clear the stack and the redo tail
+    Reset,
+    /// Apply a full `ViewerEditRequest` JSON file as the new stack
+    Apply {
+        #[arg(long)]
+        file: PathBuf,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -607,6 +860,101 @@ async fn dispatch_cmd(
     print_ipc_response(&resp, compact)
 }
 
+/// Dispatch `command` then read `query`, printing only the query response (keeps stdout a
+/// single JSON document for automation).
+async fn dispatch_and_query(
+    cli: &Cli,
+    socket: &Path,
+    command: ViewerCommand,
+    query: ViewerQuery,
+    compact: bool,
+) -> Result<IpcResponse<ViewerEvent>, String> {
+    let mut env = Envelope::new(next_req_id("cli"), ClientKind::Cli, command);
+    env.expected_revision = cli.expected_revision;
+    env.idempotency_key = cli.idempotency_key.clone();
+    let ack = send_req(socket, &Req::Dispatch { envelope: env }, cli.timeout_ms)
+        .await
+        .map_err(|e| emit_client_err("ipc_error", e, compact))?;
+    if let IpcResponse::Command { response } = &ack
+        && !response.ok
+    {
+        return Ok(ack);
+    }
+    send_req(socket, &Req::Query { query }, cli.timeout_ms)
+        .await
+        .map_err(|e| emit_client_err("ipc_error", e, compact))
+}
+
+/// Parse `x,y,w,h` into a normalized crop op (`0..1`).
+fn parse_crop_op(raw: &str) -> Result<ViewerEditOp, String> {
+    let parts: Vec<f32> = raw
+        .split(',')
+        .map(|p| p.trim().parse::<f32>())
+        .collect::<Result<_, _>>()
+        .map_err(|_| format!("invalid crop rect '{raw}': expected 4 floats 'x,y,w,h'"))?;
+    if parts.len() != 4 {
+        return Err(format!(
+            "invalid crop rect '{raw}': expected 4 values 'x,y,w,h', got {}",
+            parts.len()
+        ));
+    }
+    let [x, y, width, height] = [parts[0], parts[1], parts[2], parts[3]];
+    if !(0.0..=1.0).contains(&x)
+        || !(0.0..=1.0).contains(&y)
+        || width <= 0.0
+        || height <= 0.0
+        || x + width > 1.0001
+        || y + height > 1.0001
+    {
+        return Err(format!(
+            "invalid crop rect '{raw}': values must satisfy 0<=x,y and x+w,y+h<=1"
+        ));
+    }
+    Ok(ViewerEditOp::Crop {
+        x,
+        y,
+        width,
+        height,
+    })
+}
+
+/// Build a PDF layout from MCP call arguments (`paper`/`fit`/`margin_pt`).
+fn pdf_layout_from_mcp(args: &Value) -> ViewerPdfLayout {
+    let mut layout = ViewerPdfLayout::default();
+    match args.get("paper").and_then(Value::as_str) {
+        Some("letter") => layout.paper = ViewerPdfPaper::Letter,
+        Some("fit_to_image" | "fit-to-image") => layout.paper = ViewerPdfPaper::FitToImage,
+        // `a4` (and anything unknown) keeps the default.
+        _ => {}
+    }
+    match args.get("fit").and_then(Value::as_str) {
+        Some("cover") => layout.fit = ViewerPdfFit::Cover,
+        Some("stretch") => layout.fit = ViewerPdfFit::Stretch,
+        // `contain` (and anything unknown) keeps the default.
+        _ => {}
+    }
+    if let Some(margin) = args.get("margin_pt").and_then(Value::as_f64) {
+        layout.margin_pt = margin as f32;
+    }
+    layout.sanitized()
+}
+
+/// Parse `WxH` (or `W,H`) into an absolute resize target.
+fn parse_resize_target(raw: &str) -> Result<(u32, u32), String> {
+    let cleaned = raw.trim().to_ascii_lowercase().replace('x', ",");
+    let parts: Vec<u32> = cleaned
+        .split(',')
+        .map(|p| p.trim().parse::<u32>())
+        .collect::<Result<_, _>>()
+        .map_err(|_| format!("invalid resize size '{raw}': expected 'WxH' pixels"))?;
+    if parts.len() != 2 || parts[0] == 0 || parts[1] == 0 {
+        return Err(format!(
+            "invalid resize size '{raw}': expected two positive integers 'WxH'"
+        ));
+    }
+    Ok((parts[0], parts[1]))
+}
+
 async fn run(
     cli: &Cli,
     identity: &AppIdentity,
@@ -638,6 +986,8 @@ async fn run(
                 QueryTarget::Plugins => ViewerQuery::Plugins,
                 QueryTarget::Config => ViewerQuery::Config,
                 QueryTarget::SupportedFormats => ViewerQuery::SupportedFormats,
+                QueryTarget::Edits => ViewerQuery::Edits,
+                QueryTarget::PrintDestinations => ViewerQuery::PrintDestinations,
             };
             let resp = send_req(socket, &Req::Query { query }, cli.timeout_ms)
                 .await
@@ -1351,6 +1701,124 @@ async fn run(
                 .await
             }
         },
+        SubCmd::Edit { sub } => {
+            let command = match sub {
+                EditSub::Rotate { degrees } => {
+                    if !matches!(degrees, 0 | 90 | 180 | 270) {
+                        return Err(emit_client_err(
+                            "invalid_edit",
+                            format!("invalid rotate {degrees}: expected 90, 180, or 270"),
+                            compact,
+                        ));
+                    }
+                    ViewerCommand::ApplyEditStep {
+                        op: ViewerEditOp::Rotate {
+                            quarters: (degrees / 90) as u8,
+                        },
+                    }
+                }
+                EditSub::Flip { axis } => ViewerCommand::ApplyEditStep {
+                    op: match axis {
+                        CliFlipAxis::Horizontal => ViewerEditOp::FlipHorizontal,
+                        CliFlipAxis::Vertical => ViewerEditOp::FlipVertical,
+                    },
+                },
+                EditSub::Crop { rect } => ViewerCommand::ApplyEditStep {
+                    op: parse_crop_op(rect)
+                        .map_err(|e| emit_client_err("invalid_edit", e, compact))?,
+                },
+                EditSub::Resize { size, resample } => {
+                    let (width, height) = parse_resize_target(size)
+                        .map_err(|e| emit_client_err("invalid_edit", e, compact))?;
+                    ViewerCommand::ApplyEditStep {
+                        op: ViewerEditOp::Resize {
+                            width,
+                            height,
+                            resample: resample.unwrap_or(CliResample::Bilinear).into(),
+                        },
+                    }
+                }
+                EditSub::Undo => ViewerCommand::UndoEdit,
+                EditSub::Redo => ViewerCommand::RedoEdit,
+                EditSub::Reset => ViewerCommand::ResetEdits,
+                EditSub::Apply { file } => {
+                    let raw = fs::read_to_string(file).map_err(|e| {
+                        emit_client_err("edit_request_read_error", e.to_string(), compact)
+                    })?;
+                    let request: ViewerEditRequest = serde_json::from_str(&raw).map_err(|e| {
+                        emit_client_err("edit_request_parse_error", e.to_string(), compact)
+                    })?;
+                    ViewerCommand::ApplyEdits { request }
+                }
+            };
+            dispatch_cmd(cli, socket, command, compact).await
+        }
+        SubCmd::Export {
+            output,
+            format,
+            quality,
+            edit,
+            pdf,
+        } => {
+            let edits = edit
+                .resolve()
+                .map_err(|e| emit_client_err("invalid_edit", e, compact))?;
+            let format = match format {
+                Some(format) => ViewerExportFormat::from(*format),
+                None => ViewerExportFormat::from_path(output),
+            };
+            dispatch_cmd(
+                cli,
+                socket,
+                ViewerCommand::ExportImage {
+                    request: ViewerExportRequest {
+                        path: output.to_string_lossy().into_owned(),
+                        format,
+                        quality: *quality,
+                        layout: pdf.resolve(),
+                        edits,
+                    },
+                },
+                compact,
+            )
+            .await
+        }
+        SubCmd::Print {
+            printer,
+            pdf_path,
+            edit,
+            pdf,
+        } => {
+            let edits = edit
+                .resolve()
+                .map_err(|e| emit_client_err("invalid_edit", e, compact))?;
+            dispatch_cmd(
+                cli,
+                socket,
+                ViewerCommand::PrintImage {
+                    request: ViewerPrintRequest {
+                        printer: printer.clone(),
+                        pdf_path: pdf_path.as_ref().map(|p| p.to_string_lossy().into_owned()),
+                        layout: pdf.resolve(),
+                        edits,
+                        pages: None,
+                    },
+                },
+                compact,
+            )
+            .await
+        }
+        SubCmd::Printers { refresh } => {
+            let resp = dispatch_and_query(
+                cli,
+                socket,
+                ViewerCommand::PrintDestinations { refresh: *refresh },
+                ViewerQuery::PrintDestinations,
+                compact,
+            )
+            .await?;
+            print_ipc_response(&resp, compact)
+        }
         SubCmd::Quit => {
             let resp = send_req(socket, &Req::Quit, cli.timeout_ms)
                 .await
@@ -1442,7 +1910,7 @@ async fn run_mcp_bridge(socket: PathBuf, timeout_ms: u64) -> Result<(), String> 
                 "properties": {
                     "target": {
                         "type": "string",
-                        "enum": ["state", "normalized_state", "io_diagnostics", "filmstrip_status", "viewport_diagnostics", "plugins", "config", "supported_formats", "schema"]
+                        "enum": ["state", "normalized_state", "io_diagnostics", "filmstrip_status", "viewport_diagnostics", "plugins", "edits", "print_destinations", "config", "supported_formats", "schema"]
                     }
                 }
             }),
@@ -1529,6 +1997,88 @@ async fn run_mcp_bridge(socket: PathBuf, timeout_ms: u64) -> Result<(), String> 
                 }
             }),
         },
+        McpToolDef {
+            name: "viewer_edit".to_owned(),
+            description: "Build, undo, redo, or reset the non-destructive Quick Edit stack (rotate / flip / crop / resize)".to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["rotate", "flip", "crop", "resize", "undo", "redo", "reset", "apply"]
+                    },
+                    "degrees": { "type": "integer", "description": "Clockwise rotation for 'rotate' (90/180/270)" },
+                    "axis": { "type": "string", "enum": ["horizontal", "vertical"] },
+                    "rect": {
+                        "type": "object",
+                        "description": "Normalized 0..1 crop rect",
+                        "properties": {
+                            "x": { "type": "number" },
+                            "y": { "type": "number" },
+                            "width": { "type": "number" },
+                            "height": { "type": "number" }
+                        }
+                    },
+                    "size": {
+                        "type": "object",
+                        "description": "Absolute resize target in pixels",
+                        "properties": {
+                            "width": { "type": "integer" },
+                            "height": { "type": "integer" }
+                        }
+                    },
+                    "resample": {
+                        "type": "string",
+                        "enum": ["nearest", "bilinear", "bicubic", "gaussian", "lanczos"]
+                    },
+                    "request": { "type": "object", "description": "Full ViewerEditRequest for 'apply'" }
+                }
+            }),
+        },
+        McpToolDef {
+            name: "viewer_export".to_owned(),
+            description: "Export the current image with edits baked in; a .pdf path renders a PDF page".to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "required": ["output"],
+                "properties": {
+                    "output": { "type": "string" },
+                    "format": {
+                        "type": "string",
+                        "enum": ["png", "jpeg", "webp", "tiff", "bmp", "tga", "qoi", "pdf"]
+                    },
+                    "quality": { "type": "integer" },
+                    "edits": { "type": "object", "description": "ViewerEditRequest" },
+                    "paper": { "type": "string", "enum": ["a4", "letter", "fit_to_image"] },
+                    "fit": { "type": "string", "enum": ["contain", "cover", "stretch"] },
+                    "margin_pt": { "type": "number" }
+                }
+            }),
+        },
+        McpToolDef {
+            name: "viewer_print".to_owned(),
+            description: "Render the current image to PDF and submit it to a CUPS queue via lp".to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "printer": { "type": "string" },
+                    "pdf_path": { "type": "string" },
+                    "edits": { "type": "object", "description": "ViewerEditRequest" },
+                    "paper": { "type": "string", "enum": ["a4", "letter", "fit_to_image"] },
+                    "fit": { "type": "string", "enum": ["contain", "cover", "stretch"] },
+                    "margin_pt": { "type": "number" }
+                }
+            }),
+        },
+        McpToolDef {
+            name: "viewer_printers".to_owned(),
+            description: "List CUPS destinations discovered via lpstat (refresh re-reads the queues)".to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "properties": { "refresh": { "type": "boolean" } }
+            }),
+        },
         window_resize_tool_def("viewer_resize_window"),
         window_control_tool_def("viewer_window_control"),
     ];
@@ -1557,6 +2107,8 @@ async fn run_mcp_bridge(socket: PathBuf, timeout_ms: u64) -> Result<(), String> 
                         "filmstrip_status" => ViewerQuery::FilmstripStatus,
                         "viewport_diagnostics" => ViewerQuery::ViewportDiagnostics,
                         "plugins" => ViewerQuery::Plugins,
+                        "edits" => ViewerQuery::Edits,
+                        "print_destinations" => ViewerQuery::PrintDestinations,
                         "config" => ViewerQuery::Config,
                         "supported_formats" => ViewerQuery::SupportedFormats,
                         "schema" => ViewerQuery::Schema,
@@ -1701,6 +2253,205 @@ async fn run_mcp_bridge(socket: PathBuf, timeout_ms: u64) -> Result<(), String> 
                     let env = Envelope::new(next_req_id("mcp-region"), ClientKind::Mcp, cmd);
                     mcp_ipc_result(
                         send_req(&sock, &Req::Dispatch { envelope: env }, timeout_ms).await,
+                    )
+                }
+                "viewer_edit" => {
+                    let action = args.get("action").and_then(Value::as_str).unwrap_or("undo");
+                    let command = match action {
+                        "rotate" => {
+                            let degrees = args.get("degrees").and_then(Value::as_u64).unwrap_or(90);
+                            if !matches!(degrees, 90 | 180 | 270) {
+                                return mcp_text_result(
+                                    format!("invalid degrees {degrees}: expected 90, 180, or 270"),
+                                    true,
+                                );
+                            }
+                            ViewerCommand::ApplyEditStep {
+                                op: ViewerEditOp::Rotate {
+                                    quarters: (degrees / 90) as u8,
+                                },
+                            }
+                        }
+                        "flip" => ViewerCommand::ApplyEditStep {
+                            op: match args
+                                .get("axis")
+                                .and_then(Value::as_str)
+                                .unwrap_or("horizontal")
+                            {
+                                "vertical" => ViewerEditOp::FlipVertical,
+                                _ => ViewerEditOp::FlipHorizontal,
+                            },
+                        },
+                        "crop" => {
+                            let rect = args.get("rect").cloned().unwrap_or_default();
+                            let num = |key: &str, default: f32| {
+                                rect.get(key)
+                                    .and_then(Value::as_f64)
+                                    .map(|v| v as f32)
+                                    .unwrap_or(default)
+                            };
+                            ViewerCommand::ApplyEditStep {
+                                op: ViewerEditOp::Crop {
+                                    x: num("x", 0.0),
+                                    y: num("y", 0.0),
+                                    width: num("width", 1.0),
+                                    height: num("height", 1.0),
+                                },
+                            }
+                        }
+                        "resize" => {
+                            let size = args.get("size").cloned().unwrap_or_default();
+                            let dim =
+                                |key: &str| size.get(key).and_then(Value::as_u64).map(|v| v as u32);
+                            ViewerCommand::ApplyEditStep {
+                                op: ViewerEditOp::Resize {
+                                    width: dim("width").unwrap_or(1),
+                                    height: dim("height").unwrap_or(1),
+                                    resample: match args
+                                        .get("resample")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("bilinear")
+                                    {
+                                        "nearest" => ViewerResample::Nearest,
+                                        "bicubic" => ViewerResample::Bicubic,
+                                        "gaussian" => ViewerResample::Gaussian,
+                                        "lanczos" => ViewerResample::Lanczos,
+                                        _ => ViewerResample::Bilinear,
+                                    },
+                                },
+                            }
+                        }
+                        "undo" => ViewerCommand::UndoEdit,
+                        "redo" => ViewerCommand::RedoEdit,
+                        "reset" => ViewerCommand::ResetEdits,
+                        "apply" => {
+                            let raw = args.get("request").cloned().unwrap_or_default();
+                            match serde_json::from_value::<ViewerEditRequest>(raw) {
+                                Ok(request) => ViewerCommand::ApplyEdits { request },
+                                Err(e) => {
+                                    return mcp_text_result(
+                                        format!("invalid ViewerEditRequest: {e}"),
+                                        true,
+                                    );
+                                }
+                            }
+                        }
+                        other => {
+                            return mcp_text_result(format!("unknown edit action '{other}'"), true);
+                        }
+                    };
+                    let env = Envelope::new(next_req_id("mcp-edit"), ClientKind::Mcp, command);
+                    mcp_ipc_result(
+                        send_req(&sock, &Req::Dispatch { envelope: env }, timeout_ms).await,
+                    )
+                }
+                "viewer_export" => {
+                    let Some(output) = args.get("output").and_then(Value::as_str) else {
+                        return mcp_text_result("missing 'output' path".to_owned(), true);
+                    };
+                    let path = PathBuf::from(output);
+                    let format = match args.get("format").and_then(Value::as_str) {
+                        Some("png") => ViewerExportFormat::Png,
+                        Some("jpeg" | "jpg") => ViewerExportFormat::Jpeg,
+                        Some("webp") => ViewerExportFormat::Webp,
+                        Some("tiff" | "tif") => ViewerExportFormat::Tiff,
+                        Some("bmp") => ViewerExportFormat::Bmp,
+                        Some("tga") => ViewerExportFormat::Tga,
+                        Some("qoi") => ViewerExportFormat::Qoi,
+                        Some("pdf") => ViewerExportFormat::Pdf,
+                        _ => ViewerExportFormat::from_path(&path),
+                    };
+                    let edits = match args.get("edits").cloned() {
+                        Some(raw) => match serde_json::from_value::<ViewerEditRequest>(raw) {
+                            Ok(request) => request,
+                            Err(e) => {
+                                return mcp_text_result(
+                                    format!("invalid ViewerEditRequest: {e}"),
+                                    true,
+                                );
+                            }
+                        },
+                        None => ViewerEditRequest::default(),
+                    };
+                    let request = ViewerExportRequest {
+                        path: output.to_owned(),
+                        format,
+                        quality: args
+                            .get("quality")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(90)
+                            .clamp(10, 100) as u8,
+                        layout: pdf_layout_from_mcp(&args),
+                        edits,
+                    };
+                    let env = Envelope::new(
+                        next_req_id("mcp-export"),
+                        ClientKind::Mcp,
+                        ViewerCommand::ExportImage { request },
+                    );
+                    mcp_ipc_result(
+                        send_req(&sock, &Req::Dispatch { envelope: env }, timeout_ms).await,
+                    )
+                }
+                "viewer_print" => {
+                    let edits = match args.get("edits").cloned() {
+                        Some(raw) => match serde_json::from_value::<ViewerEditRequest>(raw) {
+                            Ok(request) => request,
+                            Err(e) => {
+                                return mcp_text_result(
+                                    format!("invalid ViewerEditRequest: {e}"),
+                                    true,
+                                );
+                            }
+                        },
+                        None => ViewerEditRequest::default(),
+                    };
+                    let request = ViewerPrintRequest {
+                        printer: args
+                            .get("printer")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
+                        pdf_path: args
+                            .get("pdf_path")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
+                        layout: pdf_layout_from_mcp(&args),
+                        edits,
+                        pages: None,
+                    };
+                    let env = Envelope::new(
+                        next_req_id("mcp-print"),
+                        ClientKind::Mcp,
+                        ViewerCommand::PrintImage { request },
+                    );
+                    mcp_ipc_result(
+                        send_req(&sock, &Req::Dispatch { envelope: env }, timeout_ms).await,
+                    )
+                }
+                "viewer_printers" => {
+                    let refresh = args
+                        .get("refresh")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let env = Envelope::new(
+                        next_req_id("mcp-printers"),
+                        ClientKind::Mcp,
+                        ViewerCommand::PrintDestinations { refresh },
+                    );
+                    if let Err(e) =
+                        send_req(&sock, &Req::Dispatch { envelope: env }, timeout_ms).await
+                    {
+                        return mcp_text_result(e, true);
+                    }
+                    mcp_ipc_result(
+                        send_req(
+                            &sock,
+                            &Req::Query {
+                                query: ViewerQuery::PrintDestinations,
+                            },
+                            timeout_ms,
+                        )
+                        .await,
                     )
                 }
                 "viewer_screenshot" => {

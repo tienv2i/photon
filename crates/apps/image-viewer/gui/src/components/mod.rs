@@ -6,8 +6,11 @@
 
 pub mod canvas_stage;
 pub mod color_panel;
+pub mod export_dialog;
 pub mod filmstrip;
 pub mod inspector_panel;
+pub mod quick_edit_panel;
+pub mod quick_edit_preview;
 pub mod region_mapper;
 pub mod region_overlay;
 pub mod region_panel;
@@ -60,6 +63,12 @@ pub enum ViewerUiIntent {
     CopyRegionText,
     /// Show/hide the OCR & Translate sidebar card stack.
     ToggleRegionPanel,
+    /// Show/hide the Quick Edit (rotate / flip / crop / resize) sidebar card.
+    ToggleQuickEditPanel,
+    /// Open the Export / Print modal on the Export tab.
+    OpenExportDialog,
+    /// Open the Export / Print modal on the Print tab.
+    OpenPrintDialog,
     /// Marquee drag was below the minimum edge (`24pt`); nothing was submitted.
     RegionSelectionTooSmall,
     /// The current layout (Dual / Vertical) has no region mapper yet.

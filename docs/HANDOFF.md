@@ -6,11 +6,11 @@
 
 - **Mục tiêu hiện tại**: Viewer Plugin Engine + OCR & Translate region plugin (Phase A–J) trên nhánh `feat/viewer-plugin-engine`: L1/L2 plugin contracts + lazy process runner ở `photon-framework`, và `viewer-{protocol,core,host,headless,cli,gui}` tiêu thụ qua đúng ranh giới 6-crate (`0%` GUI ở `protocol/core/host/headless`, `0%` decoder + `fw-runtime` ở `cli`).
 - **Repository chính**: `/home/huynhat/Projects/photon` (`origin`: `git@github.com:tienv2i/photon`)
-  - `main`: `0.1.7-dev` (đồng bộ `Cargo.lock` tới `photon-framework`, CI, `Application-Driven Parallel Development`)
+  - `main`: `0.1.7-dev` — Viewer Quick Edit + Export/Print (head này), `Cargo.lock` khóa `photon-framework#50e9625`
   - `feat/viewer-plugin-engine`: Phase E–J (region plugin) — `Cargo.lock` khóa `photon-framework#2a9a67ab`, `[patch]` đã tắt
   - `legacy`: **`8422969`** (pushed lên `origin/legacy` — bảo toàn mã nguồn `iced`/`wgpu` cũ)
   - `wip-legacy`: **`db98bf6`** (nhánh local bảo toàn dirty edits cũ trước khi tách)
-- **Repository nền tảng (sibling)**: `/home/huynhat/Projects/photon-framework` (`main`, `0.1.7-dev`, thuần 8 L1 + 5 L2 crates + CI Linux/Windows), head `2a9a67a` (plugin contracts + `fw-shell` discovery/process + `comp-egui-kit::plugin_ui`).
+- **Repository nền tảng (sibling)**: `/home/huynhat/Projects/photon-framework` (`main`, `0.1.7-dev`, thuần 8 L1 + 5 L2 crates + CI Linux/Windows), head `50e9625` (`size_binding`, `size_presets`, `comp-image::edit` + PDF, dialog clamp, `Icon::Print`/`Icon::Resize`).
 - **Working tree**: Đã chuẩn hóa đồng bộ `photon-framework` và `photon` (`.cargo/config.toml` giữ `[patch]` tắt mặc định, `Cargo.lock` khóa commit Git mới nhất của `photon-framework`).
 
 ## 2. Việc đã hoàn thành
@@ -34,6 +34,15 @@
 - **`photon-image-editor`** (`crates/apps/image-editor/*`):
   - Hoàn tất Phase 9A–9E: đa tài liệu, `256×256` sparse CoW `TiledSurface`/`TiledMask` (`0 B` cho layer rỗng `16K`), 7 W3C Straight-RGBA8 blend modes, mask liên kết/ngắt liên kết & clipping chains, `TilePixelDelta` + `gesture_id` Undo/Redo, `CompositorWorker` + `CpuCompositeCache` + `512×512` GPU tiles (`0` idle uploads, `0` recomposite khi rename/pan/zoom), `.ora` round-trip, `.psd` stack import, Save/Export nguyên tử `.tmp`/`.bak` (chặn silent flatten & source overwrite), Settings staged draft.
 
+  - **Quick Edit + Export / Print (Viewer)**:
+    - `viewer-protocol::edit` — `ViewerEditOp` (`Rotate`/`FlipHorizontal`/`FlipVertical`/`Crop`/`Resize`), `ViewerEditStack/State` (undo/redo + `revision`), `ViewerResample`, `ViewerExportRequest/Result`, `ViewerPdfLayout`/`PdfPaper`/`PdfFit`, `ViewerPrintRequest`/`Destination`, `ViewerExportJournalEntry` (`checksum()` FNV-1a 64, gồm cả `color`), `ViewerColorAdjust` (mirror DTO không phụ thuộc `comp-image`).
+    - `viewer-core::edit` — `render_edited`, `export_image`, `export_pdf_pages`, `print_image`, `discover_print_destinations` (CUPS `lpstat -a`/`-d`), `write_export_file` (`tmp`+`bak` nguyên tử), `color_params_of`/`requested_color`. `effective_export_request`/`effective_print_request` luôn merge committed stack với op của caller rồi `sanitized()`, nên GUI/CLI chỉ gửi phần chưa apply.
+    - `viewer-{host,headless,cli}` — one-shot `--export`/`--print`/`--printers`/`--rotate`/`--flip`/`--crop`/`--resize`, `viewerctl edit|export|print|printers`, MCP `viewer_edit`/`viewer_export`/`viewer_print`/`viewer_printers`.
+    - `viewer-gui` — sidebar `Quick Edit` (`Q`): Transform là **hàng icon apply ngay** (rotate CCW/CW/180, flip H/V, undo, redo); Crop = `X`/`Y` + binder + 9 preset tỷ lệ + `Free` + `Apply Crop`; Resize = binder + `LoRA [1024|768]` + 9 bucket + `Filter` + `Apply Resize`. **Mỗi tool Apply riêng**, không rò giá trị chéo. Ngoài Single view hoặc với container (`.cbz`/`.zip`/`.pdf`) panel bị vô hiệu kèm giải thích. Preview canvas render off-thread (`PREVIEW_MAX_EDGE = 3072`), overlay không bake pixel.
+    - **Quick action `QuickEdit`** (`ViewerQuickActionId::QuickEdit` + `ToolbarAction::QuickEdit`, icon `Crop`), độc quyền với Color & Light; hiện trạng thái lưu ở `ViewerUiState::show_quick_edit_panel`.
+    - **Title bar debug**: `sync_debug_title()` nối `[W × H]` **chỉ ở `debug_assertions`**, release không đụng title.
+    - L2 mới: `comp-egui-kit::size_binding` (bind Width/Height/Ratio, **luôn đúng 2 lock**, cycle `Width → Height → Ratio`; ratio free-text `16:9`/`1/2`/`0.2`), `size_presets` (`RATIO_PRESETS` 9 tỷ lệ + `LORA_1024`/`LORA_768` bucket chia hết cho 64, chọn tier theo **diện tích pixel**), `dialogs::clamp_dialog_rect` (sửa lệch biên dialog vs title bar khi cửa sổ thu nhỏ).
+
 ## 3. Quyết định Kiến trúc & Invariant Không được Vi phạm
 
 1. **Tiêu thụ L1/L2 qua Cargo Git Dependency**: [Cargo.toml](../Cargo.toml) trỏ 13 crates `fw-*`/`comp-*` về `https://github.com/tienv2i/photon-framework.git`. Khi sửa L1/L2 song song local, bật comment `[patch."https://github.com/tienv2i/photon-framework.git"]` ở [`.cargo/config.toml`](../.cargo/config.toml), sau đó push `photon-framework` và bỏ `[patch]` trước khi commit `photon`.
@@ -56,8 +65,12 @@
 
 ## 5. Trạng thái Build/Test & Lệnh Kiểm chứng
 
-- **Kết quả thực tế (`0.1.7-dev`, nhánh `feat/viewer-plugin-engine`, `Cargo.lock` khóa `photon-framework#2a9a67ab`, bản `dev`)**:
-  - `just check` + `cargo check --locked --workspace --all-targets`: **PASS** (`18` L3 crates, workspace `106` unit tests (`viewer-core 22` / `viewer-gui 32` / `viewer-protocol 16`), `0` warnings, `clippy -D warnings` + `fmt` clean).
+- **Kết quả thực tế (`0.1.7-dev`, nhánh `main`, `Cargo.lock` khóa `photon-framework#50e9625`, bản `dev`)**:
+  - `python3 scripts/check_deps.py` + `cargo check --locked --workspace --all-targets`: **PASS** (`18` L3 crates, `0` warnings).
+  - `cargo fmt --all -- --check` + `cargo clippy --workspace --all-targets -- -D warnings` + `cargo test --workspace`: **PASS** — **139 pass / 0 fail** trên bản Git dependency (không còn `[patch]`).
+  - `just install-dev viewer --with-headless`: **PASS** (`target/debug` → `~/.local/bin/photon-image-viewer-dev`).
+  - Headless smoke: export PNG `1280×960`; `--rotate 90 --crop 0.1,0.1,0.5,0.5 --export out.pdf` → PDF 1 trang hợp lệ có `MediaBox`.
+  - *Bản ghi cũ của nhánh `feat/viewer-plugin-engine` dưới đây vẫn giữ để tham chiếu lịch sử.*
   - `scripts/verify_viewer_ocr_translate.py`: **PASS** — headless OCR/Translate/OCR+Translate/fixture-fail/no-plugin/virtual-CBZ + GUI lazy discovery → sidebar tool arm → run → cancel → journal checksum.
   - `verify_phase5_glow_tiled_lod.py`: **PASS**. `verify_e2e_and_bench.py`, `verify_phase6_ux_reader_modes.py`, `verify_phase8_containers_and_streaming.py` fail **giống hệt bản `HEAD` sạch** trên VM này (cửa sổ bị WM thu về `529×690` → toolbar overflow/auto-hide, filmstrip không có texture; đã probe lại bằng script tạm trên `HEAD` sạch để xác nhận) → **không phải hồi quy của nhánh**; cần chạy lại trên máy có WM đủ lớn. `verify_phase4_open_and_formats.py` cần binary `magick` (không có trên VM).
   - `just build viewer`, `just build manager`, `just build editor`: **PASS** + live GUI smoke verification (Viewer `Edit` + `ZoomGroup`/`ActionGroup`/`NavGroup`, 3-app Companion Apps settings, Editor File/Edit menus) PASS.
@@ -68,7 +81,14 @@
   - `just build <viewer|manager|editor|all> --with-headless`
   - Chạy script `scripts/verify_*.py` tương ứng với app thay đổi.
 
-## 6. Việc đang làm dở & Vấn đề chờ User quyết định
+## 6. Nợ Test (2026-11-30)
+
+- **Chính sách phiên này**: agent **không tự test GUI**; mọi kiểm chứng giao diện do user làm. Ledger đầy đủ: [`docs/plans/viewer-quick-edit-test-debt.md`](plans/viewer-quick-edit-test-debt.md).
+- **Automation còn phải chạy**: `scripts/verify_viewer_quick_edit_export.py`, `scripts/verify_viewer_ocr_translate.py`, `scripts/verify_phase5_glow_tiled_lod.py`.
+- **Đã pass trên bản Git dependency `50e9625`**: `check_deps.py`, `cargo check --locked --workspace --all-targets`, `fmt`, `clippy -D warnings`, `cargo test --workspace` (**139 pass / 0 fail**); framework `fmt`/`clippy`/`test` (60 + 17).
+- **Điểm cần chốt**: Color & Light có `ViewerEditRequest::color` nhưng GUI vẫn gửi `color: None` và `ColorAdjustParams` nằm ở GUI app chứ không ở `ViewerCore` → export hiện **không** nướng màu. Hoặc chuyển params vào core, hoặc chốt màu chỉ để preview và ghi rõ trong dialog Export.
+
+## 7. Việc đang làm dở & Vấn đề chờ User quyết định
 
 - **Việc đang làm dở**: Nhánh `feat/viewer-plugin-engine` đã xanh ở `just check` + verify script riêng. Vòng toolbar Spring/icon-size đã commit nhưng **chưa push**; bug giao diện info-panel tự giãn khi text thiếu bề rộng **user yêu cầu tạm dừng** (sẽ tự sửa sau, không revert region work); còn lại các mục `[manual]` cần GUI thật (marquee drag trên canvas, progress badge, screenshot Dark/Light, DPI `1.25×`, mapping Dual/Vertical) và live preview debounce (Phase K/L).
 - **Kế hoạch đã ghi**:

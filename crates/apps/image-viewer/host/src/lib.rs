@@ -890,6 +890,145 @@ pub fn run_region_job_headless(
     }))
 }
 
+/// One-shot Quick Edit + Export request for headless runners & automation.
+#[derive(Debug, Clone)]
+pub struct HeadlessExportRequest {
+    pub path: PathBuf,
+    pub request: viewer_protocol::ViewerExportRequest,
+}
+
+/// One-shot Quick Edit + Print request for headless runners & automation.
+#[derive(Debug, Clone)]
+pub struct HeadlessPrintRequest {
+    pub path: PathBuf,
+    pub request: viewer_protocol::ViewerPrintRequest,
+}
+
+/// Open `path` inside an isolated in-memory core and return the exported/printed report.
+///
+/// Dispatches the very same `ExportImage` / `PrintImage` commands the GUI and `viewerctl` use,
+/// so the pixel pipeline, edit stack, PDF writer, and CUPS handoff never fork per caller.
+fn run_export_or_print_headless(
+    profile: Option<&str>,
+    sandbox_dir: Option<PathBuf>,
+    limits: DecodeLimits,
+    path: &Path,
+    command: ViewerCommand,
+) -> Result<serde_json::Value, String> {
+    let frames = SharedFrameStore::new();
+    let mut opts = viewer_core::ViewerCoreOptions {
+        limits_override: Some(limits),
+        plugin_snapshot_root: headless_snapshot_root(profile, sandbox_dir),
+        ..Default::default()
+    };
+    opts.config = opts.config.sanitized();
+
+    let mut core = ViewerCore::with_options(opts, frames.clone(), None);
+    let path_str = path.to_string_lossy().into_owned();
+    let open = core.apply_sync_for_replay(Envelope::new(
+        "headless-open",
+        ClientKind::Cli,
+        ViewerCommand::Open {
+            path: path_str.clone(),
+        },
+    ));
+    if !open.ok {
+        return Err(format!(
+            "cannot open {path_str}: {}",
+            open.error
+                .map(|e| format!("{}: {}", e.code, e.message))
+                .unwrap_or_else(|| "unknown error".to_owned())
+        ));
+    }
+    let state = core.state().clone();
+    if state.load_status != viewer_protocol::LoadStatus::Ready {
+        return Err(format!(
+            "image is not ready: {:?}",
+            state
+                .last_error
+                .map(|e| format!("{}: {}", e.code, e.message))
+        ));
+    }
+
+    let response =
+        core.apply_sync_for_replay(Envelope::new("headless-export", ClientKind::Cli, command));
+    let revision = response.revision;
+    let data = response.data.unwrap_or_default();
+    if !response.ok {
+        return Err(format!(
+            "export rejected: {}",
+            response
+                .error
+                .map(|e| format!("{}: {}", e.code, e.message))
+                .unwrap_or_else(|| "unknown error".to_owned())
+        ));
+    }
+    let final_state = core.state().clone();
+    let mut report = data;
+    if let serde_json::Value::Object(ref mut map) = report {
+        map.insert("status".to_owned(), serde_json::json!("done"));
+        map.insert("path".to_owned(), serde_json::json!(path_str));
+        map.insert(
+            "virtual_entry".to_owned(),
+            serde_json::json!(core.current_entry_is_virtual()),
+        );
+        map.insert("revision".to_owned(), serde_json::json!(revision));
+        map.insert(
+            "content_generation".to_owned(),
+            serde_json::json!(final_state.content_generation),
+        );
+        map.insert(
+            "edit".to_owned(),
+            serde_json::to_value(&final_state.edit).unwrap_or_default(),
+        );
+    }
+    Ok(report)
+}
+
+/// Decode `path` and export it (edits + view transform baked in) without starting IPC.
+pub fn run_export_headless(
+    profile: Option<&str>,
+    sandbox_dir: Option<PathBuf>,
+    limits: DecodeLimits,
+    request: HeadlessExportRequest,
+) -> Result<serde_json::Value, String> {
+    run_export_or_print_headless(
+        profile,
+        sandbox_dir,
+        limits,
+        &request.path,
+        ViewerCommand::ExportImage {
+            request: request.request,
+        },
+    )
+}
+
+/// Decode `path` and print it (via CUPS `lp`) without starting IPC.
+pub fn run_print_headless(
+    profile: Option<&str>,
+    sandbox_dir: Option<PathBuf>,
+    limits: DecodeLimits,
+    request: HeadlessPrintRequest,
+) -> Result<serde_json::Value, String> {
+    run_export_or_print_headless(
+        profile,
+        sandbox_dir,
+        limits,
+        &request.path,
+        ViewerCommand::PrintImage {
+            request: request.request,
+        },
+    )
+}
+
+/// Advertised CUPS destinations (`lpstat`), for headless capability probes.
+pub fn run_print_destinations_headless() -> serde_json::Value {
+    serde_json::json!({
+        "status": "done",
+        "destinations": viewer_core::edit::discover_print_destinations(),
+    })
+}
+
 /// Replay a recorded `commands.jsonl` file inside an isolated in-memory `ViewerCore`
 /// without opening sockets or windows.
 pub fn replay_journal_file(

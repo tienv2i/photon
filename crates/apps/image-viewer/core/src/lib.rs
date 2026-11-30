@@ -4,6 +4,7 @@
 //!
 //! Shared identically by both `viewer-headless` and `viewer-gui` (`0%` GUI dependencies).
 
+pub mod edit;
 pub mod io_admission;
 pub mod plugin_host;
 
@@ -35,9 +36,9 @@ use tokio::sync::{Notify, watch};
 use viewer_protocol::MAX_SNAPSHOT_BYTES;
 use viewer_protocol::{
     FilmstripDiagnostics, ImageSummary, LoadStatus, RegionJobRequest, RegionJobStatus,
-    RegionToolState, ViewerCommand, ViewerConfig, ViewerEvent, ViewerQuery, ViewerState,
-    ViewerViewMode, ViewportDiagnostics, dual_spread_slots, protocol_schemas,
-    step_dual_spread_index,
+    RegionToolState, ViewerCommand, ViewerConfig, ViewerEditRequest, ViewerEvent,
+    ViewerExportRequest, ViewerPrintRequest, ViewerQuery, ViewerState, ViewerViewMode,
+    ViewportDiagnostics, dual_spread_slots, protocol_schemas, step_dual_spread_index,
 };
 
 pub const MIN_ZOOM: f32 = 0.05;
@@ -665,6 +666,92 @@ impl ViewerCore {
             .is_some_and(|p| VirtualEntryRef::parse(std::path::Path::new(p)).is_some())
     }
 
+    /// Full-resolution RGBA8 of the active frame, including the current view transform.
+    ///
+    /// Uses `pyramid[0]` for Tier-2 (Tiled LOD) images and the overview buffer otherwise, so an
+    /// export never silently downgrades a huge image. Returns `None` until the frame for the
+    /// current `content_generation` is published.
+    pub fn edit_source(&self) -> Option<edit::EditSource> {
+        let frame = self.frames.latest()?;
+        if frame.content_generation != self.state.content_generation {
+            return None;
+        }
+        let (width, height, rgba8) = if let Some(full) = frame
+            .image
+            .pyramid
+            .as_deref()
+            .and_then(|levels| levels.first())
+        {
+            (
+                full.width.max(1),
+                full.height.max(1),
+                full.rgba8.as_ref().clone(),
+            )
+        } else {
+            (
+                frame.image.overview_width.max(1),
+                frame.image.overview_height.max(1),
+                frame.image.rgba8.as_ref().clone(),
+            )
+        };
+        Some(
+            edit::EditSource::new(width, height, rgba8).with_view_transform(
+                self.state.rotation_deg,
+                self.state.flip_h,
+                self.state.flip_v,
+            ),
+        )
+    }
+
+    /// Fold the committed Quick Edit stack into an export request.
+    ///
+    /// Export renders *the image the user is looking at*, so the committed stack is always the
+    /// base and whatever the caller adds (`viewerctl export --rotate 90`, a staged panel draft)
+    /// is appended on top. Callers therefore never have to know the committed stack, and a GUI
+    /// that only sends its staged draft can never drop applied steps.
+    pub(crate) fn effective_export_request(
+        &self,
+        request: ViewerExportRequest,
+    ) -> ViewerExportRequest {
+        ViewerExportRequest {
+            edits: self.merge_committed_edits(request.edits),
+            ..request
+        }
+    }
+
+    /// [`Self::effective_export_request`] for the print/PDF path.
+    pub(crate) fn effective_print_request(
+        &self,
+        request: ViewerPrintRequest,
+    ) -> ViewerPrintRequest {
+        ViewerPrintRequest {
+            edits: self.merge_committed_edits(request.edits),
+            ..request
+        }
+    }
+
+    fn merge_committed_edits(&self, extra: ViewerEditRequest) -> ViewerEditRequest {
+        let mut ops = self.state.edit.stack.clone();
+        ops.extend(extra.ops);
+        ViewerEditRequest {
+            ops,
+            include_view_transform: extra.include_view_transform,
+            include_color_adjust: extra.include_color_adjust,
+            color: extra.color,
+        }
+        .sanitized()
+    }
+
+    /// Recompute the Quick Edit preview size + bump the texture-cache revision.
+    fn refresh_edit_state(&mut self) {
+        if let Some(source) = self.edit_source() {
+            edit::refresh_edit_state(&mut self.state.edit, &source);
+        } else {
+            self.state.edit.revision = self.state.edit.revision.wrapping_add(1);
+        }
+        self.state.revision += 1;
+    }
+
     /// Drop region overlay + in-flight job (image/page change, close, shutdown).
     pub(crate) fn clear_region_state(&mut self) {
         self.pending_region_job = None;
@@ -717,6 +804,9 @@ impl ViewerCore {
         let generation = self.state.content_generation;
         // New pixels supersede any region overlay/job from the previous image.
         self.clear_region_state();
+        // A different image must not inherit the previous Quick Edit stack.
+        let size = self.state.image_info.as_ref().map(|i| [i.width, i.height]);
+        self.state.edit = edit::reset_edit_state(size);
 
         match result {
             Ok(decoded) => {
@@ -1736,6 +1826,154 @@ impl AppCore for ViewerCore {
                 self.state.revision += 1;
                 CommandResponse::accepted(envelope.id, self.state.revision, "region-result-cleared")
             }
+            ViewerCommand::ApplyEditStep { op } => {
+                let Some(op) = op.sanitized() else {
+                    return CommandResponse::completed(envelope.id, self.state.revision);
+                };
+                self.state.edit.stack.push(op);
+                self.state.edit.redo.clear();
+                self.refresh_edit_state();
+                let mut resp = CommandResponse::completed(envelope.id, self.state.revision);
+                resp.data = Some(serde_json::json!({ "edit": self.state.edit }));
+                resp
+            }
+            ViewerCommand::ApplyEdits { request } => {
+                let sanitized = request.sanitized();
+                if sanitized.ops.is_empty() && self.state.edit.stack.is_empty() {
+                    return CommandResponse::failed(
+                        envelope.id,
+                        self.state.revision,
+                        ProtocolError::new(ERR_INVALID_REQUEST, "edit stack is empty"),
+                    );
+                }
+                self.state.edit.stack = sanitized.ops;
+                self.state.edit.redo.clear();
+                self.refresh_edit_state();
+                let mut resp = CommandResponse::completed(envelope.id, self.state.revision);
+                resp.data = Some(serde_json::json!({ "edit": self.state.edit }));
+                resp
+            }
+            ViewerCommand::UndoEdit => {
+                let Some(op) = self.state.edit.stack.pop() else {
+                    return CommandResponse::failed(
+                        envelope.id,
+                        self.state.revision,
+                        ProtocolError::new(ERR_INVALID_REQUEST, "nothing to undo"),
+                    );
+                };
+                self.state.edit.redo.push(op);
+                self.refresh_edit_state();
+                let mut resp = CommandResponse::completed(envelope.id, self.state.revision);
+                resp.data = Some(serde_json::json!({ "edit": self.state.edit }));
+                resp
+            }
+            ViewerCommand::RedoEdit => {
+                let Some(op) = self.state.edit.redo.pop() else {
+                    return CommandResponse::failed(
+                        envelope.id,
+                        self.state.revision,
+                        ProtocolError::new(ERR_INVALID_REQUEST, "nothing to redo"),
+                    );
+                };
+                self.state.edit.stack.push(op);
+                self.refresh_edit_state();
+                let mut resp = CommandResponse::completed(envelope.id, self.state.revision);
+                resp.data = Some(serde_json::json!({ "edit": self.state.edit }));
+                resp
+            }
+            ViewerCommand::ResetEdits => {
+                self.state.edit.stack.clear();
+                self.state.edit.redo.clear();
+                self.refresh_edit_state();
+                let mut resp =
+                    CommandResponse::accepted(envelope.id, self.state.revision, "edits-reset");
+                resp.data = Some(serde_json::json!({ "edit": self.state.edit }));
+                resp
+            }
+            ViewerCommand::ExportImage { request } => {
+                let Some(source) = self.edit_source() else {
+                    return CommandResponse::failed(
+                        envelope.id,
+                        self.state.revision,
+                        ProtocolError::new(ERR_NOT_READY, "image content is not ready"),
+                    );
+                };
+                let request = self.effective_export_request(request);
+                let color = edit::requested_color(&request.edits);
+                match edit::export_image(&source, &request, color.as_ref()) {
+                    Ok(result) => {
+                        let entry = edit::journal_entry_for_export(&result, None, color.as_ref());
+                        let checksum = entry.checksum();
+                        self.state.edit.last_export = Some(result.clone());
+                        self.state.revision += 1;
+                        let mut resp = CommandResponse::completed(envelope.id, self.state.revision);
+                        resp.message = Some(format!("exported:{}", result.path));
+                        resp.data = Some(serde_json::json!({
+                            "result": result,
+                            "journal": entry,
+                            "checksum": checksum,
+                        }));
+                        resp
+                    }
+                    Err(message) => CommandResponse::failed(
+                        envelope.id,
+                        self.state.revision,
+                        ProtocolError::new("io_error", message),
+                    ),
+                }
+            }
+            ViewerCommand::PrintImage { request } => {
+                let Some(source) = self.edit_source() else {
+                    return CommandResponse::failed(
+                        envelope.id,
+                        self.state.revision,
+                        ProtocolError::new(ERR_NOT_READY, "image content is not ready"),
+                    );
+                };
+                let request = self.effective_print_request(request);
+                let scratch = self.plugin_snapshot_root.join("print");
+                let color = edit::requested_color(&request.edits);
+                match edit::print_image(&source, &request, color.as_ref(), &scratch) {
+                    Ok((result, kept_pdf)) => {
+                        let entry = edit::journal_entry_for_export(
+                            &result,
+                            request.printer.as_deref(),
+                            color.as_ref(),
+                        );
+                        let checksum = entry.checksum();
+                        self.state.edit.last_export = Some(result.clone());
+                        self.state.revision += 1;
+                        let mut resp = CommandResponse::completed(envelope.id, self.state.revision);
+                        resp.message = Some("print-submitted".to_owned());
+                        resp.data = Some(serde_json::json!({
+                            "result": result,
+                            "journal": entry,
+                            "checksum": checksum,
+                            "printer": request.printer,
+                            "pdf_path": kept_pdf,
+                            "job": result.path,
+                        }));
+                        resp
+                    }
+                    Err(message) => CommandResponse::failed(
+                        envelope.id,
+                        self.state.revision,
+                        ProtocolError::new("toolchain_error", message),
+                    ),
+                }
+            }
+            ViewerCommand::PrintDestinations { refresh } => {
+                if refresh || self.state.print_destinations.is_none() {
+                    let dests = edit::discover_print_destinations();
+                    self.state.print_destinations = Some(dests);
+                }
+                self.state.revision += 1;
+                let mut resp = CommandResponse::completed(envelope.id, self.state.revision);
+                resp.data = Some(serde_json::json!({
+                    "destinations": self.state.print_destinations.clone().unwrap_or_default(),
+                }));
+                resp
+            }
             ViewerCommand::FocusWindow | ViewerCommand::ActivateWindow { .. } => {
                 CommandResponse::completed(envelope.id, self.state.revision)
             }
@@ -1783,6 +2021,11 @@ impl AppCore for ViewerCore {
             }
             ViewerQuery::Plugins => Ok(serde_json::to_value(
                 self.plugins.catalog().cloned().unwrap_or_default(),
+            )
+            .unwrap_or_default()),
+            ViewerQuery::Edits => Ok(serde_json::to_value(&self.state.edit).unwrap_or_default()),
+            ViewerQuery::PrintDestinations => Ok(serde_json::to_value(
+                self.state.print_destinations.clone().unwrap_or_default(),
             )
             .unwrap_or_default()),
             ViewerQuery::ViewportDiagnostics => {
@@ -2651,6 +2894,96 @@ mod tests {
         let png = encode_png_rgba8(64, 32, &pixels).unwrap();
         std::fs::write(&path, png).unwrap();
         path
+    }
+
+    #[test]
+    fn export_requests_always_include_the_committed_stack() {
+        use viewer_protocol::{ViewerEditOp, ViewerExportFormat, ViewerPdfLayout, ViewerResample};
+
+        let mut handle = ViewerCore::new(DecodeLimits::default(), SharedFrameStore::new(), None);
+        handle.state.edit.stack = vec![
+            ViewerEditOp::Rotate { quarters: 1 },
+            ViewerEditOp::FlipVertical,
+        ];
+
+        // A caller that only stages a crop still exports the two applied steps first.
+        let request = ViewerExportRequest {
+            path: "/tmp/out.png".to_owned(),
+            format: ViewerExportFormat::Png,
+            quality: 90,
+            layout: ViewerPdfLayout::default(),
+            edits: ViewerEditRequest {
+                ops: vec![ViewerEditOp::Crop {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 0.5,
+                    height: 0.5,
+                }],
+                include_view_transform: true,
+                include_color_adjust: true,
+                color: None,
+            },
+        };
+        let merged = handle.effective_export_request(request);
+        assert_eq!(
+            merged.edits.ops,
+            vec![
+                ViewerEditOp::Rotate { quarters: 1 },
+                ViewerEditOp::FlipVertical,
+                ViewerEditOp::Crop {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 0.5,
+                    height: 0.5,
+                },
+            ]
+        );
+
+        // An empty caller request still exports the committed stack (never a raw copy).
+        let plain = ViewerExportRequest {
+            path: "/tmp/out.png".to_owned(),
+            format: ViewerExportFormat::Png,
+            quality: 90,
+            layout: ViewerPdfLayout::default(),
+            edits: ViewerEditRequest::default(),
+        };
+        assert_eq!(
+            handle.effective_export_request(plain).edits.ops,
+            vec![
+                ViewerEditOp::Rotate { quarters: 1 },
+                ViewerEditOp::FlipVertical
+            ]
+        );
+
+        // Print goes through the same merge, so a printed page matches the exported one.
+        let printed = handle.effective_print_request(ViewerPrintRequest {
+            printer: None,
+            pdf_path: None,
+            layout: ViewerPdfLayout::default(),
+            edits: ViewerEditRequest {
+                ops: vec![ViewerEditOp::Resize {
+                    width: 100,
+                    height: 50,
+                    resample: ViewerResample::Nearest,
+                }],
+                include_view_transform: true,
+                include_color_adjust: true,
+                color: None,
+            },
+            pages: None,
+        });
+        assert_eq!(printed.edits.ops.len(), 3);
+
+        // Resetting the stack makes the merge a pass-through again.
+        handle.state.edit.stack.clear();
+        let after_reset = handle.effective_export_request(ViewerExportRequest {
+            path: "/tmp/out.png".to_owned(),
+            format: ViewerExportFormat::Png,
+            quality: 90,
+            layout: ViewerPdfLayout::default(),
+            edits: ViewerEditRequest::default(),
+        });
+        assert!(after_reset.edits.ops.is_empty());
     }
 
     #[test]

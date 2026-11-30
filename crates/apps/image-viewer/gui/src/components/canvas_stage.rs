@@ -30,6 +30,7 @@ use viewer_protocol::{
 };
 
 use super::ViewerUiIntent;
+use super::quick_edit_preview::{QuickEditPreviewCache, QuickEditPreviewCtx};
 use super::region_mapper::{MIN_REGION_EDGE_PT, RegionMapper};
 
 const MAX_READER_GPU_TEXTURES: usize = 16;
@@ -129,6 +130,8 @@ pub struct CanvasStageCtx<'a> {
     pub viewport_bg: egui::Color32,
     pub viewport_checkerboard: bool,
     pub aa_filter: egui::TextureFilter,
+    /// Committed Quick Edit preview (non-destructive Apply/Undo/Redo).
+    pub quick_edit_preview: &'a mut QuickEditPreviewCache,
 }
 
 pub struct CanvasStageOutcome {
@@ -171,6 +174,7 @@ pub fn render_canvas_stage(
         viewport_bg,
         viewport_checkerboard,
         aa_filter,
+        quick_edit_preview,
     } = stage;
     let ctx = ui.ctx().clone();
     let pal = active_palette(&ctx);
@@ -794,7 +798,80 @@ pub fn render_canvas_stage(
                                 frame_data.content_generation
                             };
 
-                            if let Some(pyramid) = &frame_data.image.pyramid {
+                            // Committed Quick Edit stack: paint the edited preview instead of the
+                            // decoded frame. `revision == 0` falls through to the untouched tiers.
+                            let editable_pixels: Option<&[u8]> = if let Some(pyramid) =
+                                &frame_data.image.pyramid
+                            {
+                                pyramid.first().map(|m| m.rgba8.as_slice())
+                            } else {
+                                Some(frame_data.image.rgba8.as_slice())
+                            };
+                            let editable_size = frame_data
+                                .image
+                                .pyramid
+                                .as_deref()
+                                .and_then(|levels| levels.first())
+                                .map(|m| [m.width.max(1), m.height.max(1)])
+                                .unwrap_or([
+                                    frame_data.image.overview_width.max(1),
+                                    frame_data.image.overview_height.max(1),
+                                ]);
+                            let edited_tex = quick_edit_preview.texture_for(
+                                &ctx,
+                                QuickEditPreviewCtx {
+                                    revision: state.edit.revision,
+                                    content_generation: state.content_generation,
+                                    source_size: Some(editable_size),
+                                    source: editable_pixels,
+                                    ops: &state.edit.stack,
+                                    rotation_deg: state.rotation_deg,
+                                    flip_h: state.flip_h,
+                                    flip_v: state.flip_v,
+                                    color_lut,
+                                },
+                            );
+
+                            if let Some((edited, [ew, eh])) = edited_tex {
+                                tiled_pool.clear();
+                                tex_cache.clear();
+                                if viewport_checkerboard {
+                                    paint_alpha_checkerboard(ui.painter(), canvas_rect, 12.0);
+                                }
+                                // The preview is already rotated / flipped / cropped, so the paint
+                                // call must not re-apply the display transform.
+                                let tf = paint_image_in_canvas_with_bg_fit_rect(
+                                    ui.painter(),
+                                    canvas_rect,
+                                    fit_rect,
+                                    edited,
+                                    [ew, eh],
+                                    state.zoom,
+                                    [state.pan_x, state.pan_y],
+                                    state.fit_to_window,
+                                    ppp,
+                                    false,
+                                    false,
+                                    0,
+                                    if viewport_checkerboard {
+                                        egui::Color32::TRANSPARENT
+                                    } else {
+                                        viewport_bg
+                                    },
+                                );
+                                active_image_rect = Some(tf.image_rect);
+                                effective_pixel_scale_out = tf.effective_scale * ppp;
+                                diagnostics.image_width = ew;
+                                diagnostics.image_height = eh;
+                                diagnostics.render_tier = "quick_edit_preview".to_owned();
+                                diagnostics.single_tex_uploads = 0;
+                                diagnostics.tiles_cached_gpu = 0;
+                                diagnostics.tiles_gpu_bytes = 0;
+                                if let Some(rect) = active_image_rect {
+                                    page_transform =
+                                        Some(RegionMapper::new(rect, false, false, 0));
+                                }
+                            } else if let Some(pyramid) = &frame_data.image.pyramid {
                                 tex_cache.clear();
                                 let tf = compute_viewport_transform_dpi(
                                     fit_rect,

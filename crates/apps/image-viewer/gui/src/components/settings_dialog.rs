@@ -153,6 +153,7 @@ fn viewer_quick_icon(id: ViewerQuickActionId) -> Icon {
         ViewerQuickActionId::Info => Icon::Info,
         ViewerQuickActionId::Inspector => Icon::Search,
         ViewerQuickActionId::Edit => Icon::Edit,
+        ViewerQuickActionId::QuickEdit => Icon::Crop,
         ViewerQuickActionId::BackToManager => Icon::ArrowLeft,
     }
 }
@@ -693,6 +694,7 @@ pub fn render_settings_dialog(
                                 ViewerQuickActionId::Info => "qa-info",
                                 ViewerQuickActionId::Inspector => "qa-inspector",
                                 ViewerQuickActionId::Edit => "qa-edit",
+                                ViewerQuickActionId::QuickEdit => "qa-quick-edit",
                                 ViewerQuickActionId::BackToManager => "qa-back-manager",
                             },
                             label: id.short_label(),

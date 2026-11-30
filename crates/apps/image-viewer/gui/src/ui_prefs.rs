@@ -37,6 +37,8 @@ pub struct ViewerUiPrefs {
     pub show_color_panel: bool,
     /// OCR & Translate sidebar visibility (session-scoped like the Color panel).
     pub show_region_panel: bool,
+    /// Quick Edit sidebar visibility (session-scoped like the Color panel).
+    pub show_quick_edit_panel: bool,
     /// Staged OCR language/live-policy edits from the Tool Options card.
     pub region: RegionOcrConfig,
     pub sidebar_order: Vec<String>,
@@ -101,6 +103,11 @@ impl ViewerUiPrefs {
             } else {
                 false
             },
+            show_quick_edit_panel: if cfg.window.remember_ui_state {
+                ui_state.show_quick_edit_panel
+            } else {
+                false
+            },
             region: cfg.region.clone().sanitized(),
             sidebar_order: if cfg.window.remember_ui_state {
                 ui_state.sidebar_order.clone()
@@ -157,6 +164,7 @@ impl ViewerUiPrefs {
                 show_filmstrip: self.show_filmstrip,
                 show_color_panel: self.show_color_panel,
                 show_region_panel: self.show_region_panel,
+                show_quick_edit_panel: self.show_quick_edit_panel,
                 sidebar_order: self.sidebar_order.clone(),
                 sidebar_collapsed: self.sidebar_collapsed.clone(),
                 sidebar_floating: self.sidebar_floating.clone(),
@@ -174,6 +182,7 @@ impl ViewerUiPrefs {
                 show_filmstrip: false,
                 show_color_panel: false,
                 show_region_panel: false,
+                show_quick_edit_panel: false,
                 sidebar_order: Vec::new(),
                 sidebar_collapsed: Vec::new(),
                 sidebar_floating: None,

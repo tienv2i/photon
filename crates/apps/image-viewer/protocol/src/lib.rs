@@ -4,6 +4,7 @@
 //! Zero runtime, image decoder, or GUI dependencies.
 
 pub mod config;
+pub mod edit;
 pub mod plugin;
 
 use std::path::Path;
@@ -20,6 +21,12 @@ pub use config::{
     VIEWER_CONFIG_VERSION, ViewerCompanionAppsConfig, ViewerConfig, ViewerQuickActionConfig,
     ViewerQuickActionId, ViewerUiState, ViewerViewMode, ViewportBackground, ViewportDiagnostics,
     WindowConfig, WindowInstanceMode,
+};
+pub use edit::{
+    ViewerColorAdjust, ViewerEditOp, ViewerEditRequest, ViewerEditState, ViewerExportFormat,
+    ViewerExportJournalEntry, ViewerExportRequest, ViewerExportResult, ViewerPdfFit,
+    ViewerPdfLayout, ViewerPdfPaper, ViewerPrintDestination, ViewerPrintRequest, ViewerResample,
+    view_transform_ops,
 };
 pub use plugin::{
     MAX_SNAPSHOT_BYTES, MAX_SNAPSHOT_EDGE, MIN_REGION_EDGE_PT, PREVIEW_DEBOUNCE_MS,
@@ -123,6 +130,12 @@ pub struct ViewerState {
     /// Discovered plugin catalog; `None` until the first `PluginList` (keeps boot lazy).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plugin_catalog: Option<ViewerPluginCatalog>,
+    /// Quick Edit stack (`rotate`/`flip`/`crop`/`resize`) with undo/redo tails.
+    #[serde(default)]
+    pub edit: ViewerEditState,
+    /// Discovered CUPS destinations; `None` until the first `PrintDestinations`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub print_destinations: Option<Vec<ViewerPrintDestination>>,
 }
 
 fn default_true_bool() -> bool {
@@ -163,6 +176,8 @@ impl Default for ViewerState {
             region_show_ocr: true,
             region_show_translation: true,
             plugin_catalog: None,
+            edit: ViewerEditState::default(),
+            print_destinations: None,
         }
     }
 }
@@ -308,6 +323,33 @@ pub enum ViewerCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         config: Option<RegionOcrConfig>,
     },
+    /// Append one non-destructive Quick Edit step (`Rotate`/`Flip`/`Crop`/`Resize`).
+    ApplyEditStep {
+        op: ViewerEditOp,
+    },
+    /// Commit the staged edit request as the new Quick Edit stack.
+    ApplyEdits {
+        request: ViewerEditRequest,
+    },
+    /// Undo the last committed Quick Edit step.
+    UndoEdit,
+    /// Redo the last undone Quick Edit step.
+    RedoEdit,
+    /// Clear the Quick Edit stack and the redo tail.
+    ResetEdits,
+    /// Write the current image (edits + view transform baked) to `path`.
+    ExportImage {
+        request: ViewerExportRequest,
+    },
+    /// Render the image to PDF and submit it to a CUPS queue via `lp`.
+    PrintImage {
+        request: ViewerPrintRequest,
+    },
+    /// Discover CUPS destinations (`lpstat -a` / `lpstat -d`); never runs at boot.
+    PrintDestinations {
+        #[serde(default)]
+        refresh: bool,
+    },
     FocusWindow,
     ActivateWindow {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -344,6 +386,14 @@ impl ProtocolCommand for ViewerCommand {
             Self::CancelRegionJob { .. } => "cancel_region_job",
             Self::ClearRegionResult => "clear_region_result",
             Self::SetRegionOptions { .. } => "set_region_options",
+            Self::ApplyEditStep { .. } => "apply_edit_step",
+            Self::ApplyEdits { .. } => "apply_edits",
+            Self::UndoEdit => "undo_edit",
+            Self::RedoEdit => "redo_edit",
+            Self::ResetEdits => "reset_edits",
+            Self::ExportImage { .. } => "export_image",
+            Self::PrintImage { .. } => "print_image",
+            Self::PrintDestinations { .. } => "print_destinations",
             Self::FocusWindow => "focus_window",
             Self::ActivateWindow { .. } => "activate_window",
         }
@@ -361,10 +411,17 @@ impl ProtocolCommand for ViewerCommand {
     /// skips them instead of pretending a missing plugin produced the recorded outcome. Pure
     /// region state edits (`set_region_tool`, `set_region_options`, `clear_region_result`)
     /// stay replayable so a journal still reproduces the sidebar/overlay state.
+    /// Export/print write files and hand work to external printers, so they are excluded the
+    /// same way plugin discovery and region jobs are. Pure stack edits stay replayable.
     fn is_replayable(&self) -> bool {
         !matches!(
             self,
-            Self::PluginList { .. } | Self::RunRegionJob { .. } | Self::CancelRegionJob { .. }
+            Self::PluginList { .. }
+                | Self::RunRegionJob { .. }
+                | Self::CancelRegionJob { .. }
+                | Self::ExportImage { .. }
+                | Self::PrintImage { .. }
+                | Self::PrintDestinations { .. }
         )
     }
 }
@@ -382,6 +439,10 @@ pub enum ViewerQuery {
     SupportedFormats,
     /// Discovered plugin catalog (`None` until the first `PluginList`, keeps boot lazy).
     Plugins,
+    /// Quick Edit stack + last export result.
+    Edits,
+    /// Discovered CUPS destinations (`None` until the first `PrintDestinations`).
+    PrintDestinations,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -430,6 +491,14 @@ pub fn protocol_schemas() -> serde_json::Value {
         "plugin_catalog": schemars::schema_for!(ViewerPluginCatalog),
         "region_job_request": schemars::schema_for!(RegionJobRequest),
         "region_result": schemars::schema_for!(ViewerRegionResult),
+        "edit_op": schemars::schema_for!(ViewerEditOp),
+        "edit_request": schemars::schema_for!(ViewerEditRequest),
+        "edit_state": schemars::schema_for!(ViewerEditState),
+        "export_request": schemars::schema_for!(ViewerExportRequest),
+        "export_result": schemars::schema_for!(ViewerExportResult),
+        "print_request": schemars::schema_for!(ViewerPrintRequest),
+        "print_destination": schemars::schema_for!(ViewerPrintDestination),
+        "pdf_layout": schemars::schema_for!(ViewerPdfLayout),
     })
 }
 

@@ -87,6 +87,7 @@ pub enum ToolbarAction {
     ColorAdjust,
     Info,
     Inspector,
+    QuickEdit,
     Edit,
     BackToManager,
     Settings,
@@ -94,7 +95,7 @@ pub enum ToolbarAction {
 
 // Progressive 1-by-1 demotion priority order (unpinned actions collapse first in this order,
 // followed by prioritized (`pinned`) actions if extreme narrow widths require further hiding).
-const DEMOTION_ORDER: [ToolbarAction; 25] = [
+const DEMOTION_ORDER: [ToolbarAction; 26] = [
     ToolbarAction::ReaderOptions,
     ToolbarAction::Inspector,
     ToolbarAction::Info,
@@ -115,6 +116,7 @@ const DEMOTION_ORDER: [ToolbarAction; 25] = [
     ToolbarAction::ZoomOut,
     ToolbarAction::ZoomIn,
     ToolbarAction::Edit,
+    ToolbarAction::QuickEdit,
     ToolbarAction::BackToManager,
     ToolbarAction::Fullscreen,
     ToolbarAction::Prev,
@@ -150,6 +152,7 @@ const fn action_to_quick_id(act: ToolbarAction) -> Option<ViewerQuickActionId> {
         ToolbarAction::Info => Some(ViewerQuickActionId::Info),
         ToolbarAction::Inspector => Some(ViewerQuickActionId::Inspector),
         ToolbarAction::Edit => Some(ViewerQuickActionId::Edit),
+        ToolbarAction::QuickEdit => Some(ViewerQuickActionId::QuickEdit),
         ToolbarAction::BackToManager => Some(ViewerQuickActionId::BackToManager),
         ToolbarAction::Settings => None,
     }
@@ -228,6 +231,7 @@ const fn quick_id_to_actions(id: ViewerQuickActionId) -> &'static [ToolbarAction
         ViewerQuickActionId::Info => &[ToolbarAction::Info],
         ViewerQuickActionId::Inspector => &[ToolbarAction::Inspector],
         ViewerQuickActionId::Edit => &[ToolbarAction::Edit],
+        ViewerQuickActionId::QuickEdit => &[ToolbarAction::QuickEdit],
         ViewerQuickActionId::BackToManager => &[ToolbarAction::BackToManager],
     }
 }
@@ -661,6 +665,15 @@ fn describe_action(
             enabled: true,
             value: None,
         },
+        ToolbarAction::QuickEdit => ActionMeta {
+            semantic_id: "btn-quick-edit",
+            label: "Quick Edit Panel",
+            shortcut: "Q",
+            icon: Icon::Crop,
+            active: prefs.show_quick_edit_panel,
+            enabled: !dialog_open && state.current_path.is_some(),
+            value: None,
+        },
         ToolbarAction::Edit => ActionMeta {
             semantic_id: "btn-edit",
             label: "Edit Image",
@@ -761,6 +774,7 @@ fn emit_intent(
         ToolbarAction::ColorAdjust => intents.push(ViewerUiIntent::ToggleColorPanel),
         ToolbarAction::Info => intents.push(ViewerUiIntent::ToggleInfo),
         ToolbarAction::Inspector => intents.push(ViewerUiIntent::ToggleInspector),
+        ToolbarAction::QuickEdit => intents.push(ViewerUiIntent::ToggleQuickEditPanel),
         ToolbarAction::Edit => intents.push(ViewerUiIntent::EditImageRequested),
         ToolbarAction::BackToManager => intents.push(ViewerUiIntent::BackToManagerRequested),
         ToolbarAction::Settings => intents.push(ViewerUiIntent::WorkspaceMenuClicked {

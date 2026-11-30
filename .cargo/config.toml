@@ -2,7 +2,7 @@
 linker = "clang"
 rustflags = ["-C", "link-arg=-fuse-ld=lld"]
 
-# Uncomment for local co-development against a sibling `../photon-framework` checkout:
+# Local co-development against the sibling `../photon-framework` checkout.
 # [patch."https://github.com/tienv2i/photon-framework.git"]
 # fw-protocol = { path = "../photon-framework/crates/framework/fw-protocol" }
 # fw-storage = { path = "../photon-framework/crates/framework/fw-storage" }

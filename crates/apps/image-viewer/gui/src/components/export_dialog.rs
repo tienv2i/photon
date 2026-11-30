@@ -1,0 +1,845 @@
+//! Export / Save-as-PDF / Print modal.
+//!
+//! One dialog covers both entry points so the pixel pipeline, PDF layout controls, and CUPS
+//! destination list are shared. Everything here is a *staged draft*: `OK` emits either an
+//! `ExportImage` or a `PrintImage` command, and the actual encoding/writing happens in
+//! `viewer-core` so GUI, `viewerctl`, and headless produce identical bytes.
+
+use std::path::PathBuf;
+
+use comp_egui_kit::{
+    ButtonVariant, DialogAction, DialogFooterButton, DialogFooterSpec, FileFilterSpec,
+    SegmentOption, active_palette, modal_dialog_with_footer, segmented_control, setting_row,
+};
+use comp_egui_viewport::{SemanticCollector, ViewportSemanticNode};
+use egui::{Context, Ui};
+use viewer_protocol::{
+    ViewerCommand, ViewerEditRequest, ViewerExportFormat, ViewerExportRequest, ViewerPdfFit,
+    ViewerPdfLayout, ViewerPdfPaper, ViewerPrintDestination, ViewerPrintRequest, ViewerState,
+};
+
+use super::quick_edit_panel::QuickEditDraft;
+
+/// Source size of the current frame (`None` until the image is decoded).
+fn source_size(state: &ViewerState) -> Option<[u32; 2]> {
+    match state.load_status {
+        viewer_protocol::LoadStatus::Ready => {
+            state.image_info.as_ref().map(|i| [i.width, i.height])
+        }
+        _ => None,
+    }
+}
+
+/// Which operation the dialog performs on `OK`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportMode {
+    Export,
+    Print,
+}
+
+/// Staged dialog state (owned by `ViewerEguiApp`, never persisted).
+#[derive(Debug, Clone)]
+pub struct ExportDialogDraft {
+    pub mode: ExportMode,
+    pub output: String,
+    pub format: ViewerExportFormat,
+    pub quality: u8,
+    pub paper: ViewerPdfPaper,
+    pub fit: ViewerPdfFit,
+    pub margin_pt: f32,
+    /// Selected CUPS queue (`None` = system default).
+    pub printer: Option<String>,
+    /// Keep the generated PDF next to the image instead of a scratch file.
+    pub keep_pdf: bool,
+    /// Bake the viewer's display rotation/flip into the output.
+    pub include_view_transform: bool,
+    /// Bake the Color & Light session adjustments.
+    pub include_color_adjust: bool,
+    /// `true` once the user picked a destination manually, so we stop auto-filling.
+    pub output_edited: bool,
+}
+
+impl Default for ExportDialogDraft {
+    fn default() -> Self {
+        Self {
+            mode: ExportMode::Export,
+            output: String::new(),
+            format: ViewerExportFormat::Png,
+            quality: 90,
+            paper: ViewerPdfPaper::A4,
+            fit: ViewerPdfFit::Contain,
+            margin_pt: 18.0,
+            printer: None,
+            keep_pdf: false,
+            include_view_transform: true,
+            include_color_adjust: true,
+            output_edited: false,
+        }
+    }
+}
+
+impl ExportDialogDraft {
+    /// Default output file for the active image: `<stem>-edited.<ext>` beside the source.
+    pub fn suggested_output(state: &ViewerState, format: ViewerExportFormat) -> String {
+        let source = state.current_path.as_deref().unwrap_or("image.png");
+        let path = PathBuf::from(source);
+        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("image");
+        let ext = format.extension();
+        let name = format!("{stem}-edited.{ext}");
+        match path.parent() {
+            Some(dir) if !dir.as_os_str().is_empty() => {
+                dir.join(name).to_string_lossy().into_owned()
+            }
+            _ => name,
+        }
+    }
+
+    /// Recompute `output` after a format change while the user has not typed a path.
+    pub fn refresh_suggested_path(&mut self, state: &ViewerState) {
+        if !self.output_edited {
+            self.output = Self::suggested_output(state, self.format);
+        }
+    }
+
+    pub fn layout(&self) -> ViewerPdfLayout {
+        ViewerPdfLayout {
+            paper: self.paper,
+            fit: self.fit,
+            margin_pt: self.margin_pt,
+        }
+        .sanitized()
+    }
+
+    /// Staged Quick Edit ops to add on top of the committed stack.
+    ///
+    /// `viewer-core` merges the committed stack itself (`effective_export_request`), so sending
+    /// only the staged draft can never duplicate or drop an applied step.
+    pub fn edit_request(&self, state: &ViewerState, staged: &QuickEditDraft) -> ViewerEditRequest {
+        ViewerEditRequest {
+            ops: crate::components::quick_edit_panel::staged_ops(staged, source_size(state)),
+            include_view_transform: self.include_view_transform,
+            include_color_adjust: self.include_color_adjust,
+            color: None,
+        }
+        .sanitized()
+    }
+
+    /// Build the command emitted on `OK` (or `None` when the draft is not actionable).
+    pub fn build_command(
+        &self,
+        state: &ViewerState,
+        staged: &QuickEditDraft,
+    ) -> Option<ViewerCommand> {
+        let edits = self.edit_request(state, staged);
+        let layout = self.layout();
+        match self.mode {
+            ExportMode::Export => {
+                if self.output.trim().is_empty() {
+                    return None;
+                }
+                Some(ViewerCommand::ExportImage {
+                    request: ViewerExportRequest {
+                        path: self.output.trim().to_owned(),
+                        format: self.format,
+                        quality: self.quality,
+                        layout,
+                        edits,
+                    },
+                })
+            }
+            ExportMode::Print => Some(ViewerCommand::PrintImage {
+                request: ViewerPrintRequest {
+                    printer: self.printer.clone(),
+                    pdf_path: self.keep_pdf.then(|| {
+                        default_print_pdf_path(&self.output, state.current_path.as_deref())
+                    }),
+                    layout,
+                    edits,
+                    pages: None,
+                },
+            }),
+        }
+    }
+}
+
+/// Native-dialog filters for the selected export format (active format first).
+pub fn file_filters(format: ViewerExportFormat) -> Vec<FileFilterSpec> {
+    let mut out = Vec::with_capacity(2);
+    out.push(FileFilterSpec {
+        name: format!("{} image", format.label()),
+        extensions: vec![format.extension().to_owned()],
+    });
+    let others: Vec<String> = ViewerExportFormat::ALL
+        .iter()
+        .filter(|f| **f != format)
+        .map(|f| f.extension().to_owned())
+        .collect();
+    out.push(FileFilterSpec {
+        name: "All supported images".to_owned(),
+        extensions: others,
+    });
+    out
+}
+
+fn default_print_pdf_path(output: &str, source: Option<&str>) -> String {
+    if !output.trim().is_empty() {
+        let path = PathBuf::from(output.trim());
+        if path.extension().and_then(|e| e.to_str()) == Some("pdf") {
+            return path.to_string_lossy().into_owned();
+        }
+        return path.with_extension("pdf").to_string_lossy().into_owned();
+    }
+    match source {
+        Some(source) => PathBuf::from(source)
+            .with_extension("pdf")
+            .to_string_lossy()
+            .into_owned(),
+        None => "photon-print.pdf".to_owned(),
+    }
+}
+
+/// What one frame of the dialog produced.
+#[derive(Debug, Default)]
+pub struct ExportDialogOutcome {
+    /// Command to dispatch (only on `OK`).
+    pub command: Option<ViewerCommand>,
+    /// The user pressed `Choose File…`; the caller should open a native Save-As picker.
+    pub browse_requested: bool,
+    /// The user dismissed the dialog (`Cancel` / close button): nothing to dispatch.
+    pub closed: bool,
+}
+
+/// Everything one frame of the dialog needs from the app.
+pub struct ExportDialogCtx<'a> {
+    /// Native Save-As picker state; `*open` is flipped by the dialog lifecycle.
+    pub open: &'a mut bool,
+    pub draft: &'a mut ExportDialogDraft,
+    pub state: &'a ViewerState,
+    /// Staged (unapplied) Quick Edit draft, exported in addition to the committed stack.
+    pub staged: &'a QuickEditDraft,
+    /// Discovered CUPS queues (`None` until `PrintDestinations` resolves).
+    pub destinations: Option<&'a [ViewerPrintDestination]>,
+    pub cups_available: bool,
+}
+
+/// Draw the dialog. Returns what the caller should act on this frame.
+pub fn render_export_dialog(
+    ctx: &Context,
+    dialog: ExportDialogCtx<'_>,
+    semantics: &mut SemanticCollector,
+) -> Option<ExportDialogOutcome> {
+    let ExportDialogCtx {
+        open,
+        draft,
+        state,
+        staged,
+        destinations,
+        cups_available,
+    } = dialog;
+    let pal = active_palette(ctx);
+    let title = match draft.mode {
+        ExportMode::Export => "Export Image",
+        ExportMode::Print => "Print Image",
+    };
+    let ok_label = match draft.mode {
+        ExportMode::Export => "Export",
+        ExportMode::Print => "Print",
+    };
+    let footer = DialogFooterSpec {
+        left_buttons: vec![DialogFooterButton::new(
+            DialogAction::RestoreDefault,
+            "Reset",
+            ButtonVariant::Secondary,
+        )],
+        right_buttons: vec![
+            DialogFooterButton::new(DialogAction::Ok, ok_label, ButtonVariant::Primary),
+            DialogFooterButton::new(DialogAction::Cancel, "Cancel", ButtonVariant::Secondary),
+        ],
+    };
+    let mut draft_out = draft.clone();
+    let mut body = BodyOutcome::default();
+    let outcome = modal_dialog_with_footer(ctx, title, 520.0, open, &footer, |ui| {
+        body = render_body(
+            ui,
+            &mut draft_out,
+            state,
+            destinations,
+            cups_available,
+            semantics,
+            &pal,
+        );
+    })?;
+
+    // Keep the caller's draft in sync with any edits made this frame.
+    let body_ok = out_body_can_confirm(&draft_out, destinations, cups_available);
+    *draft = draft_out;
+
+    // Footer/dialog nodes so `viewerctl debug action` can drive the modal like Settings.
+    for &(act, rect) in &outcome.button_rects {
+        let (id, label, enabled) = match act {
+            DialogAction::RestoreDefault => ("export-btn-reset", "Reset", true),
+            DialogAction::Ok => ("export-btn-ok", ok_label, body_ok),
+            DialogAction::Cancel => ("export-btn-cancel", "Cancel", true),
+            DialogAction::Apply | DialogAction::Extra(_) => continue,
+        };
+        semantics.push(ViewportSemanticNode {
+            id: id.to_owned(),
+            role: "button".to_owned(),
+            label: label.to_owned(),
+            rect: Some(rect),
+            enabled,
+            selected: false,
+            visible: true,
+            value: None,
+        });
+    }
+    semantics.push(ViewportSemanticNode {
+        id: "export-dialog".to_owned(),
+        role: "dialog".to_owned(),
+        label: title.to_owned(),
+        rect: Some(ctx.content_rect()),
+        enabled: true,
+        selected: false,
+        visible: true,
+        value: Some(
+            match draft.mode {
+                ExportMode::Export => "export",
+                ExportMode::Print => "print",
+            }
+            .to_owned(),
+        ),
+    });
+
+    let mut out = ExportDialogOutcome {
+        browse_requested: body.browse_requested,
+        command: None,
+        closed: false,
+    };
+    match outcome.action {
+        Some(DialogAction::RestoreDefault) => {
+            let mode = draft.mode;
+            *draft = ExportDialogDraft {
+                mode,
+                ..Default::default()
+            };
+            draft.format = ViewerExportFormat::Png;
+            draft.refresh_suggested_path(state);
+        }
+        Some(DialogAction::Ok) if body_ok => {
+            out.command = draft.build_command(state, staged);
+        }
+        Some(DialogAction::Cancel) => {
+            // Cancel closes the modal without emitting a command.
+            out.closed = true;
+            *open = false;
+        }
+        _ => {}
+    }
+    Some(out)
+}
+
+/// Side effects the body wants the caller to perform.
+#[derive(Debug, Default)]
+struct BodyOutcome {
+    browse_requested: bool,
+}
+
+fn out_body_can_confirm(
+    draft: &ExportDialogDraft,
+    destinations: Option<&[ViewerPrintDestination]>,
+    cups_available: bool,
+) -> bool {
+    match draft.mode {
+        ExportMode::Export => !draft.output.trim().is_empty(),
+        ExportMode::Print => cups_available && destinations.is_some(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_body(
+    ui: &mut Ui,
+    draft: &mut ExportDialogDraft,
+    state: &ViewerState,
+    destinations: Option<&[ViewerPrintDestination]>,
+    cups_available: bool,
+    semantics: &mut SemanticCollector,
+    pal: &comp_egui_kit::PaletteTokens,
+) -> BodyOutcome {
+    let mut effects = BodyOutcome::default();
+    let tabs = [
+        SegmentOption {
+            id: "export-mode-export",
+            label: "Export File",
+            icon: None,
+            tooltip: "Write PNG / JPEG / WebP / TIFF / PDF",
+        },
+        SegmentOption {
+            id: "export-mode-print",
+            label: "Print",
+            icon: None,
+            tooltip: "Send a PDF to a CUPS queue via lp",
+        },
+    ];
+    let selected = match draft.mode {
+        ExportMode::Export => 0,
+        ExportMode::Print => 1,
+    };
+    let out = ui
+        .push_id("export-mode", |ui| {
+            segmented_control(ui, &tabs, selected, 26.0)
+        })
+        .inner;
+    semantics.record_response(
+        "seg-export-mode",
+        "segmented",
+        "Export Mode",
+        &out.response,
+        false,
+        Some(
+            match draft.mode {
+                ExportMode::Export => "export",
+                ExportMode::Print => "print",
+            }
+            .to_owned(),
+        ),
+    );
+    if let Some(idx) = out.clicked_index {
+        if idx == 1 && !cups_available {
+            draft.mode = ExportMode::Export;
+            draft.format = ViewerExportFormat::Pdf;
+            draft.refresh_suggested_path(state);
+            return effects;
+        }
+        let mode = if idx == 1 {
+            ExportMode::Print
+        } else {
+            ExportMode::Export
+        };
+        if mode != draft.mode {
+            draft.mode = mode;
+            if mode == ExportMode::Print && draft.format != ViewerExportFormat::Pdf {
+                // Printing always renders a PDF page.
+                draft.format = ViewerExportFormat::Pdf;
+            }
+            draft.refresh_suggested_path(state);
+        }
+    }
+    ui.add_space(6.0);
+
+    match draft.mode {
+        ExportMode::Export => {
+            setting_row(ui, "Format", |ui, ctrl_w| {
+                let formats = ViewerExportFormat::ALL;
+                let labels: Vec<&str> = formats.iter().map(|f| f.label()).collect();
+                let mut sel = formats.iter().position(|f| *f == draft.format).unwrap_or(0);
+                egui::ComboBox::from_id_salt("export-format-combo")
+                    .selected_text(labels[sel])
+                    .width(ctrl_w.min(180.0))
+                    .show_ui(ui, |ui| {
+                        for (idx, label) in labels.iter().enumerate() {
+                            ui.selectable_value(&mut sel, idx, *label);
+                        }
+                    });
+                if formats[sel] != draft.format {
+                    draft.format = formats[sel];
+                    draft.refresh_suggested_path(state);
+                }
+            });
+
+            setting_row(ui, "Output File", |ui, ctrl_w| {
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut draft.output)
+                        .desired_width(ctrl_w)
+                        .hint_text("Choose a destination…"),
+                );
+                if resp.changed() {
+                    draft.output_edited = true;
+                }
+                semantics.record_response(
+                    "input-export-output",
+                    "textbox",
+                    "Output File",
+                    &resp,
+                    false,
+                    None,
+                );
+            });
+            ui.horizontal(|ui| {
+                ui.add_space(4.0);
+                let browse =
+                    comp_egui_kit::button(ui, "Choose File…", None, ButtonVariant::Secondary, true);
+                semantics.record_response(
+                    "btn-export-browse",
+                    "button",
+                    "Choose Export Destination",
+                    &browse,
+                    false,
+                    None,
+                );
+                if browse.clicked() {
+                    effects.browse_requested = true;
+                }
+            });
+
+            if matches!(
+                draft.format,
+                ViewerExportFormat::Jpeg | ViewerExportFormat::Webp
+            ) {
+                let mut q = f32::from(draft.quality);
+                let resp = comp_egui_kit::labeled_scrubber(
+                    ui,
+                    &mut q,
+                    &comp_egui_kit::ScrubberSpec {
+                        id_salt: "export-quality",
+                        label: "Quality",
+                        min: 10.0,
+                        max: 100.0,
+                        default_value: 90.0,
+                        step: 1.0,
+                        decimals: 0,
+                        suffix: "%",
+                    },
+                );
+                if resp.changed() {
+                    draft.quality = q.round().clamp(10.0, 100.0) as u8;
+                }
+            }
+        }
+        ExportMode::Print => {
+            if !cups_available {
+                ui.label(
+                    egui::RichText::new(
+                        "CUPS client tools (lp/lpstat) were not found. Save as PDF from Export File instead.",
+                    )
+                    .small()
+                    .color(pal.text_muted),
+                );
+                return effects;
+            }
+            setting_row(ui, "Printer", |ui, ctrl_w| {
+                let Some(destinations) = destinations else {
+                    ui.label(
+                        egui::RichText::new("Discovering printers…")
+                            .small()
+                            .color(pal.text_muted),
+                    );
+                    return;
+                };
+                if destinations.is_empty() {
+                    ui.label(
+                        egui::RichText::new(
+                            "No CUPS queues found. Install/enable CUPS or use Export File → PDF.",
+                        )
+                        .small()
+                        .color(pal.text_muted),
+                    );
+                    return;
+                }
+                let default_dest = destinations.iter().find(|d| d.is_default);
+                let selected_label = draft
+                    .printer
+                    .as_ref()
+                    .and_then(|name| destinations.iter().find(|d| &d.name == name))
+                    .or(default_dest)
+                    .or_else(|| destinations.first())
+                    .map(|d| {
+                        if d.is_default {
+                            format!("{} (default)", d.name)
+                        } else {
+                            d.name.clone()
+                        }
+                    })
+                    .unwrap_or_else(|| "System default".to_owned());
+                egui::ComboBox::from_id_salt("export-printer-combo")
+                    .selected_text(selected_label)
+                    .width(ctrl_w)
+                    .show_ui(ui, |ui| {
+                        for dest in destinations {
+                            let label = if dest.is_default {
+                                format!("{} (default)", dest.name)
+                            } else if !dest.accepting {
+                                format!("{} — paused", dest.name)
+                            } else {
+                                dest.name.clone()
+                            };
+                            let selected = draft.printer.as_deref() == Some(dest.name.as_str())
+                                || (draft.printer.is_none() && dest.is_default);
+                            if ui
+                                .selectable_label(selected, label)
+                                .on_hover_text(dest.description.clone())
+                                .clicked()
+                            {
+                                draft.printer = Some(dest.name.clone());
+                            }
+                        }
+                    });
+            });
+
+            let mut keep = draft.keep_pdf;
+            if ui
+                .checkbox(&mut keep, "Also save the generated PDF")
+                .changed()
+            {
+                draft.keep_pdf = keep;
+            }
+            if draft.keep_pdf {
+                setting_row(ui, "PDF Path", |ui, ctrl_w| {
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut draft.output)
+                            .desired_width(ctrl_w)
+                            .hint_text("Choose where to keep the PDF…"),
+                    );
+                    if resp.changed() {
+                        draft.output_edited = true;
+                    }
+                });
+            }
+        }
+    }
+
+    ui.add_space(6.0);
+    ui.separator();
+    ui.add_space(4.0);
+    ui.label(
+        egui::RichText::new("PDF page")
+            .small()
+            .color(pal.text_secondary),
+    );
+    setting_row(ui, "Paper", |ui, ctrl_w| {
+        let papers = ViewerPdfPaper::ALL;
+        let mut sel = papers.iter().position(|p| *p == draft.paper).unwrap_or(0);
+        egui::ComboBox::from_id_salt("export-paper-combo")
+            .selected_text(papers[sel].label())
+            .width(ctrl_w.min(180.0))
+            .show_ui(ui, |ui| {
+                for (idx, paper) in papers.iter().enumerate() {
+                    ui.selectable_value(&mut sel, idx, paper.label());
+                }
+            });
+        draft.paper = papers[sel];
+    });
+    setting_row(ui, "Fit", |ui, ctrl_w| {
+        let fits = ViewerPdfFit::ALL;
+        let mut sel = fits.iter().position(|f| *f == draft.fit).unwrap_or(0);
+        let labels: Vec<&str> = fits.iter().map(|f| f.label()).collect();
+        egui::ComboBox::from_id_salt("export-fit-combo")
+            .selected_text(labels[sel])
+            .width(ctrl_w.min(180.0))
+            .show_ui(ui, |ui| {
+                for (idx, label) in labels.iter().enumerate() {
+                    ui.selectable_value(&mut sel, idx, *label);
+                }
+            });
+        draft.fit = fits[sel];
+    });
+    let mut margin = draft.margin_pt;
+    let resp = comp_egui_kit::labeled_scrubber(
+        ui,
+        &mut margin,
+        &comp_egui_kit::ScrubberSpec {
+            id_salt: "export-pdf-margin",
+            label: "Margin",
+            min: 0.0,
+            max: 72.0,
+            default_value: 18.0,
+            step: 1.0,
+            decimals: 0,
+            suffix: " pt",
+        },
+    );
+    if resp.changed() {
+        draft.margin_pt = margin;
+    }
+
+    ui.add_space(6.0);
+    ui.separator();
+    ui.add_space(4.0);
+    ui.label(
+        egui::RichText::new("Content")
+            .small()
+            .color(pal.text_secondary),
+    );
+    let mut vw = draft.include_view_transform;
+    if ui
+        .checkbox(&mut vw, "Include current rotation & flip")
+        .changed()
+    {
+        draft.include_view_transform = vw;
+    }
+    let mut ca = draft.include_color_adjust;
+    if ui
+        .checkbox(&mut ca, "Include Color & Light adjustments")
+        .changed()
+    {
+        draft.include_color_adjust = ca;
+    }
+
+    if !state.edit.stack.is_empty() {
+        ui.add_space(4.0);
+        ui.label(
+            egui::RichText::new(format!(
+                "{} applied Quick Edit step(s) will be baked in",
+                state.edit.stack.len()
+            ))
+            .small()
+            .color(pal.text_muted),
+        );
+    }
+
+    if let Some(result) = state.edit.last_export.as_ref() {
+        ui.add_space(4.0);
+        ui.label(
+            egui::RichText::new(format!(
+                "Last: {} · {} × {} · {} B",
+                result.path, result.width, result.height, result.bytes
+            ))
+            .small()
+            .color(pal.text_muted),
+        );
+    }
+
+    effects
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::components::quick_edit_panel::CropDraft;
+    use viewer_protocol::ViewerEditOp;
+
+    fn state_with(path: &str) -> ViewerState {
+        ViewerState {
+            current_path: Some(path.to_owned()),
+            ..ViewerState::default()
+        }
+    }
+
+    #[test]
+    fn suggested_output_sits_beside_the_source() {
+        let draft = ExportDialogDraft::default();
+        let state = state_with("/home/u/Pictures/cat.png");
+        assert!(
+            draft
+                .build_command(&state, &QuickEditDraft::default())
+                .is_none()
+        );
+        let mut draft = ExportDialogDraft::default();
+        draft.refresh_suggested_path(&state);
+        assert_eq!(draft.output, "/home/u/Pictures/cat-edited.png");
+        draft.format = ViewerExportFormat::Jpeg;
+        draft.refresh_suggested_path(&state);
+        assert_eq!(draft.output, "/home/u/Pictures/cat-edited.jpg");
+        // A manual path is never overwritten.
+        draft.output = "/tmp/mine.pdf".to_owned();
+        draft.output_edited = true;
+        draft.format = ViewerExportFormat::Pdf;
+        draft.refresh_suggested_path(&state);
+        assert_eq!(draft.output, "/tmp/mine.pdf");
+    }
+
+    #[test]
+    fn export_command_carries_only_staged_ops() {
+        // The committed stack is merged by `viewer-core`, so the dialog sends the staged ops only.
+        let mut state = state_with("/tmp/a.png");
+        state.edit.stack = vec![ViewerEditOp::Rotate { quarters: 1 }];
+        let staged = QuickEditDraft {
+            crop: CropDraft {
+                enabled: true,
+                x: 0.0,
+                y: 0.0,
+                width: 0.5,
+                height: 0.5,
+            },
+            ..Default::default()
+        };
+        let draft = ExportDialogDraft {
+            output: "/tmp/out.pdf".to_owned(),
+            format: ViewerExportFormat::Pdf,
+            ..Default::default()
+        };
+        let Some(ViewerCommand::ExportImage { request }) = draft.build_command(&state, &staged)
+        else {
+            panic!("expected an export command");
+        };
+        assert_eq!(request.path, "/tmp/out.pdf");
+        assert_eq!(request.effective_format(), ViewerExportFormat::Pdf);
+        assert_eq!(
+            request.edits.ops,
+            vec![ViewerEditOp::Crop {
+                x: 0.0,
+                y: 0.0,
+                width: 0.5,
+                height: 0.5,
+            }]
+        );
+        assert!(request.edits.include_view_transform && request.edits.include_color_adjust);
+    }
+
+    #[test]
+    fn print_command_selects_printer_and_optional_pdf() {
+        let state = state_with("/tmp/b.png");
+        let mut draft = ExportDialogDraft {
+            mode: ExportMode::Print,
+            printer: Some("Office".to_owned()),
+            ..Default::default()
+        };
+        draft.output = "/tmp/keep.pdf".to_owned();
+        draft.keep_pdf = true;
+        let Some(ViewerCommand::PrintImage { request }) =
+            draft.build_command(&state, &QuickEditDraft::default())
+        else {
+            panic!("expected a print command");
+        };
+        assert_eq!(request.printer.as_deref(), Some("Office"));
+        assert_eq!(request.pdf_path.as_deref(), Some("/tmp/keep.pdf"));
+
+        draft.keep_pdf = false;
+        draft.output.clear();
+        let Some(ViewerCommand::PrintImage { request }) =
+            draft.build_command(&state, &QuickEditDraft::default())
+        else {
+            panic!("expected a print command");
+        };
+        assert!(request.pdf_path.is_none());
+    }
+
+    #[test]
+    fn pdf_layout_is_sanitized() {
+        let mut draft = ExportDialogDraft {
+            paper: ViewerPdfPaper::Letter,
+            fit: ViewerPdfFit::Stretch,
+            margin_pt: f32::INFINITY,
+            ..Default::default()
+        };
+        let layout = draft.layout();
+        assert_eq!(layout.paper, ViewerPdfPaper::Letter);
+        assert_eq!(layout.fit, ViewerPdfFit::Stretch);
+        assert_eq!(layout.margin_pt, 18.0);
+        draft.margin_pt = -5.0;
+        assert_eq!(draft.layout().margin_pt, 0.0);
+    }
+
+    #[test]
+    fn print_pdf_path_falls_back_to_the_source_stem() {
+        assert_eq!(
+            default_print_pdf_path("", Some("/tmp/photo.png")),
+            "/tmp/photo.pdf"
+        );
+        assert_eq!(default_print_pdf_path("/tmp/x.pdf", None), "/tmp/x.pdf");
+        assert_eq!(default_print_pdf_path("/tmp/x.png", None), "/tmp/x.pdf");
+        assert_eq!(default_print_pdf_path("", None), "photon-print.pdf");
+    }
+
+    #[test]
+    fn button_enabled_requires_a_path_or_destinations() {
+        let mut draft = ExportDialogDraft::default();
+        assert!(!out_body_can_confirm(&draft, None, true));
+        draft.output = "/tmp/x.png".to_owned();
+        assert!(out_body_can_confirm(&draft, None, true));
+        draft.mode = ExportMode::Print;
+        assert!(!out_body_can_confirm(&draft, None, true));
+        assert!(out_body_can_confirm(&draft, Some(&[]), true));
+        // Without CUPS the Print path can never confirm.
+        assert!(!out_body_can_confirm(&draft, Some(&[]), false));
+    }
+}

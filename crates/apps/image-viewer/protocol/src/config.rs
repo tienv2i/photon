@@ -561,12 +561,14 @@ pub enum ViewerQuickActionId {
     Info,
     Inspector,
     Edit,
+    /// Toggles the in-place Quick Edit sidebar (rotate / crop / flip / resize).
+    QuickEdit,
     #[serde(alias = "back_to_browser")]
     BackToManager,
 }
 
 impl ViewerQuickActionId {
-    pub const ALL: [Self; 31] = [
+    pub const ALL: [Self; 32] = [
         Self::Separator,
         Self::Spring,
         Self::OpenFile,
@@ -597,6 +599,7 @@ impl ViewerQuickActionId {
         Self::Info,
         Self::Inspector,
         Self::Edit,
+        Self::QuickEdit,
         Self::BackToManager,
     ];
 
@@ -632,6 +635,7 @@ impl ViewerQuickActionId {
             Self::Info => "Info",
             Self::Inspector => "Inspector (I)",
             Self::Edit => "Edit Image (E)",
+            Self::QuickEdit => "Quick Edit (Q)",
             Self::BackToManager => "Back to Manager",
         }
     }
@@ -670,6 +674,7 @@ impl ViewerQuickActionId {
             Self::Info => "Info",
             Self::Inspector => "Inspector",
             Self::Edit => "Edit Image",
+            Self::QuickEdit => "Quick Edit",
             Self::BackToManager => "Back to Manager",
         }
     }
@@ -695,6 +700,7 @@ fn default_viewer_quick_order() -> Vec<ViewerQuickActionId> {
         ViewerQuickActionId::Info,
         ViewerQuickActionId::Inspector,
         ViewerQuickActionId::Separator,
+        ViewerQuickActionId::QuickEdit,
         ViewerQuickActionId::Edit,
         ViewerQuickActionId::BackToManager,
     ]
@@ -703,6 +709,7 @@ fn default_viewer_quick_order() -> Vec<ViewerQuickActionId> {
 fn default_viewer_quick_pinned() -> Vec<ViewerQuickActionId> {
     vec![
         ViewerQuickActionId::NavGroup,
+        ViewerQuickActionId::QuickEdit,
         ViewerQuickActionId::Edit,
         ViewerQuickActionId::BackToManager,
     ]
@@ -1182,6 +1189,9 @@ pub struct ViewerUiState {
     /// OCR & Translate sidebar visibility (opt-in; opened from the `View` menu).
     #[serde(default)]
     pub show_region_panel: bool,
+    /// Quick Edit sidebar visibility (session-scoped, toggled by `Q` / the toolbar button).
+    #[serde(default)]
+    pub show_quick_edit_panel: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sidebar_order: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1209,6 +1219,7 @@ impl Default for ViewerUiState {
             show_filmstrip: false,
             show_color_panel: false,
             show_region_panel: false,
+            show_quick_edit_panel: false,
             sidebar_order: Vec::new(),
             sidebar_collapsed: Vec::new(),
             sidebar_floating: None,

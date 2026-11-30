@@ -1,4 +1,4 @@
-# AI Agent Rules — Photon Image Editor (`crates/apps/image-editor/*`)
+# AI Agent Rules — Photon Editor (`crates/apps/image-editor/*`)
 
 Tuân thủ đồng thời `AGENTS.md` gốc và `.agents/skills/image-editor-engineer/SKILL.md`.
 

@@ -41,7 +41,7 @@ const SCREENSHOT_WAIT_THUMBS_TAG: &str = "root+filmstrip";
 #[command(
     name = "photon-image-viewerctl",
     version,
-    about = "CLI & MCP controller for Photon Image Viewer"
+    about = "CLI & MCP controller for Photon Viewer"
 )]
 struct Cli {
     #[arg(long)]

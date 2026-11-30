@@ -33,7 +33,7 @@ impl From<CliIoMode> for IoModeSetting {
 #[command(
     name = "photon-image-manager-headless",
     version,
-    about = "Headless service & sandbox replay runner for Photon Image Manager"
+    about = "Headless service & sandbox replay runner for Photon Manager"
 )]
 struct Cli {
     #[arg(long)]

@@ -117,7 +117,7 @@ APP_SPECS: dict[str, AppSpec] = {
     "viewer": AppSpec(
         alias="viewer",
         slug="photon-image-viewer",
-        display_name="Photon Image Viewer",
+        display_name="Photon Viewer",
         app_id="io.github.tienv2i.Photon.ImageViewer",
         env_prefix="PHOTON_VIEWER",
         crate_dir=ROOT / "crates" / "apps" / "image-viewer",
@@ -132,7 +132,7 @@ APP_SPECS: dict[str, AppSpec] = {
     "manager": AppSpec(
         alias="manager",
         slug="photon-image-manager",
-        display_name="Photon Image Manager",
+        display_name="Photon Manager",
         app_id="io.github.tienv2i.Photon.ImageManager",
         env_prefix="PHOTON_MANAGER",
         crate_dir=ROOT / "crates" / "apps" / "image-manager",
@@ -147,7 +147,7 @@ APP_SPECS: dict[str, AppSpec] = {
     "editor": AppSpec(
         alias="editor",
         slug="photon-image-editor",
-        display_name="Photon Image Editor",
+        display_name="Photon Editor",
         app_id="io.github.tienv2i.Photon.ImageEditor",
         env_prefix="PHOTON_EDITOR",
         crate_dir=ROOT / "crates" / "apps" / "image-editor",

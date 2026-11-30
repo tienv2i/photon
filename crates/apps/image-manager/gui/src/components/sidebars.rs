@@ -984,7 +984,7 @@ fn render_preview_body(
     ui.horizontal(|ui| {
         if sel.is_image {
             if button(ui, "View", Some(Icon::Viewer), ButtonVariant::Primary, true)
-                .on_hover_text("Open in Photon Image Viewer")
+                .on_hover_text("Open in Photon Viewer")
                 .clicked()
             {
                 intents.push(ManagerUiIntent::OpenInViewerRequested(sel.path.clone()));

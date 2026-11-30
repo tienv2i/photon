@@ -1,7 +1,7 @@
 [Desktop Entry]
 Type=Application
-Name=Photon Image Manager
-Name[vi]=Photon Image Manager
+Name=Photon Manager
+Name[vi]=Photon Manager
 GenericName=Image Manager
 GenericName[vi]=Trình duyệt thư viện ảnh
 Comment=Fast standalone image manager built on Photon Framework

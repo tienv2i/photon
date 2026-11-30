@@ -39,7 +39,7 @@ use serde_json::{Value, json};
 #[command(
     name = "photon-image-editorctl",
     version,
-    about = "CLI & MCP controller for Photon Image Editor"
+    about = "CLI & MCP controller for Photon Editor"
 )]
 struct Cli {
     #[arg(long)]
@@ -667,7 +667,7 @@ fn run_mcp(rt: &tokio::runtime::Runtime, socket: PathBuf, timeout: Duration) -> 
     let tools = vec![
         McpToolDef {
             name: "editor_status".to_owned(),
-            description: "Query live status and readiness of Photon Image Editor".to_owned(),
+            description: "Query live status and readiness of Photon Editor".to_owned(),
             input_schema: json!({ "type": "object", "properties": {} }),
         },
         McpToolDef {

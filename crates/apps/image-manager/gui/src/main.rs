@@ -127,7 +127,7 @@ impl From<CliIoMode> for IoModeSetting {
 #[command(
     name = "photon-image-manager",
     version,
-    about = "Standalone Photon Image Manager GUI built on Photon Framework"
+    about = "Standalone Photon Manager GUI built on Photon Framework"
 )]
 struct Cli {
     #[arg(long)]
@@ -2533,7 +2533,7 @@ fn main() -> ExitCode {
     let dpi_ctl = DpiController::detect_host();
 
     let gui_res = eframe::run_native(
-        "Photon Image Manager",
+        "Photon Manager",
         options,
         Box::new(move |cc| {
             if let Ok(mut g) = repaint_ctx_slot.lock() {

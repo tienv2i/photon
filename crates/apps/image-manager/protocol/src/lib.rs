@@ -20,7 +20,7 @@ pub use config::{
 
 pub const MANAGER_APP_SLUG: &str = "photon-image-manager";
 pub const MANAGER_APP_ID_BASE: &str = "io.github.tienv2i.Photon.ImageManager";
-pub const MANAGER_DISPLAY_NAME: &str = "Photon Image Manager";
+pub const MANAGER_DISPLAY_NAME: &str = "Photon Manager";
 pub const MANAGER_ENV_PREFIX: &str = "PHOTON_MANAGER";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

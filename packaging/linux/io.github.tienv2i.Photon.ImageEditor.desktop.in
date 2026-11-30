@@ -1,7 +1,7 @@
 [Desktop Entry]
 Type=Application
-Name=Photon Image Editor
-Name[vi]=Photon Image Editor
+Name=Photon Editor
+Name[vi]=Photon Editor
 GenericName=Image Editor
 GenericName[vi]=Trình chỉnh sửa ảnh không phá huỷ
 Comment=Non-destructive layered image editor built on Photon Framework

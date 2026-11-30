@@ -41,7 +41,7 @@ const MANAGER_LOG_PREFIX: &str = "manager.jsonl";
 #[command(
     name = "photon-image-managerctl",
     version,
-    about = "CLI & MCP controller for Photon Image Manager"
+    about = "CLI & MCP controller for Photon Manager"
 )]
 struct Cli {
     #[arg(long)]

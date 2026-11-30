@@ -941,7 +941,7 @@ pub fn render_canvas_stage(
                         status_banner(
                             ui,
                             canvas_rect,
-                            "Photon Image Viewer — 0.1-dev (Framework Stage)",
+                            "Photon Viewer — 0.1-dev (Framework Stage)",
                             Some("Open file/folder (Ctrl+O), drag & drop, or pass HEIC / WebP / PNG / JPEG / RAW via CLI"),
                             BannerKind::Idle,
                         );

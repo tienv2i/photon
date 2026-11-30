@@ -22,7 +22,7 @@ pub use config::{
 
 pub const VIEWER_APP_SLUG: &str = "photon-image-viewer";
 pub const VIEWER_APP_ID_BASE: &str = "io.github.tienv2i.Photon.ImageViewer";
-pub const VIEWER_DISPLAY_NAME: &str = "Photon Image Viewer";
+pub const VIEWER_DISPLAY_NAME: &str = "Photon Viewer";
 pub const VIEWER_ENV_PREFIX: &str = "PHOTON_VIEWER";
 
 fn default_orientation_1() -> u8 {

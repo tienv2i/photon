@@ -937,7 +937,7 @@ fn render_desktop_menu(
         ],
         EditorMenuKind::Help => vec![PopupMenuEntry::Item(PopupMenuItem {
             id: "about",
-            label: "Photon Image Editor (Phase 9 Foundation)",
+            label: "Photon Editor (Phase 9 Foundation)",
             shortcut: "",
             icon: Some(Icon::Info),
             enabled: true,
@@ -1031,7 +1031,7 @@ fn render_desktop_menu(
             "panel-history" => prefs.show_history_panel = !prefs.show_history_panel,
             "reset-layout" => intents.push(EditorUiIntent::ResetPanelLayout),
             "about" => intents.push(EditorUiIntent::Notice(format!(
-                "Photon Image Editor v{}",
+                "Photon Editor v{}",
                 env!("CARGO_PKG_VERSION")
             ))),
             _ => {}

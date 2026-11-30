@@ -1,6 +1,6 @@
 # Image Viewer App Agent — `crates/apps/image-viewer/` (`photon-image-viewer`)
 
-> Áp dụng kế thừa toàn bộ luật chung tại [`../../../AGENTS.md`](../../../AGENTS.md). Đây là bộ yêu cầu hiệu năng và kiến trúc chuyên biệt cho ứng dụng **Photon Image Viewer**.
+> Áp dụng kế thừa toàn bộ luật chung tại [`../../../AGENTS.md`](../../../AGENTS.md). Đây là bộ yêu cầu hiệu năng và kiến trúc chuyên biệt cho ứng dụng **Photon Viewer**.
 
 ## Mục tiêu & KPI Tối cao của Image Viewer
 

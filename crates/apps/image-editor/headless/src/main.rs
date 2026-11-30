@@ -13,7 +13,7 @@ use fw_observe::DebugRouter;
 #[command(
     name = "photon-image-editor-headless",
     version,
-    about = "Headless service & sandbox replay runner for Photon Image Editor"
+    about = "Headless service & sandbox replay runner for Photon Editor"
 )]
 struct Cli {
     #[arg(long)]

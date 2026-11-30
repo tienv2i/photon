@@ -1,11 +1,11 @@
 [Desktop Entry]
 Type=Application
-Name=Photon Image Viewer (Dev)
-Name[vi]=Photon Image Viewer (Dev)
+Name=Photon Viewer (Dev)
+Name[vi]=Photon Viewer (Dev)
 GenericName=Image Viewer (Development)
 GenericName[vi]=Trình xem ảnh (Bản phát triển)
-Comment=Isolated side-by-side development build of Photon Image Viewer (--profile dev)
-Comment[vi]=Bản phát triển chạy song song cô lập của Photon Image Viewer (--profile dev)
+Comment=Isolated side-by-side development build of Photon Viewer (--profile dev)
+Comment[vi]=Bản phát triển chạy song song cô lập của Photon Viewer (--profile dev)
 Exec=@BINDIR@/photon-image-viewer-dev %U
 TryExec=@BINDIR@/photon-image-viewer-dev
 Icon=io.github.tienv2i.Photon.ImageViewer.Dev

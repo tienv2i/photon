@@ -19,7 +19,7 @@ pub use config::{
 
 pub const EDITOR_APP_SLUG: &str = "photon-image-editor";
 pub const EDITOR_APP_ID_BASE: &str = "io.github.tienv2i.Photon.ImageEditor";
-pub const EDITOR_DISPLAY_NAME: &str = "Photon Image Editor";
+pub const EDITOR_DISPLAY_NAME: &str = "Photon Editor";
 pub const EDITOR_ENV_PREFIX: &str = "PHOTON_EDITOR";
 
 #[derive(

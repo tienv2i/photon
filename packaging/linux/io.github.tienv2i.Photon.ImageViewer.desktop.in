@@ -1,7 +1,7 @@
 [Desktop Entry]
 Type=Application
-Name=Photon Image Viewer
-Name[vi]=Photon Image Viewer
+Name=Photon Viewer
+Name[vi]=Photon Viewer
 GenericName=Image Viewer
 GenericName[vi]=Trình xem ảnh
 Comment=Fast standalone image viewer built on Photon Framework

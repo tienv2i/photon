@@ -1502,7 +1502,7 @@ impl eframe::App for ViewerEguiApp {
         self.semantics.push(ViewportSemanticNode {
             id: "window-root".to_owned(),
             role: "window".to_owned(),
-            label: "Photon Image Viewer".to_owned(),
+            label: "Photon Viewer".to_owned(),
             rect: Some(screen_rect),
             enabled: true,
             selected: false,
@@ -3255,7 +3255,7 @@ fn main() -> ExitCode {
     };
 
     let gui_res = eframe::run_native(
-        "Photon Image Viewer",
+        "Photon Viewer",
         options,
         Box::new(move |cc| {
             if let Ok(mut g) = egui_ctx_slot.lock() {

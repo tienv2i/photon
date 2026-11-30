@@ -1,11 +1,11 @@
 [Desktop Entry]
 Type=Application
-Name=Photon Image Editor (Dev)
-Name[vi]=Photon Image Editor (Dev)
+Name=Photon Editor (Dev)
+Name[vi]=Photon Editor (Dev)
 GenericName=Image Editor (Development)
 GenericName[vi]=Trình chỉnh sửa ảnh (Bản phát triển)
-Comment=Isolated side-by-side development build of Photon Image Editor (--profile dev)
-Comment[vi]=Bản phát triển chạy song song cô lập của Photon Image Editor (--profile dev)
+Comment=Isolated side-by-side development build of Photon Editor (--profile dev)
+Comment[vi]=Bản phát triển chạy song song cô lập của Photon Editor (--profile dev)
 Exec=@BINDIR@/photon-image-editor-dev %U
 TryExec=@BINDIR@/photon-image-editor-dev
 Icon=io.github.tienv2i.Photon.ImageEditor.Dev

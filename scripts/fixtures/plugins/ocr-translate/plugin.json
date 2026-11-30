@@ -1,0 +1,37 @@
+{
+  "id": "org.photon.fixture.ocr-translate",
+  "name": "OCR & Translate Fixture",
+  "version": "0.1.0",
+  "api_version": "1.0",
+  "entrypoint": "./run-plugin",
+  "hooks": ["viewer.image_region_action.v1"],
+  "operations": ["ocr", "translate", "ocr_translate"],
+  "requires": [
+    "photon.cap.region_snapshot.v1",
+    "photon.cap.region_geometry.v1",
+    "photon.cap.progress_cancel.v1"
+  ],
+  "optional": ["photon.cap.language_metadata.v1"],
+  "runtime": {
+    "lazy_init": true,
+    "keep_warm": true,
+    "idle_shutdown_ms": 300000
+  },
+  "model_runtime": "local",
+  "network_required": false,
+  "memory_hint_mib": 8,
+  "params": [
+    {
+      "key": "target_language",
+      "label": "Target Language",
+      "type": "language",
+      "default": "vi"
+    },
+    {
+      "key": "source_language",
+      "label": "Source Language",
+      "type": "language",
+      "default": "auto"
+    }
+  ]
+}

@@ -1,0 +1,173 @@
+#!/usr/bin/env python3
+"""Deterministic OCR/Translate fixture plugin for Photon plugin-engine tests.
+
+Reads bounded NDJSON requests on stdin and writes NDJSON events on stdout.
+No network, no model files, no third-party dependencies.
+
+Environment:
+    PHOTON_FIXTURE_DELAY_MS   Delay between progress events (default 0).
+    PHOTON_FIXTURE_FAIL       If set to "1", emit an error instead of a result.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import time
+
+SCHEMA_VERSION = 1
+DEFAULT_SOURCE_TEXT = "Fixture OCR text"
+DEFAULT_TRANSLATION = "Fixture translation"
+
+
+def emit(payload: dict) -> None:
+    sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+
+def delay() -> None:
+    ms = int(os.environ.get("PHOTON_FIXTURE_DELAY_MS", "0") or "0")
+    if ms > 0:
+        time.sleep(ms / 1000.0)
+
+
+def handle_run(msg: dict) -> None:
+    job_id = msg.get("job_id", "unknown")
+    operation = msg.get("operation", "ocr")
+    geometry = msg.get("geometry") or {}
+    source = geometry.get("source") or {}
+    rect = {
+        "x": float(source.get("x", 0.0)),
+        "y": float(source.get("y", 0.0)),
+        "width": float(source.get("width", 1.0)),
+        "height": float(source.get("height", 1.0)),
+    }
+
+    emit(
+        {
+            "type": "progress",
+            "schema_version": SCHEMA_VERSION,
+            "job_id": job_id,
+            "progress": {"percent": 10.0, "stage": "preparing", "message": "Preparing snapshot"},
+        }
+    )
+    delay()
+
+    if os.environ.get("PHOTON_FIXTURE_FAIL") == "1":
+        emit(
+            {
+                "type": "error",
+                "schema_version": SCHEMA_VERSION,
+                "job_id": job_id,
+                "code": "fixture_failure",
+                "message": "Fixture failure requested by PHOTON_FIXTURE_FAIL=1",
+            }
+        )
+        return
+
+    emit(
+        {
+            "type": "progress",
+            "schema_version": SCHEMA_VERSION,
+            "job_id": job_id,
+            "progress": {"percent": 55.0, "stage": "recognizing", "message": "Recognizing text"},
+        }
+    )
+    delay()
+
+    blocks = []
+    translations = []
+    if operation in ("ocr", "ocr_translate"):
+        blocks.append(
+            {
+                "rect": rect,
+                "text": DEFAULT_SOURCE_TEXT,
+                "confidence": 0.99,
+                "language": "en",
+            }
+        )
+    if operation in ("translate", "ocr_translate"):
+        translations.append(
+            {
+                "block_index": 0,
+                "source_text": DEFAULT_SOURCE_TEXT,
+                "translated_text": DEFAULT_TRANSLATION,
+                "source_language": "en",
+                "target_language": "vi",
+            }
+        )
+
+    emit(
+        {
+            "type": "progress",
+            "schema_version": SCHEMA_VERSION,
+            "job_id": job_id,
+            "progress": {"percent": 90.0, "stage": "finalizing", "message": "Finalizing result"},
+        }
+    )
+    delay()
+
+    emit(
+        {
+            "type": "result",
+            "schema_version": SCHEMA_VERSION,
+            "job_id": job_id,
+            "result": {
+                "operation": operation,
+                "ocr_blocks": blocks,
+                "translations": translations,
+                "source_language": "en",
+                "target_language": "vi",
+            },
+        }
+    )
+
+
+def main() -> int:
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            msg = json.loads(line)
+        except json.JSONDecodeError as exc:
+            emit(
+                {
+                    "type": "error",
+                    "schema_version": SCHEMA_VERSION,
+                    "job_id": "unknown",
+                    "code": "malformed_request",
+                    "message": str(exc),
+                }
+            )
+            continue
+
+        kind = msg.get("type")
+        if kind == "run":
+            handle_run(msg)
+        elif kind == "cancel":
+            emit(
+                {
+                    "type": "error",
+                    "schema_version": SCHEMA_VERSION,
+                    "job_id": msg.get("job_id", "unknown"),
+                    "code": "cancelled",
+                    "message": "Cancelled by host",
+                }
+            )
+        else:
+            emit(
+                {
+                    "type": "error",
+                    "schema_version": SCHEMA_VERSION,
+                    "job_id": msg.get("job_id", "unknown"),
+                    "code": "unknown_request",
+                    "message": f"Unknown request type: {kind!r}",
+                }
+            )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

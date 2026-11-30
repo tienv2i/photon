@@ -57,6 +57,9 @@
 ## 6. Việc đang làm dở & Vấn đề chờ User quyết định
 
 - **Việc đang làm dở**: Không có code feature hay bugfix đang làm dở (`git status` sạch trước đợt cập nhật docs).
+- **Kế hoạch đã ghi (chưa triển khai)**:
+  - [`docs/plans/viewer-plugin-engine-plan.md`](plans/viewer-plugin-engine-plan.md) — Plugin Engine Phase 1.
+  - [`docs/plans/viewer-ocr-translate-plugin-plan.md`](plans/viewer-ocr-translate-plugin-plan.md) — OCR & Translate region plugin Phase 2 (Sidebar + Overlay + Single/Dual/Vertical, lazy AI, snapshot cho JP2/HEIC/CBZ/PDF).
 - **Chờ user quyết định trước khi code tiếp**:
   1. Ưu tiên phase tiếp theo là hướng nào trong 3 nhánh chính: **(A) Editor Tools (Brush/Selection/Transform/Filters)**, **(B) Manager Batch & Plugins**, hay **(C) RFC L1 Process Supervisor (#3)** tại `photon-framework`?
   2. Có giữ quy ước `install-dev` + kiểm chứng trên Linux KDE Wayland hay mở rộng kiểm chứng sang GNOME/Windows ở bước kế tiếp?

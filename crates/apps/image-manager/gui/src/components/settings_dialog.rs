@@ -756,6 +756,7 @@ pub fn render_manager_settings_dialog(
             show_explorer: draft.prefs.show_explorer,
             show_preview: draft.prefs.show_preview,
             show_info: draft.prefs.show_info,
+            show_thumbnails: draft.prefs.show_thumbnails,
             explorer_show_root: draft.prefs.explorer_show_root,
             left_dock: draft.prefs.left_dock.clone(),
             right_dock: draft.prefs.right_dock.clone(),

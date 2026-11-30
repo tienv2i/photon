@@ -644,6 +644,12 @@ impl ManagerEguiApp {
                         self.request_filter_focus = true;
                     }
                 }
+                ManagerUiIntent::ToggleThumbnails => {
+                    self.prefs.show_thumbnails = !self.prefs.show_thumbnails;
+                    if !self.prefs.show_thumbnails {
+                        self.thumb_coord.clear_queue();
+                    }
+                }
                 ManagerUiIntent::FilterQueryChanged(q) => {
                     self.filter_query = q;
                 }
@@ -1454,10 +1460,11 @@ impl eframe::App for ManagerEguiApp {
             .and_then(|s| {
                 let p = Path::new(&s.path);
                 let bucket_req = (320.0 * scale.effective_pixels_per_point).round() as u32;
-                if let Some((h, dims)) = self.thumb_pool.get(p, 256) {
+                let bucket = comp_image::quantize_thumbnail_bucket(bucket_req);
+                if let Some((h, dims)) = self.thumb_pool.get(p, bucket) {
                     return Some((h.id(), dims));
                 }
-                if let Some(ram) = self.thumb_coord.get_ram(p, bucket_req) {
+                if let Some(ram) = self.thumb_coord.get_ram(p, bucket) {
                     return self
                         .thumb_pool
                         .get_or_upload_rgba(
@@ -1477,8 +1484,8 @@ impl eframe::App for ManagerEguiApp {
                         file_bytes: s.size,
                         modified_ms: s.modified_ms,
                         priority: 0,
+                        requested_px: bucket,
                     }],
-                    bucket_req,
                     state.listing_epoch,
                 );
                 None
@@ -1544,6 +1551,7 @@ impl eframe::App for ManagerEguiApp {
                             filtered.len(),
                             state.entries.len(),
                             regex_err,
+                            self.prefs.show_thumbnails,
                             &mut self.active_menu,
                             &mut semantics,
                         );
@@ -1558,6 +1566,7 @@ impl eframe::App for ManagerEguiApp {
                         let (vis, mut view_intents) = render_manager_stage(
                             ui,
                             &state,
+                            self.prefs.show_thumbnails,
                             &filtered,
                             regex_err,
                             self.pending_reveal_path.as_deref(),
@@ -1590,6 +1599,7 @@ impl eframe::App for ManagerEguiApp {
                                     file_bytes: fb,
                                     modified_ms: mt,
                                     priority: idx_rank,
+                                    requested_px: req_px,
                                 });
                                 idx_rank += 1;
                                 None
@@ -1605,17 +1615,8 @@ impl eframe::App for ManagerEguiApp {
                         }
 
                         if !stage_demands.is_empty() {
-                            let min_w = comp_dir_scan::browser::thumb_card_min_width(
-                                to_scan_thumb_size(state.thumb_size),
-                            );
-                            let req_px = ((min_w * scale.effective_pixels_per_point).round()
-                                as u32)
-                                .max(128);
-                            self.thumb_coord.schedule_demanded(
-                                &stage_demands,
-                                req_px,
-                                state.listing_epoch,
-                            );
+                            self.thumb_coord
+                                .schedule_demanded(&stage_demands, state.listing_epoch);
                         }
                     });
             });

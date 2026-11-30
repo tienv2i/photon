@@ -31,6 +31,7 @@ pub struct ManagerUiPrefs {
     pub show_explorer: bool,
     pub show_preview: bool,
     pub show_info: bool,
+    pub show_thumbnails: bool,
     pub explorer_show_root: bool,
     pub left_dock: SidebarDockState,
     pub right_dock: SidebarDockState,
@@ -53,6 +54,7 @@ impl Default for ManagerUiPrefs {
             show_explorer: true,
             show_preview: true,
             show_info: true,
+            show_thumbnails: true,
             explorer_show_root: false,
             left_dock: SidebarDockState::new(&["quick_access", "explorer"]),
             right_dock: SidebarDockState::new(&["preview", "info"]),
@@ -73,6 +75,7 @@ pub struct ManagerPersistedUiState {
     pub show_explorer: bool,
     pub show_preview: bool,
     pub show_info: bool,
+    pub show_thumbnails: bool,
     pub explorer_show_root: bool,
     pub left_dock: SidebarDockState,
     pub right_dock: SidebarDockState,
@@ -93,6 +96,7 @@ impl Default for ManagerPersistedUiState {
             show_explorer: true,
             show_preview: true,
             show_info: true,
+            show_thumbnails: true,
             explorer_show_root: false,
             left_dock: SidebarDockState::new(&["quick_access", "explorer"]),
             right_dock: SidebarDockState::new(&["preview", "info"]),
@@ -169,6 +173,7 @@ impl ManagerUiPrefs {
         self.show_explorer = saved.show_explorer;
         self.show_preview = saved.show_preview;
         self.show_info = saved.show_info;
+        self.show_thumbnails = saved.show_thumbnails;
         self.explorer_show_root = saved.explorer_show_root;
         self.left_dock = saved.left_dock.clone();
         self.right_dock = saved.right_dock.clone();
@@ -190,6 +195,7 @@ impl ManagerUiPrefs {
             show_explorer: self.show_explorer,
             show_preview: self.show_preview,
             show_info: self.show_info,
+            show_thumbnails: self.show_thumbnails,
             explorer_show_root: self.explorer_show_root,
             left_dock: self.left_dock.clone(),
             right_dock: self.right_dock.clone(),

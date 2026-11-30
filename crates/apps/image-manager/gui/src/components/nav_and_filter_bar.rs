@@ -33,6 +33,7 @@ pub enum HeaderControl {
     ShowHidden,
     SortField,
     SortOrder,
+    Thumbnails,
     ThumbZoom,
     ViewGrid,
     ViewList,
@@ -45,7 +46,7 @@ const HEADER_SEP_W: f32 = 6.0;
 const MIN_ADDRESS_WIDTH: f32 = 148.0;
 
 // Lowest-priority controls collapse first so the address bar never wraps to 2 rows.
-const HEADER_DEMOTION_ORDER: [HeaderControl; 8] = [
+const HEADER_DEMOTION_ORDER: [HeaderControl; 9] = [
     HeaderControl::ThumbZoom,
     HeaderControl::SortOrder,
     HeaderControl::ShowHidden,
@@ -54,6 +55,7 @@ const HEADER_DEMOTION_ORDER: [HeaderControl; 8] = [
     HeaderControl::ViewList,
     HeaderControl::ViewGrid,
     HeaderControl::Filter,
+    HeaderControl::Thumbnails,
 ];
 
 fn sort_field_label(f: ManagerSortField) -> &'static str {
@@ -75,7 +77,7 @@ fn control_width(ctrl: HeaderControl, sort_label: &str) -> f32 {
 
 fn controls_cluster_width(hidden: &[HeaderControl], is_grid: bool, sort_label: &str) -> f32 {
     let show = |c: HeaderControl| {
-        if c == HeaderControl::ThumbZoom && !is_grid {
+        if matches!(c, HeaderControl::Thumbnails | HeaderControl::ThumbZoom) && !is_grid {
             return false;
         }
         !hidden.contains(&c)
@@ -88,7 +90,7 @@ fn controls_cluster_width(hidden: &[HeaderControl], is_grid: bool, sort_label: &
         .into_iter()
         .filter(|c| show(*c))
         .collect();
-    let g3: Vec<HeaderControl> = [HeaderControl::ThumbZoom]
+    let g3: Vec<HeaderControl> = [HeaderControl::Thumbnails, HeaderControl::ThumbZoom]
         .into_iter()
         .filter(|c| show(*c))
         .collect();
@@ -135,7 +137,7 @@ fn controls_cluster_width(hidden: &[HeaderControl], is_grid: bool, sort_label: &
     w
 }
 
-/// Resolve how many controls (`0..=8`) collapse into `btn-header-overflow` so the address bar
+/// Resolve how many controls (`0..=9`) collapse into `btn-header-overflow` so the address bar
 /// and remaining controls stay strictly on one horizontal row inside `total_width`.
 pub fn resolve_header_overflow_count(
     total_width: f32,
@@ -245,6 +247,7 @@ fn render_address_row(
 fn render_header_controls(
     ui: &mut Ui,
     state: &ManagerState,
+    show_thumbnails: bool,
     filter_bar_open: bool,
     filter_query: &str,
     hidden: &[HeaderControl],
@@ -259,7 +262,7 @@ fn render_header_controls(
     let scan_sz = to_scan_thumb_size(state.thumb_size);
     let is_grid = state.view_mode == ManagerViewMode::Grid;
     let show = |c: HeaderControl| {
-        if c == HeaderControl::ThumbZoom && !is_grid {
+        if matches!(c, HeaderControl::Thumbnails | HeaderControl::ThumbZoom) && !is_grid {
             return false;
         }
         !hidden.contains(&c)
@@ -395,64 +398,92 @@ fn render_header_controls(
         need_sep = true;
     }
 
-    // Group 3: Thumbnail Zoom
-    if show(HeaderControl::ThumbZoom) {
+    // Group 3: Thumbnail toggle + Thumbnail Zoom (Grid only)
+    if show(HeaderControl::Thumbnails) || show(HeaderControl::ThumbZoom) {
         if need_sep {
             toolbar_separator_sized(ui, HEADER_SEP_W, 16.0);
         }
-        let minus_r = toolbar_icon_button(
-            ui,
-            Icon::ZoomOut,
-            false,
-            step_thumb_size(scan_sz, -1).is_some(),
-            "Smaller Thumbnails",
-            HEADER_BTN_SIZE,
-        );
-        if minus_r.clicked()
-            && let Some(prev) = step_thumb_size(scan_sz, -1)
-        {
-            intents.push(ManagerUiIntent::Domain(ManagerCommand::SetThumbSize {
-                size: from_scan_thumb(prev),
-            }));
+        if show(HeaderControl::Thumbnails) {
+            let tip = if show_thumbnails {
+                "Hide Image Thumbnails"
+            } else {
+                "Show Image Thumbnails"
+            };
+            let tr = toolbar_icon_button(
+                ui,
+                Icon::ImageFile,
+                show_thumbnails,
+                has_folder,
+                tip,
+                HEADER_BTN_SIZE,
+            );
+            if tr.clicked() {
+                intents.push(ManagerUiIntent::ToggleThumbnails);
+            }
+            semantics.record_response(
+                "btn-toggle-thumbnails",
+                "button",
+                "Toggle Image Thumbnails",
+                &tr,
+                show_thumbnails,
+                None,
+            );
         }
-        semantics.record_response(
-            "btn-thumb-smaller",
-            "button",
-            "Smaller Thumbnails",
-            &minus_r,
-            false,
-            None,
-        );
+        if show(HeaderControl::ThumbZoom) {
+            let minus_r = toolbar_icon_button(
+                ui,
+                Icon::ZoomOut,
+                false,
+                step_thumb_size(scan_sz, -1).is_some(),
+                "Smaller Thumbnails",
+                HEADER_BTN_SIZE,
+            );
+            if minus_r.clicked()
+                && let Some(prev) = step_thumb_size(scan_sz, -1)
+            {
+                intents.push(ManagerUiIntent::Domain(ManagerCommand::SetThumbSize {
+                    size: from_scan_thumb(prev),
+                }));
+            }
+            semantics.record_response(
+                "btn-thumb-smaller",
+                "button",
+                "Smaller Thumbnails",
+                &minus_r,
+                false,
+                None,
+            );
 
-        ui.label(
-            RichText::new(thumb_size_label(scan_sz))
-                .size(DesignTokens::TEXT_CAPTION)
-                .color(pal.text_secondary),
-        );
+            ui.label(
+                RichText::new(thumb_size_label(scan_sz))
+                    .size(DesignTokens::TEXT_CAPTION)
+                    .color(pal.text_secondary),
+            );
 
-        let plus_r = toolbar_icon_button(
-            ui,
-            Icon::ZoomIn,
-            false,
-            step_thumb_size(scan_sz, 1).is_some(),
-            "Larger Thumbnails",
-            HEADER_BTN_SIZE,
-        );
-        if plus_r.clicked()
-            && let Some(next) = step_thumb_size(scan_sz, 1)
-        {
-            intents.push(ManagerUiIntent::Domain(ManagerCommand::SetThumbSize {
-                size: from_scan_thumb(next),
-            }));
+            let plus_r = toolbar_icon_button(
+                ui,
+                Icon::ZoomIn,
+                false,
+                step_thumb_size(scan_sz, 1).is_some(),
+                "Larger Thumbnails",
+                HEADER_BTN_SIZE,
+            );
+            if plus_r.clicked()
+                && let Some(next) = step_thumb_size(scan_sz, 1)
+            {
+                intents.push(ManagerUiIntent::Domain(ManagerCommand::SetThumbSize {
+                    size: from_scan_thumb(next),
+                }));
+            }
+            semantics.record_response(
+                "btn-thumb-larger",
+                "button",
+                "Larger Thumbnails",
+                &plus_r,
+                false,
+                None,
+            );
         }
-        semantics.record_response(
-            "btn-thumb-larger",
-            "button",
-            "Larger Thumbnails",
-            &plus_r,
-            false,
-            None,
-        );
         need_sep = true;
     }
 
@@ -562,6 +593,7 @@ fn render_header_controls(
 fn build_header_overflow_entries(
     hidden: &[HeaderControl],
     state: &ManagerState,
+    show_thumbnails: bool,
     filter_bar_open: bool,
     filter_query: &str,
 ) -> Vec<PopupMenuEntry<'static>> {
@@ -630,6 +662,21 @@ fn build_header_overflow_entries(
             enabled: has_folder,
             danger: false,
             active: false,
+        }));
+    }
+    if state.view_mode == ManagerViewMode::Grid && hidden.contains(&HeaderControl::Thumbnails) {
+        entries.push(PopupMenuEntry::Item(PopupMenuItem {
+            id: "hdr-toggle-thumbnails",
+            label: if show_thumbnails {
+                "Hide Image Thumbnails"
+            } else {
+                "Show Image Thumbnails"
+            },
+            shortcut: "",
+            icon: Some(Icon::ImageFile),
+            enabled: has_folder,
+            danger: false,
+            active: show_thumbnails,
         }));
     }
     if state.view_mode == ManagerViewMode::Grid && hidden.contains(&HeaderControl::ThumbZoom) {
@@ -721,6 +768,7 @@ fn dispatch_header_overflow_id(id: &str, state: &ManagerState, intents: &mut Vec
                 order: next,
             }));
         }
+        "hdr-toggle-thumbnails" => intents.push(ManagerUiIntent::ToggleThumbnails),
         "hdr-thumb-smaller" => {
             if let Some(prev) = step_thumb_size(scan_sz, -1) {
                 intents.push(ManagerUiIntent::Domain(ManagerCommand::SetThumbSize {
@@ -763,6 +811,7 @@ pub fn render_nav_and_filter_bar(
     shown_count: usize,
     total_count: usize,
     regex_error: bool,
+    show_thumbnails: bool,
     active_menu: &mut Option<ManagerMenuKind>,
     semantics: &mut SemanticCollector,
 ) -> HeaderRenderOutcome {
@@ -806,6 +855,7 @@ pub fn render_nav_and_filter_bar(
                                 render_header_controls(
                                     ui,
                                     state,
+                                    show_thumbnails,
                                     filter_bar_open,
                                     filter_query,
                                     &demoted_hidden,
@@ -827,8 +877,13 @@ pub fn render_nav_and_filter_bar(
         && let Some((anchor, trig_rect)) = overflow_anchor
     {
         let toggled_in_row = *active_menu != prev_menu;
-        let entries =
-            build_header_overflow_entries(&demoted_hidden, state, filter_bar_open, filter_query);
+        let entries = build_header_overflow_entries(
+            &demoted_hidden,
+            state,
+            show_thumbnails,
+            filter_bar_open,
+            filter_query,
+        );
         let mut open = true;
         let ov_out = popup_menu_with_options(
             ui.ctx(),
@@ -904,6 +959,33 @@ pub fn render_nav_and_filter_bar(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn thumbnail_toggle_stays_inline_longer_than_zoom_and_is_grid_only() {
+        // The visibility toggle is the last control demoted so it remains beside the address bar.
+        assert_eq!(
+            HEADER_DEMOTION_ORDER.last(),
+            Some(&HeaderControl::Thumbnails)
+        );
+
+        let filter_hidden = [HeaderControl::Filter];
+        let with_toggle = controls_cluster_width(&filter_hidden, true, "Sort: Name");
+        let without_toggle = controls_cluster_width(
+            &[HeaderControl::Filter, HeaderControl::Thumbnails],
+            true,
+            "Sort: Name",
+        );
+        assert!(
+            with_toggle > without_toggle,
+            "toggle must contribute its button width to the header cluster"
+        );
+
+        let list_width = controls_cluster_width(&filter_hidden, false, "Sort: Name");
+        assert!(
+            with_toggle > list_width,
+            "thumbnail controls are Grid-only and must not consume width in List/Details"
+        );
+    }
 
     #[test]
     fn address_bar_collapses_controls_single_line_without_wrapping() {

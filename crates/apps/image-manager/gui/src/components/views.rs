@@ -87,6 +87,7 @@ fn centered_scroll_offset_for_row(
 pub fn render_manager_stage<F>(
     ui: &mut Ui,
     state: &ManagerState,
+    show_thumbnails: bool,
     filtered: &[&ManagerEntry],
     regex_error: bool,
     scroll_to_path: Option<&str>,
@@ -173,7 +174,7 @@ where
                         for (offset, entry) in filtered[start..end].iter().enumerate() {
                             let entry_idx = start + offset;
                             visible_indices.push(entry_idx);
-                            let tex = if entry.is_image {
+                            let tex = if entry.is_image && show_thumbnails {
                                 resolve_thumb(Path::new(&entry.path), req_px)
                             } else {
                                 None
@@ -507,6 +508,7 @@ mod tests {
                 let (vis, _) = render_manager_stage(
                     ui,
                     &state,
+                    true,
                     &filtered,
                     false,
                     Some(target_path.as_str()),
@@ -551,6 +553,7 @@ mod tests {
                         let _ = render_manager_stage(
                             ui,
                             &state,
+                            true,
                             &[],
                             false,
                             None,

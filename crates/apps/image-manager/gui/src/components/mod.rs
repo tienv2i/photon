@@ -29,6 +29,7 @@ pub enum ManagerUiIntent {
     FolderInputChanged(String),
     SubmitFolderInput,
     ToggleFilterBar,
+    ToggleThumbnails,
     FilterQueryChanged(String),
     ClearOrCloseFilter,
     CopyFilesRequested(Vec<String>),

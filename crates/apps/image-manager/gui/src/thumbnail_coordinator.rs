@@ -30,6 +30,9 @@ pub struct DemandedThumb {
     pub file_bytes: u64,
     pub modified_ms: u64,
     pub priority: usize,
+    /// Physical-pixel edge requested by the calling view. Quantized to a cache bucket
+    /// when scheduling so decode/RAM/GPU keys always match what the view looks up.
+    pub requested_px: u32,
 }
 
 struct QueuedJob {
@@ -194,6 +197,12 @@ impl ManagerThumbnailCoordinator {
         self.queue.clear();
     }
 
+    /// Drop queued thumbnail jobs that have not started yet. In-flight blocking decodes
+    /// finish cooperatively and their results stay in the bounded RAM cache.
+    pub fn clear_queue(&mut self) {
+        self.queue.clear();
+    }
+
     pub fn invalidate_path(&mut self, path: &Path) {
         let keys: Vec<ThumbKey> = self
             .ram_lru
@@ -238,14 +247,8 @@ impl ManagerThumbnailCoordinator {
         self.ram_lru.get(&key)
     }
 
-    pub fn schedule_demanded(
-        &mut self,
-        demanded: &[DemandedThumb],
-        requested_px: u32,
-        listing_epoch: u64,
-    ) {
+    pub fn schedule_demanded(&mut self, demanded: &[DemandedThumb], listing_epoch: u64) {
         self.invalidate_epoch(listing_epoch);
-        let bucket = quantize_thumbnail_bucket(requested_px);
         let now = Instant::now();
         self.negative_cache.retain(|_, exp| *exp > now);
 
@@ -253,7 +256,7 @@ impl ManagerThumbnailCoordinator {
         for item in demanded {
             let key = ThumbKey {
                 path: item.path.clone(),
-                bucket_px: bucket,
+                bucket_px: quantize_thumbnail_bucket(item.requested_px),
             };
             if self.ram_lru.peek(&key).is_some()
                 || self.in_flight.contains(&key)

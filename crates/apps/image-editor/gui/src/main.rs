@@ -111,7 +111,7 @@ fn parse_resize_spec(
 #[command(
     name = "photon-image-editor",
     version,
-    about = "Standalone Photon Image Editor GUI built on Photon Framework"
+    about = "Standalone Photon Editor GUI built on Photon Framework"
 )]
 struct Cli {
     #[arg(long)]
@@ -2047,7 +2047,7 @@ fn main() -> ExitCode {
             doc_store: new_shared_document_store(),
             clipboard_slot: new_shared_clipboard_slot(),
             diagnostics: diag_slot.clone(),
-            repaint_hook: Some(repaint_hook),
+            repaint_hook: Some(repaint_hook.clone()),
             focus_hook: Some(focus_hook),
         },
         debug_router,
@@ -2058,6 +2058,15 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+
+    let mut quit_wake_rx = host.quit_rx.clone();
+    let quit_repaint = repaint_hook.clone();
+    rt.spawn(async move {
+        // IPC-driven shutdown arrives on a tokio task, not an egui event. Wake the
+        // idle UI loop so `ViewportCommand::Close` is actually observed (X11 idle fix).
+        let _ = quit_wake_rx.changed().await;
+        quit_repaint();
+    });
 
     let native_opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()

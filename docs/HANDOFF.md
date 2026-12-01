@@ -78,7 +78,7 @@ Chi tiết, ước lượng và tiêu chí nghiệm thu: [`plans/technical-debt-
 | T11 | Kiểm chứng GUI GNOME Shell thật + Windows native | P2 |
 | T12 | Hạ tầng test: `magick`/poppler trong CI, guard kích thước cửa sổ | P3 |
 | T13 | Tài liệu đợt đầu (đã hoàn tất 2026-12-01) | ✅ |
-| T14 | `cargo fmt --check` đỏ ở `HEAD` (13 file / 33 hunk, thiếu `rust-toolchain.toml`) — chặn CI | **P0** |
+| T14 | `cargo fmt --check` + ghim `rust-toolchain.toml` + `rustfmt.toml` | ✅ |
 | T15 | Sửa co giãn `comp-egui-kit::dialogs` + `SizeBinding` + chuẩn hoá `export_dialog.rs` | P1 |
 | T16 | Phím tắt 3 app + `CropDraft`/`crop_xy_row` + Manhwa `Ctrl + Scroll` zoom | P1 |
 | T17 | Sửa lỗi & tinh gọn UI OCR & Translate (`region_panel.rs` + floating + `plugin_ui.rs`) | P1 |
@@ -95,10 +95,8 @@ Chi tiết, ước lượng và tiêu chí nghiệm thu: [`plans/technical-debt-
 ## 5. Kiểm chứng chuẩn
 
 ```bash
-just check                                        # dep gate + fmt + clippy -D warnings + test
+just check                                        # dep gate + fmt + clippy -D warnings + test (4/4 PASS)
 ```
-> ⚠️ `just check` dừng ở bước `cargo fmt --check` (nợ có sẵn — **T14**). Ba bước còn lại PASS:
-> `python3 scripts/check_deps.py`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`.
 
 ```bash
 just build all --with-headless                    # 3 app, 0% crate GUI

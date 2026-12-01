@@ -54,10 +54,7 @@
 - Khi bỏ qua, ghi trong commit/PR là "chưa chạy full verification + lý do" thay vì tuyên bố đã kiểm chứng.
 
 Khi chạy kiểm chứng đầy đủ, ưu tiên bản **`dev` (`target/debug`)**; chỉ dùng `--release` khi có yêu cầu phát hành/benchmark:
-1. `just check` (`scripts/check_deps.py`, `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`)
-   > ⚠️ Bước `cargo fmt --check` **đang đỏ ở `HEAD`** (nợ có sẵn, **T14** trong `docs/plans/technical-debt-and-remaining-work.md`).
-   > Ba bước còn lại đang PASS; khi chỉ cần kiểm phần logic, chạy lẻ `check_deps.py` + `clippy` + `test`.
-   > **Không** tự ý chạy `cargo fmt --all` để "làm xanh" — 13 file reformat sẽ lẫn vào diff chức năng.
+1. `just check` (`scripts/check_deps.py`, `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`) — toàn bộ 4 cổng phải PASS (`rust-toolchain.toml` & `rustfmt.toml` đã ghim tại root).
 2. `just build viewer --with-headless && just build manager --with-headless && just build editor --with-headless`
 3. Chạy các script E2E & OpenGL screenshot tương ứng với vùng thay đổi:
    - `python3 scripts/verify_e2e_and_bench.py`

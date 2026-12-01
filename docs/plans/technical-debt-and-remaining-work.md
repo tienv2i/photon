@@ -38,7 +38,7 @@
 | **T11** | Kiểm chứng GUI trên GNOME Shell thật + Windows 10/11 native | 🟡 Vừa | T10 (Windows) | 2–3 ngày |
 | **T12** | Hạ tầng test: `magick`/poppler trong CI, script verify chống cửa sổ bị thu nhỏ | 🟢 Thấp | — | 1–2 ngày |
 | **T13** | Viết lại tài liệu: `README.md` + `README.dev.md` + `docs/` | 🟢 Thấp | — | ✅ xong 2026-12-01 |
-| **T14** | `cargo fmt --all -- --check` **đỏ ở `HEAD`** (13 file / 33 hunk) — thiếu `rustfmt.toml` + ghim toolchain; CI step *Format check* fail | 🔴 Cao (chặn CI) | — | 0.5 ngày (clippy đã sửa ✅; fmt còn nợ) |
+| **T14** | `cargo fmt --all -- --check` + `rust-toolchain.toml` + `rustfmt.toml` + CI `imagemagick` | 🔴 Cao (chặn CI) | — | ✅ xong 2026-12-01 |
 | **T15** | Sửa co giãn `comp-egui-kit::dialogs` + `SizeBinding` + chuẩn hoá `viewer/export_dialog.rs` | 🔴 Cao | — | 2–3 ngày |
 | **T16** | Truy xung đột phím tắt 3 app + `CropDraft`/`crop_xy_row` + Manhwa `Ctrl + Scroll` zoom | 🔴 Cao | T15 (`SizeBinding`) | 2 ngày |
 | **T17** | Sửa lỗi & tinh gọn UI OCR & Translate (`region_panel.rs` + floating clone + `plugin_ui.rs`) | 🔴 Cao | — | 1.5 ngày |

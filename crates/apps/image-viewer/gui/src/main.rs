@@ -2150,7 +2150,9 @@ impl eframe::App for ViewerEguiApp {
                                                     .last_error()
                                                     .map(str::to_owned),
                                                 single_image_mode: quick_edit_supported(&state),
-                                                can_save_in_place: quick_edit_can_save_in_place(&state),
+                                                can_save_in_place: quick_edit_can_save_in_place(
+                                                    &state,
+                                                ),
                                             },
                                             &mut region_intents,
                                             &mut self.semantics,
@@ -2804,8 +2806,7 @@ impl eframe::App for ViewerEguiApp {
                 docked_sidebar_rect.is_some_and(|r| ptr_pos.is_some_and(|p| r.contains(p)));
             let panel_hovered = docked_sidebar_hovered || floating_hovered;
             let top_hovered = top_hovered && (self.last_top_bar_visible || !panel_hovered);
-            let bottom_hovered =
-                bottom_hovered && (self.last_bottom_bar_visible || !panel_hovered);
+            let bottom_hovered = bottom_hovered && (self.last_bottom_bar_visible || !panel_hovered);
             let block_canvas_pointer = (self.last_top_bar_visible && top_hovered)
                 || (self.last_bottom_bar_visible && bottom_hovered)
                 || overlay_filmstrip_hovered
@@ -3022,8 +3023,10 @@ impl eframe::App for ViewerEguiApp {
                     self.manhwa_headroom.update(state.collection_epoch, metrics)
                 });
                 let top_vis = manhwa_revealed || bar_forced_open;
-                let bot_vis =
-                    self.prefs.show_filmstrip || manhwa_revealed || bottom_hovered || any_dialog_open;
+                let bot_vis = self.prefs.show_filmstrip
+                    || manhwa_revealed
+                    || bottom_hovered
+                    || any_dialog_open;
                 (top_vis, bot_vis)
             } else {
                 self.manhwa_headroom.reset();

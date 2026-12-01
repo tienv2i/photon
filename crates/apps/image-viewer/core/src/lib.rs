@@ -1940,8 +1940,7 @@ impl AppCore for ViewerCore {
                         {
                             self.schedule_decode(&entry);
                         }
-                        let mut resp =
-                            CommandResponse::completed(envelope.id, self.state.revision);
+                        let mut resp = CommandResponse::completed(envelope.id, self.state.revision);
                         resp.message = Some(format!("saved:{path_str} ({w}x{h})"));
                         resp.data = Some(serde_json::json!({
                             "path": path_str,

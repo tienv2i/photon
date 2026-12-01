@@ -17,7 +17,8 @@ use egui::{Context, Ui};
 use viewer_protocol::{
     ViewerAlphaMatte, ViewerCommand, ViewerEditRequest, ViewerExportFormat, ViewerExportOptions,
     ViewerExportRequest, ViewerPdfFit, ViewerPdfLayout, ViewerPdfPaper, ViewerPngCompression,
-    ViewerPngFilter, ViewerPrintDestination, ViewerPrintRequest, ViewerState, ViewerTiffCompression,
+    ViewerPngFilter, ViewerPrintDestination, ViewerPrintRequest, ViewerState,
+    ViewerTiffCompression,
 };
 
 use super::quick_edit_panel::QuickEditDraft;

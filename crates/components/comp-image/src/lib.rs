@@ -1579,12 +1579,7 @@ pub fn encode_image_rgba8_with_options(
                     let a = f32::from(px[3]) / 255.0;
                     f32_bytes.extend_from_slice(&a.to_ne_bytes());
                 }
-                enc.write_image(
-                    &f32_bytes,
-                    width,
-                    height,
-                    image::ExtendedColorType::Rgba32F,
-                )
+                enc.write_image(&f32_bytes, width, height, image::ExtendedColorType::Rgba32F)
             } else {
                 let rgb = flatten_rgba8_to_rgb8(rgba, options.alpha_matte);
                 let mut f32_bytes = Vec::with_capacity(rgb.len() * 4);

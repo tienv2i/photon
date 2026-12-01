@@ -80,6 +80,6 @@ pub use widgets::{
     paint_modal_lock_scrim, preset_color_dropdown, section_heading, segmented_control,
     segmented_control_sized, setting_companion_app_row, setting_dimensions_row,
     setting_input_action_row, setting_row, setting_toggle_row, sized_button, status_banner,
-    thumbnail_card, toggle_switch, toolbar_icon_button, toolbar_separator,
-    toolbar_separator_sized, truncated_label,
+    thumbnail_card, toggle_switch, toolbar_icon_button, toolbar_separator, toolbar_separator_sized,
+    truncated_label,
 };

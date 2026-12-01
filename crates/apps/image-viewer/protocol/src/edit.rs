@@ -635,12 +635,7 @@ pub enum ViewerTiffCompression {
 }
 
 impl ViewerTiffCompression {
-    pub const ALL: [Self; 4] = [
-        Self::Uncompressed,
-        Self::Lzw,
-        Self::Deflate,
-        Self::Packbits,
-    ];
+    pub const ALL: [Self; 4] = [Self::Uncompressed, Self::Lzw, Self::Deflate, Self::Packbits];
 
     pub const fn label(self) -> &'static str {
         match self {

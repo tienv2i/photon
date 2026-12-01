@@ -3289,6 +3289,9 @@ mod tests {
         let (cin_narrow, cbtn_narrow) = run_at_width(420.0, InputActionSizing::Compact(96.0));
         let (cin_wide, cbtn_wide) = run_at_width(680.0, InputActionSizing::Compact(96.0));
         assert!((cin_wide.width() - cin_narrow.width()).abs() < 2.0);
-        assert!((cbtn_wide.left() - cin_wide.right()) > (cbtn_narrow.left() - cin_narrow.right()) + 100.0);
+        assert!(
+            (cbtn_wide.left() - cin_wide.right())
+                > (cbtn_narrow.left() - cin_narrow.right()) + 100.0
+        );
     }
 }

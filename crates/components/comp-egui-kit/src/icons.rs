@@ -1432,17 +1432,22 @@ pub fn paint_icon_painter(painter: &Painter, rect: Rect, icon: Icon, color: Colo
                     let bar_l = r.left() + side * 0.22;
                     let bar_r = r.right() - side * 0.22;
                     let shaft_top = top_y + side * 0.14;
-                    painter.line_segment([Pos2::new(bar_l, top_y), Pos2::new(bar_r, top_y)], stroke);
+                    painter
+                        .line_segment([Pos2::new(bar_l, top_y), Pos2::new(bar_r, top_y)], stroke);
+                    painter
+                        .line_segment([Pos2::new(c.x, shaft_top), Pos2::new(c.x, bot_y)], stroke);
                     painter.line_segment(
-                        [Pos2::new(c.x, shaft_top), Pos2::new(c.x, bot_y)],
+                        [
+                            Pos2::new(c.x, shaft_top),
+                            Pos2::new(c.x - aw, shaft_top + aw),
+                        ],
                         stroke,
                     );
                     painter.line_segment(
-                        [Pos2::new(c.x, shaft_top), Pos2::new(c.x - aw, shaft_top + aw)],
-                        stroke,
-                    );
-                    painter.line_segment(
-                        [Pos2::new(c.x, shaft_top), Pos2::new(c.x + aw, shaft_top + aw)],
+                        [
+                            Pos2::new(c.x, shaft_top),
+                            Pos2::new(c.x + aw, shaft_top + aw),
+                        ],
                         stroke,
                     );
                 }
@@ -1450,17 +1455,22 @@ pub fn paint_icon_painter(painter: &Painter, rect: Rect, icon: Icon, color: Colo
                     let bar_l = r.left() + side * 0.22;
                     let bar_r = r.right() - side * 0.22;
                     let shaft_bot = bot_y - side * 0.14;
-                    painter.line_segment([Pos2::new(bar_l, bot_y), Pos2::new(bar_r, bot_y)], stroke);
+                    painter
+                        .line_segment([Pos2::new(bar_l, bot_y), Pos2::new(bar_r, bot_y)], stroke);
+                    painter
+                        .line_segment([Pos2::new(c.x, top_y), Pos2::new(c.x, shaft_bot)], stroke);
                     painter.line_segment(
-                        [Pos2::new(c.x, top_y), Pos2::new(c.x, shaft_bot)],
+                        [
+                            Pos2::new(c.x, shaft_bot),
+                            Pos2::new(c.x - aw, shaft_bot - aw),
+                        ],
                         stroke,
                     );
                     painter.line_segment(
-                        [Pos2::new(c.x, shaft_bot), Pos2::new(c.x - aw, shaft_bot - aw)],
-                        stroke,
-                    );
-                    painter.line_segment(
-                        [Pos2::new(c.x, shaft_bot), Pos2::new(c.x + aw, shaft_bot - aw)],
+                        [
+                            Pos2::new(c.x, shaft_bot),
+                            Pos2::new(c.x + aw, shaft_bot - aw),
+                        ],
                         stroke,
                     );
                 }

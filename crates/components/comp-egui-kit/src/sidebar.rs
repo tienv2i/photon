@@ -2799,7 +2799,10 @@ mod tests {
 
         let _ = render(c_small, &mut saved_rect);
         let r_small = render(c_small, &mut saved_rect);
-        assert!(r_small.right() <= c_small.right() + 1.0, "clamped in small: {r_small:?}");
+        assert!(
+            r_small.right() <= c_small.right() + 1.0,
+            "clamped in small: {r_small:?}"
+        );
 
         let _ = render(c_large, &mut saved_rect);
         let r_back = render(c_large, &mut saved_rect);

@@ -275,14 +275,8 @@ pub fn render_canvas_stage(
                 let gap_pt = f32::from(state.manga_page_gap_pt);
                 let scroll_bar_margin = 16.0;
                 let avail_w = (canvas_rect.width() - scroll_bar_margin * 2.0).max(200.0);
-                let (col_w, total_h, slots) = compute_manhwa_strip_layout(
-                    avail_w,
-                    ppp,
-                    &dims,
-                    fit_kind,
-                    state.zoom,
-                    gap_pt,
-                );
+                let (col_w, total_h, slots) =
+                    compute_manhwa_strip_layout(avail_w, ppp, &dims, fit_kind, state.zoom, gap_pt);
 
                 let scroll_target = manhwa_scroll_to_idx.take();
                 let mut visible_demanded: Vec<u64> = Vec::new();
@@ -318,147 +312,144 @@ pub fn render_canvas_stage(
                             .on_drag_cursor(CursorIcon::Grabbing);
                     }
                     scroll_area.show_viewport(ui, |ui, viewport| {
-                            let content_w = canvas_rect.width().max(col_w + 16.0);
-                            let (strip_rect, _) = ui.allocate_exact_size(
-                                Vec2::new(content_w, total_h + top_pad + bot_pad),
-                                Sense::hover(),
+                        let content_w = canvas_rect.width().max(col_w + 16.0);
+                        let (strip_rect, _) = ui.allocate_exact_size(
+                            Vec2::new(content_w, total_h + top_pad + bot_pad),
+                            Sense::hover(),
+                        );
+
+                        if let Some(target_idx) = scroll_target
+                            && let Some(slot) = slots.get(target_idx)
+                        {
+                            let x0 = strip_rect.center().x - slot.width * 0.5;
+                            let top_y = if target_idx == 0 {
+                                strip_rect.top()
+                            } else {
+                                strip_rect.top() + top_pad + slot.y_top
+                            };
+                            let target_r = Rect::from_min_size(
+                                Pos2::new(x0, top_y),
+                                Vec2::new(slot.width, slot.height),
                             );
+                            ui.scroll_to_rect(target_r, Some(Align::TOP));
+                        }
 
-                            if let Some(target_idx) = scroll_target
-                                && let Some(slot) = slots.get(target_idx)
-                            {
-                                let x0 = strip_rect.center().x - slot.width * 0.5;
-                                let top_y = if target_idx == 0 {
-                                    strip_rect.top()
-                                } else {
-                                    strip_rect.top() + top_pad + slot.y_top
-                                };
-                                let target_r = Rect::from_min_size(
-                                    Pos2::new(x0, top_y),
-                                    Vec2::new(slot.width, slot.height),
-                                );
-                                ui.scroll_to_rect(target_r, Some(Align::TOP));
-                            }
-
-                            let vis_min_y = viewport.min.y - top_pad;
-                            let vis_max_y = viewport.max.y - top_pad;
-                            let max_scroll_y =
-                                (total_h + top_pad + bot_pad - canvas_rect.height()).max(0.0);
-                            manhwa_scroll = Some(ManhwaScrollMetrics {
-                                scroll_y: viewport.min.y,
-                                max_scroll_y,
-                                programmatic_jump: scroll_target.is_some(),
-                            });
-                            let overscan_min_y = vis_min_y - 480.0;
-                            let overscan_max_y = vis_max_y + 480.0;
-
-                            center_vis_idx = manhwa_index_at_y(
-                                &slots,
-                                (vis_min_y + vis_max_y) * 0.5,
-                                gap_pt,
-                            );
-
-                            for slot in &slots {
-                                let item_id = state
-                                    .item_ids
-                                    .get(slot.index)
-                                    .copied()
-                                    .unwrap_or(slot.index as u64 + 1);
-                                let in_overscan = slot.y_bottom() >= overscan_min_y
-                                    && slot.y_top <= overscan_max_y;
-                                if in_overscan {
-                                    visible_demanded.push(item_id);
-                                }
-                                let in_view =
-                                    slot.y_bottom() >= vis_min_y && slot.y_top <= vis_max_y;
-                                if !in_view {
-                                    continue;
-                                }
-
-                                let x0 = (strip_rect.center().x - slot.width * 0.5).max(strip_rect.left());
-                                let page_rect = Rect::from_min_size(
-                                    Pos2::new(x0, strip_rect.top() + top_pad + slot.y_top),
-                                    Vec2::new(slot.width, slot.height),
-                                );
-                                // `page_rect` inside ScrollArea is already in screen coordinates.
-                                let clipped_page = page_rect.intersect(canvas_rect);
-                                if clipped_page.is_positive() {
-                                    manhwa_vis_bounds = Some(match manhwa_vis_bounds {
-                                        Some(acc) => acc.union(clipped_page),
-                                        None => clipped_page,
-                                    });
-                                }
-
-                                let page_id = ui.make_persistent_id(("manhwa_page", item_id));
-                                let p_resp = ui.interact(page_rect, page_id, Sense::click());
-                                if !block_canvas_pointer
-                                    && p_resp.secondary_clicked()
-                                    && let Some(pos) = p_resp
-                                        .interact_pointer_pos()
-                                        .or_else(|| ctx.input(|i| i.pointer.latest_pos()))
-                                    && let Some(path) = state.playlist.get(slot.index)
-                                {
-                                    manhwa_context_req = Some((pos, path.clone(), item_id));
-                                }
-
-                                let frame_opt: Option<&ActiveDecodedFrame> = if let Some(af) =
-                                    active_frame
-                                    && af.item_id == Some(item_id)
-                                {
-                                    Some(af)
-                                } else {
-                                    None
-                                };
-                                let hub_frame = if frame_opt.is_none() {
-                                    reader_hub.get_frame(state.collection_epoch, item_id)
-                                } else {
-                                    None
-                                };
-                                let resolved = frame_opt.or(hub_frame.as_deref());
-
-                                if let Some(fd) = resolved {
-                                    let tex = reader_tex_cache.get_or_upload_frame(
-                                        &ctx,
-                                        item_id,
-                                        fd,
-                                        color_lut,
-                                        color_revision,
-                                        aa_filter,
-                                        "manhwa-page",
-                                    );
-                                    let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
-                                    paint_transformed_texture_rect(
-                                        ui.painter(),
-                                        canvas_rect,
-                                        tex.id(),
-                                        page_rect,
-                                        uv,
-                                        state.flip_h,
-                                        state.flip_v,
-                                        0,
-                                    );
-                                } else {
-                                    ui.painter().rect_filled(
-                                        page_rect,
-                                        CornerRadius::same(4),
-                                        pal.bg_elevated,
-                                    );
-                                    ui.painter().rect_stroke(
-                                        page_rect,
-                                        CornerRadius::same(4),
-                                        Stroke::new(1.0, pal.border),
-                                        StrokeKind::Inside,
-                                    );
-                                    ui.painter().text(
-                                        page_rect.center(),
-                                        Align2::CENTER_CENTER,
-                                        format!("Loading page {}...", slot.index + 1),
-                                        FontId::proportional(13.0),
-                                        pal.text_secondary,
-                                    );
-                                }
-                            }
+                        let vis_min_y = viewport.min.y - top_pad;
+                        let vis_max_y = viewport.max.y - top_pad;
+                        let max_scroll_y =
+                            (total_h + top_pad + bot_pad - canvas_rect.height()).max(0.0);
+                        manhwa_scroll = Some(ManhwaScrollMetrics {
+                            scroll_y: viewport.min.y,
+                            max_scroll_y,
+                            programmatic_jump: scroll_target.is_some(),
                         });
+                        let overscan_min_y = vis_min_y - 480.0;
+                        let overscan_max_y = vis_max_y + 480.0;
+
+                        center_vis_idx =
+                            manhwa_index_at_y(&slots, (vis_min_y + vis_max_y) * 0.5, gap_pt);
+
+                        for slot in &slots {
+                            let item_id = state
+                                .item_ids
+                                .get(slot.index)
+                                .copied()
+                                .unwrap_or(slot.index as u64 + 1);
+                            let in_overscan =
+                                slot.y_bottom() >= overscan_min_y && slot.y_top <= overscan_max_y;
+                            if in_overscan {
+                                visible_demanded.push(item_id);
+                            }
+                            let in_view = slot.y_bottom() >= vis_min_y && slot.y_top <= vis_max_y;
+                            if !in_view {
+                                continue;
+                            }
+
+                            let x0 =
+                                (strip_rect.center().x - slot.width * 0.5).max(strip_rect.left());
+                            let page_rect = Rect::from_min_size(
+                                Pos2::new(x0, strip_rect.top() + top_pad + slot.y_top),
+                                Vec2::new(slot.width, slot.height),
+                            );
+                            // `page_rect` inside ScrollArea is already in screen coordinates.
+                            let clipped_page = page_rect.intersect(canvas_rect);
+                            if clipped_page.is_positive() {
+                                manhwa_vis_bounds = Some(match manhwa_vis_bounds {
+                                    Some(acc) => acc.union(clipped_page),
+                                    None => clipped_page,
+                                });
+                            }
+
+                            let page_id = ui.make_persistent_id(("manhwa_page", item_id));
+                            let p_resp = ui.interact(page_rect, page_id, Sense::click());
+                            if !block_canvas_pointer
+                                && p_resp.secondary_clicked()
+                                && let Some(pos) = p_resp
+                                    .interact_pointer_pos()
+                                    .or_else(|| ctx.input(|i| i.pointer.latest_pos()))
+                                && let Some(path) = state.playlist.get(slot.index)
+                            {
+                                manhwa_context_req = Some((pos, path.clone(), item_id));
+                            }
+
+                            let frame_opt: Option<&ActiveDecodedFrame> = if let Some(af) =
+                                active_frame
+                                && af.item_id == Some(item_id)
+                            {
+                                Some(af)
+                            } else {
+                                None
+                            };
+                            let hub_frame = if frame_opt.is_none() {
+                                reader_hub.get_frame(state.collection_epoch, item_id)
+                            } else {
+                                None
+                            };
+                            let resolved = frame_opt.or(hub_frame.as_deref());
+
+                            if let Some(fd) = resolved {
+                                let tex = reader_tex_cache.get_or_upload_frame(
+                                    &ctx,
+                                    item_id,
+                                    fd,
+                                    color_lut,
+                                    color_revision,
+                                    aa_filter,
+                                    "manhwa-page",
+                                );
+                                let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+                                paint_transformed_texture_rect(
+                                    ui.painter(),
+                                    canvas_rect,
+                                    tex.id(),
+                                    page_rect,
+                                    uv,
+                                    state.flip_h,
+                                    state.flip_v,
+                                    0,
+                                );
+                            } else {
+                                ui.painter().rect_filled(
+                                    page_rect,
+                                    CornerRadius::same(4),
+                                    pal.bg_elevated,
+                                );
+                                ui.painter().rect_stroke(
+                                    page_rect,
+                                    CornerRadius::same(4),
+                                    Stroke::new(1.0, pal.border),
+                                    StrokeKind::Inside,
+                                );
+                                ui.painter().text(
+                                    page_rect.center(),
+                                    Align2::CENTER_CENTER,
+                                    format!("Loading page {}...", slot.index + 1),
+                                    FontId::proportional(13.0),
+                                    pal.text_secondary,
+                                );
+                            }
+                        }
+                    });
                 });
 
                 reader_hub.set_demanded_items(state.collection_epoch, &visible_demanded);
@@ -494,7 +485,11 @@ pub fn render_canvas_stage(
                     enabled: true,
                     selected: false,
                     visible: true,
-                    value: Some(format!("manhwa zoom={:.2} pages={}", state.zoom, state.playlist.len())),
+                    value: Some(format!(
+                        "manhwa zoom={:.2} pages={}",
+                        state.zoom,
+                        state.playlist.len()
+                    )),
                 });
                 return;
             }
@@ -522,15 +517,15 @@ pub fn render_canvas_stage(
                 middle_down,
                 space_down && tool_capturing,
             );
-            if pointer_mode == super::region_tool::CanvasPointer::Select
-                && resp.drag_started()
-            {
+            if pointer_mode == super::region_tool::CanvasPointer::Select && resp.drag_started() {
                 drag_origin = resp.interact_pointer_pos();
             }
             if !block_canvas_pointer && pointer_mode != super::region_tool::CanvasPointer::Select {
                 let pan_delta = if resp.dragged() {
                     resp.drag_delta()
-                } else if middle_down && (resp.hovered() || resp.dragged_by(egui::PointerButton::Middle)) {
+                } else if middle_down
+                    && (resp.hovered() || resp.dragged_by(egui::PointerButton::Middle))
+                {
                     ptr_delta
                 } else {
                     Vec2::ZERO
@@ -749,7 +744,11 @@ pub fn render_canvas_stage(
                         diagnostics.image_height = lf.image.height;
                         diagnostics.last_decode_ms = lf.decode_ms;
                     } else {
-                        painter.rect_filled(layout.left_rect, CornerRadius::same(4), pal.bg_elevated);
+                        painter.rect_filled(
+                            layout.left_rect,
+                            CornerRadius::same(4),
+                            pal.bg_elevated,
+                        );
                         painter.text(
                             layout.left_rect.center(),
                             Align2::CENTER_CENTER,
@@ -851,9 +850,9 @@ pub fn render_canvas_stage(
                 // Single Image Mode (high-performance Glow single texture / Overview / Tiled LOD)
                 if !block_canvas_pointer
                     && resp.secondary_clicked()
-                    && let Some(pos) = resp
-                        .interact_pointer_pos()
-                        .or_else(|| ctx.input(|i| i.pointer.interact_pos().or(i.pointer.latest_pos())))
+                    && let Some(pos) = resp.interact_pointer_pos().or_else(|| {
+                        ctx.input(|i| i.pointer.interact_pos().or(i.pointer.latest_pos()))
+                    })
                 {
                     intents.push(ViewerUiIntent::ContextMenuRequested {
                         pos,
@@ -886,13 +885,12 @@ pub fn render_canvas_stage(
 
                             // Committed Quick Edit stack: paint the edited preview instead of the
                             // decoded frame. `revision == 0` falls through to the untouched tiers.
-                            let editable_pixels: Option<&[u8]> = if let Some(pyramid) =
-                                &frame_data.image.pyramid
-                            {
-                                pyramid.first().map(|m| m.rgba8.as_slice())
-                            } else {
-                                Some(frame_data.image.rgba8.as_slice())
-                            };
+                            let editable_pixels: Option<&[u8]> =
+                                if let Some(pyramid) = &frame_data.image.pyramid {
+                                    pyramid.first().map(|m| m.rgba8.as_slice())
+                                } else {
+                                    Some(frame_data.image.rgba8.as_slice())
+                                };
                             let editable_size = frame_data
                                 .image
                                 .pyramid
@@ -954,8 +952,7 @@ pub fn render_canvas_stage(
                                 diagnostics.tiles_cached_gpu = 0;
                                 diagnostics.tiles_gpu_bytes = 0;
                                 if let Some(rect) = active_image_rect {
-                                    page_transform =
-                                        Some(RegionMapper::new(rect, false, false, 0));
+                                    page_transform = Some(RegionMapper::new(rect, false, false, 0));
                                 }
                             } else if let Some(pyramid) = &frame_data.image.pyramid {
                                 tex_cache.clear();
@@ -1363,12 +1360,21 @@ mod tests {
     #[test]
     fn manhwa_wheel_scroll_multiplier_normalizes_mouse_and_preserves_trackpad() {
         // Trackpad stays 1:1 regardless of viewport height.
-        assert_eq!(compute_manhwa_wheel_scroll_multiplier(900.0, 40.0, true), 1.0);
+        assert_eq!(
+            compute_manhwa_wheel_scroll_multiplier(900.0, 40.0, true),
+            1.0
+        );
         // Typical 900pt viewport with egui default 40pt/line -> 162pt/notch -> 4.05x.
         let m900 = compute_manhwa_wheel_scroll_multiplier(900.0, 40.0, false);
         assert!((m900 - 4.05).abs() < 1e-3, "m900={m900}");
         // Clamped on very small and very tall viewports.
-        assert_eq!(compute_manhwa_wheel_scroll_multiplier(300.0, 40.0, false), 2.75);
-        assert_eq!(compute_manhwa_wheel_scroll_multiplier(2000.0, 40.0, false), 5.5);
+        assert_eq!(
+            compute_manhwa_wheel_scroll_multiplier(300.0, 40.0, false),
+            2.75
+        );
+        assert_eq!(
+            compute_manhwa_wheel_scroll_multiplier(2000.0, 40.0, false),
+            5.5
+        );
     }
 }

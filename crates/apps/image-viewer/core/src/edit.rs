@@ -389,9 +389,8 @@ pub fn save_edited_in_place(
     path: &Path,
     ops: &[ViewerEditOp],
 ) -> Result<(u32, u32), String> {
-    let format = ViewerExportFormat::try_from_raster_path(path).ok_or_else(|| {
-        "in-place save is only supported for raster export formats".to_owned()
-    })?;
+    let format = ViewerExportFormat::try_from_raster_path(path)
+        .ok_or_else(|| "in-place save is only supported for raster export formats".to_owned())?;
     let request = ViewerEditRequest {
         ops: ops.to_vec(),
         include_view_transform: true,

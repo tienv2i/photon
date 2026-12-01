@@ -465,10 +465,8 @@ fn show_managed_dialog_window<R>(
     let resp = win.show(ctx, |ui| {
         let bounded_w = ui.available_width().min(eff_max_content_w);
         ui.set_max_width(bounded_w);
-        let bounded = Rect::from_min_size(
-            ui.cursor().min,
-            Vec2::new(bounded_w, ui.available_height()),
-        );
+        let bounded =
+            Rect::from_min_size(ui.cursor().min, Vec2::new(bounded_w, ui.available_height()));
         let out = ui
             .scope_builder(egui::UiBuilder::new().max_rect(bounded), |ui| {
                 add_contents(ui)
@@ -2525,7 +2523,9 @@ mod tests {
             .iter()
             .filter_map(|s| match &s.shape {
                 egui::epaint::Shape::Rect(r)
-                    if r.stroke.width > 0.5 && r.rect.width() > 200.0 && r.rect.height() > 150.0 =>
+                    if r.stroke.width > 0.5
+                        && r.rect.width() > 200.0
+                        && r.rect.height() > 150.0 =>
                 {
                     Some(r.rect)
                 }
@@ -2668,7 +2668,9 @@ mod tests {
             .iter()
             .filter_map(|s| match &s.shape {
                 egui::epaint::Shape::Rect(r)
-                    if r.stroke.width > 0.5 && r.rect.width() > 300.0 && r.rect.height() > 200.0 =>
+                    if r.stroke.width > 0.5
+                        && r.rect.width() > 300.0
+                        && r.rect.height() > 200.0 =>
                 {
                     Some(r.rect)
                 }

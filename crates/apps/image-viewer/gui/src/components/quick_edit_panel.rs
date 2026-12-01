@@ -409,7 +409,8 @@ pub fn render_quick_edit_panel(
         QuickEditTab::Crop => 0,
         QuickEditTab::Resize => 1,
     };
-    let tab_out = segmented_control_sized(ui, &tabs, selected_tab, tab_w, DesignTokens::CONTROL_HEIGHT);
+    let tab_out =
+        segmented_control_sized(ui, &tabs, selected_tab, tab_w, DesignTokens::CONTROL_HEIGHT);
     semantics.record_response(
         "seg-qe-tool-tab",
         "segmented",
@@ -587,139 +588,138 @@ pub fn render_quick_edit_panel(
             }
         });
     } else {
+        // The binder edits `draft.resize.binding` directly, so a half-typed value survives the frame.
+        let mut nodes: Vec<SizeBindingNode> = Vec::new();
+        let binding_changed = ui
+            .push_id("qe-resize-size", |ui| {
+                width_height_ratio(ui, &mut draft.resize.binding, &mut nodes)
+            })
+            .inner;
+        publish_nodes(semantics, nodes, "qe-resize");
 
-    // The binder edits `draft.resize.binding` directly, so a half-typed value survives the frame.
-    let mut nodes: Vec<SizeBindingNode> = Vec::new();
-    let binding_changed = ui
-        .push_id("qe-resize-size", |ui| {
-            width_height_ratio(ui, &mut draft.resize.binding, &mut nodes)
-        })
-        .inner;
-    publish_nodes(semantics, nodes, "qe-resize");
-
-    // All aspect presets (1024 & 768 tiers) merged into one Preset dropdown.
-    ui.add_space(2.0);
-    let mut resize_presets = lora_presets_for(1024, source);
-    for p in lora_presets_for(768, source) {
-        if !resize_presets
-            .iter()
-            .any(|q| q.width == p.width && q.height == p.height)
-        {
-            resize_presets.push(p);
-        }
-    }
-    let cur_resize_px = draft.resize.binding.pixel_size();
-    let selected_resize_text = resize_presets
-        .iter()
-        .find(|p| [p.width, p.height] == cur_resize_px)
-        .map_or_else(
-            || format!("Custom · {}×{}", cur_resize_px[0], cur_resize_px[1]),
-            |p| format!("{} · {}", p.label, p.dimensions_text()),
-        );
-    quick_edit_row(ui, "Preset", |ui, ctrl_w| {
-        let combo = egui::ComboBox::from_id_salt("qe-resize-preset")
-            .width(ctrl_w)
-            .truncate()
-            .selected_text(&selected_resize_text)
-            .show_ui(ui, |ui| {
-                for preset in &resize_presets {
-                    let item_text = format!("{} · {}", preset.label, preset.dimensions_text());
-                    let selected = [preset.width, preset.height] == cur_resize_px;
-                    if ui.selectable_label(selected, item_text).clicked() {
-                        draft.resize.binding.set_pixels(preset.width, preset.height);
-                    }
-                }
-            });
-        semantics.record_response(
-            "combo-qe-resize-preset",
-            "combobox",
-            "Resize Preset",
-            &combo.response,
-            false,
-            Some(selected_resize_text),
-        );
-    });
-
-    ui.add_space(2.0);
-    quick_edit_row(ui, "Filter", |ui, ctrl_w| {
-        let filters = [
-            (ViewerResample::Nearest, "Nearest"),
-            (ViewerResample::Bilinear, "Bilinear"),
-            (ViewerResample::Bicubic, "Bicubic"),
-            (ViewerResample::Lanczos, "Lanczos"),
-        ];
-        let cur_label = draft.resize.resample.label();
-        let combo = egui::ComboBox::from_id_salt("qe-resize-filter")
-            .width(ctrl_w)
-            .truncate()
-            .selected_text(cur_label)
-            .show_ui(ui, |ui| {
-                for (mode, label) in filters {
-                    if ui
-                        .selectable_label(draft.resize.resample == mode, label)
-                        .clicked()
-                    {
-                        draft.resize.resample = mode;
-                    }
-                }
-            });
-        semantics.record_response(
-            "combo-qe-resample",
-            "combobox",
-            "Resample filter",
-            &combo.response,
-            false,
-            Some(cur_label.to_owned()),
-        );
-    });
-
-    let resize_ops = draft.ops_for(EditTool::Resize, source);
-    ui.horizontal(|ui| {
-        let apply = button(
-            ui,
-            "Apply Resize",
-            Some(Icon::Check),
-            ButtonVariant::Primary,
-            ready && !resize_ops.is_empty(),
-        );
-        semantics.record_response(
-            "btn-qe-apply-resize",
-            "button",
-            "Apply Resize",
-            &apply,
-            false,
-            Some(format!("ops={}", resize_ops.len())),
-        );
-        if apply.clicked() {
-            intents.push(ViewerUiIntent::Domain(
-                viewer_protocol::ViewerCommand::ApplyEdits {
-                    request: viewer_protocol::ViewerEditRequest {
-                        ops: resize_ops.clone(),
-                        include_view_transform: true,
-                        include_color_adjust: true,
-                        color: None,
-                    },
-                },
-            ));
-            if let Some(src) = source {
-                draft.resize.binding.reset(src[0], src[1]);
+        // All aspect presets (1024 & 768 tiers) merged into one Preset dropdown.
+        ui.add_space(2.0);
+        let mut resize_presets = lora_presets_for(1024, source);
+        for p in lora_presets_for(768, source) {
+            if !resize_presets
+                .iter()
+                .any(|q| q.width == p.width && q.height == p.height)
+            {
+                resize_presets.push(p);
             }
         }
-        if button(
-            ui,
-            "Cancel",
-            None,
-            ButtonVariant::Secondary,
-            binding_changed,
-        )
-        .clicked()
-            && let Some(src) = source
-        {
-            draft.resize.binding.reset(src[0], src[1]);
-        }
-    });
+        let cur_resize_px = draft.resize.binding.pixel_size();
+        let selected_resize_text = resize_presets
+            .iter()
+            .find(|p| [p.width, p.height] == cur_resize_px)
+            .map_or_else(
+                || format!("Custom · {}×{}", cur_resize_px[0], cur_resize_px[1]),
+                |p| format!("{} · {}", p.label, p.dimensions_text()),
+            );
+        quick_edit_row(ui, "Preset", |ui, ctrl_w| {
+            let combo = egui::ComboBox::from_id_salt("qe-resize-preset")
+                .width(ctrl_w)
+                .truncate()
+                .selected_text(&selected_resize_text)
+                .show_ui(ui, |ui| {
+                    for preset in &resize_presets {
+                        let item_text = format!("{} · {}", preset.label, preset.dimensions_text());
+                        let selected = [preset.width, preset.height] == cur_resize_px;
+                        if ui.selectable_label(selected, item_text).clicked() {
+                            draft.resize.binding.set_pixels(preset.width, preset.height);
+                        }
+                    }
+                });
+            semantics.record_response(
+                "combo-qe-resize-preset",
+                "combobox",
+                "Resize Preset",
+                &combo.response,
+                false,
+                Some(selected_resize_text),
+            );
+        });
 
-    // ---------- Footer: Save / Reset buttons first, then History below ----------
+        ui.add_space(2.0);
+        quick_edit_row(ui, "Filter", |ui, ctrl_w| {
+            let filters = [
+                (ViewerResample::Nearest, "Nearest"),
+                (ViewerResample::Bilinear, "Bilinear"),
+                (ViewerResample::Bicubic, "Bicubic"),
+                (ViewerResample::Lanczos, "Lanczos"),
+            ];
+            let cur_label = draft.resize.resample.label();
+            let combo = egui::ComboBox::from_id_salt("qe-resize-filter")
+                .width(ctrl_w)
+                .truncate()
+                .selected_text(cur_label)
+                .show_ui(ui, |ui| {
+                    for (mode, label) in filters {
+                        if ui
+                            .selectable_label(draft.resize.resample == mode, label)
+                            .clicked()
+                        {
+                            draft.resize.resample = mode;
+                        }
+                    }
+                });
+            semantics.record_response(
+                "combo-qe-resample",
+                "combobox",
+                "Resample filter",
+                &combo.response,
+                false,
+                Some(cur_label.to_owned()),
+            );
+        });
+
+        let resize_ops = draft.ops_for(EditTool::Resize, source);
+        ui.horizontal(|ui| {
+            let apply = button(
+                ui,
+                "Apply Resize",
+                Some(Icon::Check),
+                ButtonVariant::Primary,
+                ready && !resize_ops.is_empty(),
+            );
+            semantics.record_response(
+                "btn-qe-apply-resize",
+                "button",
+                "Apply Resize",
+                &apply,
+                false,
+                Some(format!("ops={}", resize_ops.len())),
+            );
+            if apply.clicked() {
+                intents.push(ViewerUiIntent::Domain(
+                    viewer_protocol::ViewerCommand::ApplyEdits {
+                        request: viewer_protocol::ViewerEditRequest {
+                            ops: resize_ops.clone(),
+                            include_view_transform: true,
+                            include_color_adjust: true,
+                            color: None,
+                        },
+                    },
+                ));
+                if let Some(src) = source {
+                    draft.resize.binding.reset(src[0], src[1]);
+                }
+            }
+            if button(
+                ui,
+                "Cancel",
+                None,
+                ButtonVariant::Secondary,
+                binding_changed,
+            )
+            .clicked()
+                && let Some(src) = source
+            {
+                draft.resize.binding.reset(src[0], src[1]);
+            }
+        });
+
+        // ---------- Footer: Save / Reset buttons first, then History below ----------
     }
     let dirty_stack = ctx.edit.is_dirty();
     tool_separator(ui);
@@ -1178,8 +1178,14 @@ pub fn paint_crop_overlay(
         (egui::Pos2::new(l, b), 1.0_f32, -1.0_f32),
         (egui::Pos2::new(r, b), -1.0_f32, -1.0_f32),
     ] {
-        p.line_segment([pt, egui::Pos2::new(pt.x + dx * corner_len, pt.y)], corner_stroke);
-        p.line_segment([pt, egui::Pos2::new(pt.x, pt.y + dy * corner_len)], corner_stroke);
+        p.line_segment(
+            [pt, egui::Pos2::new(pt.x + dx * corner_len, pt.y)],
+            corner_stroke,
+        );
+        p.line_segment(
+            [pt, egui::Pos2::new(pt.x, pt.y + dy * corner_len)],
+            corner_stroke,
+        );
     }
 
     if let Some(src) = source_size {
@@ -1377,10 +1383,8 @@ mod tests {
     #[test]
     fn crop_handle_hit_test_and_move_resize_clamp_inside_image() {
         let img = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(400.0, 300.0));
-        let crop = egui::Rect::from_min_max(
-            egui::Pos2::new(100.0, 80.0),
-            egui::Pos2::new(260.0, 200.0),
-        );
+        let crop =
+            egui::Rect::from_min_max(egui::Pos2::new(100.0, 80.0), egui::Pos2::new(260.0, 200.0));
         assert_eq!(
             hit_test_crop_handle(crop, egui::Pos2::new(102.0, 82.0), true),
             CropDragMode::ResizeTopLeft

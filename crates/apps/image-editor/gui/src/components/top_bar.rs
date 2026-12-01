@@ -4,14 +4,15 @@
 
 use comp_egui_kit::{
     Icon, MenubarItemSpec, PopupMenuEntry, PopupMenuItem, PopupMenuOptions, SegmentOption,
-    ThemeMode, active_palette, menubar_row, popup_menu_with_options, toolbar_icon_button,
-    toolbar_separator_sized,
+    ThemeMode, ToolbarEntry, ToolbarSlot, active_palette, build_toolbar_slots,
+    distribute_spring_width, measure_fixed_slots_width, menubar_row, popup_menu_with_options,
+    resolve_overflow_with_priority, toolbar_icon_button, toolbar_separator_sized,
 };
 use comp_egui_viewport::SemanticCollector;
 use editor_protocol::{
     EditorCommand, EditorQuickActionConfig, EditorQuickActionId, EditorState, GuideOrientation,
 };
-use egui::{Align, Context, Frame, Layout, Margin, Pos2, Rect, Stroke, Ui};
+use egui::{Align, Context, Frame, Layout, Margin, Pos2, Rect, Stroke, Ui, Vec2};
 
 use super::{EditorMenuKind, EditorUiIntent, TOOLBAR_BTN_SIZE, push_semantic};
 use crate::ui_prefs::EditorUiPrefs;
@@ -28,6 +29,7 @@ const MENU_SPECS: [(EditorMenuKind, &str, &str); 6] = [
 pub fn quick_action_icon(id: EditorQuickActionId) -> Icon {
     match id {
         EditorQuickActionId::Separator => Icon::Separator,
+        EditorQuickActionId::Spring => Icon::Move,
         EditorQuickActionId::NewDocument => Icon::NewFile,
         EditorQuickActionId::OpenFile => Icon::OpenFile,
         EditorQuickActionId::Save => Icon::Save,
@@ -49,7 +51,7 @@ fn quick_action_state(id: EditorQuickActionId, state: &EditorState) -> (bool, bo
     let doc = state.active_document();
     let has_doc = doc.is_some();
     match id {
-        EditorQuickActionId::Separator => (false, false),
+        EditorQuickActionId::Separator | EditorQuickActionId::Spring => (false, false),
         EditorQuickActionId::NewDocument | EditorQuickActionId::OpenFile => (false, true),
         EditorQuickActionId::Save | EditorQuickActionId::Export => (false, has_doc),
         EditorQuickActionId::Undo => (false, doc.map(|d| d.can_undo).unwrap_or(false)),
@@ -67,7 +69,7 @@ fn quick_action_state(id: EditorQuickActionId, state: &EditorState) -> (bool, bo
 
 fn trigger_quick_action(id: EditorQuickActionId, intents: &mut Vec<EditorUiIntent>) {
     match id {
-        EditorQuickActionId::Separator => {}
+        EditorQuickActionId::Separator | EditorQuickActionId::Spring => {}
         EditorQuickActionId::NewDocument => intents.push(EditorUiIntent::OpenNewDocModal),
         EditorQuickActionId::OpenFile => intents.push(EditorUiIntent::OpenFileDialog),
         EditorQuickActionId::Save => intents.push(EditorUiIntent::SaveDialog),
@@ -165,33 +167,88 @@ pub fn render_top_bar(
 
                 toolbar_separator_sized(ui, 8.0, 16.0);
 
-                // 2. Responsive Quick Actions with Pin priority
+                // 2. Responsive Quick Actions with Spring & Pin priority
                 let right_reserve = 96.0;
                 let avail_w = (ui.available_width() - right_reserve).max(0.0);
-                let visible_mask = compute_visible_quick_actions(quick_cfg, avail_w);
+                let entries: Vec<ToolbarEntry<EditorQuickActionId>> = quick_cfg
+                    .active
+                    .iter()
+                    .map(|&id| match id {
+                        EditorQuickActionId::Separator => ToolbarEntry::Separator,
+                        EditorQuickActionId::Spring => ToolbarEntry::Spring,
+                        _ => ToolbarEntry::Action(id),
+                    })
+                    .collect();
+                let demotion_order: Vec<EditorQuickActionId> = quick_cfg
+                    .active
+                    .iter()
+                    .copied()
+                    .rev()
+                    .filter(|&id| {
+                        !matches!(
+                            id,
+                            EditorQuickActionId::Separator | EditorQuickActionId::Spring
+                        )
+                    })
+                    .collect();
+                let hidden_actions = resolve_overflow_with_priority(
+                    avail_w,
+                    0.0,
+                    14.0,
+                    &entries,
+                    &demotion_order,
+                    |_| true,
+                    |id| quick_cfg.pinned.contains(&id),
+                    TOOLBAR_BTN_SIZE,
+                    TOOLBAR_BTN_SIZE,
+                    4.0,
+                    6.0,
+                );
+                overflow_items = hidden_actions.clone();
+                let slots = build_toolbar_slots(&entries, &hidden_actions);
+                let has_overflow = !overflow_items.is_empty();
+                let fixed_w = measure_fixed_slots_width(
+                    &slots,
+                    has_overflow.then_some(TOOLBAR_BTN_SIZE),
+                    TOOLBAR_BTN_SIZE,
+                    4.0,
+                    6.0,
+                );
+                let spring_w = distribute_spring_width(avail_w, fixed_w, &slots);
 
-                for (idx, &act) in quick_cfg.active.iter().enumerate() {
-                    if !visible_mask[idx] {
-                        if act != EditorQuickActionId::Separator {
-                            overflow_items.push(act);
+                let mut need_sep = false;
+                for slot in &slots {
+                    match slot {
+                        ToolbarSlot::Spring => {
+                            if spring_w > 0.5 {
+                                ui.allocate_exact_size(
+                                    Vec2::new(spring_w, TOOLBAR_BTN_SIZE),
+                                    egui::Sense::hover(),
+                                );
+                            }
+                            need_sep = false;
                         }
-                        continue;
-                    }
-                    if act == EditorQuickActionId::Separator {
-                        toolbar_separator_sized(ui, 6.0, 16.0);
-                        continue;
-                    }
-                    let (selected, enabled) = quick_action_state(act, state);
-                    let resp = toolbar_icon_button(
-                        ui,
-                        quick_action_icon(act),
-                        selected,
-                        enabled,
-                        act.label(),
-                        TOOLBAR_BTN_SIZE,
-                    );
-                    if resp.clicked() {
-                        trigger_quick_action(act, &mut intents);
+                        ToolbarSlot::Group(acts) if !acts.is_empty() => {
+                            if need_sep {
+                                toolbar_separator_sized(ui, 6.0, 16.0);
+                            }
+                            for &act in acts {
+                                let (selected, enabled) = quick_action_state(act, state);
+                                let resp = toolbar_icon_button(
+                                    ui,
+                                    quick_action_icon(act),
+                                    selected,
+                                    enabled,
+                                    act.label(),
+                                    TOOLBAR_BTN_SIZE,
+                                );
+                                if resp.clicked() {
+                                    trigger_quick_action(act, &mut intents);
+                                }
+                            }
+                            need_sep = true;
+                        }
+                        ToolbarSlot::Group(_) => {}
                     }
                 }
 
@@ -344,69 +401,6 @@ pub fn render_top_bar(
     }
 
     (intents, prefs_changed)
-}
-
-fn compute_visible_quick_actions(cfg: &EditorQuickActionConfig, avail_w: f32) -> Vec<bool> {
-    let item_width = |id: EditorQuickActionId| -> f32 {
-        if id == EditorQuickActionId::Separator {
-            10.0
-        } else {
-            28.0
-        }
-    };
-    let n = cfg.active.len();
-    let mut visible = vec![true; n];
-    let total_w: f32 = cfg.active.iter().map(|&id| item_width(id)).sum();
-    if total_w <= avail_w {
-        return visible;
-    }
-
-    let budget = (avail_w - 30.0).max(0.0);
-    let mut used = total_w;
-
-    for pass_pinned in [false, true] {
-        for idx in (0..n).rev() {
-            if used <= budget {
-                break;
-            }
-            let id = cfg.active[idx];
-            if id == EditorQuickActionId::Separator {
-                continue;
-            }
-            let is_pinned = cfg.pinned.contains(&id);
-            if is_pinned == pass_pinned && visible[idx] {
-                visible[idx] = false;
-                used -= item_width(id);
-            }
-        }
-    }
-
-    let mut prev_sep = true;
-    for idx in 0..n {
-        if !visible[idx] {
-            continue;
-        }
-        if cfg.active[idx] == EditorQuickActionId::Separator {
-            if prev_sep {
-                visible[idx] = false;
-            }
-            prev_sep = true;
-        } else {
-            prev_sep = false;
-        }
-    }
-    for idx in (0..n).rev() {
-        if !visible[idx] {
-            continue;
-        }
-        if cfg.active[idx] == EditorQuickActionId::Separator {
-            visible[idx] = false;
-        } else {
-            break;
-        }
-    }
-
-    visible
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -619,7 +613,25 @@ fn render_appearance_popover(
 
     if is_open {
         for (id, rect) in &out.item_rects {
-            push_semantic(semantics, id.clone(), "menuitem", id.clone(), *rect, false);
+            let selected = match id.as_str() {
+                "pop-theme-dark" => prefs.theme_mode == ThemeMode::Dark,
+                "pop-theme-light" => prefs.theme_mode == ThemeMode::Light,
+                "pop-theme-system" => prefs.theme_mode == ThemeMode::System,
+                "toggle-layers" => prefs.show_layers_panel,
+                "toggle-history" => prefs.show_history_panel,
+                "toggle-rulers" => state.show_rulers,
+                "toggle-guides" => state.show_guides,
+                "toggle-grid" => state.show_grid,
+                _ => false,
+            };
+            push_semantic(
+                semantics,
+                id.clone(),
+                "menuitem",
+                id.clone(),
+                *rect,
+                selected,
+            );
         }
     }
 

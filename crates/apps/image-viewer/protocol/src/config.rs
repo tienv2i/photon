@@ -5,7 +5,8 @@
 
 use std::collections::BTreeMap;
 
-use fw_protocol::CompanionAppSpec;
+use fw_protocol::{CompanionAppSpec, QuickSlotKind, sanitize_quick_actions};
+pub use fw_protocol::{ConfigAntiAliasingMode, ConfigFontChoice, ConfigThemeMode, IoModeSetting};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -64,50 +65,6 @@ fn default_manga_page_gap_pt() -> u16 {
 }
 fn default_max_screen_pct() -> u8 {
     85
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum IoModeSetting {
-    #[default]
-    Auto,
-    Fast,
-    Conservative,
-    Manual,
-}
-
-impl IoModeSetting {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Auto => "auto",
-            Self::Fast => "fast",
-            Self::Conservative => "conservative",
-            Self::Manual => "manual",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum ConfigThemeMode {
-    #[default]
-    Dark,
-    Light,
-    System,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum ConfigFontChoice {
-    #[default]
-    BuiltinNoto,
-    SystemUi,
-    BuiltinSans,
-    Cantarell,
-    NotoSans,
-    SegoeUi,
-    DejaVuSans,
-    Monospace,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -332,15 +289,6 @@ impl ViewportBackground {
             Self::Custom => Some(custom_rgb),
         }
     }
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum ConfigAntiAliasingMode {
-    Off,
-    #[default]
-    Smooth,
-    HighQuality,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -828,54 +776,15 @@ impl Default for ViewerQuickActionConfig {
 
 impl ViewerQuickActionConfig {
     pub fn sanitized(mut self) -> Self {
-        self.active = Self::apply_legacy_migration(self.active, self.legacy_align.take());
+        let migrated = Self::apply_legacy_migration(self.active, self.legacy_align.take());
         self.legacy_show_left_open = None;
-        let mut seen_separator_in_run = false;
-        let mut dedup: Vec<ViewerQuickActionId> = Vec::with_capacity(self.active.len());
-        for id in self.active.drain(..) {
-            match id {
-                // A spring may repeat (several flexible gaps), but two adjacent springs or a
-                // spring at either end carry no layout meaning.
-                ViewerQuickActionId::Spring => {
-                    if dedup.is_empty() || dedup.last() == Some(&ViewerQuickActionId::Spring) {
-                        continue;
-                    }
-                    seen_separator_in_run = false;
-                    dedup.push(id);
-                }
-                ViewerQuickActionId::Separator => {
-                    if seen_separator_in_run {
-                        continue;
-                    }
-                    seen_separator_in_run = true;
-                    dedup.push(id);
-                }
-                _ => {
-                    seen_separator_in_run = false;
-                    if !dedup.contains(&id) {
-                        dedup.push(id);
-                    }
-                }
-            }
-        }
-        while dedup.last() == Some(&ViewerQuickActionId::Spring) {
-            dedup.pop();
-        }
-        while dedup.first() == Some(&ViewerQuickActionId::Separator) {
-            dedup.remove(0);
-        }
-        self.active = dedup;
-        let mut dedup_pin = Vec::with_capacity(self.pinned.len());
-        for id in self.pinned.drain(..) {
-            if !matches!(
-                id,
-                ViewerQuickActionId::Separator | ViewerQuickActionId::Spring
-            ) && !dedup_pin.contains(&id)
-            {
-                dedup_pin.push(id);
-            }
-        }
-        self.pinned = dedup_pin;
+        let (active, pinned) = sanitize_quick_actions(migrated, self.pinned, |id| match id {
+            ViewerQuickActionId::Spring => QuickSlotKind::Spring,
+            ViewerQuickActionId::Separator => QuickSlotKind::Separator,
+            _ => QuickSlotKind::Action,
+        });
+        self.active = active;
+        self.pinned = pinned;
         self
     }
 
@@ -1007,6 +916,12 @@ impl TranslateLivePolicy {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct RegionOcrConfig {
+    /// Whether the Translate post-step is toggled On (OCR always runs first).
+    #[serde(default)]
+    pub translate_enabled: bool,
+    /// Optional OCR model selector (forwarded in plugin params when set; empty = plugin default).
+    #[serde(default)]
+    pub ocr_model: String,
     /// `auto` lets the plugin detect the language; otherwise a BCP-47-ish tag (`en`, `ja`, ...).
     pub source_language: String,
     pub target_language: String,
@@ -1016,7 +931,7 @@ pub struct RegionOcrConfig {
     pub translate_live: TranslateLivePolicy,
     pub show_ocr_overlay: bool,
     pub show_translation_overlay: bool,
-    /// Draw translated text over the box (still an overlay, never baked into pixels).
+    /// Draw text scaled to fit neatly inside each covered overlay box.
     pub fit_text_to_box: bool,
     /// Upper bound for a selection edge in canvas points (`0` = only the pixel budget applies).
     pub max_region_pt: u16,
@@ -1027,13 +942,15 @@ pub struct RegionOcrConfig {
 impl Default for RegionOcrConfig {
     fn default() -> Self {
         Self {
+            translate_enabled: false,
+            ocr_model: String::new(),
             source_language: default_source_language(),
             target_language: default_target_language(),
             preferred_plugin: String::new(),
             translate_live: default_translate_policy(),
             show_ocr_overlay: true,
             show_translation_overlay: true,
-            fit_text_to_box: false,
+            fit_text_to_box: true,
             max_region_pt: default_max_region_pt(),
             job_timeout_s: default_region_timeout_s(),
         }
@@ -1042,6 +959,13 @@ impl Default for RegionOcrConfig {
 
 impl RegionOcrConfig {
     pub fn sanitized(mut self) -> Self {
+        self.ocr_model = self
+            .ocr_model
+            .trim()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':' | '/'))
+            .take(128)
+            .collect();
         self.source_language = sanitize_language_tag(&self.source_language, "auto");
         self.target_language = sanitize_language_tag(&self.target_language, "vi");
         self.preferred_plugin = self

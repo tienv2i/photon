@@ -5,14 +5,15 @@
 //! - Byte-weighted RAM LRU cache (`default 32 MiB`) + Negative error cache (`15s` TTL)
 //! - Per-volume `VolumeIoGate` integration so thumbnails yield to Foreground main image reads.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use comp_image::{
-    DecodeLimits, DecodedThumbnail, ImageCodecError, decode_thumbnail, quantize_thumbnail_bucket,
+    DecodeLimits, DecodedThumbnail, ImageCodecError, NegativeThumbCache, ThumbKey,
+    ThumbnailRamCache, decode_thumbnail, quantize_thumbnail_bucket,
 };
 use tokio::sync::mpsc;
 use viewer_core::io_admission::{BackgroundWorkKind, VolumeIoGate};
@@ -21,12 +22,6 @@ pub const MAX_QUEUED_THUMB_REQUESTS: usize = 64;
 pub const MAX_CONCURRENT_THUMB_WORKERS: usize = 2;
 const NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(15);
 const MAX_NEGATIVE_ENTRIES: usize = 1024;
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct ThumbKey {
-    pub path: PathBuf,
-    pub bucket_px: u32,
-}
 
 #[derive(Debug, Clone, Copy)]
 pub enum ThumbTileState<'a> {
@@ -65,83 +60,6 @@ pub type ThumbDecodeFn = Arc<
         + Sync,
 >;
 
-struct ByteWeightedRamLru {
-    budget_bytes: usize,
-    used_bytes: usize,
-    order: VecDeque<ThumbKey>,
-    entries: HashMap<ThumbKey, DecodedThumbnail>,
-    hits: u64,
-    misses: u64,
-}
-
-impl ByteWeightedRamLru {
-    fn new(budget_bytes: usize) -> Self {
-        Self {
-            budget_bytes: budget_bytes.max(256 * 1024),
-            used_bytes: 0,
-            order: VecDeque::new(),
-            entries: HashMap::new(),
-            hits: 0,
-            misses: 0,
-        }
-    }
-
-    fn get(&mut self, key: &ThumbKey) -> Option<&DecodedThumbnail> {
-        if self.entries.contains_key(key) {
-            self.hits += 1;
-            self.touch(key);
-            self.entries.get(key)
-        } else {
-            self.misses += 1;
-            None
-        }
-    }
-
-    fn peek(&self, key: &ThumbKey) -> Option<&DecodedThumbnail> {
-        self.entries.get(key)
-    }
-
-    fn contains(&self, key: &ThumbKey) -> bool {
-        self.entries.contains_key(key)
-    }
-
-    fn insert(&mut self, key: ThumbKey, thumb: DecodedThumbnail) {
-        let bytes = thumb.byte_len();
-        if bytes > self.budget_bytes {
-            return;
-        }
-        if let Some(old) = self.entries.remove(&key) {
-            self.used_bytes = self.used_bytes.saturating_sub(old.byte_len());
-            self.order.retain(|k| k != &key);
-        }
-        while self.used_bytes + bytes > self.budget_bytes {
-            let Some(oldest) = self.order.pop_front() else {
-                break;
-            };
-            if let Some(removed) = self.entries.remove(&oldest) {
-                self.used_bytes = self.used_bytes.saturating_sub(removed.byte_len());
-            }
-        }
-        self.used_bytes += bytes;
-        self.order.push_back(key.clone());
-        self.entries.insert(key, thumb);
-    }
-
-    fn clear(&mut self) {
-        self.entries.clear();
-        self.order.clear();
-        self.used_bytes = 0;
-    }
-
-    fn touch(&mut self, key: &ThumbKey) {
-        if self.order.back() == Some(key) {
-            return;
-        }
-        self.order.retain(|k| k != key);
-        self.order.push_back(key.clone());
-    }
-}
-
 pub struct ThumbnailCoordinator {
     rt_handle: tokio::runtime::Handle,
     io_gate: Arc<VolumeIoGate>,
@@ -151,8 +69,8 @@ pub struct ThumbnailCoordinator {
     wake_gui: Arc<dyn Fn() + Send + Sync>,
     result_tx: mpsc::Sender<CompletedThumbJob>,
     result_rx: mpsc::Receiver<CompletedThumbJob>,
-    ram_cache: ByteWeightedRamLru,
-    negative_cache: HashMap<ThumbKey, (String, Instant)>,
+    ram_cache: ThumbnailRamCache,
+    negative_cache: NegativeThumbCache<String>,
     queue: Vec<QueuedThumbJob>,
     inflight: HashSet<ThumbKey>,
     active_cancel: Arc<AtomicBool>,
@@ -205,8 +123,8 @@ impl ThumbnailCoordinator {
             wake_gui,
             result_tx,
             result_rx,
-            ram_cache: ByteWeightedRamLru::new(ram_budget_bytes),
-            negative_cache: HashMap::new(),
+            ram_cache: ThumbnailRamCache::new(ram_budget_bytes, 256 * 1024),
+            negative_cache: NegativeThumbCache::new(NEGATIVE_CACHE_TTL, MAX_NEGATIVE_ENTRIES),
             queue: Vec::new(),
             inflight: HashSet::new(),
             active_cancel: Arc::new(AtomicBool::new(false)),
@@ -253,7 +171,6 @@ impl ThumbnailCoordinator {
 
     /// Drain finished worker results into the RAM / Negative caches and dispatch next queued jobs.
     pub fn poll_results(&mut self) -> Vec<(ThumbKey, DecodedThumbnail)> {
-        let now = Instant::now();
         let mut newly_ready = Vec::new();
 
         while let Ok(done) = self.result_rx.try_recv() {
@@ -267,7 +184,7 @@ impl ThumbnailCoordinator {
                 // Keep valid decoded thumbnail in bounded RAM cache so re-enabling the strip is instant,
                 // without doing any GPU work while hidden.
                 if let Ok(thumb) = done.result {
-                    self.ram_cache.insert(done.key, thumb);
+                    self.ram_cache.insert(done.key, thumb, false);
                 }
                 continue;
             }
@@ -276,7 +193,8 @@ impl ThumbnailCoordinator {
                 Ok(thumb) => {
                     self.last_decode_ms = done.elapsed_ms;
                     self.negative_cache.remove(&done.key);
-                    self.ram_cache.insert(done.key.clone(), thumb.clone());
+                    self.ram_cache
+                        .insert(done.key.clone(), thumb.clone(), false);
                     newly_ready.push((done.key, thumb));
                 }
                 Err(err) => {
@@ -284,11 +202,7 @@ impl ThumbnailCoordinator {
                         self.stale_or_cancelled_count += 1;
                     } else {
                         self.error_count += 1;
-                        if self.negative_cache.len() >= MAX_NEGATIVE_ENTRIES {
-                            self.negative_cache.retain(|_, (_, exp)| *exp > now);
-                        }
-                        self.negative_cache
-                            .insert(done.key, (err.code().to_owned(), now + NEGATIVE_CACHE_TTL));
+                        self.negative_cache.insert(done.key, err.code().to_owned());
                     }
                 }
             }
@@ -323,7 +237,6 @@ impl ThumbnailCoordinator {
         self.target_bucket_px = bucket_px;
         self.demanded_count = demanded.len();
 
-        let now = Instant::now();
         let wanted_map: HashMap<ThumbKey, &DemandedTile> = demanded
             .iter()
             .map(|d| {
@@ -356,11 +269,8 @@ impl ThumbnailCoordinator {
                 let _ = self.ram_cache.get(&key);
                 continue;
             }
-            if let Some((_, exp)) = self.negative_cache.get(&key) {
-                if *exp > now {
-                    continue;
-                }
-                self.negative_cache.remove(&key);
+            if self.negative_cache.get_fresh(&key).is_some() {
+                continue;
             }
             if self.inflight.contains(&key) || queued_keys.contains(&key) {
                 continue;
@@ -404,9 +314,7 @@ impl ThumbnailCoordinator {
         if let Some(thumb) = self.ram_cache.peek(&key) {
             return ThumbTileState::Ready(thumb);
         }
-        if let Some((code, exp)) = self.negative_cache.get(&key)
-            && *exp > Instant::now()
-        {
+        if let Some(code) = self.negative_cache.peek_fresh(&key) {
             return ThumbTileState::Error(code.as_str());
         }
         ThumbTileState::Loading
@@ -417,17 +325,12 @@ impl ThumbnailCoordinator {
         if !self.visible {
             return true;
         }
-        let now = Instant::now();
         visible_paths.iter().all(|p| {
             let key = ThumbKey {
                 path: p.clone(),
                 bucket_px: self.target_bucket_px,
             };
-            self.ram_cache.contains(&key)
-                || self
-                    .negative_cache
-                    .get(&key)
-                    .is_some_and(|(_, exp)| *exp > now)
+            self.ram_cache.contains(&key) || self.negative_cache.is_fresh(&key)
         })
     }
 
@@ -454,11 +357,11 @@ impl ThumbnailCoordinator {
             queued_visible,
             queued_overscan,
             inflight_workers: self.inflight.len(),
-            ram_cache_entries: self.ram_cache.entries.len(),
-            ram_cache_bytes: self.ram_cache.used_bytes,
-            ram_cache_budget_bytes: self.ram_cache.budget_bytes,
-            ram_cache_hits: self.ram_cache.hits,
-            ram_cache_misses: self.ram_cache.misses,
+            ram_cache_entries: self.ram_cache.entry_count(),
+            ram_cache_bytes: self.ram_cache.used_bytes(),
+            ram_cache_budget_bytes: self.ram_cache.budget_bytes(),
+            ram_cache_hits: self.ram_cache.hits(),
+            ram_cache_misses: self.ram_cache.misses(),
             negative_cache_entries: self.negative_cache.len(),
             error_count: self.error_count,
             stale_or_cancelled_count: self.stale_or_cancelled_count,

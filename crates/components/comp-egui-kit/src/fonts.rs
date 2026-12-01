@@ -56,6 +56,8 @@ pub enum FontChoice {
     /// Embedded `Noto Sans` (zero OS font cache scan — instant startup).
     #[default]
     BuiltinNoto,
+    /// Load user-supplied `.ttf` / `.otf` file paths explicitly (still `0` OS font cache scan).
+    CustomFile,
     /// Legacy alias mapped cleanly to `BuiltinNoto` when `system-fonts` is disabled.
     SystemUi,
     BuiltinSans,
@@ -69,12 +71,13 @@ pub enum FontChoice {
 impl FontChoice {
     /// Choices exposed in the fast zero-cache default build.
     #[cfg(not(feature = "system-fonts"))]
-    pub const ALL: [Self; 1] = [Self::BuiltinNoto];
+    pub const ALL: [Self; 2] = [Self::BuiltinNoto, Self::CustomFile];
 
     /// Choices exposed when optional `system-fonts` Cargo feature is compiled in.
     #[cfg(feature = "system-fonts")]
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::BuiltinNoto,
+        Self::CustomFile,
         Self::SystemUi,
         Self::Cantarell,
         Self::NotoSans,
@@ -86,6 +89,7 @@ impl FontChoice {
     pub const fn label(self) -> &'static str {
         match self {
             Self::BuiltinNoto | Self::BuiltinSans => "Noto Sans (Built-in)",
+            Self::CustomFile => "Custom Font File…",
             Self::SystemUi => "System UI (Noto Sans Built-in)",
             Self::Cantarell => "Cantarell",
             Self::NotoSans => "Noto Sans",
@@ -97,7 +101,7 @@ impl FontChoice {
 
     pub fn candidate_families(self, desktop: DesktopEnvironment) -> &'static [&'static str] {
         match self {
-            Self::BuiltinNoto | Self::BuiltinSans => &[],
+            Self::BuiltinNoto | Self::BuiltinSans | Self::CustomFile => &[],
             Self::SystemUi => match desktop {
                 DesktopEnvironment::Gnome => &[
                     "Adwaita Sans",
@@ -218,8 +222,10 @@ impl FontManager {
         choice: FontChoice,
     ) -> ActiveFontInfo {
         let policy = if !self.enable_system_fonts
-            || matches!(choice, FontChoice::BuiltinNoto | FontChoice::BuiltinSans)
-        {
+            || matches!(
+                choice,
+                FontChoice::BuiltinNoto | FontChoice::BuiltinSans | FontChoice::CustomFile
+            ) {
             FontSourcePolicy::BuiltinNotoOnly
         } else {
             FontSourcePolicy::SystemCatalog { choice }

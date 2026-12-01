@@ -4,12 +4,12 @@
 //! two-column right-aligned grid rows.
 
 use comp_egui_kit::{
-    AntiAliasingMode, ColorPresetOption, DesignTokens, DialogAction, DialogFooterSpec,
-    FONT_SCALE_PCT_MAX, FONT_SCALE_PCT_MIN, FontChoice, Icon, OrganizerHeight, OrganizerItem,
-    ScrubberSpec, SegmentOption, ThemeMode, UI_SCALE_PCT_MAX, UI_SCALE_PCT_MIN, active_palette,
-    color_picker_dialog, dual_list_organizer_with_priority, labeled_scrubber,
-    preset_color_dropdown, section_heading, segmented_control_sized, setting_companion_app_row,
-    setting_dimensions_row, setting_row, setting_toggle_row, settings_dialog,
+    AppearanceSectionOptions, ColorPresetOption, CompanionAppField, DEFAULT_SETTINGS_WIDTH,
+    DesignTokens, DialogFooterSpec, FontChoice, Icon, OrganizerHeight, OrganizerItem, ScrubberSpec,
+    SegmentOption, active_palette, appearance_settings_section, collect_settings_semantic_items,
+    color_picker_dialog, companion_apps_section, dual_list_organizer_with_priority,
+    labeled_scrubber, section_heading, segmented_control_sized, setting_dimensions_row,
+    setting_row, setting_toggle_row, settings_dialog,
 };
 use comp_egui_viewport::{SemanticCollector, ViewportSemanticNode};
 use egui::{ComboBox, Context, Id};
@@ -20,6 +20,18 @@ use viewer_protocol::{
 };
 
 use crate::ui_prefs::ViewerUiPrefs;
+
+/// Apply a `.ttf`/`.otf` font file picked via OS file chooser into the open Settings draft.
+pub fn apply_picked_custom_font_to_draft(ctx: &Context, path: String) {
+    let draft_id = Id::unique("viewer_settings_draft_state");
+    ctx.data_mut(|d| {
+        if let Some(mut draft) = d.get_temp::<ViewerSettingsDraft>(draft_id) {
+            draft.prefs.font_choice = FontChoice::CustomFile;
+            draft.prefs.custom_font_path = Some(path);
+            d.insert_temp(draft_id, draft);
+        }
+    });
+}
 
 #[derive(Clone)]
 struct ViewerSettingsDraft {
@@ -105,6 +117,7 @@ pub struct SettingsRenderOutcome {
     pub config_changed: bool,
     pub io_mode_changed: bool,
     pub browse_companion_role: Option<ViewerCompanionRole>,
+    pub browse_custom_font: bool,
 }
 
 const SETTINGS_TABS: [(&str, &str); 4] = [
@@ -179,6 +192,7 @@ pub fn render_settings_dialog(
             config_changed: false,
             io_mode_changed: false,
             browse_companion_role: None,
+            browse_custom_font: false,
         };
     }
 
@@ -194,6 +208,7 @@ pub fn render_settings_dialog(
     let mut open = prefs.show_settings_dialog;
     let mut tab_idx = prefs.settings_tab;
     let mut browse_companion_role: Option<ViewerCompanionRole> = None;
+    let mut browse_custom_font = false;
     let pal = active_palette(ctx);
     let mut custom_picker_open = ctx
         .data(|d| d.get_temp::<bool>(picker_open_id))
@@ -220,7 +235,7 @@ pub fn render_settings_dialog(
     let dlg_resp = settings_dialog(
         ctx,
         "Settings",
-        490.0,
+        DEFAULT_SETTINGS_WIDTH,
         &SETTINGS_TABS,
         &mut tab_idx,
         &mut open,
@@ -230,232 +245,86 @@ pub fn render_settings_dialog(
             let config = &mut draft.config;
             match tab {
                 0 => {
-                    section_heading(ui, "Appearance");
-                    ui.add_space(6.0);
-                    setting_row(ui, "Theme", |ui, ctrl_w| {
-                        let modes = [ThemeMode::Dark, ThemeMode::Light, ThemeMode::System];
-                        let segs = [
-                            SegmentOption {
-                                id: "theme-dark",
-                                label: "Dark",
-                                icon: None,
-                                tooltip: "Dark studio theme",
+                    let bg_opts: Vec<ColorPresetOption<'_>> = ViewportBackground::ALL
+                        .iter()
+                        .map(|&bg| ColorPresetOption {
+                            label: bg.label(),
+                            swatch_rgb: if bg == ViewportBackground::Custom {
+                                Some(prefs.viewport_custom_rgb)
+                            } else {
+                                bg.resolve_rgb(prefs.viewport_custom_rgb)
                             },
-                            SegmentOption {
-                                id: "theme-light",
-                                label: "Light",
-                                icon: None,
-                                tooltip: "Light studio theme",
-                            },
-                            SegmentOption {
-                                id: "theme-system",
-                                label: "System",
-                                icon: None,
-                                tooltip: "Follow OS preference",
-                            },
-                        ];
-                        let sel = modes
-                            .iter()
-                            .position(|&m| m == prefs.theme_mode)
-                            .unwrap_or(0);
-                        let out = segmented_control_sized(
-                            ui,
-                            &segs,
-                            sel,
-                            ctrl_w,
-                            DesignTokens::CONTROL_HEIGHT,
-                        );
-                        if let Some(idx) = out.clicked_index {
-                            prefs.theme_mode = modes[idx];
-                        }
+                            is_checkerboard: bg.is_checkerboard(),
+                            is_custom: bg == ViewportBackground::Custom,
+                        })
+                        .collect();
+                    let sel_idx = ViewportBackground::ALL
+                        .iter()
+                        .position(|&b| b == prefs.viewport_bg)
+                        .unwrap_or(0);
+                    let mut common = prefs.common_prefs();
+                    let app_out = appearance_settings_section(
+                        ui,
+                        &mut common,
+                        &AppearanceSectionOptions {
+                            background_label: Some("Viewport Background"),
+                            background_presets: &bg_opts,
+                            background_selected_idx: sel_idx,
+                            background_custom_rgb: prefs.viewport_custom_rgb,
+                            toolbar_icon_size_pt: Some(prefs.toolbar_icon_size.button_side_pt()),
+                            show_gpu_acceleration: true,
+                            min_window_spec: None,
+                        },
+                    );
+                    prefs.apply_common_prefs(&common);
+                    if let Some(idx) = app_out.selected_bg_idx
+                        && let Some(&bg) = ViewportBackground::ALL.get(idx)
+                    {
+                        prefs.viewport_bg = bg;
+                    }
+                    if app_out.open_bg_color_picker {
+                        custom_picker_open = true;
+                    }
+                    if app_out.browse_custom_font {
+                        browse_custom_font = true;
+                    }
+                    if let Some(new_pt) = app_out.toolbar_icon_size_pt {
+                        prefs.toolbar_icon_size = ToolbarIconSize::new(new_pt.round() as u16);
+                    }
+                    semantics.push(ViewportSemanticNode {
+                        id: "settings-viewport-bg".to_owned(),
+                        role: "combobox".to_owned(),
+                        label: "Viewport Background".to_owned(),
+                        rect: app_out.bg_button_rect,
+                        enabled: true,
+                        selected: false,
+                        visible: true,
+                        value: Some(prefs.viewport_bg.label().to_owned()),
                     });
-                    setting_row(ui, "Display Font", |ui, ctrl_w| {
-                        ComboBox::from_id_salt("viewer_font_choice")
-                            .selected_text(prefs.font_choice.label())
-                            .width(ctrl_w)
-                            .show_ui(ui, |ui| {
-                                for choice in FontChoice::ALL {
-                                    ui.selectable_value(
-                                        &mut prefs.font_choice,
-                                        choice,
-                                        choice.label(),
-                                    );
-                                }
-                            });
-                    });
-                    setting_row(ui, "Viewport Background", |ui, ctrl_w| {
-                        let bg_opts: Vec<ColorPresetOption<'_>> = ViewportBackground::ALL
-                            .iter()
-                            .map(|&bg| ColorPresetOption {
-                                label: bg.label(),
-                                swatch_rgb: if bg == ViewportBackground::Custom {
-                                    Some(prefs.viewport_custom_rgb)
-                                } else {
-                                    bg.resolve_rgb(prefs.viewport_custom_rgb)
-                                },
-                                is_checkerboard: bg.is_checkerboard(),
-                                is_custom: bg == ViewportBackground::Custom,
-                            })
-                            .collect();
-                        let sel_idx = ViewportBackground::ALL
-                            .iter()
-                            .position(|&b| b == prefs.viewport_bg)
-                            .unwrap_or(0);
-                        let dd_out = preset_color_dropdown(
-                            ui,
-                            "viewer_viewport_bg_dd",
-                            &bg_opts,
-                            sel_idx,
-                            prefs.viewport_custom_rgb,
-                            ctrl_w,
-                        );
+                    if let Some(cust_r) = app_out.bg_custom_item_rect {
                         semantics.push(ViewportSemanticNode {
-                            id: "settings-viewport-bg".to_owned(),
-                            role: "combobox".to_owned(),
-                            label: "Viewport Background".to_owned(),
-                            rect: dd_out.button_rect,
+                            id: "settings-viewport-bg-custom".to_owned(),
+                            role: "menuitem".to_owned(),
+                            label: "Custom Color".to_owned(),
+                            rect: Some(cust_r),
+                            enabled: true,
+                            selected: prefs.viewport_bg == ViewportBackground::Custom,
+                            visible: true,
+                            value: None,
+                        });
+                    }
+                    if let Some(slider_r) = app_out.toolbar_icon_size_rect {
+                        semantics.push(ViewportSemanticNode {
+                            id: "select-toolbar-icon-size".to_owned(),
+                            role: "slider".to_owned(),
+                            label: "Toolbar Icon Size".to_owned(),
+                            rect: Some(slider_r),
                             enabled: true,
                             selected: false,
-                            visible: true,
-                            value: Some(prefs.viewport_bg.label().to_owned()),
+                            visible: ui.is_rect_visible(slider_r),
+                            value: Some(format!("{} pt", prefs.toolbar_icon_size.points())),
                         });
-                        if let Some(cust_r) = dd_out.custom_item_rect {
-                            semantics.push(ViewportSemanticNode {
-                                id: "settings-viewport-bg-custom".to_owned(),
-                                role: "menuitem".to_owned(),
-                                label: "Custom Color".to_owned(),
-                                rect: Some(cust_r),
-                                enabled: true,
-                                selected: prefs.viewport_bg == ViewportBackground::Custom,
-                                visible: true,
-                                value: None,
-                            });
-                        }
-                        if let Some(idx) = dd_out.selected_index
-                            && let Some(&bg) = ViewportBackground::ALL.get(idx)
-                        {
-                            prefs.viewport_bg = bg;
-                        }
-                        if dd_out.open_custom_picker {
-                            custom_picker_open = true;
-                        }
-                    });
-                    setting_row(ui, "Anti-Aliasing", |ui, ctrl_w| {
-                        let segs = [
-                            SegmentOption {
-                                id: "aa-off",
-                                label: "Off",
-                                icon: None,
-                                tooltip: "Crisp pixels without feathering",
-                            },
-                            SegmentOption {
-                                id: "aa-smooth",
-                                label: "Smooth",
-                                icon: None,
-                                tooltip: "Sub-pixel edge feathering",
-                            },
-                            SegmentOption {
-                                id: "aa-msaa",
-                                label: "4x MSAA",
-                                icon: None,
-                                tooltip: "Hardware 4x multisampling (restart)",
-                            },
-                        ];
-                        let sel = AntiAliasingMode::ALL
-                            .iter()
-                            .position(|&a| a == prefs.anti_aliasing)
-                            .unwrap_or(1);
-                        let out = segmented_control_sized(
-                            ui,
-                            &segs,
-                            sel,
-                            ctrl_w,
-                            DesignTokens::CONTROL_HEIGHT,
-                        );
-                        if let Some(idx) = out.clicked_index {
-                            prefs.anti_aliasing = AntiAliasingMode::ALL[idx];
-                        }
-                    });
-
-                    ui.add_space(6.0);
-                    let mut ui_scale = f32::from(prefs.ui_scale_pct);
-                    labeled_scrubber(
-                        ui,
-                        &mut ui_scale,
-                        &ScrubberSpec {
-                            id_salt: "viewer_ui_scale",
-                            label: "UI Scale",
-                            min: f32::from(UI_SCALE_PCT_MIN),
-                            max: f32::from(UI_SCALE_PCT_MAX),
-                            default_value: 100.0,
-                            step: 5.0,
-                            decimals: 0,
-                            suffix: "%",
-                        },
-                    );
-                    prefs.ui_scale_pct = ui_scale.round() as u16;
-
-                    ui.add_space(4.0);
-                    let mut font_scale = f32::from(prefs.font_scale_pct);
-                    labeled_scrubber(
-                        ui,
-                        &mut font_scale,
-                        &ScrubberSpec {
-                            id_salt: "viewer_font_scale",
-                            label: "Font Scale",
-                            min: f32::from(FONT_SCALE_PCT_MIN),
-                            max: f32::from(FONT_SCALE_PCT_MAX),
-                            default_value: 100.0,
-                            step: 5.0,
-                            decimals: 0,
-                            suffix: "%",
-                        },
-                    );
-                    prefs.font_scale_pct = font_scale.round() as u16;
-
-                    ui.add_space(8.0);
-                    section_heading(ui, "Icons & Graphics");
-                    ui.add_space(4.0);
-                    let mut points = prefs.toolbar_icon_size.button_side_pt();
-                    let response = labeled_scrubber(
-                        ui,
-                        &mut points,
-                        &ScrubberSpec {
-                            id_salt: "viewer_toolbar_icon_size",
-                            label: "Toolbar Icon Size",
-                            min: f32::from(ToolbarIconSize::MIN_PT),
-                            max: f32::from(ToolbarIconSize::MAX_PT),
-                            default_value: f32::from(ToolbarIconSize::DEFAULT_PT),
-                            step: 1.0,
-                            decimals: 0,
-                            suffix: " pt",
-                        },
-                    );
-                    prefs.toolbar_icon_size = ToolbarIconSize::new(points.round() as u16);
-                    semantics.push(ViewportSemanticNode {
-                        id: "select-toolbar-icon-size".to_owned(),
-                        role: "slider".to_owned(),
-                        label: "Toolbar Icon Size".to_owned(),
-                        rect: Some(response.rect),
-                        enabled: response.enabled(),
-                        selected: false,
-                        visible: ui.is_rect_visible(response.rect),
-                        value: Some(format!("{} pt", prefs.toolbar_icon_size.points())),
-                    });
-                    setting_toggle_row(ui, "SVG Icons", &mut prefs.use_svg_icons, "Lucide vectors");
-                    setting_toggle_row(
-                        ui,
-                        "GPU Acceleration",
-                        &mut prefs.hardware_acceleration,
-                        "Hardware Glow",
-                    );
-                    ui.label(
-                        egui::RichText::new(
-                            "Hardware Acceleration and 4x MSAA changes apply after restart.",
-                        )
-                        .size(DesignTokens::TEXT_CAPTION)
-                        .color(pal.text_muted),
-                    );
+                    }
                 }
                 1 => {
                     section_heading(ui, "Window & Startup");
@@ -616,31 +485,34 @@ pub fn render_settings_dialog(
                     section_heading(ui, "Companion Applications");
                     ui.add_space(4.0);
                     let mut ed_idx = config.apps.editor.mode.as_index();
-                    if setting_companion_app_row(
-                        ui,
-                        "viewer_app_editor",
-                        "Image Editor",
-                        "Editor Command",
-                        "/usr/bin/gimp or command",
-                        &mut ed_idx,
-                        &mut config.apps.editor.custom_command,
-                    ) {
-                        browse_companion_role = Some(ViewerCompanionRole::Editor);
-                    }
-                    config.apps.editor.mode = CompanionAppMode::from_index(ed_idx);
-
                     let mut mgr_idx = config.apps.manager.mode.as_index();
-                    if setting_companion_app_row(
+                    let clicked_companion = companion_apps_section(
                         ui,
-                        "viewer_app_manager",
-                        "File / Image Manager",
-                        "Manager Command",
-                        "dolphin --select {path}",
-                        &mut mgr_idx,
-                        &mut config.apps.manager.custom_command,
-                    ) {
+                        &mut [
+                            CompanionAppField {
+                                id_salt: "viewer_app_editor",
+                                label: "Image Editor",
+                                custom_label: "Editor Command",
+                                hint: "/usr/bin/gimp or command",
+                                mode_idx: &mut ed_idx,
+                                custom_command: &mut config.apps.editor.custom_command,
+                            },
+                            CompanionAppField {
+                                id_salt: "viewer_app_manager",
+                                label: "File / Image Manager",
+                                custom_label: "Manager Command",
+                                hint: "dolphin --select {path}",
+                                mode_idx: &mut mgr_idx,
+                                custom_command: &mut config.apps.manager.custom_command,
+                            },
+                        ],
+                    );
+                    if clicked_companion == Some(0) {
+                        browse_companion_role = Some(ViewerCompanionRole::Editor);
+                    } else if clicked_companion == Some(1) {
                         browse_companion_role = Some(ViewerCompanionRole::Manager);
                     }
+                    config.apps.editor.mode = CompanionAppMode::from_index(ed_idx);
                     config.apps.manager.mode = CompanionAppMode::from_index(mgr_idx);
                 }
                 2 => {
@@ -888,67 +760,39 @@ pub fn render_settings_dialog(
     }
 
     if prefs.show_settings_dialog {
-        for (idx, rect) in dlg_resp.tab_rects.iter().enumerate() {
-            if let Some((_, label)) = SETTINGS_TABS.get(idx) {
-                semantics.push(ViewportSemanticNode {
-                    id: format!("settings-tab-{idx}"),
-                    role: "tab".to_owned(),
-                    label: (*label).to_owned(),
-                    rect: Some(*rect),
-                    enabled: true,
-                    selected: idx == prefs.settings_tab,
-                    visible: true,
-                    value: None,
-                });
-            }
+        let tab_labels: Vec<&str> = SETTINGS_TABS.iter().map(|(_, label)| *label).collect();
+        for item in collect_settings_semantic_items(
+            "Settings",
+            &dlg_resp,
+            ctx.content_rect(),
+            &tab_labels,
+            prefs.settings_tab,
+            is_dirty_after,
+        ) {
+            semantics.push_node(
+                item.id,
+                item.role,
+                item.label,
+                Some(item.rect),
+                item.enabled,
+                item.selected,
+                item.value,
+            );
         }
-        for &(act, rect) in &dlg_resp.footer_button_rects {
-            let (id, label, enabled) = match act {
-                DialogAction::RestoreDefault => {
-                    ("settings-btn-restore-default", "Restore Default", true)
-                }
-                DialogAction::Ok => ("settings-btn-ok", "OK", true),
-                DialogAction::Cancel => ("settings-btn-cancel", "Cancel", true),
-                DialogAction::Apply => ("settings-btn-apply", "Apply", is_dirty_after),
-                DialogAction::Extra(_) => continue,
-            };
-            semantics.push(ViewportSemanticNode {
-                id: id.to_owned(),
-                role: "button".to_owned(),
-                label: label.to_owned(),
-                rect: Some(rect),
-                enabled,
-                selected: false,
-                visible: true,
-                value: None,
-            });
-        }
-        semantics.push(ViewportSemanticNode {
-            id: "settings-dialog".to_owned(),
-            role: "dialog".to_owned(),
-            label: "Settings".to_owned(),
-            rect: Some(ctx.content_rect()),
-            enabled: true,
-            selected: false,
-            visible: true,
-            value: Some(
-                SETTINGS_TABS[prefs.settings_tab.min(SETTINGS_TABS.len() - 1)]
-                    .0
-                    .to_owned(),
-            ),
-        });
     }
 
     SettingsRenderOutcome {
         config_changed,
         io_mode_changed,
         browse_companion_role,
+        browse_custom_font,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use comp_egui_kit::ThemeMode;
     use egui::{Pos2, Rect, Vec2};
     use viewer_protocol::ViewerUiState;
 
@@ -983,6 +827,7 @@ mod tests {
                 config_changed: false,
                 io_mode_changed: false,
                 browse_companion_role: None,
+                browse_custom_font: false,
             };
             let mut raw = ctx.run_ui(
                 egui::RawInput {

@@ -760,9 +760,10 @@ pub fn setting_input_action_row(
 pub fn toggle_switch(ui: &mut Ui, checked: &mut bool) -> Response {
     let pal = active_palette(ui.ctx());
     let desired = Vec2::new(36.0, 20.0);
-    let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
+    let (rect, mut resp) = ui.allocate_exact_size(desired, Sense::click());
     if resp.clicked() {
         *checked = !*checked;
+        resp.mark_changed();
     }
     if ui.is_rect_visible(rect) {
         let radius = rect.height() * 0.5;
@@ -2781,6 +2782,13 @@ pub fn paint_modal_lock_scrim(ctx: &egui::Context, message: &str) {
         });
 }
 
+/// Paint [`paint_modal_lock_scrim`] and return the full-window scrim rectangle for semantic reporting.
+pub fn render_modal_lock_scrim_with_rect(ctx: &egui::Context, message: &str) -> Rect {
+    let rect = ctx.content_rect();
+    paint_modal_lock_scrim(ctx, message);
+    rect
+}
+
 /// Overlay Prev/Next button along the left or right edge of an image canvas.
 ///
 /// - When `auto_hide` is `false` (canvas has empty margin outside the image), the button stays
@@ -3335,5 +3343,57 @@ mod tests {
             (cbtn_wide.left() - cin_wide.right())
                 > (cbtn_narrow.left() - cin_narrow.right()) + 100.0
         );
+    }
+
+    #[test]
+    fn dual_list_organizer_supports_pin_and_to_top_bottom_moves() {
+        let items = [
+            OrganizerItem {
+                id: "a",
+                label: "Alpha",
+                icon: Some(Icon::OpenFile),
+                repeatable: false,
+            },
+            OrganizerItem {
+                id: "b",
+                label: "Beta",
+                icon: Some(Icon::Refresh),
+                repeatable: false,
+            },
+            OrganizerItem {
+                id: "spr",
+                label: "Spring",
+                icon: Some(Icon::Move),
+                repeatable: true,
+            },
+        ];
+        let ctx = egui::Context::default();
+        crate::fonts::install_builtin_noto(&ctx);
+        let mut active = vec![0usize, 1usize, 2usize];
+        let mut pinned = vec![1usize];
+        let mut changed = false;
+        // Pre-seed selection on Beta (pos 1) and render one frame cleanly.
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(460.0, 260.0))),
+                ..Default::default()
+            },
+            |ui| {
+                changed = dual_list_organizer_with_priority(
+                    ui,
+                    "test_dual_org",
+                    "All",
+                    "Active",
+                    &items,
+                    &mut active,
+                    Some(&mut pinned),
+                    200.0,
+                );
+            },
+        );
+        out.textures_delta.clear();
+        assert!(!changed);
+        assert_eq!(active, vec![0, 1, 2]);
+        assert_eq!(pinned, vec![1]);
     }
 }

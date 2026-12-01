@@ -54,6 +54,11 @@ impl RegionSelection {
         merged
             .entry("target_language".to_owned())
             .or_insert_with(|| serde_json::json!(config.target_language));
+        if !config.ocr_model.is_empty() {
+            merged
+                .entry("model".to_owned())
+                .or_insert_with(|| serde_json::json!(config.ocr_model));
+        }
         RegionJobRequest {
             operation,
             plugin_id,
@@ -115,11 +120,31 @@ pub fn escape_command(state: &ViewerState) -> Option<ViewerCommand> {
 }
 
 /// Turn a finished canvas drag into a `RunRegionJob` command.
+#[cfg(test)]
 pub fn commit_command(
     kind: RegionToolKind,
     mapper: &RegionMapper,
     drag: Rect,
     min_edge_pt: f32,
+) -> Option<ViewerCommand> {
+    commit_command_with_config(
+        kind,
+        mapper,
+        drag,
+        min_edge_pt,
+        &RegionOcrConfig::default(),
+        &Default::default(),
+    )
+}
+
+/// Turn a finished canvas drag into a `RunRegionJob` command with active OCR/Translate config.
+pub fn commit_command_with_config(
+    kind: RegionToolKind,
+    mapper: &RegionMapper,
+    drag: Rect,
+    min_edge_pt: f32,
+    config: &RegionOcrConfig,
+    params: &std::collections::BTreeMap<String, serde_json::Value>,
 ) -> Option<ViewerCommand> {
     if !mapper.is_usable() || drag.width() < min_edge_pt || drag.height() < min_edge_pt {
         return None;
@@ -128,22 +153,17 @@ pub fn commit_command(
     if region.is_degenerate() {
         return None;
     }
+    let selection = RegionSelection {
+        x: region.x,
+        y: region.y,
+        width: region.width,
+        height: region.height,
+        canvas: drag,
+    };
+    let preferred = config.preferred_plugin.trim().to_owned();
+    let plugin_id = (!preferred.is_empty()).then_some(preferred);
     Some(ViewerCommand::RunRegionJob {
-        request: viewer_protocol::RegionJobRequest {
-            operation: kind.operation(),
-            plugin_id: None,
-            params: Default::default(),
-            x: region.x,
-            y: region.y,
-            width: region.width,
-            height: region.height,
-            layout: "single".to_owned(),
-            canvas_x: drag.min.x,
-            canvas_y: drag.min.y,
-            canvas_width: drag.width(),
-            canvas_height: drag.height(),
-            preview: false,
-        },
+        request: selection.request(kind.operation(), plugin_id, config, params),
     })
 }
 

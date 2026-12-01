@@ -41,7 +41,7 @@ pub use orientation::{
     apply_exif_orientation, apply_exif_orientation_rgba, oriented_dimensions,
     parse_exif_orientation_bytes, probe_file_orientation, rotate_rgba8_quarters, transform_rgba8,
 };
-pub use thumb_cache::ThumbnailDiskCache;
+pub use thumb_cache::{NegativeThumbCache, ThumbKey, ThumbnailDiskCache, ThumbnailRamCache};
 pub use thumbnail::{
     DecodedThumbnail, THUMBNAIL_BUCKETS_PX, decode_thumbnail, quantize_thumbnail_bucket,
 };

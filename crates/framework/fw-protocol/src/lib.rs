@@ -1,7 +1,13 @@
 //! Domain-agnostic command envelope, response, error, and UI text protocol
 //! shared across framework runtimes, IPC servers, CLI/MCP adapters, and apps.
 
+pub mod config;
 pub mod plugin;
+
+pub use config::{
+    CommonAppearanceConfig, ConfigAntiAliasingMode, ConfigFontChoice, ConfigThemeMode,
+    IoModeSetting, QuickSlotKind, sanitize_quick_actions,
+};
 
 use std::collections::BTreeMap;
 

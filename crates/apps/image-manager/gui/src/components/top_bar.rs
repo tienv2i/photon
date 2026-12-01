@@ -6,8 +6,9 @@
 use comp_dir_scan::browser::{ThumbSize, step_thumb_size};
 use comp_egui_kit::{
     Icon, MenubarItemSpec, PopupMenuEntry, PopupMenuItem, PopupMenuOptions, SegmentOption,
-    ThemeMode, active_palette, menubar_row, popup_menu_with_options, toolbar_icon_button,
-    toolbar_separator_sized,
+    ThemeMode, ToolbarEntry, ToolbarSlot, active_palette, build_toolbar_slots,
+    distribute_spring_width, measure_fixed_slots_width, menubar_row, popup_menu_with_options,
+    resolve_overflow_with_priority, toolbar_icon_button, toolbar_separator_sized,
 };
 use comp_egui_viewport::{SemanticCollector, ViewportSemanticNode};
 use egui::{
@@ -125,17 +126,9 @@ fn quick_to_intent(act: QuickAction, state: &ManagerState, intents: &mut Vec<Man
     }
 }
 
-fn group_width(cnt: usize) -> f32 {
-    if cnt == 0 {
-        0.0
-    } else {
-        (cnt as f32) * TOOLBAR_BTN_SIZE + ((cnt - 1) as f32) * TOOLBAR_GAP
-    }
-}
-
 fn to_quick_action(id: ManagerQuickActionId) -> Option<QuickAction> {
     match id {
-        ManagerQuickActionId::Separator => None,
+        ManagerQuickActionId::Separator | ManagerQuickActionId::Spring => None,
         ManagerQuickActionId::OpenFolder => Some(QuickAction::OpenFolder),
         ManagerQuickActionId::Copy => Some(QuickAction::Copy),
         ManagerQuickActionId::Paste => Some(QuickAction::Paste),
@@ -145,45 +138,26 @@ fn to_quick_action(id: ManagerQuickActionId) -> Option<QuickAction> {
     }
 }
 
-fn quick_group_bucket(act: QuickAction) -> u8 {
+fn to_quick_id(act: QuickAction) -> ManagerQuickActionId {
     match act {
-        QuickAction::OpenFolder => 0,
-        QuickAction::Copy | QuickAction::Paste => 1,
-        QuickAction::Rename | QuickAction::Trash => 2,
-        QuickAction::Refresh => 3,
+        QuickAction::OpenFolder => ManagerQuickActionId::OpenFolder,
+        QuickAction::Copy => ManagerQuickActionId::Copy,
+        QuickAction::Paste => ManagerQuickActionId::Paste,
+        QuickAction::Rename => ManagerQuickActionId::Rename,
+        QuickAction::Trash => ManagerQuickActionId::Trash,
+        QuickAction::Refresh => ManagerQuickActionId::Refresh,
     }
 }
 
-fn ordered_quick_groups(
-    cfg: &ManagerQuickActionConfig,
-    hidden: &[QuickAction],
-) -> Vec<Vec<QuickAction>> {
-    let mut groups: Vec<Vec<QuickAction>> = Vec::new();
-    let mut last_bucket: Option<u8> = None;
-    let has_explicit_sep = cfg.active.contains(&ManagerQuickActionId::Separator);
-    for &id in &cfg.active {
-        let Some(act) = to_quick_action(id) else {
-            last_bucket = None;
-            continue;
-        };
-        if hidden.contains(&act) {
-            continue;
-        }
-        let b = if has_explicit_sep {
-            0
-        } else {
-            quick_group_bucket(act)
-        };
-        if last_bucket == Some(b) {
-            if let Some(cur) = groups.last_mut() {
-                cur.push(act);
-            }
-        } else {
-            groups.push(vec![act]);
-            last_bucket = Some(b);
-        }
-    }
-    groups
+fn to_toolbar_entries(cfg: &ManagerQuickActionConfig) -> Vec<ToolbarEntry<QuickAction>> {
+    cfg.active
+        .iter()
+        .map(|&id| match id {
+            ManagerQuickActionId::Separator => ToolbarEntry::Separator,
+            ManagerQuickActionId::Spring => ToolbarEntry::Spring,
+            _ => ToolbarEntry::Action(to_quick_action(id).expect("action variant")),
+        })
+        .collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -207,36 +181,29 @@ fn render_top_bar_inner(
     let menu_est_w = 240.0_f32;
     let right_w = TOOLBAR_BTN_SIZE;
 
-    let active_ordered: Vec<QuickAction> = quick_cfg
+    let entries = to_toolbar_entries(quick_cfg);
+    let active_actions: Vec<QuickAction> = quick_cfg
         .active
         .iter()
         .copied()
         .filter_map(to_quick_action)
         .collect();
-    let enabled_demotion: Vec<QuickAction> = QUICK_DEMOTION_ORDER
-        .iter()
-        .copied()
-        .filter(|a| active_ordered.contains(a))
-        .collect();
-    let mut demoted_count = 0usize;
     let avail_for_quick = (row_w - menu_est_w - right_w - 24.0).max(0.0);
-    for k in 0..=enabled_demotion.len() {
-        let hidden = &enabled_demotion[..k];
-        let grps = ordered_quick_groups(quick_cfg, hidden);
-        let seps = grps.len() + usize::from(k > 0);
-        let qw: f32 = grps.iter().map(|g| group_width(g.len())).sum::<f32>()
-            + (seps as f32) * (TOOLBAR_SEP_W + TOOLBAR_GAP * 2.0)
-            + if k > 0 { TOOLBAR_BTN_SIZE } else { 0.0 };
-        if qw <= avail_for_quick {
-            demoted_count = k;
-            break;
-        }
-        demoted_count = k;
-    }
-
-    let hidden = &enabled_demotion[..demoted_count];
-    *overflow_actions = hidden.to_vec();
-    if hidden.is_empty() {
+    let hidden_vec = resolve_overflow_with_priority(
+        avail_for_quick,
+        0.0,
+        TOOLBAR_SEP_W + TOOLBAR_GAP * 2.0,
+        &entries,
+        &QUICK_DEMOTION_ORDER,
+        |act| active_actions.contains(&act),
+        |act| quick_cfg.pinned.contains(&to_quick_id(act)),
+        TOOLBAR_BTN_SIZE,
+        TOOLBAR_BTN_SIZE,
+        TOOLBAR_GAP,
+        TOOLBAR_SEP_W,
+    );
+    *overflow_actions = hidden_vec.clone();
+    if overflow_actions.is_empty() {
         *overflow_open = false;
     }
 
@@ -298,21 +265,59 @@ fn render_top_bar_inner(
             *menu_anchor = Some((Pos2::new(r.left(), r.bottom() + 4.0), *r));
         }
 
-        let grps = ordered_quick_groups(quick_cfg, hidden);
+        let slots = build_toolbar_slots(&entries, &hidden_vec);
+        let has_overflow = !overflow_actions.is_empty();
+        let remaining_w = (left_rect.right() - ui.cursor().left()).max(0.0);
+        let first_sep_w = if slots.is_empty() && !has_overflow {
+            0.0
+        } else {
+            TOOLBAR_SEP_W + TOOLBAR_GAP * 2.0
+        };
+        let fixed_w = first_sep_w
+            + measure_fixed_slots_width(
+                &slots,
+                has_overflow.then_some(TOOLBAR_BTN_SIZE),
+                TOOLBAR_BTN_SIZE,
+                TOOLBAR_GAP,
+                TOOLBAR_SEP_W,
+            );
+        let spring_w = distribute_spring_width(remaining_w, fixed_w, &slots);
+
         ui.spacing_mut().item_spacing.x = TOOLBAR_GAP;
-        for grp in &grps {
-            if grp.is_empty() {
-                continue;
-            }
-            toolbar_separator_sized(ui, TOOLBAR_SEP_W, TOOLBAR_SEP_H);
-            for &act in grp {
-                let (ic, id, tip, enabled) = quick_meta(act, state);
-                let r = toolbar_icon_button(ui, ic, false, enabled, tip, TOOLBAR_BTN_SIZE);
-                if r.clicked() {
-                    *active_menu = None;
-                    quick_to_intent(act, state, intents);
+        let mut need_sep = false;
+        let mut drew_initial_sep = false;
+        for slot in &slots {
+            match slot {
+                ToolbarSlot::Spring => {
+                    if !drew_initial_sep {
+                        toolbar_separator_sized(ui, TOOLBAR_SEP_W, TOOLBAR_SEP_H);
+                        drew_initial_sep = true;
+                    }
+                    if spring_w > 0.5 {
+                        ui.allocate_exact_size(
+                            Vec2::new(spring_w, TOOLBAR_BTN_SIZE),
+                            egui::Sense::hover(),
+                        );
+                    }
+                    need_sep = false;
                 }
-                semantics.record_response(id, "button", tip, &r, false, None);
+                ToolbarSlot::Group(grp) if !grp.is_empty() => {
+                    if !drew_initial_sep || need_sep {
+                        toolbar_separator_sized(ui, TOOLBAR_SEP_W, TOOLBAR_SEP_H);
+                        drew_initial_sep = true;
+                    }
+                    for &act in grp {
+                        let (ic, id, tip, enabled) = quick_meta(act, state);
+                        let r = toolbar_icon_button(ui, ic, false, enabled, tip, TOOLBAR_BTN_SIZE);
+                        if r.clicked() {
+                            *active_menu = None;
+                            quick_to_intent(act, state, intents);
+                        }
+                        semantics.record_response(id, "button", tip, &r, false, None);
+                    }
+                    need_sep = true;
+                }
+                ToolbarSlot::Group(_) => {}
             }
         }
 
@@ -715,7 +720,7 @@ pub fn render_top_bar(
                 icon: Some(Icon::Search),
                 enabled: true,
                 danger: false,
-                active: false,
+                active: filter_bar_open,
             }),
             PopupMenuEntry::Item(PopupMenuItem {
                 id: "ws-more-thumbs",
@@ -786,6 +791,8 @@ pub fn render_top_bar(
                     "ws-panel-explorer",
                     "ws-panel-preview",
                     "ws-panel-info",
+                    "ws-more-filter",
+                    "ws-more-thumbs",
                 ],
             },
         );

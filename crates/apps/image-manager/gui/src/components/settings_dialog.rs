@@ -3,14 +3,14 @@
 //! [`comp_egui_kit::dual_list_organizer`], and clean two-column right-aligned grid rows.
 
 use comp_egui_kit::{
-    AntiAliasingMode, DesignTokens, DialogAction, DialogFooterSpec, FONT_SCALE_PCT_MAX,
-    FONT_SCALE_PCT_MIN, FontChoice, Icon, InputActionSizing, OrganizerItem, ScrubberSpec,
-    SegmentOption, ThemeMode, UI_SCALE_PCT_MAX, UI_SCALE_PCT_MIN, active_palette,
-    dual_list_organizer, labeled_scrubber, section_heading, segmented_control_sized,
-    setting_companion_app_row, setting_dimensions_row, setting_input_action_row, setting_row,
-    setting_toggle_row, settings_dialog,
+    AppearanceSectionOptions, CompanionAppField, DEFAULT_SETTINGS_WIDTH, DesignTokens,
+    DialogFooterSpec, FontChoice, Icon, InputActionSizing, MinWindowFields, OrganizerHeight,
+    OrganizerItem, ScrubberSpec, SegmentOption, active_palette, appearance_settings_section,
+    collect_settings_semantic_items, companion_apps_section, dual_list_organizer_with_priority,
+    labeled_scrubber, section_heading, segmented_control_sized, setting_input_action_row,
+    setting_row, setting_toggle_row, settings_dialog,
 };
-use comp_egui_viewport::{SemanticCollector, ViewportSemanticNode};
+use comp_egui_viewport::SemanticCollector;
 use egui::{ComboBox, Context, Id};
 use fw_protocol::CompanionAppMode;
 use manager_protocol::{
@@ -19,6 +19,18 @@ use manager_protocol::{
 };
 
 use crate::ui_prefs::ManagerUiPrefs;
+
+/// Apply a `.ttf`/`.otf` font file picked via OS file chooser into the open Manager Settings draft.
+pub fn apply_picked_custom_font_to_draft(ctx: &Context, path: String) {
+    let draft_id = manager_draft_id();
+    ctx.data_mut(|d| {
+        if let Some(mut draft) = d.get_temp::<ManagerSettingsDraft>(draft_id) {
+            draft.prefs.font_choice = FontChoice::CustomFile;
+            draft.prefs.custom_font_path = path;
+            d.insert_temp(draft_id, draft);
+        }
+    });
+}
 
 #[derive(Clone)]
 struct ManagerSettingsDraft {
@@ -122,6 +134,7 @@ pub struct ManagerSettingsOutcome {
     pub io_mode_changed: bool,
     pub browse_custom_folder_requested: bool,
     pub browse_companion_role: Option<ManagerCompanionRole>,
+    pub browse_custom_font: bool,
 }
 
 fn thumb_size_label(s: ManagerThumbSize) -> &'static str {
@@ -155,6 +168,7 @@ fn io_mode_label(m: IoModeSetting) -> &'static str {
 fn manager_quick_icon(id: ManagerQuickActionId) -> Icon {
     match id {
         ManagerQuickActionId::Separator => Icon::Separator,
+        ManagerQuickActionId::Spring => Icon::Move,
         ManagerQuickActionId::OpenFolder => Icon::FolderOpen,
         ManagerQuickActionId::Copy => Icon::Copy,
         ManagerQuickActionId::Paste => Icon::Paste,
@@ -180,6 +194,7 @@ pub fn render_manager_settings_dialog(
             io_mode_changed: false,
             browse_custom_folder_requested: false,
             browse_companion_role: None,
+            browse_custom_font: false,
         };
     }
 
@@ -196,6 +211,7 @@ pub fn render_manager_settings_dialog(
     let mut tab_idx = prefs.settings_tab;
     let mut browse_custom_folder_requested = false;
     let mut browse_companion_role: Option<ManagerCompanionRole> = None;
+    let mut browse_custom_font = false;
     let pal = active_palette(ctx);
     let is_dirty = manager_draft_differs_from_live(&draft, &before_prefs, &before_cfg);
     let footer_spec = DialogFooterSpec::restore_ok_cancel_apply(is_dirty);
@@ -203,7 +219,7 @@ pub fn render_manager_settings_dialog(
     let dlg_resp = settings_dialog(
         ctx,
         "Manager Settings",
-        490.0,
+        DEFAULT_SETTINGS_WIDTH,
         &SETTINGS_TABS,
         &mut tab_idx,
         &mut open,
@@ -213,149 +229,30 @@ pub fn render_manager_settings_dialog(
             let config = &mut draft.config;
             match tab {
                 0 => {
-                    section_heading(ui, "Appearance");
-                    ui.add_space(6.0);
-                    setting_row(ui, "Theme", |ui, ctrl_w| {
-                        let modes = [ThemeMode::Dark, ThemeMode::Light, ThemeMode::System];
-                        let segs = [
-                            SegmentOption {
-                                id: "theme-dark",
-                                label: "Dark",
-                                icon: None,
-                                tooltip: "Dark studio theme",
-                            },
-                            SegmentOption {
-                                id: "theme-light",
-                                label: "Light",
-                                icon: None,
-                                tooltip: "Light studio theme",
-                            },
-                            SegmentOption {
-                                id: "theme-system",
-                                label: "System",
-                                icon: None,
-                                tooltip: "Follow OS preference",
-                            },
-                        ];
-                        let sel = modes
-                            .iter()
-                            .position(|&m| m == prefs.theme_mode)
-                            .unwrap_or(0);
-                        let out = segmented_control_sized(
-                            ui,
-                            &segs,
-                            sel,
-                            ctrl_w,
-                            DesignTokens::CONTROL_HEIGHT,
-                        );
-                        if let Some(idx) = out.clicked_index {
-                            prefs.theme_mode = modes[idx];
-                        }
-                    });
-                    setting_row(ui, "Display Font", |ui, ctrl_w| {
-                        ComboBox::from_id_salt("manager_font_choice")
-                            .selected_text(prefs.font_choice.label())
-                            .width(ctrl_w)
-                            .show_ui(ui, |ui| {
-                                for choice in FontChoice::ALL {
-                                    ui.selectable_value(
-                                        &mut prefs.font_choice,
-                                        choice,
-                                        choice.label(),
-                                    );
-                                }
-                            });
-                    });
-                    setting_row(ui, "Anti-Aliasing", |ui, ctrl_w| {
-                        let segs = [
-                            SegmentOption {
-                                id: "aa-off",
-                                label: "Off",
-                                icon: None,
-                                tooltip: "Crisp pixels without feathering",
-                            },
-                            SegmentOption {
-                                id: "aa-smooth",
-                                label: "Smooth",
-                                icon: None,
-                                tooltip: "Sub-pixel edge feathering",
-                            },
-                            SegmentOption {
-                                id: "aa-msaa",
-                                label: "4x MSAA",
-                                icon: None,
-                                tooltip: "Hardware 4x multisampling (restart)",
-                            },
-                        ];
-                        let sel = AntiAliasingMode::ALL
-                            .iter()
-                            .position(|&a| a == prefs.anti_aliasing)
-                            .unwrap_or(1);
-                        let out = segmented_control_sized(
-                            ui,
-                            &segs,
-                            sel,
-                            ctrl_w,
-                            DesignTokens::CONTROL_HEIGHT,
-                        );
-                        if let Some(idx) = out.clicked_index {
-                            prefs.anti_aliasing = AntiAliasingMode::ALL[idx];
-                        }
-                    });
-
-                    ui.add_space(6.0);
-                    let mut ui_scale = f32::from(prefs.ui_scale_pct);
-                    labeled_scrubber(
+                    let mut common = prefs.common_prefs();
+                    let app_out = appearance_settings_section(
                         ui,
-                        &mut ui_scale,
-                        &ScrubberSpec {
-                            id_salt: "manager_ui_scale",
-                            label: "UI Scale",
-                            min: f32::from(UI_SCALE_PCT_MIN),
-                            max: f32::from(UI_SCALE_PCT_MAX),
-                            default_value: 100.0,
-                            step: 5.0,
-                            decimals: 0,
-                            suffix: "%",
+                        &mut common,
+                        &AppearanceSectionOptions {
+                            show_gpu_acceleration: true,
+                            min_window_spec: Some(MinWindowFields {
+                                label: "Min Window Size",
+                                width_pt: u32::from(config.manager.min_width_pt),
+                                width_range: 480..=1920,
+                                height_pt: u32::from(config.manager.min_height_pt),
+                                height_range: 360..=1440,
+                            }),
+                            ..Default::default()
                         },
                     );
-                    prefs.ui_scale_pct = ui_scale.round() as u16;
-
-                    ui.add_space(4.0);
-                    let mut font_scale = f32::from(prefs.font_scale_pct);
-                    labeled_scrubber(
-                        ui,
-                        &mut font_scale,
-                        &ScrubberSpec {
-                            id_salt: "manager_font_scale",
-                            label: "Font Scale",
-                            min: f32::from(FONT_SCALE_PCT_MIN),
-                            max: f32::from(FONT_SCALE_PCT_MAX),
-                            default_value: 100.0,
-                            step: 5.0,
-                            decimals: 0,
-                            suffix: "%",
-                        },
-                    );
-                    prefs.font_scale_pct = font_scale.round() as u16;
-
-                    ui.add_space(8.0);
-                    section_heading(ui, "Icons & Graphics");
-                    ui.add_space(4.0);
-                    setting_toggle_row(ui, "SVG Icons", &mut prefs.use_svg_icons, "Lucide vectors");
-                    setting_toggle_row(
-                        ui,
-                        "GPU Acceleration",
-                        &mut prefs.hardware_acceleration,
-                        "Hardware Glow",
-                    );
-                    ui.label(
-                        egui::RichText::new(
-                            "Hardware Acceleration and 4x MSAA changes apply after restart.",
-                        )
-                        .size(DesignTokens::TEXT_CAPTION)
-                        .color(pal.text_muted),
-                    );
+                    prefs.apply_common_prefs(&common);
+                    if app_out.browse_custom_font {
+                        browse_custom_font = true;
+                    }
+                    if let Some([mw, mh]) = app_out.min_window_size_pt {
+                        config.manager.min_width_pt = mw as u16;
+                        config.manager.min_height_pt = mh as u16;
+                    }
                 }
                 1 => {
                     section_heading(ui, "Default View, Sorting & Window");
@@ -515,20 +412,6 @@ pub fn render_manager_settings_dialog(
                         }
                     }
 
-                    let mut min_w = u32::from(config.manager.min_width_pt);
-                    let mut min_h = u32::from(config.manager.min_height_pt);
-                    if setting_dimensions_row(
-                        ui,
-                        "Min Window Size",
-                        &mut min_w,
-                        480..=1920,
-                        &mut min_h,
-                        360..=1440,
-                        " pt",
-                    ) {
-                        config.manager.min_width_pt = min_w as u16;
-                        config.manager.min_height_pt = min_h as u16;
-                    }
                     setting_toggle_row(
                         ui,
                         "Session State",
@@ -546,55 +429,65 @@ pub fn render_manager_settings_dialog(
                     section_heading(ui, "Companion Applications");
                     ui.add_space(4.0);
                     let mut vw_idx = config.apps.viewer.mode.as_index();
-                    if setting_companion_app_row(
-                        ui,
-                        "manager_app_viewer",
-                        "Image Viewer",
-                        "Viewer Command",
-                        "feh or command",
-                        &mut vw_idx,
-                        &mut config.apps.viewer.custom_command,
-                    ) {
-                        browse_companion_role = Some(ManagerCompanionRole::Viewer);
-                    }
-                    config.apps.viewer.mode = CompanionAppMode::from_index(vw_idx);
-
                     let mut ed_idx = config.apps.editor.mode.as_index();
-                    if setting_companion_app_row(
-                        ui,
-                        "manager_app_editor",
-                        "Image Editor",
-                        "Editor Command",
-                        "/usr/bin/gimp or command",
-                        &mut ed_idx,
-                        &mut config.apps.editor.custom_command,
-                    ) {
-                        browse_companion_role = Some(ManagerCompanionRole::Editor);
-                    }
-                    config.apps.editor.mode = CompanionAppMode::from_index(ed_idx);
-
                     let mut mgr_idx = config.apps.manager.mode.as_index();
-                    if setting_companion_app_row(
+                    let clicked = companion_apps_section(
                         ui,
-                        "manager_app_manager",
-                        "File Manager",
-                        "Manager Command",
-                        "dolphin --select {path}",
-                        &mut mgr_idx,
-                        &mut config.apps.manager.custom_command,
-                    ) {
+                        &mut [
+                            CompanionAppField {
+                                id_salt: "manager_app_viewer",
+                                label: "Image Viewer",
+                                custom_label: "Viewer Command",
+                                hint: "feh or command",
+                                mode_idx: &mut vw_idx,
+                                custom_command: &mut config.apps.viewer.custom_command,
+                            },
+                            CompanionAppField {
+                                id_salt: "manager_app_editor",
+                                label: "Image Editor",
+                                custom_label: "Editor Command",
+                                hint: "/usr/bin/gimp or command",
+                                mode_idx: &mut ed_idx,
+                                custom_command: &mut config.apps.editor.custom_command,
+                            },
+                            CompanionAppField {
+                                id_salt: "manager_app_manager",
+                                label: "File Manager",
+                                custom_label: "Manager Command",
+                                hint: "dolphin --select {path}",
+                                mode_idx: &mut mgr_idx,
+                                custom_command: &mut config.apps.manager.custom_command,
+                            },
+                        ],
+                    );
+                    if clicked == Some(0) {
+                        browse_companion_role = Some(ManagerCompanionRole::Viewer);
+                    } else if clicked == Some(1) {
+                        browse_companion_role = Some(ManagerCompanionRole::Editor);
+                    } else if clicked == Some(2) {
                         browse_companion_role = Some(ManagerCompanionRole::Manager);
                     }
+                    config.apps.viewer.mode = CompanionAppMode::from_index(vw_idx);
+                    config.apps.editor.mode = CompanionAppMode::from_index(ed_idx);
                     config.apps.manager.mode = CompanionAppMode::from_index(mgr_idx);
                 }
                 2 => {
                     section_heading(ui, "Customize Quick Actions");
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new(
+                            "Add Spring items to push trailing buttons right, and Pin priority actions to keep them visible when narrow.",
+                        )
+                        .size(DesignTokens::TEXT_CAPTION)
+                        .color(pal.text_muted),
+                    );
                     ui.add_space(6.0);
                     let all_items: Vec<OrganizerItem<'_>> = ManagerQuickActionId::ALL
                         .iter()
                         .map(|&id| OrganizerItem {
                             id: match id {
                                 ManagerQuickActionId::Separator => "qa-separator",
+                                ManagerQuickActionId::Spring => "qa-spring",
                                 ManagerQuickActionId::OpenFolder => "qa-open-folder",
                                 ManagerQuickActionId::Copy => "qa-copy",
                                 ManagerQuickActionId::Paste => "qa-paste",
@@ -604,7 +497,10 @@ pub fn render_manager_settings_dialog(
                             },
                             label: id.short_label(),
                             icon: Some(manager_quick_icon(id)),
-                            repeatable: id == ManagerQuickActionId::Separator,
+                            repeatable: matches!(
+                                id,
+                                ManagerQuickActionId::Separator | ManagerQuickActionId::Spring
+                            ),
                         })
                         .collect();
                     let mut active_indices: Vec<usize> = config
@@ -613,28 +509,31 @@ pub fn render_manager_settings_dialog(
                         .iter()
                         .filter_map(|id| ManagerQuickActionId::ALL.iter().position(|c| c == id))
                         .collect();
-                    if dual_list_organizer(
+                    let mut pinned_indices: Vec<usize> = config
+                        .quick_actions
+                        .pinned
+                        .iter()
+                        .filter_map(|id| ManagerQuickActionId::ALL.iter().position(|c| c == id))
+                        .collect();
+                    if dual_list_organizer_with_priority(
                         ui,
                         "manager_quick_actions_org",
                         "All Quick Actions",
                         "Active Toolbar",
                         &all_items,
                         &mut active_indices,
-                        252.0,
+                        Some(&mut pinned_indices),
+                        OrganizerHeight::Fill,
                     ) {
                         config.quick_actions.active = active_indices
                             .into_iter()
                             .filter_map(|i| ManagerQuickActionId::ALL.get(i).copied())
                             .collect();
+                        config.quick_actions.pinned = pinned_indices
+                            .into_iter()
+                            .filter_map(|i| ManagerQuickActionId::ALL.get(i).copied())
+                            .collect();
                     }
-                    ui.add_space(6.0);
-                    ui.label(
-                        egui::RichText::new(
-                            "Appearance & Settings remains pinned on the right end of the bar.",
-                        )
-                        .size(DesignTokens::TEXT_CAPTION)
-                        .color(pal.text_muted),
-                    );
                 }
                 _ => {
                     section_heading(ui, "Thumbnail Cache & I/O");
@@ -791,60 +690,25 @@ pub fn render_manager_settings_dialog(
     }
 
     if prefs.show_settings_dialog {
-        for (idx, rect) in dlg_resp.tab_rects.iter().enumerate() {
-            if let Some((_, label)) = SETTINGS_TABS.get(idx) {
-                semantics.push(ViewportSemanticNode {
-                    id: format!("settings-tab-{idx}"),
-                    role: "tab".to_owned(),
-                    label: (*label).to_owned(),
-                    rect: Some(*rect),
-                    enabled: true,
-                    selected: idx == prefs.settings_tab,
-                    visible: true,
-                    value: None,
-                });
-            }
+        let tab_labels: Vec<&str> = SETTINGS_TABS.iter().map(|(_, label)| *label).collect();
+        for item in collect_settings_semantic_items(
+            "Manager Settings",
+            &dlg_resp,
+            ctx.content_rect(),
+            &tab_labels,
+            prefs.settings_tab,
+            is_dirty_after,
+        ) {
+            semantics.push_node(
+                item.id,
+                item.role,
+                item.label,
+                Some(item.rect),
+                item.enabled,
+                item.selected,
+                item.value,
+            );
         }
-        for &(act, rect) in &dlg_resp.footer_button_rects {
-            let (id, label, enabled) = match act {
-                DialogAction::RestoreDefault => {
-                    ("settings-btn-restore-default", "Restore Default", true)
-                }
-                DialogAction::Ok => ("settings-btn-ok", "OK", true),
-                DialogAction::Cancel => ("settings-btn-cancel", "Cancel", true),
-                DialogAction::Apply => ("settings-btn-apply", "Apply", is_dirty_after),
-                DialogAction::Extra(_) => continue,
-            };
-            semantics.push(ViewportSemanticNode {
-                id: id.to_owned(),
-                role: "button".to_owned(),
-                label: label.to_owned(),
-                rect: Some(rect),
-                enabled,
-                selected: false,
-                visible: true,
-                value: None,
-            });
-        }
-        let mut s_rect = ctx.content_rect();
-        let win_id = egui::Id::unique(("photon_custom_modal_win", "Manager Settings"));
-        if let Some(layer_r) = ctx.memory(|m| m.area_rect(win_id)) {
-            s_rect = layer_r;
-        }
-        semantics.push(ViewportSemanticNode {
-            id: "settings-dialog".to_owned(),
-            role: "dialog".to_owned(),
-            label: "Manager Settings".to_owned(),
-            rect: Some(s_rect),
-            enabled: true,
-            selected: false,
-            visible: true,
-            value: Some(
-                SETTINGS_TABS[prefs.settings_tab.min(SETTINGS_TABS.len() - 1)]
-                    .0
-                    .to_owned(),
-            ),
-        });
     }
 
     ManagerSettingsOutcome {
@@ -852,5 +716,6 @@ pub fn render_manager_settings_dialog(
         io_mode_changed,
         browse_custom_folder_requested,
         browse_companion_role,
+        browse_custom_font,
     }
 }

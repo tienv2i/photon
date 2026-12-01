@@ -1,7 +1,10 @@
 //! Domain-agnostic CLI JSON output and MCP (`2024-11-05`) stdio server bridge.
 
+pub mod args;
 pub mod mcp;
 pub mod output;
+
+pub use args::CommonCliArgs;
 
 pub use mcp::{
     McpServerConfig, McpToolDef, handle_mcp_jsonrpc_line, mcp_ipc_result, mcp_text_result,

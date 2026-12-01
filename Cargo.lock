@@ -493,6 +493,7 @@ version = "0.1.7-dev"
 dependencies = [
  "libc",
  "regex-automata",
+ "tokio",
 ]
 
 [[package]]
@@ -1281,6 +1282,7 @@ dependencies = [
 name = "fw-cli"
 version = "0.1.7-dev"
 dependencies = [
+ "clap",
  "fw-ipc",
  "fw-observe",
  "fw-protocol",

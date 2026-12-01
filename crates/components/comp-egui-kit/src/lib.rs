@@ -15,10 +15,12 @@ pub mod drop_target;
 pub mod fonts;
 pub mod icons;
 pub mod plugin_ui;
+pub mod settings_shared;
 pub mod sidebar;
 pub mod size_binding;
 pub mod size_presets;
 pub mod theme;
+pub mod toolbar_layout;
 pub mod widgets;
 pub mod window_focus;
 
@@ -52,6 +54,11 @@ pub use plugin_ui::{
     PluginResultLine, param_control, param_widget_id, plugin_catalog_row, plugin_job_progress_row,
     plugin_result_card,
 };
+pub use settings_shared::{
+    AppearanceSectionOptions, AppearanceSectionOutcome, CommonUiPrefs, CompanionAppField,
+    DEFAULT_SETTINGS_WIDTH, MinWindowFields, SettingsSemanticItem, appearance_settings_section,
+    collect_settings_semantic_items, companion_apps_section,
+};
 pub use sidebar::{
     FloatingPanelPlacement, PanelChrome, SidebarDockState, SidebarDockStyle, SidebarPanelOutcome,
     SidebarPanelSpec, SidebarPanelTab, SidebarSide, floating_panel, floating_panel_tabbed,
@@ -72,6 +79,10 @@ pub use theme::{
     AntiAliasingMode, DesignTokens, PaletteTokens, ThemeController, ThemeMode, active_palette,
     apply_anti_aliasing,
 };
+pub use toolbar_layout::{
+    ToolbarEntry, ToolbarSlot, build_toolbar_slots, distribute_spring_width,
+    measure_fixed_slots_width, resolve_overflow_with_priority,
+};
 pub use widgets::{
     BannerKind, BreadcrumbOutcome, ButtonVariant, ColorDropdownOutcome, ColorPresetOption,
     DetailsTableColumn, EmptyStateOutcome, EmptyStateSpec, FilterBarOutcome, InlineNoticeTone,
@@ -80,10 +91,10 @@ pub use widgets::{
     button, details_table_header, details_table_row, dual_list_organizer,
     dual_list_organizer_with_priority, edge_nav_button, empty_state, filter_search_bar,
     icon_button, inline_notice_banner, key_value_row, labeled_scrubber, list_row,
-    paint_alpha_checkerboard, paint_modal_lock_scrim, preset_color_dropdown, section_heading,
-    segmented_control, segmented_control_sized, setting_companion_app_row, setting_dimensions_row,
-    setting_input_action_row, setting_row, setting_toggle_row, sized_button, status_banner,
-    thumbnail_card, toggle_switch, toolbar_icon_button, toolbar_separator, toolbar_separator_sized,
-    truncated_label,
+    paint_alpha_checkerboard, paint_modal_lock_scrim, preset_color_dropdown,
+    render_modal_lock_scrim_with_rect, section_heading, segmented_control, segmented_control_sized,
+    setting_companion_app_row, setting_dimensions_row, setting_input_action_row, setting_row,
+    setting_toggle_row, sized_button, status_banner, thumbnail_card, toggle_switch,
+    toolbar_icon_button, toolbar_separator, toolbar_separator_sized, truncated_label,
 };
 pub use window_focus::{PendingActivationTokenSlot, WindowFocusHelper};

@@ -24,8 +24,8 @@ use fw_shell::{
     register_instance,
 };
 use fw_storage::{
-    AppBranding, AppIdentity, AppPaths, DEFAULT_MAX_RECENT_ITEMS, Journal, Profile,
-    RecentItemsFile, load_json_or_recover, write_json_atomically,
+    AppBranding, AppIdentity, AppPaths, DEFAULT_MAX_RECENT_ITEMS, Journal, RecentItemsFile,
+    load_sanitized_config, resolve_app_config_path, resolve_app_identity, save_sanitized_config,
 };
 use manager_core::{
     FavoritesPersistHook, ManagerCore, ManagerCoreOptions, RepaintHook, ThumbDiagnosticsSlot,
@@ -54,51 +54,26 @@ pub fn resolve_manager_identity(
     sandbox_dir: Option<PathBuf>,
     instance: Option<&str>,
 ) -> Result<(AppIdentity, AppPaths), String> {
-    let branding = manager_branding();
-    let resolved_profile = Profile::resolve(profile, sandbox_dir, &branding.env_prefix)?;
-    let identity = AppIdentity::new(
-        branding,
-        resolved_profile,
+    resolve_app_identity(
+        manager_branding(),
+        profile,
+        sandbox_dir,
         instance,
         env!("CARGO_PKG_VERSION"),
         PROTOCOL_VERSION,
-    )?;
-    let paths = AppPaths::for_identity(&identity);
-    Ok((identity, paths))
+    )
 }
 
 pub fn resolve_manager_config_path(paths: &AppPaths, explicit_config: Option<&Path>) -> PathBuf {
-    if let Some(p) = explicit_config {
-        return p.to_path_buf();
-    }
-    if let Ok(env_cfg) = std::env::var(format!("{MANAGER_ENV_PREFIX}_CONFIG"))
-        && !env_cfg.trim().is_empty()
-    {
-        return PathBuf::from(env_cfg);
-    }
-    let inst_cfg = paths.config_file();
-    if inst_cfg.is_file() {
-        return inst_cfg;
-    }
-    paths.shared_app_config_file()
+    resolve_app_config_path(paths, MANAGER_ENV_PREFIX, explicit_config)
 }
 
 pub fn load_manager_config(path: &Path) -> ManagerConfig {
-    let (cfg, _) = load_json_or_recover(
-        path,
-        "manager_config",
-        |loaded: ManagerConfig| {
-            let clean = loaded.clone().sanitized();
-            let changed = clean != loaded;
-            (clean, changed)
-        },
-        ManagerConfig::default,
-    );
-    cfg
+    load_sanitized_config(path, "manager_config", ManagerConfig::sanitized)
 }
 
 pub fn save_manager_config(cfg: &ManagerConfig, path: &Path) -> std::io::Result<()> {
-    write_json_atomically(&cfg.clone().sanitized(), path)
+    save_sanitized_config(cfg, path, ManagerConfig::sanitized)
 }
 
 pub fn resolve_thumb_cache_dir(paths: &AppPaths) -> PathBuf {

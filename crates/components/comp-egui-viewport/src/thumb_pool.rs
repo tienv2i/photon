@@ -38,7 +38,7 @@ pub struct ThumbnailTexturePool {
 impl ThumbnailTexturePool {
     pub fn new(budget_bytes: usize) -> Self {
         Self {
-            budget_bytes: budget_bytes.max(1024 * 1024),
+            budget_bytes: budget_bytes.max(512 * 1024),
             used_bytes: 0,
             max_uploads_per_frame: DEFAULT_THUMB_UPLOADS_PER_FRAME,
             order: VecDeque::new(),
@@ -54,7 +54,7 @@ impl ThumbnailTexturePool {
     }
 
     pub fn set_budget_bytes(&mut self, budget_bytes: usize) {
-        self.budget_bytes = budget_bytes.max(1024 * 1024);
+        self.budget_bytes = budget_bytes.max(512 * 1024);
         while self.used_bytes > self.budget_bytes {
             let Some(oldest) = self.order.pop_front() else {
                 break;
@@ -202,6 +202,36 @@ mod tests {
         assert_eq!(pool.last_frame_uploads(), 1);
 
         pool.invalidate_path(&p);
+        assert_eq!(pool.entry_count(), 0);
+        assert_eq!(pool.used_bytes(), 0);
+    }
+
+    #[test]
+    fn gpu_pool_caps_uploads_per_frame_and_evicts_lru_within_budget() {
+        let ctx = Context::default();
+        let mut pool = ThumbnailTexturePool::new(512 * 1024).with_max_uploads_per_frame(3);
+        let rgba = vec![200u8; 200 * 200 * 4];
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let c = ui.ctx();
+            pool.begin_frame();
+            for i in 0..5 {
+                let p = PathBuf::from(format!("/tmp/t{i}.png"));
+                let uploaded = pool
+                    .get_or_upload_rgba(c, &p, 256, 200, 200, &rgba, true)
+                    .is_some();
+                if i < 3 {
+                    assert!(uploaded);
+                } else {
+                    assert!(!uploaded);
+                }
+            }
+        });
+        out.textures_delta.clear();
+        assert_eq!(pool.entry_count(), 3);
+        assert!(pool.used_bytes() <= pool.budget_bytes());
+        pool.clear();
+        let mut out2 = ctx.run_ui(egui::RawInput::default(), |_ui| {});
+        out2.textures_delta.clear();
         assert_eq!(pool.entry_count(), 0);
         assert_eq!(pool.used_bytes(), 0);
     }

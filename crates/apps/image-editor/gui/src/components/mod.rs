@@ -8,7 +8,7 @@ pub mod status_bar;
 pub mod tool_rail;
 pub mod top_bar;
 
-use comp_egui_viewport::{SemanticCollector, ViewportSemanticNode};
+use comp_egui_viewport::SemanticCollector;
 use editor_protocol::{DocumentId, EditorCommand, LayerId};
 use egui::Rect;
 
@@ -22,16 +22,7 @@ pub fn push_semantic(
     rect: Rect,
     selected: bool,
 ) {
-    semantics.push(ViewportSemanticNode {
-        id: id.into(),
-        role: role.into(),
-        label: label.into(),
-        rect: Some(rect),
-        enabled: true,
-        selected,
-        visible: true,
-        value: None,
-    });
+    semantics.push_node(id, role, label, Some(rect), true, selected, None);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,7 +40,6 @@ pub enum EditorMenuKind {
 pub enum ColorPickerTarget {
     Foreground,
     Background,
-    CanvasBgCustom,
 }
 
 #[derive(Debug, Clone)]

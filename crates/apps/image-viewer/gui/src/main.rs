@@ -6,7 +6,6 @@
 
 mod components;
 mod thumbnail_coordinator;
-mod thumbnail_textures;
 mod ui_prefs;
 
 use std::collections::VecDeque;
@@ -24,14 +23,16 @@ use comp_egui_kit::{
     SegmentOption, SidebarDockState, SidebarDockStyle, SidebarPanelOutcome, SidebarPanelSpec,
     SidebarSide, ThemeController, ThemeMode, WindowFocusHelper, confirm_dialog, copy_file_to_dir,
     delete_file_permanently, floating_panel, launch_companion_app_with_activation,
-    move_file_to_dir, move_to_trash, paint_modal_lock_scrim, poll_file_drop, popup_menu,
-    popup_menu_with_options, sidebar_container_side_styled, sidebar_panel, sidebar_splitter_styled,
+    move_file_to_dir, move_to_trash, poll_file_drop, popup_menu, popup_menu_with_options,
+    render_modal_lock_scrim_with_rect, sidebar_container_side_styled, sidebar_panel,
+    sidebar_splitter_styled,
 };
 use comp_egui_viewport::{
-    GenerationTextureCache, SemanticCollector, StartupWindowFitInput, TiledViewportPool,
-    ViewportSemanticNode, WindowCommandController, WindowCommandOutcome, WindowCommandSpec,
-    WindowControlKind, WindowResizeSpec, WindowResizeUnit, compute_startup_window_fit,
-    compute_top_bottom_bar_overlap, request_viewport_screenshot, rotation_deg_to_quarters,
+    GenerationTextureCache, SemanticCollector, StartupWindowFitInput, ThumbnailTexturePool,
+    TiledViewportPool, ViewportSemanticNode, WindowCommandController, WindowCommandOutcome,
+    WindowCommandSpec, WindowControlKind, WindowResizeSpec, WindowResizeUnit,
+    compute_startup_window_fit, compute_top_bottom_bar_overlap, request_viewport_screenshot,
+    rotation_deg_to_quarters,
 };
 use comp_image::{
     ColorAdjustLut, ColorAdjustParams, encode_png_rgba8, probe_oriented_dimensions, transform_rgba8,
@@ -56,7 +57,8 @@ use components::{
     region_panel::{RegionDraft, RegionPanelCtx, render_region_panel},
     region_tool::RegionSelection,
     settings_dialog::{
-        ViewerCompanionRole, apply_picked_companion_command_to_draft, render_settings_dialog,
+        ViewerCompanionRole, apply_picked_companion_command_to_draft,
+        apply_picked_custom_font_to_draft, render_settings_dialog,
     },
     status_bar::render_status_bar,
     top_bar::{ToolbarMetrics, render_top_bar},
@@ -74,7 +76,6 @@ use fw_protocol::{
 use fw_runtime::CoreHandle;
 use fw_storage::{AppPaths, Journal, now_ms, sanitize_instance_id, write_bytes_atomically};
 use thumbnail_coordinator::ThumbnailCoordinator;
-use thumbnail_textures::ThumbnailTextureCache;
 use tokio::sync::{oneshot, watch};
 use ui_prefs::ViewerUiPrefs;
 use viewer_core::io_admission::VolumeIoGate;
@@ -307,6 +308,7 @@ struct ViewerEguiApp {
     copy_to_dialog: PendingDialog<Option<PathBuf>>,
     move_to_dialog: PendingDialog<Option<PathBuf>>,
     companion_app_dialog: PendingDialog<Option<PathBuf>>,
+    custom_font_dialog: PendingDialog<Option<PathBuf>>,
     pending_companion_role: Option<ViewerCompanionRole>,
     pending_copy_src: Option<PathBuf>,
     pending_move_src: Option<PathBuf>,
@@ -338,7 +340,7 @@ struct ViewerEguiApp {
     reader_tex_cache: ReaderTextureCache,
     tiled_pool: TiledViewportPool,
     thumb_coord: ThumbnailCoordinator,
-    thumb_textures: ThumbnailTextureCache,
+    thumb_textures: ThumbnailTexturePool,
     filmstrip_view: FilmstripViewState,
     filmstrip_diag_slot: FilmstripDiagnosticsSlot,
     viewport_diag_slot: ViewportDiagnosticsSlot,
@@ -762,6 +764,9 @@ impl ViewerEguiApp {
                         self.submit_command(ViewerCommand::PluginList { refresh: false });
                     } else {
                         self.submit_command(ViewerCommand::CancelRegionJob { job_id: None });
+                        if !self.state_rx.borrow().region_tool.is_inactive() {
+                            self.submit_command(ViewerCommand::SetRegionTool { tool: None });
+                        }
                     }
                     ctx.request_repaint();
                 }
@@ -1517,6 +1522,10 @@ impl eframe::App for ViewerEguiApp {
             self.pending_companion_role = None;
         }
 
+        if let Some(Some(font_path)) = self.custom_font_dialog.poll() {
+            apply_picked_custom_font_to_draft(&ctx, font_path.to_string_lossy().into_owned());
+        }
+
         if let Some((_, expires)) = &self.status_notice
             && Instant::now() >= *expires
         {
@@ -1529,7 +1538,8 @@ impl eframe::App for ViewerEguiApp {
             || self.open_with_dialog.is_open()
             || self.copy_to_dialog.is_open()
             || self.move_to_dialog.is_open()
-            || self.companion_app_dialog.is_open();
+            || self.companion_app_dialog.is_open()
+            || self.custom_font_dialog.is_open();
         let ui_locked = system_dialog_open
             || self.prefs.show_settings_dialog
             || self.confirm_open
@@ -2909,6 +2919,9 @@ impl eframe::App for ViewerEguiApp {
                     quick_edit_preview: &mut self.quick_edit_preview,
                     crop_mode_active: self.show_quick_edit_panel
                         && self.quick_edit_draft.active_tab == QuickEditTab::Crop,
+                    ocr_mode_active: self.show_region_panel,
+                    ocr_config: &self.config.region,
+                    ocr_params: &self.region_params,
                 },
                 &mut self.semantics,
                 &mut intents,
@@ -2949,7 +2962,12 @@ impl eframe::App for ViewerEguiApp {
                 || !region_layout.ocr.is_empty()
                 || !region_layout.translations.is_empty()
             {
-                paint_overlay(ui.painter(), &region_layout, ctx.pixels_per_point());
+                paint_overlay(
+                    ui.painter(),
+                    &region_layout,
+                    ctx.pixels_per_point(),
+                    self.config.region.fit_text_to_box,
+                );
             }
             if self.show_quick_edit_panel
                 && self.quick_edit_draft.crop.enabled
@@ -3486,7 +3504,17 @@ impl eframe::App for ViewerEguiApp {
                     PopupMenuOptions {
                         trigger_rect: self.workspace_btn_rect,
                         trailing_check: true,
-                        stay_open_ids: &[],
+                        stay_open_ids: &[
+                            "ws-theme-dark",
+                            "ws-theme-light",
+                            "ws-theme-system",
+                            "ws-panel-info",
+                            "ws-panel-inspector",
+                            "ws-panel-filmstrip",
+                            "ws-panel-color",
+                            "ws-panel-quick-edit",
+                            "ws-panel-region",
+                        ],
                     },
                 );
                 for (id, rect) in &ws_out.item_rects {
@@ -3760,15 +3788,17 @@ impl eframe::App for ViewerEguiApp {
                 "Waiting for system folder dialog..."
             } else if self.open_with_dialog.is_open() {
                 "Waiting for system Open With dialog..."
+            } else if self.custom_font_dialog.is_open() {
+                "Waiting for system font dialog..."
             } else {
                 "Waiting for system file dialog..."
             };
-            paint_modal_lock_scrim(&ctx, msg);
+            let scrim_rect = render_modal_lock_scrim_with_rect(&ctx, msg);
             self.semantics.push(ViewportSemanticNode {
                 id: "modal-lock-scrim".to_owned(),
                 role: "dialog".to_owned(),
                 label: msg.to_owned(),
-                rect: Some(screen_rect),
+                rect: Some(scrim_rect),
                 enabled: true,
                 selected: false,
                 visible: true,
@@ -3863,12 +3893,13 @@ impl eframe::App for ViewerEguiApp {
                 self.pending_confirm = None;
             }
         } else if self.export_path_dialog.is_open() {
-            paint_modal_lock_scrim(&ctx, "Waiting for the Save As dialog…");
+            let scrim_rect =
+                render_modal_lock_scrim_with_rect(&ctx, "Waiting for the Save As dialog…");
             self.semantics.push(ViewportSemanticNode {
                 id: "modal-lock-scrim".to_owned(),
                 role: "dialog".to_owned(),
                 label: "Waiting for the Save As dialog…".to_owned(),
-                rect: Some(screen_rect),
+                rect: Some(scrim_rect),
                 enabled: true,
                 selected: false,
                 visible: true,
@@ -3971,6 +4002,14 @@ impl eframe::App for ViewerEguiApp {
                     ViewerCompanionRole::Manager => "Choose File / Image Manager Executable",
                 };
                 let _ = self.companion_app_dialog.pick_executable(&ctx, title, None);
+            }
+            if outcome.browse_custom_font {
+                let _ = self.custom_font_dialog.pick_file(
+                    &ctx,
+                    "Choose UI Font File",
+                    None,
+                    vec![FileFilterSpec::new("Font Files", &["ttf", "otf", "ttc"])],
+                );
             }
         }
 
@@ -4401,6 +4440,7 @@ fn main() -> ExitCode {
                 copy_to_dialog: PendingDialog::new(),
                 move_to_dialog: PendingDialog::new(),
                 companion_app_dialog: PendingDialog::new(),
+                custom_font_dialog: PendingDialog::new(),
                 pending_companion_role: None,
                 pending_copy_src: None,
                 pending_move_src: None,
@@ -4432,7 +4472,8 @@ fn main() -> ExitCode {
                 reader_tex_cache: ReaderTextureCache::default(),
                 tiled_pool: TiledViewportPool::new(gpu_tile_budget_bytes),
                 thumb_coord,
-                thumb_textures: ThumbnailTextureCache::new(gpu_budget_bytes),
+                thumb_textures: ThumbnailTexturePool::new(gpu_budget_bytes)
+                    .with_max_uploads_per_frame(3),
                 filmstrip_view: FilmstripViewState::default(),
                 filmstrip_diag_slot,
                 viewport_diag_slot,

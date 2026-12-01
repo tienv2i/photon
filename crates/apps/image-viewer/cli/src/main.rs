@@ -14,7 +14,7 @@ use clap::{ArgAction, Parser, Subcommand, ValueEnum};
 use comp_open::{SUPPORTED_IMAGE_SPECS, all_supported_extensions, viewer_desktop_mime_string};
 use fw_automation::{parse_scenario, run_scenario_over_ipc};
 use fw_cli::{
-    McpServerConfig, McpToolDef, mcp_ipc_result, mcp_text_result, next_req_id,
+    CommonCliArgs, McpServerConfig, McpToolDef, mcp_ipc_result, mcp_text_result, next_req_id,
     parse_window_control_args, parse_window_resize_args, print_ipc_response, print_json,
     serve_mcp_stdio, window_control_tool_def, window_resize_tool_def,
 };
@@ -25,8 +25,8 @@ use fw_observe::{
 };
 use fw_protocol::{ClientKind, Envelope, PROTOCOL_VERSION, ProtocolError};
 use fw_storage::{
-    AppBranding, AppIdentity, AppPaths, Profile, RecentItemsFile, load_json_or_recover,
-    write_bytes_atomically, write_json_atomically,
+    AppBranding, AppIdentity, AppPaths, RecentItemsFile, load_json_or_recover,
+    resolve_app_config_path, resolve_app_identity, write_bytes_atomically, write_json_atomically,
 };
 use serde_json::{Value, json};
 use viewer_protocol::{
@@ -47,29 +47,18 @@ const SCREENSHOT_WAIT_THUMBS_TAG: &str = "root+filmstrip";
     about = "CLI & MCP controller for Photon Viewer"
 )]
 struct Cli {
-    #[arg(long)]
-    profile: Option<String>,
-
-    #[arg(long)]
-    sandbox_dir: Option<PathBuf>,
-
-    #[arg(long, default_value = "default")]
-    instance: String,
-
-    #[arg(long, default_value_t = 5_000)]
-    timeout_ms: u64,
-
-    #[arg(long)]
-    expected_revision: Option<u64>,
-
-    #[arg(long)]
-    idempotency_key: Option<String>,
-
-    #[arg(long)]
-    pretty: bool,
+    #[command(flatten)]
+    common: CommonCliArgs,
 
     #[command(subcommand)]
     command: SubCmd,
+}
+
+impl std::ops::Deref for Cli {
+    type Target = CommonCliArgs;
+    fn deref(&self) -> &Self::Target {
+        &self.common
+    }
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -706,36 +695,18 @@ fn resolve_paths(cli: &Cli) -> Result<(AppIdentity, AppPaths), String> {
         VIEWER_DISPLAY_NAME,
         VIEWER_ENV_PREFIX,
     );
-    let profile = Profile::resolve(
+    resolve_app_identity(
+        branding,
         cli.profile.as_deref(),
         cli.sandbox_dir.clone(),
-        &branding.env_prefix,
-    )?;
-    let identity = AppIdentity::new(
-        branding,
-        profile,
         Some(&cli.instance),
         env!("CARGO_PKG_VERSION"),
         PROTOCOL_VERSION,
-    )?;
-    let paths = AppPaths::for_identity(&identity);
-    Ok((identity, paths))
+    )
 }
 
 fn active_config_path(paths: &AppPaths, explicit: Option<&Path>) -> PathBuf {
-    if let Some(p) = explicit {
-        return p.to_path_buf();
-    }
-    if let Ok(env_cfg) = std::env::var(format!("{VIEWER_ENV_PREFIX}_CONFIG"))
-        && !env_cfg.trim().is_empty()
-    {
-        return PathBuf::from(env_cfg);
-    }
-    let inst_cfg = paths.config_file();
-    if inst_cfg.is_file() {
-        return inst_cfg;
-    }
-    paths.shared_app_config_file()
+    resolve_app_config_path(paths, VIEWER_ENV_PREFIX, explicit)
 }
 
 #[tokio::main(flavor = "current_thread")]

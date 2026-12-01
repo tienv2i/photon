@@ -16,16 +16,11 @@ use viewer_protocol::{
 
 use super::ViewerUiIntent;
 
-/// Tool selector order (OCR only, Translate only, or the chained OCR→Translate job).
-const TOOL_KINDS: [RegionToolKind; 3] = [
-    RegionToolKind::Ocr,
-    RegionToolKind::Translate,
-    RegionToolKind::Both,
-];
-
-/// Transient draft for staged language/engine edits (`Apply` commits, `Reset` reverts).
+/// Transient draft for staged OCR model / language / engine edits (`Apply` commits, `Reset` reverts).
 #[derive(Debug, Clone, PartialEq)]
 pub struct RegionDraft {
+    pub translate_enabled: bool,
+    pub ocr_model: String,
     pub source_language: String,
     pub target_language: String,
     pub preferred_plugin: String,
@@ -52,113 +47,152 @@ pub fn render_region_panel(
     intents: &mut Vec<ViewerUiIntent>,
     semantics: &mut SemanticCollector,
 ) {
-    render_tools_section(ui, &ctx, intents, semantics);
+    let original = ctx.draft.clone().unwrap_or_else(|| RegionDraft {
+        translate_enabled: ctx.config.translate_enabled,
+        ocr_model: ctx.config.ocr_model.clone(),
+        source_language: ctx.config.source_language.clone(),
+        target_language: ctx.config.target_language.clone(),
+        preferred_plugin: ctx.config.preferred_plugin.clone(),
+        show_ocr: ctx.state.region_show_ocr,
+        show_translation: ctx.state.region_show_translation,
+        fit_text_to_box: ctx.config.fit_text_to_box,
+        translate_live: ctx.config.translate_live,
+    });
+    let mut next = original.clone();
+    let mut dirty = false;
+    let mut apply_now = false;
+
+    render_ocr_section(ui, &ctx, &mut next, &mut dirty, intents, semantics);
     ui.add_space(6.0);
     ui.separator();
     ui.add_space(6.0);
-    render_options_section(ui, &mut ctx, intents);
+    render_translate_and_overlay_section(
+        ui,
+        &mut ctx,
+        &original,
+        &mut next,
+        &mut dirty,
+        &mut apply_now,
+        intents,
+        semantics,
+    );
     ui.add_space(6.0);
     ui.separator();
     ui.add_space(6.0);
     render_results_section(ui, &ctx, intents);
 }
 
-/// Render the 3-way tool segmented control (`btn-ocr-tool-{ocr,translate,both}`).
-fn render_tools_section(
+/// Primary OCR section: capture toggle button + OCR Model selector.
+fn render_ocr_section(
     ui: &mut Ui,
     ctx: &RegionPanelCtx<'_>,
+    next: &mut RegionDraft,
+    dirty: &mut bool,
     intents: &mut Vec<ViewerUiIntent>,
     semantics: &mut SemanticCollector,
 ) {
     let pal = active_palette(ui.ctx());
+    section_heading(ui, "OCR");
+    ui.add_space(4.0);
+
     let active_kind = active_tool_kind(ctx.state);
-    let supported_flags: [bool; 3] = TOOL_KINDS.map(|kind| {
-        ctx.catalog
-            .is_some_and(|c| c.available_for(kind.operation()).is_some())
+    let desired_kind = if next.translate_enabled {
+        RegionToolKind::Both
+    } else {
+        RegionToolKind::Ocr
+    };
+    let ocr_supported = ctx.catalog.is_some_and(|c| {
+        c.available_for(RegionToolKind::Ocr.operation()).is_some()
+            || c.available_for(RegionToolKind::Both.operation()).is_some()
     });
-    let any_supported = supported_flags.iter().any(|&flag| flag);
-    let selected_idx = active_kind
-        .and_then(|kind| TOOL_KINDS.iter().position(|t| *t == kind))
-        .unwrap_or(usize::MAX);
-
-    let segments: [SegmentOption<'_>; 3] = [
-        SegmentOption {
-            id: "btn-ocr-tool-ocr",
-            label: "OCR",
-            icon: Some(Icon::SelectRect),
-            tooltip: if supported_flags[0] {
-                "Extract text from a dragged image region"
-            } else {
-                "No installed plugin supports OCR"
-            },
-        },
-        SegmentOption {
-            id: "btn-ocr-tool-translate",
-            label: "Translate",
-            icon: None,
-            tooltip: if supported_flags[1] {
-                "Translate text inside a dragged image region"
-            } else {
-                "No installed plugin supports Translate"
-            },
-        },
-        SegmentOption {
-            id: "btn-ocr-tool-both",
-            label: "Both",
-            icon: None,
-            tooltip: if supported_flags[2] {
-                "Run OCR and Translate on a dragged image region"
-            } else {
-                "No installed plugin supports OCR + Translate"
-            },
-        },
-    ];
-
+    let capturing_armed = ctx.state.region_tool.is_capturing();
     let total_w = ui.available_width().max(120.0);
+
+    let capture_seg = [SegmentOption {
+        id: "btn-ocr-tool-ocr",
+        label: if capturing_armed {
+            "Capturing OCR Region…"
+        } else {
+            "Draw OCR Frame"
+        },
+        icon: Some(Icon::SelectRect),
+        tooltip: if ocr_supported {
+            "Toggle explicit capture lock · Drag on canvas draws OCR frame; hold Space or Middle-drag to pan"
+        } else {
+            "No installed plugin supports OCR"
+        },
+    }];
+    let selected_idx = if capturing_armed { 0 } else { usize::MAX };
     let seg_out = ui
-        .add_enabled_ui(any_supported, |ui| {
+        .add_enabled_ui(ocr_supported, |ui| {
             segmented_control_sized(
                 ui,
-                &segments,
+                &capture_seg,
                 selected_idx,
                 total_w,
                 DesignTokens::CONTROL_HEIGHT,
             )
         })
         .inner;
-
-    for (idx, kind) in TOOL_KINDS.iter().enumerate() {
-        let supported = supported_flags[idx];
-        let selected = active_kind == Some(*kind);
-        semantics.push(ViewportSemanticNode {
-            id: format!("btn-ocr-tool-{}", kind_slug(*kind)),
-            role: "radio".to_owned(),
-            label: format!("{} region tool", kind.label()),
-            rect: seg_out.item_rects.get(idx).copied(),
-            enabled: supported,
-            selected,
-            visible: true,
-            value: Some(
-                if supported {
-                    "available"
-                } else {
-                    "unsupported"
-                }
-                .to_owned(),
-            ),
-        });
-    }
-
-    if let Some(idx) = seg_out.clicked_index
-        && supported_flags[idx]
-    {
-        let kind = TOOL_KINDS[idx];
-        push_tool_toggle(kind, active_kind == Some(kind), intents);
+    semantics.push(ViewportSemanticNode {
+        id: "btn-ocr-tool-ocr".to_owned(),
+        role: "button".to_owned(),
+        label: "OCR region capture".to_owned(),
+        rect: seg_out.item_rects.first().copied(),
+        enabled: ocr_supported,
+        selected: active_kind.is_some() && capturing_armed,
+        visible: true,
+        value: Some(
+            if ocr_supported {
+                "available"
+            } else {
+                "unsupported"
+            }
+            .to_owned(),
+        ),
+    });
+    if seg_out.clicked_index == Some(0) && ocr_supported {
+        push_tool_toggle(desired_kind, capturing_armed, intents);
     }
 
     ui.add_space(4.0);
+    ui.label(
+        RichText::new("Drag on canvas to capture text · Hold Space or Middle-drag to pan.")
+            .size(DesignTokens::TEXT_CAPTION)
+            .color(pal.text_muted),
+    );
+    ui.add_space(4.0);
+
+    let model_options = collect_ocr_model_options(ctx.catalog, &next.preferred_plugin);
+    let selected_model_label = if next.ocr_model.is_empty() {
+        "Auto (Default)".to_owned()
+    } else {
+        next.ocr_model.clone()
+    };
+    setting_row(ui, "OCR Model", |ui, ctrl_w| {
+        ComboBox::from_id_salt("ocr-model-select")
+            .width(ctrl_w)
+            .selected_text(selected_model_label)
+            .show_ui(ui, |ui| {
+                if ui
+                    .selectable_label(next.ocr_model.is_empty(), "Auto (Default)")
+                    .clicked()
+                {
+                    next.ocr_model.clear();
+                    *dirty = true;
+                }
+                for opt in &model_options {
+                    if ui.selectable_label(next.ocr_model == *opt, opt).clicked() {
+                        next.ocr_model = opt.clone();
+                        *dirty = true;
+                    }
+                }
+            });
+    });
+
     match ctx.catalog {
         None => {
+            ui.add_space(2.0);
             ui.label(
                 RichText::new("Plugins are discovered on first use.")
                     .size(DesignTokens::TEXT_CAPTION)
@@ -166,6 +200,7 @@ fn render_tools_section(
             );
         }
         Some(catalog) if catalog.plugins.is_empty() => {
+            ui.add_space(4.0);
             inline_notice_banner(
                 ui,
                 "No OCR/Translate plugin installed. Set PHOTON_PLUGIN_DIRS or install one under ~/.local/share/photon/plugins.",
@@ -174,6 +209,7 @@ fn render_tools_section(
         }
         Some(catalog) => {
             if !catalog.rejected.is_empty() {
+                ui.add_space(4.0);
                 inline_notice_banner(
                     ui,
                     &format!(
@@ -186,6 +222,35 @@ fn render_tools_section(
             }
         }
     }
+}
+
+fn collect_ocr_model_options(
+    catalog: Option<&ViewerPluginCatalog>,
+    preferred_plugin: &str,
+) -> Vec<String> {
+    let Some(catalog) = catalog else {
+        return Vec::new();
+    };
+    let plugin = catalog
+        .plugins
+        .iter()
+        .find(|p| p.available && p.id == preferred_plugin)
+        .or_else(|| {
+            catalog
+                .plugins
+                .iter()
+                .find(|p| p.available && p.supports(viewer_protocol::ViewerRegionOperation::Ocr))
+        })
+        .or_else(|| catalog.plugins.iter().find(|p| p.available));
+    let Some(plugin) = plugin else {
+        return Vec::new();
+    };
+    plugin
+        .params
+        .iter()
+        .find(|p| matches!(p.key.as_str(), "model" | "ocr_model"))
+        .map(|p| p.options.clone())
+        .unwrap_or_default()
 }
 
 fn active_tool_kind(state: &ViewerState) -> Option<RegionToolKind> {
@@ -213,36 +278,79 @@ fn push_tool_toggle(kind: RegionToolKind, selected: bool, intents: &mut Vec<View
     }
 }
 
-fn render_options_section(
+#[allow(clippy::too_many_arguments)]
+fn render_translate_and_overlay_section(
     ui: &mut Ui,
     ctx: &mut RegionPanelCtx<'_>,
+    original: &RegionDraft,
+    next: &mut RegionDraft,
+    dirty: &mut bool,
+    apply_now: &mut bool,
     intents: &mut Vec<ViewerUiIntent>,
+    semantics: &mut SemanticCollector,
 ) {
-    section_heading(ui, "Tool Options");
+    section_heading(ui, "Translate");
     ui.add_space(4.0);
 
-    let original = ctx.draft.clone().unwrap_or_else(|| RegionDraft {
-        source_language: ctx.config.source_language.clone(),
-        target_language: ctx.config.target_language.clone(),
-        preferred_plugin: ctx.config.preferred_plugin.clone(),
-        show_ocr: ctx.state.region_show_ocr,
-        show_translation: ctx.state.region_show_translation,
-        fit_text_to_box: ctx.config.fit_text_to_box,
-        translate_live: ctx.config.translate_live,
+    let translate_toggle_resp = ui
+        .push_id("ocr-toggle-translate", |ui| {
+            setting_toggle_row(ui, "Translate OCR text", &mut next.translate_enabled, "")
+        })
+        .inner;
+    semantics.push(ViewportSemanticNode {
+        id: "toggle-ocr-translate".to_owned(),
+        role: "switch".to_owned(),
+        label: "Translate OCR text".to_owned(),
+        rect: Some(translate_toggle_resp.rect),
+        enabled: ui.is_enabled(),
+        selected: next.translate_enabled,
+        visible: true,
+        value: Some(if next.translate_enabled { "on" } else { "off" }.to_owned()),
     });
-    let mut next = original.clone();
-    let mut dirty = false;
+    if translate_toggle_resp.changed() {
+        *dirty = true;
+        *apply_now = true;
+        if ctx.state.region_tool.is_capturing() {
+            let next_tool = if next.translate_enabled {
+                RegionToolKind::Both
+            } else {
+                RegionToolKind::Ocr
+            };
+            intents.push(ViewerUiIntent::Domain(ViewerCommand::SetRegionTool {
+                tool: Some(next_tool),
+            }));
+        }
+    }
 
-    if let Some(catalog) = ctx.catalog
-        && !catalog.plugins.is_empty()
-    {
+    ui.add_enabled_ui(next.translate_enabled, |ui| {
+        setting_row(ui, "Source", |ui, ctrl_w| {
+            if ui
+                .add_sized(
+                    Vec2::new(ctrl_w, DesignTokens::CONTROL_HEIGHT),
+                    TextEdit::singleline(&mut next.source_language).hint_text("auto"),
+                )
+                .changed()
+            {
+                *dirty = true;
+            }
+        });
+        setting_row(ui, "Dest", |ui, ctrl_w| {
+            if ui
+                .add_sized(
+                    Vec2::new(ctrl_w, DesignTokens::CONTROL_HEIGHT),
+                    TextEdit::singleline(&mut next.target_language).hint_text("vi / en"),
+                )
+                .changed()
+            {
+                *dirty = true;
+            }
+        });
+
         let selected_label = if next.preferred_plugin.is_empty() {
             "Auto (First compatible)".to_owned()
         } else {
-            catalog
-                .plugins
-                .iter()
-                .find(|p| p.id == next.preferred_plugin)
+            ctx.catalog
+                .and_then(|cat| cat.plugins.iter().find(|p| p.id == next.preferred_plugin))
                 .map(|p| format!("{} ({})", p.name, p.version))
                 .unwrap_or_else(|| next.preferred_plugin.clone())
         };
@@ -259,101 +367,86 @@ fn render_options_section(
                         .clicked()
                     {
                         next.preferred_plugin.clear();
-                        dirty = true;
+                        *dirty = true;
                     }
-                    for plugin in &catalog.plugins {
-                        let label = if plugin.available {
-                            format!("{} ({})", plugin.name, plugin.version)
-                        } else {
-                            format!("{} (unavailable)", plugin.name)
-                        };
-                        ui.add_enabled_ui(plugin.available, |ui| {
-                            if ui
-                                .selectable_label(next.preferred_plugin == plugin.id, label)
-                                .clicked()
-                            {
-                                next.preferred_plugin = plugin.id.clone();
-                                dirty = true;
-                            }
-                        });
+                    if let Some(catalog) = ctx.catalog {
+                        for plugin in &catalog.plugins {
+                            let label = if plugin.available {
+                                format!("{} ({})", plugin.name, plugin.version)
+                            } else {
+                                format!("{} (unavailable)", plugin.name)
+                            };
+                            ui.add_enabled_ui(plugin.available, |ui| {
+                                if ui
+                                    .selectable_label(next.preferred_plugin == plugin.id, label)
+                                    .clicked()
+                                {
+                                    next.preferred_plugin = plugin.id.clone();
+                                    *dirty = true;
+                                }
+                            });
+                        }
                     }
                 });
         });
-    }
 
-    setting_row(ui, "Source Lang", |ui, ctrl_w| {
-        if ui
-            .add_sized(
-                Vec2::new(ctrl_w, DesignTokens::CONTROL_HEIGHT),
-                TextEdit::singleline(&mut next.source_language).hint_text("auto"),
-            )
-            .changed()
-        {
-            dirty = true;
-        }
-    });
-    setting_row(ui, "Target Lang", |ui, ctrl_w| {
-        if ui
-            .add_sized(
-                Vec2::new(ctrl_w, DesignTokens::CONTROL_HEIGHT),
-                TextEdit::singleline(&mut next.target_language).hint_text("en / vi"),
-            )
-            .changed()
-        {
-            dirty = true;
-        }
-    });
-    setting_row(ui, "Live Translate", |ui, ctrl_w| {
-        let label = match next.translate_live {
-            TranslateLivePolicy::Auto => "Auto",
-            TranslateLivePolicy::Always => "Always",
-            TranslateLivePolicy::Never => "On release",
-        };
-        ComboBox::from_id_salt("ocr-translate-live")
-            .width(ctrl_w)
-            .selected_text(label)
-            .show_ui(ui, |ui| {
-                for (policy, item_label) in [
-                    (TranslateLivePolicy::Auto, "Auto"),
-                    (TranslateLivePolicy::Always, "Always"),
-                    (TranslateLivePolicy::Never, "On release"),
-                ] {
-                    if ui
-                        .selectable_label(next.translate_live == policy, item_label)
-                        .clicked()
-                    {
-                        next.translate_live = policy;
-                        dirty = true;
-                    }
-                }
-            });
-    });
-
-    // Small visibility toggles apply immediately (overlay only, no job submit).
-    let mut show_ocr = ctx.state.region_show_ocr;
-    if ui
-        .push_id("ocr-toggle-show-ocr", |ui| {
-            setting_toggle_row(ui, "Show OCR overlay", &mut show_ocr, "")
-        })
-        .inner
-        .changed()
-    {
-        intents.push(ViewerUiIntent::ToggleRegionOverlay {
-            ocr: Some(show_ocr),
-            translation: None,
+        setting_row(ui, "Live", |ui, ctrl_w| {
+            const LIVE_POLICIES: [TranslateLivePolicy; 3] = [
+                TranslateLivePolicy::Auto,
+                TranslateLivePolicy::Always,
+                TranslateLivePolicy::Never,
+            ];
+            let opts = [
+                SegmentOption {
+                    id: "ocr-live-auto",
+                    label: "Auto",
+                    icon: None,
+                    tooltip: "Translate live when model is warm",
+                },
+                SegmentOption {
+                    id: "ocr-live-always",
+                    label: "Always",
+                    icon: None,
+                    tooltip: "Always run live translation preview",
+                },
+                SegmentOption {
+                    id: "ocr-live-off",
+                    label: "Off",
+                    icon: None,
+                    tooltip: "Translate only on mouse release",
+                },
+            ];
+            let cur_idx = LIVE_POLICIES
+                .iter()
+                .position(|p| *p == next.translate_live)
+                .unwrap_or(0);
+            let out =
+                segmented_control_sized(ui, &opts, cur_idx, ctrl_w, DesignTokens::CONTROL_HEIGHT);
+            if let Some(idx) = out.clicked_index {
+                next.translate_live = LIVE_POLICIES[idx];
+                *dirty = true;
+            }
         });
-    }
-    let mut show_translation = ctx.state.region_show_translation;
+    });
+
+    ui.add_space(6.0);
+    ui.separator();
+    ui.add_space(6.0);
+    section_heading(ui, "Overlay");
+    ui.add_space(4.0);
+
+    // Unified covering-overlay visibility toggle (syncs both OCR mask & translation text).
+    let mut show_overlay = ctx.state.region_show_ocr || ctx.state.region_show_translation;
     if ui
-        .push_id("ocr-toggle-show-translation", |ui| {
-            setting_toggle_row(ui, "Show translation", &mut show_translation, "")
+        .push_id("ocr-toggle-show-overlay", |ui| {
+            setting_toggle_row(ui, "Show overlay", &mut show_overlay, "")
         })
         .inner
         .changed()
     {
         intents.push(ViewerUiIntent::ToggleRegionOverlay {
-            ocr: None,
-            translation: Some(show_translation),
+            ocr: Some(show_overlay),
+            translation: Some(show_overlay),
         });
     }
     let mut fit = next.fit_text_to_box;
@@ -365,10 +458,26 @@ fn render_options_section(
         .changed()
     {
         next.fit_text_to_box = fit;
-        dirty = true;
+        *dirty = true;
+        *apply_now = true;
     }
 
-    if dirty {
+    if *apply_now {
+        let cfg = RegionOcrConfig {
+            translate_enabled: next.translate_enabled,
+            ocr_model: next.ocr_model.clone(),
+            source_language: next.source_language.clone(),
+            target_language: next.target_language.clone(),
+            preferred_plugin: next.preferred_plugin.clone(),
+            translate_live: next.translate_live,
+            show_ocr_overlay: next.show_ocr,
+            show_translation_overlay: next.show_translation,
+            fit_text_to_box: next.fit_text_to_box,
+            ..ctx.config.clone()
+        };
+        intents.push(ViewerUiIntent::ApplyRegionOptions(cfg.sanitized()));
+        *ctx.draft = None;
+    } else if *dirty {
         *ctx.draft = Some(next.clone());
     }
 
@@ -385,6 +494,8 @@ fn render_options_section(
         .clicked()
         {
             let cfg = RegionOcrConfig {
+                translate_enabled: next.translate_enabled,
+                ocr_model: next.ocr_model.clone(),
                 source_language: next.source_language.clone(),
                 target_language: next.target_language.clone(),
                 preferred_plugin: next.preferred_plugin.clone(),
@@ -410,23 +521,28 @@ fn render_options_section(
         }
     });
 
-    // Manifest-driven parameter rows for the active / preferred plugin.
+    // Manifest-driven parameter rows for the active / preferred plugin (excluding `model`/`ocr_model` already above).
     if let Some(catalog) = ctx.catalog {
         let plugin = catalog
             .plugins
             .iter()
             .find(|p| p.available && p.id == next.preferred_plugin)
             .or_else(|| catalog.plugins.iter().find(|p| p.available));
-        if let Some(plugin) = plugin
-            && !plugin.params.is_empty()
-        {
-            ui.add_space(4.0);
-            ui.separator();
-            ui.add_space(4.0);
-            section_heading(ui, "Plugin Parameters");
-            ui.add_space(2.0);
-            for param in &plugin.params {
-                render_param(ui, &plugin.id, param, ctx.params);
+        if let Some(plugin) = plugin {
+            let extra_params: Vec<&ViewerPluginParam> = plugin
+                .params
+                .iter()
+                .filter(|p| !matches!(p.key.as_str(), "model" | "ocr_model"))
+                .collect();
+            if !extra_params.is_empty() {
+                ui.add_space(4.0);
+                ui.separator();
+                ui.add_space(4.0);
+                section_heading(ui, "Plugin Parameters");
+                ui.add_space(2.0);
+                for param in extra_params {
+                    render_param(ui, &plugin.id, param, ctx.params);
+                }
             }
         }
     }
@@ -584,14 +700,6 @@ fn render_results_section(
             ocr: Some(true),
             translation: Some(true),
         });
-    }
-}
-
-fn kind_slug(kind: RegionToolKind) -> &'static str {
-    match kind {
-        RegionToolKind::Ocr => "ocr",
-        RegionToolKind::Translate => "translate",
-        RegionToolKind::Both => "both",
     }
 }
 
@@ -789,11 +897,7 @@ mod tests {
             &mut params,
         );
         let ids: Vec<&str> = semantics.nodes().iter().map(|n| n.id.as_str()).collect();
-        for expected in [
-            "btn-ocr-tool-ocr",
-            "btn-ocr-tool-translate",
-            "btn-ocr-tool-both",
-        ] {
+        for expected in ["btn-ocr-tool-ocr", "toggle-ocr-translate"] {
             assert!(
                 ids.contains(&expected),
                 "missing semantic node {expected}: {ids:?}"
@@ -805,13 +909,19 @@ mod tests {
             .find(|n| n.id == "btn-ocr-tool-ocr")
             .unwrap();
         assert!(ocr_node.selected, "armed OCR tool must report selected");
-        // No catalog yet: every tool is disabled but still hit-testable.
+        // No catalog yet: capture button is disabled but still hit-testable.
         assert!(!ocr_node.enabled);
+        let translate_node = semantics
+            .nodes()
+            .iter()
+            .find(|n| n.id == "toggle-ocr-translate")
+            .unwrap();
+        assert!(!translate_node.selected, "translate defaults to off");
         assert!(intents.is_empty(), "rendering must not emit commands");
     }
 
     #[test]
-    fn clicking_a_tool_node_arms_that_tool_through_one_command_path() {
+    fn clicking_ocr_capture_and_translate_toggle_follow_command_path() {
         let ctx = Context::default();
         comp_egui_kit::install_builtin_noto(&ctx);
         let mut catalog = ViewerPluginCatalog::default();
@@ -830,23 +940,23 @@ mod tests {
             params: Vec::new(),
         });
         let state = ViewerState::default();
-        let intents = click_node(&ctx, &state, Some(&catalog), "btn-ocr-tool-translate");
+        let intents = click_node(&ctx, &state, Some(&catalog), "btn-ocr-tool-ocr");
         assert_eq!(intents.len(), 2, "got {intents:?}");
         assert_eq!(
             intents[0],
             ViewerUiIntent::Domain(ViewerCommand::SetRegionTool {
-                tool: Some(RegionToolKind::Translate)
+                tool: Some(RegionToolKind::Ocr)
             })
         );
         assert_eq!(intents[1], ViewerUiIntent::RegionToolToggled(false));
-        // Clicking the armed tool again disarms + clears the previous result.
+        // Clicking the armed capture button again disarms + clears the previous result.
         let armed = ViewerState {
             region_tool: RegionToolState::Armed {
-                tool: RegionToolKind::Translate,
+                tool: RegionToolKind::Ocr,
             },
             ..ViewerState::default()
         };
-        let intents = click_node(&ctx, &armed, Some(&catalog), "btn-ocr-tool-translate");
+        let intents = click_node(&ctx, &armed, Some(&catalog), "btn-ocr-tool-ocr");
         assert_eq!(intents.len(), 3, "got {intents:?}");
         assert_eq!(
             intents[0],
@@ -857,5 +967,16 @@ mod tests {
             intents[2],
             ViewerUiIntent::Domain(ViewerCommand::ClearRegionResult)
         );
+        // Clicking Translate toggle updates config and switches armed tool to Both.
+        let intents = click_node(&ctx, &armed, Some(&catalog), "toggle-ocr-translate");
+        assert!(
+            intents.contains(&ViewerUiIntent::Domain(ViewerCommand::SetRegionTool {
+                tool: Some(RegionToolKind::Both)
+            }))
+        );
+        assert!(intents.iter().any(|i| matches!(
+            i,
+            ViewerUiIntent::ApplyRegionOptions(cfg) if cfg.translate_enabled
+        )));
     }
 }

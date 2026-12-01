@@ -6,7 +6,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-comp-dir-scan = { workspace = true }
+comp-dir-scan = { workspace = true, features = ["async-io"] }
 comp-image = { workspace = true }
 comp-open = { workspace = true }
 fw-protocol = { workspace = true }

@@ -16,11 +16,11 @@ use clap::Parser;
 use comp_egui_kit::{
     ActiveFontInfo, ButtonVariant, ClipboardService, CompanionAppLaunchSpec, CompanionLaunchMode,
     DesignTokens, DialogAction, DialogFooterButton, DialogFooterSpec, DpiController,
-    FileFilterSpec, FontChoice, FontManager, FontSourcePolicy, Icon, PendingActivationTokenSlot,
-    PendingDialog, PopupMenuEntry, PopupMenuItem, ScaleState, ThemeController, WindowFocusHelper,
-    apply_anti_aliasing, color_picker_dialog, launch_companion_app_with_activation,
-    modal_dialog_with_footer, paint_drop_overlay, paint_modal_lock_scrim, poll_file_drop,
-    popup_menu, set_use_svg_icons, setting_dimensions_row, setting_row,
+    FileFilterSpec, FontManager, Icon, PendingActivationTokenSlot, PendingDialog, PopupMenuEntry,
+    PopupMenuItem, ScaleState, ThemeController, WindowFocusHelper, apply_anti_aliasing,
+    color_picker_dialog, launch_companion_app_with_activation, modal_dialog_with_footer,
+    paint_drop_overlay, poll_file_drop, popup_menu, render_modal_lock_scrim_with_rect,
+    set_use_svg_icons, setting_dimensions_row, setting_row,
 };
 use comp_egui_viewport::{
     SemanticCollector, ViewportSemanticNode, WindowCommandController, WindowCommandOutcome,
@@ -60,13 +60,12 @@ use fw_runtime::CoreHandle;
 use fw_storage::{AppPaths, now_ms, write_bytes_atomically};
 use tokio::sync::{oneshot, watch};
 
-use components::canvas_stage::{
-    CanvasPipelineState, MoveLayerDragState, parse_hex_rgb, render_canvas_stage,
-};
+use components::canvas_stage::{CanvasPipelineState, MoveLayerDragState, render_canvas_stage};
 use components::doc_tabs::render_doc_tabs;
 use components::right_panels::{LayerThumbTextureMap, LayersPanelUiState, render_right_panels};
 use components::settings_dialog::{
-    EditorCompanionRole, apply_picked_companion_command_to_draft, render_editor_settings_dialog,
+    EditorCompanionRole, apply_picked_companion_command_to_draft,
+    apply_picked_custom_font_to_draft, render_editor_settings_dialog,
 };
 use components::status_bar::render_status_bar;
 use components::tool_rail::render_tool_rail;
@@ -197,6 +196,7 @@ struct EditorEguiApp {
     save_file_dialog: PendingDialog<Option<PathBuf>>,
     export_file_dialog: PendingDialog<Option<PathBuf>>,
     companion_app_dialog: PendingDialog<Option<PathBuf>>,
+    custom_font_dialog: PendingDialog<Option<PathBuf>>,
     pending_companion_role: Option<EditorCompanionRole>,
     paste_options: Option<PasteOptionsState>,
     pending_paste_meta: Option<PendingPasteMeta>,
@@ -273,20 +273,8 @@ impl EditorEguiApp {
         let _ = save_editor_config(&self.config, &self.config_file_path);
     }
 
-    fn build_font_policy(&self) -> FontSourcePolicy {
-        match self.prefs.font_choice {
-            FontChoice::BuiltinNoto => FontSourcePolicy::BuiltinNotoOnly,
-            other => {
-                if self.prefs.custom_font_path.trim().is_empty() {
-                    FontSourcePolicy::SystemCatalog { choice: other }
-                } else {
-                    FontSourcePolicy::CustomFontFiles {
-                        proportional_path: Some(PathBuf::from(self.prefs.custom_font_path.trim())),
-                        monospace_path: None,
-                    }
-                }
-            }
-        }
+    fn build_font_policy(&self) -> comp_egui_kit::FontSourcePolicy {
+        self.prefs.font_policy()
     }
 
     fn apply_config_if_dirty(&mut self, ctx: &egui::Context) {
@@ -699,10 +687,6 @@ impl EditorEguiApp {
                         ColorPickerTarget::Background => {
                             [state.bg_color[0], state.bg_color[1], state.bg_color[2]]
                         }
-                        ColorPickerTarget::CanvasBgCustom => {
-                            parse_hex_rgb(&self.config.appearance.canvas_bg_custom)
-                                .unwrap_or([32, 32, 36])
-                        }
                     };
                     self.color_picker_open = true;
                 }
@@ -827,6 +811,7 @@ impl EditorEguiApp {
             || self.save_file_dialog.is_open()
             || self.export_file_dialog.is_open()
             || self.companion_app_dialog.is_open()
+            || self.custom_font_dialog.is_open()
     }
 
     fn sync_os_clipboard_into_slot(&mut self) -> Option<(u32, u32)> {
@@ -1470,6 +1455,9 @@ impl eframe::App for EditorEguiApp {
         } else if !self.companion_app_dialog.is_open() {
             self.pending_companion_role = None;
         }
+        if let Some(Some(font_path)) = self.custom_font_dialog.poll() {
+            apply_picked_custom_font_to_draft(&ctx, font_path.to_string_lossy().into_owned());
+        }
 
         let drop_poll = poll_file_drop(&ctx);
         if !drop_poll.dropped_paths.is_empty() {
@@ -1607,11 +1595,6 @@ impl eframe::App for EditorEguiApp {
         if settings_out.config_changed || prefs_changed {
             self.apply_config_if_dirty(&ctx);
         }
-        if settings_out.open_canvas_bg_picker {
-            all_intents.push(EditorUiIntent::OpenColorPicker(
-                ColorPickerTarget::CanvasBgCustom,
-            ));
-        }
         if let Some(role) = settings_out.browse_companion_role {
             self.pending_companion_role = Some(role);
             let title = match role {
@@ -1619,6 +1602,14 @@ impl eframe::App for EditorEguiApp {
                 EditorCompanionRole::Manager => "Choose File / Image Manager Executable",
             };
             let _ = self.companion_app_dialog.pick_executable(&ctx, title, None);
+        }
+        if settings_out.browse_custom_font {
+            let _ = self.custom_font_dialog.pick_file(
+                &ctx,
+                "Choose UI Font File",
+                None,
+                vec![FileFilterSpec::new("Font Files", &["ttf", "otf", "ttc"])],
+            );
         }
 
         if self.new_doc_modal_open {
@@ -1738,10 +1729,6 @@ impl eframe::App for EditorEguiApp {
                                 rgba: [r, g, b, 255],
                             },
                         ));
-                    }
-                    ColorPickerTarget::CanvasBgCustom => {
-                        self.config.appearance.canvas_bg_custom = format!("#{r:02X}{g:02X}{b:02X}");
-                        self.save_config_now();
                     }
                 }
             }
@@ -1971,8 +1958,9 @@ impl eframe::App for EditorEguiApp {
             || self.save_file_dialog.is_open()
             || self.export_file_dialog.is_open()
             || self.companion_app_dialog.is_open()
+            || self.custom_font_dialog.is_open()
         {
-            paint_modal_lock_scrim(&ctx, "Waiting for file dialog…");
+            render_modal_lock_scrim_with_rect(&ctx, "Waiting for file dialog…");
         }
 
         if drop_poll.hovering_count > 0 {
@@ -2174,19 +2162,7 @@ fn main() -> ExitCode {
 
             let dpi_ctl = DpiController::detect_host();
             let mut font_mgr = FontManager::new(true);
-            let policy = match prefs.font_choice {
-                FontChoice::BuiltinNoto => FontSourcePolicy::BuiltinNotoOnly,
-                other => {
-                    if prefs.custom_font_path.trim().is_empty() {
-                        FontSourcePolicy::SystemCatalog { choice: other }
-                    } else {
-                        FontSourcePolicy::CustomFontFiles {
-                            proportional_path: Some(PathBuf::from(prefs.custom_font_path.trim())),
-                            monospace_path: None,
-                        }
-                    }
-                }
-            };
+            let policy = prefs.font_policy();
             let active_font = font_mgr.sync_policy(&cc.egui_ctx, dpi_ctl.probe().desktop, &policy);
             set_use_svg_icons(&cc.egui_ctx, prefs.use_svg_icons);
             apply_anti_aliasing(&cc.egui_ctx, prefs.anti_aliasing);
@@ -2236,6 +2212,7 @@ fn main() -> ExitCode {
                 save_file_dialog: PendingDialog::new(),
                 export_file_dialog: PendingDialog::new(),
                 companion_app_dialog: PendingDialog::new(),
+                custom_font_dialog: PendingDialog::new(),
                 pending_companion_role: None,
                 paste_options: None,
                 pending_paste_meta: None,

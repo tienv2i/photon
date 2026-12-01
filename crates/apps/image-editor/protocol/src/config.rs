@@ -2,38 +2,12 @@
 //! (`~/.config/photon-image-editor[-dev]/config.json`), cleanly isolated from Viewer/Manager
 //! and separate from session-only GUI panel geometry (`ui_state.json`).
 
-use fw_protocol::CompanionAppSpec;
+use fw_protocol::{CompanionAppSpec, QuickSlotKind, sanitize_quick_actions};
+pub use fw_protocol::{ConfigAntiAliasingMode, ConfigFontChoice, ConfigThemeMode};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 pub const EDITOR_CONFIG_VERSION: u32 = 1;
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum ConfigThemeMode {
-    #[default]
-    Dark,
-    Light,
-    System,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum ConfigFontChoice {
-    #[default]
-    BuiltinNotoSans,
-    SystemDefault,
-    CustomFile,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum ConfigAntiAliasingMode {
-    Off,
-    #[default]
-    Smooth,
-    HighQuality,
-}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -98,7 +72,7 @@ impl Default for AppearanceConfig {
             theme: ConfigThemeMode::Dark,
             ui_scale_pct: 100,
             font_scale_pct: 100,
-            font_choice: ConfigFontChoice::BuiltinNotoSans,
+            font_choice: ConfigFontChoice::BuiltinNoto,
             custom_font_path: None,
             use_svg_icons: false,
             hardware_acceleration: true,
@@ -113,6 +87,7 @@ impl Default for AppearanceConfig {
 #[serde(rename_all = "snake_case")]
 pub enum EditorQuickActionId {
     Separator,
+    Spring,
     NewDocument,
     OpenFile,
     Save,
@@ -130,8 +105,9 @@ pub enum EditorQuickActionId {
 }
 
 impl EditorQuickActionId {
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 16] = [
         Self::Separator,
+        Self::Spring,
         Self::NewDocument,
         Self::OpenFile,
         Self::Save,
@@ -151,6 +127,7 @@ impl EditorQuickActionId {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Separator => "--- Separator ---",
+            Self::Spring => "--- Flexible Spring ---",
             Self::NewDocument => "New Document (Ctrl+N)",
             Self::OpenFile => "Open File (Ctrl+O)",
             Self::Save => "Save (Ctrl+S)",
@@ -173,6 +150,7 @@ impl EditorQuickActionId {
     pub const fn short_label(self) -> &'static str {
         match self {
             Self::Separator => "Separator",
+            Self::Spring => "Spring",
             Self::NewDocument => "New Document",
             Self::OpenFile => "Open File",
             Self::Save => "Save",
@@ -238,26 +216,18 @@ impl Default for EditorQuickActionConfig {
 
 impl EditorQuickActionConfig {
     pub fn sanitized(mut self) -> Self {
-        let mut dedup = Vec::with_capacity(self.active.len());
-        for item in self.active {
-            if item == EditorQuickActionId::Separator || !dedup.contains(&item) {
-                dedup.push(item);
-            }
+        let (mut active, mut pinned) =
+            sanitize_quick_actions(self.active, self.pinned, |id| match id {
+                EditorQuickActionId::Spring => QuickSlotKind::Spring,
+                EditorQuickActionId::Separator => QuickSlotKind::Separator,
+                _ => QuickSlotKind::Action,
+            });
+        if active.is_empty() {
+            active = default_editor_quick_order();
         }
-        if dedup.is_empty() {
-            dedup = default_editor_quick_order();
-        }
-        self.active = dedup;
-        let mut pinned_clean = Vec::new();
-        for p in self.pinned {
-            if p != EditorQuickActionId::Separator
-                && self.active.contains(&p)
-                && !pinned_clean.contains(&p)
-            {
-                pinned_clean.push(p);
-            }
-        }
-        self.pinned = pinned_clean;
+        pinned.retain(|p| active.contains(p));
+        self.active = active;
+        self.pinned = pinned;
         self
     }
 }

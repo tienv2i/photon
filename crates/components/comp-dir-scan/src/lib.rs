@@ -15,6 +15,8 @@
 
 pub mod browser;
 pub mod fs_ops;
+#[cfg(feature = "async-io")]
+pub mod io_gate;
 
 use std::cmp::Ordering as CmpOrdering;
 use std::ffi::OsStr;

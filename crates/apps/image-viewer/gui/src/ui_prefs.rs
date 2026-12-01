@@ -2,7 +2,7 @@
 //! and per-instance `ViewerUiState` (`ui_state.json`).
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use comp_egui_kit::{
     AntiAliasingMode, FONT_SCALE_PCT_MAX, FONT_SCALE_PCT_MIN, FontChoice, FontSourcePolicy,
@@ -141,14 +141,35 @@ impl ViewerUiPrefs {
     }
 
     pub fn font_policy(&self) -> FontSourcePolicy {
-        if self.custom_font_path.is_some() || self.custom_mono_font_path.is_some() {
-            FontSourcePolicy::CustomFontFiles {
-                proportional_path: self.custom_font_path.as_deref().map(PathBuf::from),
-                monospace_path: self.custom_mono_font_path.as_deref().map(PathBuf::from),
-            }
-        } else {
-            FontSourcePolicy::BuiltinNotoOnly
+        self.common_prefs().font_policy()
+    }
+
+    pub fn common_prefs(&self) -> comp_egui_kit::CommonUiPrefs {
+        comp_egui_kit::CommonUiPrefs {
+            theme_mode: self.theme_mode,
+            ui_scale_pct: self.ui_scale_pct,
+            font_scale_pct: self.font_scale_pct,
+            font_choice: self.font_choice,
+            custom_font_path: self.custom_font_path.clone().unwrap_or_default(),
+            custom_mono_font_path: self.custom_mono_font_path.clone().unwrap_or_default(),
+            use_svg_icons: self.use_svg_icons,
+            hardware_acceleration: self.hardware_acceleration,
+            anti_aliasing: self.anti_aliasing,
         }
+    }
+
+    pub fn apply_common_prefs(&mut self, common: &comp_egui_kit::CommonUiPrefs) {
+        self.theme_mode = common.theme_mode;
+        self.ui_scale_pct = common.ui_scale_pct;
+        self.font_scale_pct = common.font_scale_pct;
+        self.font_choice = common.font_choice;
+        self.custom_font_path = (!common.custom_font_path.trim().is_empty())
+            .then(|| common.custom_font_path.trim().to_owned());
+        self.custom_mono_font_path = (!common.custom_mono_font_path.trim().is_empty())
+            .then(|| common.custom_mono_font_path.trim().to_owned());
+        self.use_svg_icons = common.use_svg_icons;
+        self.hardware_acceleration = common.hardware_acceleration;
+        self.anti_aliasing = common.anti_aliasing;
     }
 
     pub fn load(ui_state_path: &Path, cfg: &ViewerConfig) -> Self {
@@ -272,6 +293,7 @@ fn to_kit_font(f: ConfigFontChoice) -> FontChoice {
         ConfigFontChoice::SegoeUi => FontChoice::SegoeUi,
         ConfigFontChoice::DejaVuSans => FontChoice::DejaVuSans,
         ConfigFontChoice::Monospace => FontChoice::Monospace,
+        ConfigFontChoice::CustomFile => FontChoice::CustomFile,
     }
 }
 
@@ -285,5 +307,6 @@ fn from_kit_font(f: FontChoice) -> ConfigFontChoice {
         FontChoice::SegoeUi => ConfigFontChoice::SegoeUi,
         FontChoice::DejaVuSans => ConfigFontChoice::DejaVuSans,
         FontChoice::Monospace => ConfigFontChoice::Monospace,
+        FontChoice::CustomFile => ConfigFontChoice::CustomFile,
     }
 }

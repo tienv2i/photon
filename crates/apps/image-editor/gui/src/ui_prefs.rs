@@ -122,9 +122,15 @@ impl EditorUiPrefs {
                 .font_scale_pct
                 .clamp(FONT_SCALE_PCT_MIN, FONT_SCALE_PCT_MAX),
             font_choice: match cfg.appearance.font_choice {
-                ConfigFontChoice::BuiltinNotoSans => FontChoice::BuiltinNoto,
-                ConfigFontChoice::SystemDefault => FontChoice::SystemUi,
-                ConfigFontChoice::CustomFile => FontChoice::BuiltinNoto,
+                ConfigFontChoice::BuiltinNoto => FontChoice::BuiltinNoto,
+                ConfigFontChoice::SystemUi => FontChoice::SystemUi,
+                ConfigFontChoice::BuiltinSans => FontChoice::BuiltinSans,
+                ConfigFontChoice::Cantarell => FontChoice::Cantarell,
+                ConfigFontChoice::NotoSans => FontChoice::NotoSans,
+                ConfigFontChoice::SegoeUi => FontChoice::SegoeUi,
+                ConfigFontChoice::DejaVuSans => FontChoice::DejaVuSans,
+                ConfigFontChoice::Monospace => FontChoice::Monospace,
+                ConfigFontChoice::CustomFile => FontChoice::CustomFile,
             },
             custom_font_path: cfg.appearance.custom_font_path.clone().unwrap_or_default(),
             use_svg_icons: cfg.appearance.use_svg_icons,
@@ -179,9 +185,15 @@ impl EditorUiPrefs {
             .font_scale_pct
             .clamp(FONT_SCALE_PCT_MIN, FONT_SCALE_PCT_MAX);
         cfg.appearance.font_choice = match self.font_choice {
-            FontChoice::BuiltinNoto => ConfigFontChoice::BuiltinNotoSans,
-            _ if !self.custom_font_path.trim().is_empty() => ConfigFontChoice::CustomFile,
-            _ => ConfigFontChoice::SystemDefault,
+            FontChoice::BuiltinNoto => ConfigFontChoice::BuiltinNoto,
+            FontChoice::SystemUi => ConfigFontChoice::SystemUi,
+            FontChoice::BuiltinSans => ConfigFontChoice::BuiltinSans,
+            FontChoice::Cantarell => ConfigFontChoice::Cantarell,
+            FontChoice::NotoSans => ConfigFontChoice::NotoSans,
+            FontChoice::SegoeUi => ConfigFontChoice::SegoeUi,
+            FontChoice::DejaVuSans => ConfigFontChoice::DejaVuSans,
+            FontChoice::Monospace => ConfigFontChoice::Monospace,
+            FontChoice::CustomFile => ConfigFontChoice::CustomFile,
         };
         cfg.appearance.custom_font_path = if self.custom_font_path.trim().is_empty() {
             None
@@ -195,5 +207,34 @@ impl EditorUiPrefs {
             AntiAliasingMode::Smooth => ConfigAntiAliasingMode::Smooth,
             AntiAliasingMode::HighQuality => ConfigAntiAliasingMode::HighQuality,
         };
+    }
+
+    pub fn common_prefs(&self) -> comp_egui_kit::CommonUiPrefs {
+        comp_egui_kit::CommonUiPrefs {
+            theme_mode: self.theme_mode,
+            ui_scale_pct: self.ui_scale_pct,
+            font_scale_pct: self.font_scale_pct,
+            font_choice: self.font_choice,
+            custom_font_path: self.custom_font_path.clone(),
+            custom_mono_font_path: String::new(),
+            use_svg_icons: self.use_svg_icons,
+            hardware_acceleration: self.hardware_acceleration,
+            anti_aliasing: self.anti_aliasing,
+        }
+    }
+
+    pub fn apply_common_prefs(&mut self, common: &comp_egui_kit::CommonUiPrefs) {
+        self.theme_mode = common.theme_mode;
+        self.ui_scale_pct = common.ui_scale_pct;
+        self.font_scale_pct = common.font_scale_pct;
+        self.font_choice = common.font_choice;
+        self.custom_font_path = common.custom_font_path.clone();
+        self.use_svg_icons = common.use_svg_icons;
+        self.hardware_acceleration = common.hardware_acceleration;
+        self.anti_aliasing = common.anti_aliasing;
+    }
+
+    pub fn font_policy(&self) -> comp_egui_kit::FontSourcePolicy {
+        self.common_prefs().font_policy()
     }
 }

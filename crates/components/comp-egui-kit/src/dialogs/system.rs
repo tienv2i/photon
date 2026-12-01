@@ -168,6 +168,41 @@ impl PendingDialog<Option<PathBuf>> {
         })
     }
 
+    /// Open a native single-file chooser dialog (for font files, scripts, etc.)
+    /// without blocking the GUI event loop.
+    pub fn pick_file(
+        &self,
+        ctx: &Context,
+        title: impl Into<String>,
+        starting_dir: Option<PathBuf>,
+        filters: Vec<FileFilterSpec>,
+    ) -> bool {
+        let title = title.into();
+        self.spawn_dialog(ctx.clone(), move || {
+            #[cfg(feature = "native-dialogs")]
+            {
+                let mut dlg = rfd::FileDialog::new().set_title(&title);
+                if let Some(dir) = starting_dir
+                    && dir.is_dir()
+                {
+                    dlg = dlg.set_directory(dir);
+                }
+                for f in &filters {
+                    let refs: Vec<&str> = f.extensions.iter().map(String::as_str).collect();
+                    if !refs.is_empty() {
+                        dlg = dlg.add_filter(&f.name, &refs);
+                    }
+                }
+                dlg.pick_file()
+            }
+            #[cfg(not(feature = "native-dialogs"))]
+            {
+                let _ = (title, starting_dir, filters);
+                None
+            }
+        })
+    }
+
     /// Open a native single-file chooser dialog (for selecting an external executable/script)
     /// without blocking the GUI event loop.
     pub fn pick_executable(

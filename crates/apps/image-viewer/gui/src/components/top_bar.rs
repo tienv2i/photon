@@ -258,12 +258,24 @@ pub fn is_quick_action_visible(act: ToolbarAction, cfg: &ViewerQuickActionConfig
     }
 }
 
-/// One item of the resolved toolbar row: either a separator-delimited button group or a flexible
-/// horizontal spring that absorbs leftover width.
-#[derive(Debug, Clone, PartialEq)]
-pub enum ToolbarSlot {
-    Group(Vec<ToolbarAction>),
-    Spring,
+pub use comp_egui_kit::toolbar_layout::ToolbarSlot;
+
+fn to_toolbar_entries(
+    quick_cfg: &ViewerQuickActionConfig,
+) -> Vec<comp_egui_kit::ToolbarEntry<ToolbarAction>> {
+    let mut entries = Vec::new();
+    for &id in &quick_cfg.active {
+        match id {
+            ViewerQuickActionId::Separator => entries.push(comp_egui_kit::ToolbarEntry::Separator),
+            ViewerQuickActionId::Spring => entries.push(comp_egui_kit::ToolbarEntry::Spring),
+            _ => {
+                for &act in quick_id_to_actions(id) {
+                    entries.push(comp_egui_kit::ToolbarEntry::Action(act));
+                }
+            }
+        }
+    }
+    entries
 }
 
 /// Resolve `quick_cfg.active` into render slots following the user's exact order: `Separator`
@@ -271,74 +283,20 @@ pub enum ToolbarSlot {
 fn ordered_toolbar_slots(
     quick_cfg: &ViewerQuickActionConfig,
     hidden_actions: &[ToolbarAction],
-) -> Vec<ToolbarSlot> {
-    let mut out: Vec<ToolbarSlot> = Vec::new();
-    let mut cur: Vec<ToolbarAction> = Vec::new();
-    let flush = |out: &mut Vec<ToolbarSlot>, cur: &mut Vec<ToolbarAction>| {
-        if !cur.is_empty() {
-            out.push(ToolbarSlot::Group(std::mem::take(cur)));
-        }
-    };
-    for &id in &quick_cfg.active {
-        match id {
-            ViewerQuickActionId::Separator => flush(&mut out, &mut cur),
-            ViewerQuickActionId::Spring => {
-                flush(&mut out, &mut cur);
-                // Two adjacent springs would just split the same leftover twice; the config
-                // sanitizer already collapses them, this keeps the math total-safe.
-                if !matches!(out.last(), Some(ToolbarSlot::Spring)) {
-                    out.push(ToolbarSlot::Spring);
-                }
-            }
-            _ => {
-                for &act in quick_id_to_actions(id) {
-                    if !hidden_actions.contains(&act) {
-                        cur.push(act);
-                    }
-                }
-            }
-        }
-    }
-    flush(&mut out, &mut cur);
-    out
+) -> Vec<ToolbarSlot<ToolbarAction>> {
+    let entries = to_toolbar_entries(quick_cfg);
+    comp_egui_kit::build_toolbar_slots(&entries, hidden_actions)
 }
 
 /// Width of everything in the row except the flexible springs.
 fn fixed_slot_width(
-    slots: &[ToolbarSlot],
+    slots: &[ToolbarSlot<ToolbarAction>],
     overflow_button_side: Option<f32>,
     btn_w: f32,
     gap: f32,
     sep_w: f32,
 ) -> f32 {
-    // A `Separator` only draws between two groups that sit next to each other in the same flow,
-    // so width is accumulated per contiguous run between springs and no separator is counted
-    // across a flexible gap.
-    let mut total = 0.0;
-    let mut run: Vec<usize> = Vec::new();
-    let flush = |run: &mut Vec<usize>, total: &mut f32| {
-        if !run.is_empty() {
-            let w = group_width(run.iter().sum(), btn_w, gap)
-                + ((run.len() - 1) as f32) * (gap + sep_w + gap);
-            *total += w;
-            run.clear();
-        }
-    };
-    for slot in slots {
-        match slot {
-            ToolbarSlot::Group(actions) if !actions.is_empty() => run.push(actions.len()),
-            ToolbarSlot::Spring => flush(&mut run, &mut total),
-            ToolbarSlot::Group(_) => {}
-        }
-    }
-    flush(&mut run, &mut total);
-    if let Some(overflow_button_side) = overflow_button_side {
-        if total > 0.0 {
-            total += gap + sep_w + gap;
-        }
-        total += overflow_button_side;
-    }
-    total
+    comp_egui_kit::measure_fixed_slots_width(slots, overflow_button_side, btn_w, gap, sep_w)
 }
 
 /// Keep Settings and overflow reachable on narrow windows with oversized action buttons.
@@ -367,48 +325,20 @@ pub fn resolve_toolbar_overflow_count_with(
 ) -> Vec<ToolbarAction> {
     let btn_w = metrics.button_side;
     let menu_side = menu_button_side(row_width, btn_w);
-    let gap = metrics.gap;
-    let sep_w = metrics.sep_w;
-    let mut unpinned_pool: Vec<ToolbarAction> = Vec::new();
-    let mut pinned_pool: Vec<ToolbarAction> = Vec::new();
-    for &act in &DEMOTION_ORDER {
-        if act == ToolbarAction::Settings || !is_quick_action_visible(act, quick_cfg) {
-            continue;
-        }
-        let is_prio =
-            action_to_quick_id(act).is_some_and(|qid| quick_cfg.is_effectively_pinned(qid));
-        if is_prio {
-            pinned_pool.push(act);
-        } else {
-            unpinned_pool.push(act);
-        }
-    }
-    let mut demotion_pool = unpinned_pool;
-    demotion_pool.extend(pinned_pool);
-
-    for k in 0..=demotion_pool.len() {
-        let hidden = &demotion_pool[..k];
-        let slots = ordered_toolbar_slots(quick_cfg, hidden);
-        let center_w = fixed_slot_width(&slots, (k > 0).then_some(menu_side), btn_w, gap, sep_w);
-        let rs_cnt = RIGHT_SETTINGS_GROUP
-            .iter()
-            .filter(|a| is_quick_action_visible(**a, quick_cfg) && !hidden.contains(a))
-            .count();
-        let right_w = group_width(rs_cnt, menu_side, gap);
-
-        // The far-right Settings group is separated from the flexible strip by 8 pt; springs
-        // themselves add no width.
-        let inter_gaps = if center_w > 0.0 && right_w > 0.0 {
-            8.0
-        } else {
-            0.0
-        };
-
-        if center_w + right_w + inter_gaps <= row_width {
-            return hidden.to_vec();
-        }
-    }
-    demotion_pool
+    let entries = to_toolbar_entries(quick_cfg);
+    comp_egui_kit::resolve_overflow_with_priority(
+        row_width,
+        menu_side,
+        8.0,
+        &entries,
+        &DEMOTION_ORDER,
+        |act| act != ToolbarAction::Settings && is_quick_action_visible(act, quick_cfg),
+        |act| action_to_quick_id(act).is_some_and(|qid| quick_cfg.is_effectively_pinned(qid)),
+        menu_side,
+        btn_w,
+        metrics.gap,
+        metrics.sep_w,
+    )
 }
 
 struct ActionMeta {

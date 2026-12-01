@@ -17,11 +17,12 @@ use clap::{Parser, ValueEnum};
 use comp_dir_scan::browser::{ThumbSize, list_subdirectories, step_thumb_size};
 use comp_egui_kit::{
     ActiveFontInfo, ButtonVariant, ClipboardService, CompanionAppLaunchSpec, CompanionLaunchMode,
-    DesignTokens, DialogAction, DialogFooterButton, DialogFooterSpec, DpiController, FontChoice,
-    FontManager, FontSourcePolicy, Icon, PendingActivationTokenSlot, PendingDialog, PopupMenuEntry,
-    PopupMenuItem, ScaleState, ThemeController, WindowFocusHelper, active_palette, confirm_dialog,
-    copy_file_to_dir, launch_companion_app_with_activation, modal_dialog_with_footer,
-    open_externally_system, paint_drop_overlay, paint_modal_lock_scrim, poll_file_drop, popup_menu,
+    DesignTokens, DialogAction, DialogFooterButton, DialogFooterSpec, DpiController,
+    FileFilterSpec, FontManager, FontSourcePolicy, Icon, PendingActivationTokenSlot, PendingDialog,
+    PopupMenuEntry, PopupMenuItem, ScaleState, ThemeController, WindowFocusHelper, active_palette,
+    confirm_dialog, copy_file_to_dir, launch_companion_app_with_activation,
+    modal_dialog_with_footer, open_externally_system, paint_drop_overlay, poll_file_drop,
+    popup_menu, render_modal_lock_scrim_with_rect,
 };
 use comp_egui_viewport::{
     SemanticCollector, ThumbnailTexturePool, ViewportSemanticNode, WindowCommandController,
@@ -62,7 +63,8 @@ use components::{
     nav_and_filter_bar::render_nav_and_filter_bar,
     settings_dialog::{
         ManagerCompanionRole, apply_picked_companion_command_to_draft,
-        apply_picked_startup_folder_to_draft, render_manager_settings_dialog,
+        apply_picked_custom_font_to_draft, apply_picked_startup_folder_to_draft,
+        render_manager_settings_dialog,
     },
     sidebars::{render_left_sidebar, render_right_sidebar},
     status_bar::render_status_bar,
@@ -190,6 +192,7 @@ struct ManagerEguiApp {
     move_to_dialog: PendingDialog<Option<PathBuf>>,
     custom_startup_folder_dialog: PendingDialog<Option<PathBuf>>,
     companion_app_dialog: PendingDialog<Option<PathBuf>>,
+    custom_font_dialog: PendingDialog<Option<PathBuf>>,
     pending_companion_role: Option<ManagerCompanionRole>,
     pending_copy_paths: Option<Vec<String>>,
     pending_move_paths: Option<Vec<String>>,
@@ -285,19 +288,7 @@ impl ManagerEguiApp {
             f32::from(self.config.manager.min_width_pt.max(480)),
             f32::from(self.config.manager.min_height_pt.max(360)),
         )));
-        let policy = match self.prefs.font_choice {
-            FontChoice::BuiltinNoto => FontSourcePolicy::BuiltinNotoOnly,
-            other => {
-                if self.prefs.custom_font_path.trim().is_empty() {
-                    FontSourcePolicy::SystemCatalog { choice: other }
-                } else {
-                    FontSourcePolicy::CustomFontFiles {
-                        proportional_path: Some(PathBuf::from(self.prefs.custom_font_path.trim())),
-                        monospace_path: None,
-                    }
-                }
-            }
-        };
+        let policy = self.prefs.font_policy();
         let prev_family = self.active_font.egui_family.clone();
         self.active_font = self
             .font_mgr
@@ -452,6 +443,9 @@ impl ManagerEguiApp {
             );
         } else if !self.companion_app_dialog.is_open() {
             self.pending_companion_role = None;
+        }
+        if let Some(Some(font_path)) = self.custom_font_dialog.poll() {
+            apply_picked_custom_font_to_draft(ctx, font_path.to_string_lossy().into_owned());
         }
 
         // Poll OS file/folder drops cleanly via comp-egui-kit::drop_target
@@ -2065,9 +2059,10 @@ impl eframe::App for ManagerEguiApp {
             || self.copy_to_dialog.is_open()
             || self.move_to_dialog.is_open()
             || self.custom_startup_folder_dialog.is_open()
-            || self.companion_app_dialog.is_open();
+            || self.companion_app_dialog.is_open()
+            || self.custom_font_dialog.is_open();
         if sys_open {
-            paint_modal_lock_scrim(&ctx, "Waiting for OS file dialog...");
+            render_modal_lock_scrim_with_rect(&ctx, "Waiting for OS file dialog...");
         } else {
             if self.prefs.show_settings_dialog {
                 let out = render_manager_settings_dialog(
@@ -2106,6 +2101,14 @@ impl eframe::App for ManagerEguiApp {
                         ManagerCompanionRole::Manager => "Choose File Manager Executable",
                     };
                     let _ = self.companion_app_dialog.pick_executable(&ctx, title, None);
+                }
+                if out.browse_custom_font {
+                    let _ = self.custom_font_dialog.pick_file(
+                        &ctx,
+                        "Choose UI Font File",
+                        None,
+                        vec![FileFilterSpec::new("Font Files", &["ttf", "otf", "ttc"])],
+                    );
                 }
             }
 
@@ -2695,6 +2698,7 @@ fn main() -> ExitCode {
                 move_to_dialog: PendingDialog::new(),
                 custom_startup_folder_dialog: PendingDialog::new(),
                 companion_app_dialog: PendingDialog::new(),
+                custom_font_dialog: PendingDialog::new(),
                 pending_companion_role: None,
                 pending_copy_paths: None,
                 pending_move_paths: None,

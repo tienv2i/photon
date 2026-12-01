@@ -322,6 +322,12 @@ số diff giữ nguyên 33.
 
 Sau khi hoàn tất từng đợt, cập nhật đồng bộ: `AGENTS.md`, `crates/components/AGENTS.md`, `README.md`, `README.dev.md`, `docs/{ARCHITECTURE,CLI,CONFIG,COMPONENTS,STATE,TEST-REPORT,WALKTHROUGH,HANDOFF}.md`, và ledger trong `docs/plans/*`.
 
+### T22 — Đồng bộ Toggle Menu Dropdown Settings bên phải cả 3 App (`AGENTS.md` §4 Rule #7)
+
+- **Viewer** (`viewer/main.rs`): bổ sung `stay_open_ids` cho toàn bộ theme & panel toggles (`ws-theme-{dark,light,system}`, `ws-panel-{info,inspector,color,region,quick-edit,filmstrip}`) khi `trailing_check: true`, giữ menu mở để bật/tắt liên tục với dấu tick cập nhật trực tiếp; cập nhật assertion E2E (`verify_phase8_containers_and_streaming.py`, `verify_viewer_ocr_translate.py`).
+- **Manager** (`manager/components/top_bar.rs`): đồng bộ `ws-more-filter` (`active: filter_bar_open`) + đưa `ws-more-filter`, `ws-more-thumbs` vào `stay_open_ids` cùng các theme/panel toggles trong Settings popover.
+- **Editor** (`editor/components/top_bar.rs`): xuất đúng trạng thái `selected` (theo `active`) vào `ui-tree` cho các mục toggle trong Settings popover (`pop-theme-*`, `toggle-{layers,history,rulers,guides,grid}`), không hardcode `false`.
+
 ---
 
 ## 4. Kế hoạch chuẩn hợp nhất & Thứ tự thực hiện (Đã chốt 2026-12-01)

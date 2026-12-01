@@ -4,25 +4,22 @@
 //! - Epoch-based cooperative cancellation when changing folders or scrolling rapidly
 //! - Negative error cache (15s TTL) preventing repeated thrashing on corrupt files.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+pub use comp_image::ThumbKey;
 use comp_image::{
-    DecodeLimits, DecodedThumbnail, ThumbnailDiskCache, decode_thumbnail, quantize_thumbnail_bucket,
+    DecodeLimits, DecodedThumbnail, NegativeThumbCache, ThumbnailDiskCache, ThumbnailRamCache,
+    decode_thumbnail, quantize_thumbnail_bucket,
 };
 use manager_protocol::ThumbDiagnostics;
 use tokio::sync::mpsc;
 
 const MAX_QUEUED_REQUESTS: usize = 96;
 const NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(15);
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct ThumbKey {
-    pub path: PathBuf,
-    pub bucket_px: u32,
-}
+const MAX_NEGATIVE_ENTRIES: usize = 1024;
 
 #[derive(Debug, Clone)]
 pub struct DemandedThumb {
@@ -50,99 +47,13 @@ struct CompletedJob {
     thumb: Option<DecodedThumbnail>,
 }
 
-struct RamLru {
-    budget_bytes: usize,
-    used_bytes: usize,
-    order: VecDeque<ThumbKey>,
-    entries: HashMap<ThumbKey, DecodedThumbnail>,
-    hits: u64,
-    disk_hits: u64,
-    misses: u64,
-}
-
-impl RamLru {
-    fn new(budget_bytes: usize) -> Self {
-        Self {
-            budget_bytes: budget_bytes.max(2 * 1024 * 1024),
-            used_bytes: 0,
-            order: VecDeque::new(),
-            entries: HashMap::new(),
-            hits: 0,
-            disk_hits: 0,
-            misses: 0,
-        }
-    }
-
-    fn peek(&self, key: &ThumbKey) -> Option<&DecodedThumbnail> {
-        self.entries.get(key)
-    }
-
-    fn get(&mut self, key: &ThumbKey) -> Option<&DecodedThumbnail> {
-        if self.entries.contains_key(key) {
-            self.hits += 1;
-            self.touch(key);
-            self.entries.get(key)
-        } else {
-            self.misses += 1;
-            None
-        }
-    }
-
-    fn insert(&mut self, key: ThumbKey, thumb: DecodedThumbnail) {
-        let b = thumb.byte_len();
-        if b == 0 || b > self.budget_bytes {
-            return;
-        }
-        if let Some(old) = self.entries.remove(&key) {
-            self.used_bytes = self.used_bytes.saturating_sub(old.byte_len());
-            self.order.retain(|k| k != &key);
-        }
-        while self.used_bytes + b > self.budget_bytes {
-            let Some(oldest) = self.order.pop_front() else {
-                break;
-            };
-            if let Some(ev) = self.entries.remove(&oldest) {
-                self.used_bytes = self.used_bytes.saturating_sub(ev.byte_len());
-            }
-        }
-        self.used_bytes += b;
-        self.order.push_back(key.clone());
-        self.entries.insert(key, thumb);
-    }
-
-    fn set_budget(&mut self, budget_bytes: usize) {
-        self.budget_bytes = budget_bytes.max(2 * 1024 * 1024);
-        while self.used_bytes > self.budget_bytes {
-            let Some(oldest) = self.order.pop_front() else {
-                break;
-            };
-            if let Some(ev) = self.entries.remove(&oldest) {
-                self.used_bytes = self.used_bytes.saturating_sub(ev.byte_len());
-            }
-        }
-    }
-
-    fn clear(&mut self) {
-        self.entries.clear();
-        self.order.clear();
-        self.used_bytes = 0;
-    }
-
-    fn touch(&mut self, key: &ThumbKey) {
-        if let Some(pos) = self.order.iter().position(|k| k == key) {
-            self.order.remove(pos);
-            self.order.push_back(key.clone());
-        }
-    }
-}
-
 pub struct ManagerThumbnailCoordinator {
     rt_handle: tokio::runtime::Handle,
     disk_cache: Arc<ThumbnailDiskCache>,
     limits: DecodeLimits,
     max_workers: usize,
-    ram_lru: RamLru,
-    negative_cache: HashMap<PathBuf, Instant>,
+    ram_lru: ThumbnailRamCache,
+    negative_cache: NegativeThumbCache<()>,
     in_flight: HashSet<ThumbKey>,
     queue: VecDeque<QueuedJob>,
     current_epoch: u64,
@@ -164,8 +75,8 @@ impl ManagerThumbnailCoordinator {
             disk_cache: Arc::new(disk_cache),
             limits: DecodeLimits::default(),
             max_workers: max_workers.clamp(1, 8),
-            ram_lru: RamLru::new(ram_budget_bytes),
-            negative_cache: HashMap::new(),
+            ram_lru: ThumbnailRamCache::new(ram_budget_bytes, 2 * 1024 * 1024),
+            negative_cache: NegativeThumbCache::new(NEGATIVE_CACHE_TTL, MAX_NEGATIVE_ENTRIES),
             in_flight: HashSet::new(),
             queue: VecDeque::new(),
             current_epoch: 0,
@@ -204,35 +115,25 @@ impl ManagerThumbnailCoordinator {
     }
 
     pub fn invalidate_path(&mut self, path: &Path) {
-        let keys: Vec<ThumbKey> = self
-            .ram_lru
-            .entries
-            .keys()
-            .filter(|k| k.path == path)
-            .cloned()
-            .collect();
-        for k in keys {
-            if let Some(old) = self.ram_lru.entries.remove(&k) {
-                self.ram_lru.used_bytes = self.ram_lru.used_bytes.saturating_sub(old.byte_len());
-            }
-            self.ram_lru.order.retain(|x| x != &k);
-        }
-        self.negative_cache.remove(path);
+        self.ram_lru.invalidate_path(path);
+        self.negative_cache.invalidate_path(path);
     }
 
     pub fn poll_completions(&mut self) -> bool {
         let mut updated = false;
         while let Ok(done) = self.rx.try_recv() {
             self.in_flight.remove(&done.key);
-            if done.disk_hit {
-                self.ram_lru.disk_hits += 1;
-            }
             if let Some(thumb) = done.thumb {
-                self.ram_lru.insert(done.key, thumb);
+                self.ram_lru.insert(done.key, thumb, done.disk_hit);
                 updated = true;
             } else if done.listing_epoch == self.current_epoch {
-                self.negative_cache
-                    .insert(done.key.path, Instant::now() + NEGATIVE_CACHE_TTL);
+                self.negative_cache.insert(
+                    ThumbKey {
+                        path: done.key.path,
+                        bucket_px: 0,
+                    },
+                    (),
+                );
             }
         }
         self.pump_queue();
@@ -249,8 +150,7 @@ impl ManagerThumbnailCoordinator {
 
     pub fn schedule_demanded(&mut self, demanded: &[DemandedThumb], listing_epoch: u64) {
         self.invalidate_epoch(listing_epoch);
-        let now = Instant::now();
-        self.negative_cache.retain(|_, exp| *exp > now);
+        self.negative_cache.purge_expired();
 
         let mut new_jobs = Vec::new();
         for item in demanded {
@@ -258,9 +158,13 @@ impl ManagerThumbnailCoordinator {
                 path: item.path.clone(),
                 bucket_px: quantize_thumbnail_bucket(item.requested_px),
             };
+            let neg_key = ThumbKey {
+                path: item.path.clone(),
+                bucket_px: 0,
+            };
             if self.ram_lru.peek(&key).is_some()
                 || self.in_flight.contains(&key)
-                || self.negative_cache.contains_key(&item.path)
+                || self.negative_cache.is_fresh(&neg_key)
             {
                 continue;
             }
@@ -344,15 +248,15 @@ impl ManagerThumbnailCoordinator {
         last_uploads: usize,
     ) -> ThumbDiagnostics {
         ThumbDiagnostics {
-            ram_cache_entries: self.ram_lru.entries.len(),
-            ram_cache_bytes: self.ram_lru.used_bytes,
+            ram_cache_entries: self.ram_lru.entry_count(),
+            ram_cache_bytes: self.ram_lru.used_bytes(),
             gpu_cache_entries: gpu_entries,
             gpu_cache_bytes: gpu_bytes,
             queued_requests: self.queue.len(),
             active_workers: self.in_flight.len(),
-            cache_hits: self.ram_lru.hits,
-            disk_cache_hits: self.ram_lru.disk_hits,
-            cache_misses: self.ram_lru.misses,
+            cache_hits: self.ram_lru.hits(),
+            disk_cache_hits: self.ram_lru.disk_hits(),
+            cache_misses: self.ram_lru.misses(),
             last_frame_uploads: last_uploads,
         }
     }

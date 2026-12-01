@@ -2,29 +2,12 @@
 //! (`~/.config/photon-image-manager[-dev]/config.json`), cleanly isolated from Viewer/Editor
 //! and separate from session-only GUI panel visibility.
 
-use fw_protocol::{CompanionAppMode, CompanionAppSpec};
+use fw_protocol::{CompanionAppMode, CompanionAppSpec, QuickSlotKind, sanitize_quick_actions};
+pub use fw_protocol::{ConfigAntiAliasingMode, ConfigFontChoice, ConfigThemeMode, IoModeSetting};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 pub const MANAGER_CONFIG_VERSION: u32 = 1;
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum ConfigThemeMode {
-    Dark,
-    Light,
-    #[default]
-    System,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum ConfigFontChoice {
-    #[default]
-    BuiltinNotoSans,
-    SystemDefault,
-    CustomFile,
-}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -97,38 +80,8 @@ pub enum ManagerSortOrder {
     Desc,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum IoModeSetting {
-    #[default]
-    Auto,
-    Fast,
-    Conservative,
-    Manual,
-}
-
-impl IoModeSetting {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Auto => "auto",
-            Self::Fast => "fast",
-            Self::Conservative => "conservative",
-            Self::Manual => "manual",
-        }
-    }
-}
-
 fn default_true() -> bool {
     true
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum ConfigAntiAliasingMode {
-    Off,
-    #[default]
-    Smooth,
-    HighQuality,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -154,7 +107,7 @@ impl Default for AppearanceConfig {
             theme: ConfigThemeMode::Dark,
             ui_scale_pct: 100,
             font_scale_pct: 100,
-            font_choice: ConfigFontChoice::BuiltinNotoSans,
+            font_choice: ConfigFontChoice::BuiltinNoto,
             custom_font_path: None,
             use_svg_icons: false,
             hardware_acceleration: true,
@@ -188,6 +141,7 @@ impl StartupFolderMode {
 #[serde(rename_all = "snake_case")]
 pub enum ManagerQuickActionId {
     Separator,
+    Spring,
     OpenFolder,
     Copy,
     Paste,
@@ -197,8 +151,9 @@ pub enum ManagerQuickActionId {
 }
 
 impl ManagerQuickActionId {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Separator,
+        Self::Spring,
         Self::OpenFolder,
         Self::Copy,
         Self::Paste,
@@ -210,6 +165,7 @@ impl ManagerQuickActionId {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Separator => "--- Separator ---",
+            Self::Spring => "--- Flexible Spring ---",
             Self::OpenFolder => "Open Folder (Ctrl+O)",
             Self::Copy => "Copy (Ctrl+C)",
             Self::Paste => "Paste (Ctrl+V)",
@@ -224,6 +180,7 @@ impl ManagerQuickActionId {
     pub const fn short_label(self) -> &'static str {
         match self {
             Self::Separator => "Separator",
+            Self::Spring => "Spring",
             Self::OpenFolder => "Open Folder",
             Self::Copy => "Copy",
             Self::Paste => "Paste",
@@ -245,35 +202,54 @@ fn default_manager_quick_order() -> Vec<ManagerQuickActionId> {
     ]
 }
 
+fn default_manager_quick_pinned() -> Vec<ManagerQuickActionId> {
+    vec![
+        ManagerQuickActionId::OpenFolder,
+        ManagerQuickActionId::Copy,
+        ManagerQuickActionId::Paste,
+        ManagerQuickActionId::Refresh,
+    ]
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct ManagerQuickActionConfig {
     #[serde(default = "default_manager_quick_order")]
     pub active: Vec<ManagerQuickActionId>,
+    #[serde(default = "default_manager_quick_pinned")]
+    pub pinned: Vec<ManagerQuickActionId>,
 }
 
 impl Default for ManagerQuickActionConfig {
     fn default() -> Self {
         Self {
             active: default_manager_quick_order(),
+            pinned: default_manager_quick_pinned(),
         }
     }
 }
 
 impl ManagerQuickActionConfig {
     pub fn sanitized(mut self) -> Self {
-        let mut dedup = Vec::with_capacity(self.active.len());
-        for id in self.active.drain(..) {
-            if id == ManagerQuickActionId::Separator || !dedup.contains(&id) {
-                dedup.push(id);
-            }
-        }
-        self.active = dedup;
+        let (active, pinned) = sanitize_quick_actions(self.active, self.pinned, |id| match id {
+            ManagerQuickActionId::Spring => QuickSlotKind::Spring,
+            ManagerQuickActionId::Separator => QuickSlotKind::Separator,
+            _ => QuickSlotKind::Action,
+        });
+        self.active = active;
+        self.pinned = pinned;
         self
     }
 
     pub fn contains(&self, id: ManagerQuickActionId) -> bool {
         self.active.contains(&id)
+    }
+
+    pub fn is_pinned(&self, id: ManagerQuickActionId) -> bool {
+        !matches!(
+            id,
+            ManagerQuickActionId::Separator | ManagerQuickActionId::Spring
+        ) && self.pinned.contains(&id)
     }
 }
 

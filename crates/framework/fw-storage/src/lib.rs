@@ -3,11 +3,16 @@
 //!
 //! Intentionally free of async runtimes, logging subscribers, and GUI dependencies.
 
+pub mod config;
 pub mod identity;
 pub mod journal;
 pub mod paths;
 pub mod recent;
 pub mod store;
+
+pub use config::{
+    load_sanitized_config, resolve_app_config_path, resolve_app_identity, save_sanitized_config,
+};
 
 pub use identity::{AppBranding, AppIdentity, DEFAULT_INSTANCE_ID, Profile, sanitize_instance_id};
 pub use journal::{

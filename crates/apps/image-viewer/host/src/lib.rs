@@ -26,8 +26,9 @@ use fw_shell::{
     register_instance,
 };
 use fw_storage::{
-    AppBranding, AppIdentity, AppPaths, DEFAULT_MAX_RECENT_ITEMS, Journal, Profile,
-    RecentItemsFile, load_json_or_recover, now_ms, write_json_atomically,
+    AppBranding, AppIdentity, AppPaths, DEFAULT_MAX_RECENT_ITEMS, Journal, RecentItemsFile,
+    load_json_or_recover, load_sanitized_config, now_ms, resolve_app_config_path,
+    resolve_app_identity, save_sanitized_config, write_json_atomically,
 };
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -58,54 +59,29 @@ pub fn resolve_viewer_identity(
     sandbox_dir: Option<PathBuf>,
     instance: Option<&str>,
 ) -> Result<(AppIdentity, AppPaths), String> {
-    let branding = viewer_branding();
-    let resolved_profile = Profile::resolve(profile, sandbox_dir, &branding.env_prefix)?;
-    let identity = AppIdentity::new(
-        branding,
-        resolved_profile,
+    resolve_app_identity(
+        viewer_branding(),
+        profile,
+        sandbox_dir,
         instance,
         env!("CARGO_PKG_VERSION"),
         PROTOCOL_VERSION,
-    )?;
-    let paths = AppPaths::for_identity(&identity);
-    Ok((identity, paths))
+    )
 }
 
 /// Resolve the active `config.json` path following precedence:
 /// explicit `--config` -> `PHOTON_VIEWER_CONFIG` -> per-instance `config.json` (if present)
 /// -> shared app `config.json`.
 pub fn resolve_viewer_config_path(paths: &AppPaths, explicit_config: Option<&Path>) -> PathBuf {
-    if let Some(p) = explicit_config {
-        return p.to_path_buf();
-    }
-    if let Ok(env_cfg) = std::env::var(format!("{VIEWER_ENV_PREFIX}_CONFIG"))
-        && !env_cfg.trim().is_empty()
-    {
-        return PathBuf::from(env_cfg);
-    }
-    let inst_cfg = paths.config_file();
-    if inst_cfg.is_file() {
-        return inst_cfg;
-    }
-    paths.shared_app_config_file()
+    resolve_app_config_path(paths, VIEWER_ENV_PREFIX, explicit_config)
 }
 
 pub fn load_viewer_config(path: &Path) -> ViewerConfig {
-    let (cfg, _) = load_json_or_recover(
-        path,
-        "viewer_config",
-        |loaded: ViewerConfig| {
-            let clean = loaded.clone().sanitized();
-            let changed = clean != loaded;
-            (clean, changed)
-        },
-        ViewerConfig::default,
-    );
-    cfg
+    load_sanitized_config(path, "viewer_config", ViewerConfig::sanitized)
 }
 
 pub fn save_viewer_config(cfg: &ViewerConfig, path: &Path) -> std::io::Result<()> {
-    write_json_atomically(&cfg.clone().sanitized(), path)
+    save_sanitized_config(cfg, path, ViewerConfig::sanitized)
 }
 
 pub fn load_viewer_ui_state(path: &Path, cfg: &ViewerConfig) -> ViewerUiState {

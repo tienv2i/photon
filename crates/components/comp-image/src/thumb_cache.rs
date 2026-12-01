@@ -1,15 +1,17 @@
-//! Bounded persistent disk thumbnail cache for Photon applications (`L2`).
+//! Bounded persistent disk thumbnail cache & shared RAM LRU + negative cache for Photon apps (`L2`).
 //!
 //! Stores quantized RGBA thumbnails encoded in fast lossless `QOI` along with
 //! original dimensions and file fingerprint `(file_bytes, modified_ms, bucket_px)`
-//! using atomic write-then-replace and size-capped LRU eviction.
+//! using atomic write-then-replace and size-capped LRU eviction, plus reusable
+//! [`ThumbKey`], [`ThumbnailRamCache`], and [`NegativeThumbCache`].
 
+use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File};
 use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use image::{ImageFormat, RgbaImage};
 
@@ -318,5 +320,262 @@ mod tests {
         assert!(cache.load(&src, file_bytes, mtime + 5, 128).is_none());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ram_lru_and_negative_cache_enforce_budget_and_ttl() {
+        let mut lru = ThumbnailRamCache::new(600 * 1024, 256 * 1024);
+        let mk = || DecodedThumbnail {
+            width: 200,
+            height: 200,
+            orig_width: 400,
+            orig_height: 400,
+            bucket_px: 256,
+            orientation: 1,
+            format: ImageFormatKind::Png,
+            file_bytes: 1024,
+            rgba8: Arc::new(vec![1; 200 * 200 * 4]),
+        };
+        let k1 = ThumbKey::new(format!("/tmp/{}.png", "a"), 256);
+        let k2 = ThumbKey::new("/tmp/b.png", 256);
+        let k3 = ThumbKey::new("/tmp/c.png", 256);
+        let k4 = ThumbKey::new("/tmp/d.png", 256);
+        for k in [&k1, &k2, &k3, &k4] {
+            lru.insert(k.clone(), mk(), false);
+        }
+        assert!(lru.used_bytes() <= lru.budget_bytes());
+        assert!(lru.entry_count() <= 3);
+
+        let mut neg = NegativeThumbCache::new(Duration::from_secs(15), 16);
+        neg.insert(k1.clone(), "corrupt");
+        assert_eq!(neg.get_fresh(&k1), Some(&"corrupt"));
+        neg.invalidate_path(Path::new("/tmp/a.png"));
+        assert!(neg.get_fresh(&k1).is_none());
+    }
+}
+
+/// Shared thumbnail cache key `(path, bucket_px)`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ThumbKey {
+    pub path: PathBuf,
+    pub bucket_px: u32,
+}
+
+impl ThumbKey {
+    pub fn new(path: impl Into<PathBuf>, bucket_px: u32) -> Self {
+        Self {
+            path: path.into(),
+            bucket_px,
+        }
+    }
+}
+
+/// Byte-weighted in-memory LRU cache for [`DecodedThumbnail`] entries shared by Viewer & Manager.
+pub struct ThumbnailRamCache {
+    min_budget_bytes: usize,
+    budget_bytes: usize,
+    used_bytes: usize,
+    order: VecDeque<ThumbKey>,
+    entries: HashMap<ThumbKey, DecodedThumbnail>,
+    pub hits: u64,
+    pub disk_hits: u64,
+    pub misses: u64,
+}
+
+impl ThumbnailRamCache {
+    pub fn new(budget_bytes: usize, min_budget_bytes: usize) -> Self {
+        Self {
+            min_budget_bytes,
+            budget_bytes: budget_bytes.max(min_budget_bytes),
+            used_bytes: 0,
+            order: VecDeque::new(),
+            entries: HashMap::new(),
+            hits: 0,
+            disk_hits: 0,
+            misses: 0,
+        }
+    }
+
+    pub fn set_budget(&mut self, budget_bytes: usize) {
+        self.budget_bytes = budget_bytes.max(self.min_budget_bytes);
+        while self.used_bytes > self.budget_bytes {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(ev) = self.entries.remove(&oldest) {
+                self.used_bytes = self.used_bytes.saturating_sub(ev.byte_len());
+            }
+        }
+    }
+
+    pub fn peek(&self, key: &ThumbKey) -> Option<&DecodedThumbnail> {
+        self.entries.get(key)
+    }
+
+    pub fn contains(&self, key: &ThumbKey) -> bool {
+        self.entries.contains_key(key)
+    }
+
+    pub fn get(&mut self, key: &ThumbKey) -> Option<&DecodedThumbnail> {
+        if self.entries.contains_key(key) {
+            self.hits += 1;
+            self.touch(key);
+            self.entries.get(key)
+        } else {
+            self.misses += 1;
+            None
+        }
+    }
+
+    pub fn insert(&mut self, key: ThumbKey, thumb: DecodedThumbnail, from_disk: bool) {
+        let bytes = thumb.byte_len();
+        if bytes == 0 || bytes > self.budget_bytes {
+            return;
+        }
+        if from_disk {
+            self.disk_hits += 1;
+        }
+        if let Some(old) = self.entries.remove(&key) {
+            self.used_bytes = self.used_bytes.saturating_sub(old.byte_len());
+            self.order.retain(|k| k != &key);
+        }
+        while self.used_bytes + bytes > self.budget_bytes {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(ev) = self.entries.remove(&oldest) {
+                self.used_bytes = self.used_bytes.saturating_sub(ev.byte_len());
+            }
+        }
+        self.used_bytes += bytes;
+        self.order.push_back(key.clone());
+        self.entries.insert(key, thumb);
+    }
+
+    pub fn invalidate_path(&mut self, path: &Path) {
+        let keys: Vec<ThumbKey> = self
+            .entries
+            .keys()
+            .filter(|k| k.path == path)
+            .cloned()
+            .collect();
+        for key in keys {
+            if let Some(ev) = self.entries.remove(&key) {
+                self.used_bytes = self.used_bytes.saturating_sub(ev.byte_len());
+            }
+            self.order.retain(|k| k != &key);
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+        self.used_bytes = 0;
+    }
+
+    pub fn entry_count(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn used_bytes(&self) -> usize {
+        self.used_bytes
+    }
+
+    pub fn budget_bytes(&self) -> usize {
+        self.budget_bytes
+    }
+
+    pub fn hits(&self) -> u64 {
+        self.hits
+    }
+
+    pub fn disk_hits(&self) -> u64 {
+        self.disk_hits
+    }
+
+    pub fn misses(&self) -> u64 {
+        self.misses
+    }
+
+    fn touch(&mut self, key: &ThumbKey) {
+        if self.order.back() == Some(key) {
+            return;
+        }
+        self.order.retain(|k| k != key);
+        self.order.push_back(key.clone());
+    }
+}
+
+/// Bounded TTL negative error cache preventing repeated decode thrashing on corrupt files.
+pub struct NegativeThumbCache<V> {
+    ttl: Duration,
+    max_entries: usize,
+    entries: HashMap<ThumbKey, (V, Instant)>,
+}
+
+impl<V> NegativeThumbCache<V> {
+    pub fn new(ttl: Duration, max_entries: usize) -> Self {
+        Self {
+            ttl,
+            max_entries: max_entries.max(16),
+            entries: HashMap::new(),
+        }
+    }
+
+    pub fn peek_fresh(&self, key: &ThumbKey) -> Option<&V> {
+        let (val, at) = self.entries.get(key)?;
+        (at.elapsed() <= self.ttl).then_some(val)
+    }
+
+    pub fn is_fresh(&self, key: &ThumbKey) -> bool {
+        self.peek_fresh(key).is_some()
+    }
+
+    pub fn remove(&mut self, key: &ThumbKey) -> Option<V> {
+        self.entries.remove(key).map(|(v, _)| v)
+    }
+
+    pub fn purge_expired(&mut self) {
+        let ttl = self.ttl;
+        self.entries.retain(|_, (_, at)| at.elapsed() <= ttl);
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn get_fresh(&mut self, key: &ThumbKey) -> Option<&V> {
+        let expired = self
+            .entries
+            .get(key)
+            .is_some_and(|(_, at)| at.elapsed() > self.ttl);
+        if expired {
+            self.entries.remove(key);
+            return None;
+        }
+        self.entries.get(key).map(|(v, _)| v)
+    }
+
+    pub fn insert(&mut self, key: ThumbKey, value: V) {
+        if self.entries.len() >= self.max_entries {
+            let ttl = self.ttl;
+            self.entries.retain(|_, (_, at)| at.elapsed() <= ttl);
+            if self.entries.len() >= self.max_entries {
+                self.entries.clear();
+            }
+        }
+        self.entries.insert(key, (value, Instant::now()));
+    }
+
+    pub fn invalidate_path(&mut self, path: &Path) {
+        self.entries.retain(|k, _| k.path != path);
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
     }
 }

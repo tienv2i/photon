@@ -19,7 +19,7 @@ use editor_protocol::{
 };
 use fw_automation::{parse_scenario, run_scenario_over_ipc};
 use fw_cli::{
-    McpServerConfig, McpToolDef, mcp_ipc_result, mcp_text_result, next_req_id,
+    CommonCliArgs, McpServerConfig, McpToolDef, mcp_ipc_result, mcp_text_result, next_req_id,
     parse_window_control_args, parse_window_resize_args, print_ipc_response, print_json,
     serve_mcp_stdio, window_control_tool_def, window_resize_tool_def,
 };
@@ -30,8 +30,8 @@ use fw_observe::{
 };
 use fw_protocol::{ClientKind, Envelope, PROTOCOL_VERSION, ProtocolError};
 use fw_storage::{
-    AppBranding, AppIdentity, AppPaths, Profile, load_json_or_recover, write_bytes_atomically,
-    write_json_atomically,
+    AppBranding, AppPaths, load_json_or_recover, resolve_app_config_path, resolve_app_identity,
+    write_bytes_atomically, write_json_atomically,
 };
 use serde_json::{Value, json};
 
@@ -42,29 +42,18 @@ use serde_json::{Value, json};
     about = "CLI & MCP controller for Photon Editor"
 )]
 struct Cli {
-    #[arg(long)]
-    profile: Option<String>,
-
-    #[arg(long)]
-    sandbox_dir: Option<PathBuf>,
-
-    #[arg(long, default_value = "default")]
-    instance: String,
-
-    #[arg(long, default_value_t = 5_000)]
-    timeout_ms: u64,
-
-    #[arg(long)]
-    expected_revision: Option<u64>,
-
-    #[arg(long)]
-    idempotency_key: Option<String>,
-
-    #[arg(long)]
-    pretty: bool,
+    #[command(flatten)]
+    common: CommonCliArgs,
 
     #[command(subcommand)]
     command: SubCmd,
+}
+
+impl std::ops::Deref for Cli {
+    type Target = CommonCliArgs;
+    fn deref(&self) -> &Self::Target {
+        &self.common
+    }
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -383,36 +372,19 @@ fn editor_branding() -> AppBranding {
 }
 
 fn resolve_paths(cli: &Cli) -> Result<AppPaths, String> {
-    let branding = editor_branding();
-    let profile = Profile::resolve(
+    resolve_app_identity(
+        editor_branding(),
         cli.profile.as_deref(),
         cli.sandbox_dir.clone(),
-        &branding.env_prefix,
-    )?;
-    let identity = AppIdentity::new(
-        branding,
-        profile,
         Some(&cli.instance),
         env!("CARGO_PKG_VERSION"),
         PROTOCOL_VERSION,
-    )?;
-    Ok(AppPaths::for_identity(&identity))
+    )
+    .map(|(_, paths)| paths)
 }
 
 fn resolve_config_path(paths: &AppPaths, explicit: Option<&Path>) -> PathBuf {
-    if let Some(p) = explicit {
-        return p.to_path_buf();
-    }
-    if let Ok(env_cfg) = std::env::var(format!("{EDITOR_ENV_PREFIX}_CONFIG"))
-        && !env_cfg.trim().is_empty()
-    {
-        return PathBuf::from(env_cfg);
-    }
-    let inst_cfg = paths.config_file();
-    if inst_cfg.is_file() {
-        return inst_cfg;
-    }
-    paths.shared_app_config_file()
+    resolve_app_config_path(paths, EDITOR_ENV_PREFIX, explicit)
 }
 
 fn send_ipc(
@@ -794,16 +766,17 @@ fn run_mcp(rt: &tokio::runtime::Runtime, socket: PathBuf, timeout: Duration) -> 
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    let pretty = cli.pretty;
     let paths = match resolve_paths(&cli) {
         Ok(p) => p,
         Err(err) => {
-            print_json(&json!({ "ok": false, "error": err }), cli.pretty);
+            print_json(&json!({ "ok": false, "error": err }), pretty);
             return ExitCode::FAILURE;
         }
     };
 
     if let SubCmd::Config { sub } = cli.command {
-        return handle_config_sub(&paths, sub, cli.pretty);
+        return handle_config_sub(&paths, sub, pretty);
     }
 
     if let SubCmd::Query {
@@ -1022,16 +995,16 @@ fn main() -> ExitCode {
         SubCmd::ToggleGuides => dispatch(EditorCommand::ToggleGuides),
         SubCmd::ToggleGrid => dispatch(EditorCommand::ToggleGrid),
         SubCmd::Focus => dispatch(EditorCommand::FocusWindow),
-        SubCmd::Debug { sub } => handle_debug_sub(&rt, &socket, timeout, sub, cli.pretty),
+        SubCmd::Debug { sub } => handle_debug_sub(&rt, &socket, timeout, sub, pretty),
         SubCmd::Journal { sub } => match sub {
             None | Some(JournalSub::Export { output: None }) => {
                 match send_ipc(&rt, &socket, timeout, &IpcRequest::JournalExport) {
                     Ok(resp) => {
-                        let _ = print_ipc_response(&resp, cli.pretty);
+                        let _ = print_ipc_response(&resp, pretty);
                         ExitCode::SUCCESS
                     }
                     Err(err) => {
-                        print_json(&json!({ "ok": false, "error": err }), cli.pretty);
+                        print_json(&json!({ "ok": false, "error": err }), pretty);
                         ExitCode::FAILURE
                     }
                 }
@@ -1057,7 +1030,7 @@ fn main() -> ExitCode {
                                     Err(err) => {
                                         print_json(
                                             &json!({ "ok": false, "error": err.to_string() }),
-                                            cli.pretty,
+                                            pretty,
                                         );
                                         return ExitCode::FAILURE;
                                     }
@@ -1070,15 +1043,12 @@ fn main() -> ExitCode {
                     payload.push('\n');
                 }
                 if let Err(err) = write_bytes_atomically(payload.as_bytes(), &out) {
-                    print_json(
-                        &json!({ "ok": false, "error": err.to_string() }),
-                        cli.pretty,
-                    );
+                    print_json(&json!({ "ok": false, "error": err.to_string() }), pretty);
                     return ExitCode::FAILURE;
                 }
                 print_json(
                     &json!({ "ok": true, "records": lines.len(), "output": out.to_string_lossy() }),
-                    cli.pretty,
+                    pretty,
                 );
                 ExitCode::SUCCESS
             }
@@ -1095,10 +1065,10 @@ fn main() -> ExitCode {
                 match cmd.output() {
                     Ok(out) => {
                         if let Ok(val) = serde_json::from_slice::<Value>(&out.stdout) {
-                            print_json(&val, cli.pretty);
+                            print_json(&val, pretty);
                         } else {
                             let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
-                            print_json(&json!({ "ok": false, "error": stderr }), cli.pretty);
+                            print_json(&json!({ "ok": false, "error": stderr }), pretty);
                             return ExitCode::FAILURE;
                         }
                         if out.status.success() {
@@ -1110,7 +1080,7 @@ fn main() -> ExitCode {
                     Err(err) => {
                         print_json(
                             &json!({ "ok": false, "error": format!("cannot invoke {}: {err}", exe.display()) }),
-                            cli.pretty,
+                            pretty,
                         );
                         ExitCode::FAILURE
                     }
@@ -1121,14 +1091,14 @@ fn main() -> ExitCode {
             let Ok(raw) = std::fs::read_to_string(&file) else {
                 print_json(
                     &json!({ "ok": false, "error": format!("cannot read scenario {}", file.display()) }),
-                    cli.pretty,
+                    pretty,
                 );
                 return ExitCode::FAILURE;
             };
             let scenario = match parse_scenario::<EditorCommand, EditorQuery>(&raw) {
                 Ok(s) => s,
                 Err(err) => {
-                    print_json(&json!({ "ok": false, "error": err }), cli.pretty);
+                    print_json(&json!({ "ok": false, "error": err }), pretty);
                     return ExitCode::FAILURE;
                 }
             };
@@ -1139,7 +1109,7 @@ fn main() -> ExitCode {
             >(&socket, &scenario));
             print_json(
                 &serde_json::to_value(&report).unwrap_or(Value::Null),
-                cli.pretty,
+                pretty,
             );
             if report.ok {
                 ExitCode::SUCCESS

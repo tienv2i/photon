@@ -134,6 +134,12 @@ pub struct CanvasStageCtx<'a> {
     pub quick_edit_preview: &'a mut QuickEditPreviewCache,
     /// `true` when Quick Edit's Crop tab is active (left-drag draws crop; Space/Middle-drag pans).
     pub crop_mode_active: bool,
+    /// `true` when OCR & Translate panel is active (left-drag draws OCR frame; Space/Middle-drag pans).
+    pub ocr_mode_active: bool,
+    /// Effective OCR/Translate config (for preferred plugin/model/languages when committing a drag).
+    pub ocr_config: &'a viewer_protocol::RegionOcrConfig,
+    /// Active plugin manifest parameters for OCR/Translate.
+    pub ocr_params: &'a std::collections::BTreeMap<String, serde_json::Value>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -191,6 +197,9 @@ pub fn render_canvas_stage(
         aa_filter,
         quick_edit_preview,
         crop_mode_active,
+        ocr_mode_active,
+        ocr_config,
+        ocr_params,
     } = stage;
     let ctx = ui.ctx().clone();
     let pal = active_palette(&ctx);
@@ -540,13 +549,14 @@ pub fn render_canvas_stage(
             let fit_rect =
                 compute_safe_fit_rect(canvas_rect, fit_top_inset_pt, fit_bottom_inset_pt);
 
-            // Pointer priority: middle/space pan wins over Crop & Region marquee; with neither
-            // active, legacy left-drag pan is preserved.
-            let mut drag_origin: Option<Pos2> = None;
+            // Pointer priority: in OCR or Crop mode, panning happens ONLY on Middle-drag or
+            // Space + drag; default left-drag draws the capture marquee frame.
             let crop_capturing = crop_mode_active
                 && state.view_mode == ViewerViewMode::Single
                 && !state.region_tool.is_capturing();
-            let tool_capturing = state.region_tool.is_capturing() || crop_capturing;
+            let ocr_capturing =
+                !crop_capturing && (ocr_mode_active || state.region_tool.is_capturing());
+            let tool_capturing = ocr_capturing || crop_capturing;
             let (space_down, middle_down, ptr_delta) = ctx.input(|i| {
                 (
                     i.key_down(egui::Key::Space),
@@ -559,10 +569,10 @@ pub fn render_canvas_stage(
                 middle_down,
                 space_down && tool_capturing,
             );
-            if pointer_mode == super::region_tool::CanvasPointer::Select && resp.drag_started() {
-                drag_origin = resp.interact_pointer_pos();
-            }
             if !block_canvas_pointer && pointer_mode != super::region_tool::CanvasPointer::Select {
+                if tool_capturing && resp.hovered() && !resp.dragged() {
+                    ctx.set_cursor_icon(CursorIcon::Grab);
+                }
                 let pan_delta = if resp.dragged() {
                     resp.drag_delta()
                 } else if middle_down
@@ -610,32 +620,43 @@ pub fn render_canvas_stage(
             } else {
                 ctx.data_mut(|d| d.remove::<Pos2>(crop_origin_id));
             }
+            let region_origin_id = egui::Id::unique("ocr_region_drag_origin");
+            let mut finished_ocr_drag: Option<(Pos2, Pos2)> = None;
             if !block_canvas_pointer
-                && state.region_tool.is_capturing()
+                && ocr_capturing
                 && pointer_mode == super::region_tool::CanvasPointer::Select
-                && let Some(current) = resp.interact_pointer_pos()
             {
-                let origin = drag_origin.take().unwrap_or(current);
-                region_drag = Some((origin, current));
-                if resp.drag_stopped() {
-                    if let Some(mapper) = page_transform {
-                        if let Some(cmd) = super::region_tool::commit_command(
-                            state.region_tool_kind,
-                            &mapper,
-                            super::region_tool::drag_rect(origin, current),
-                            MIN_REGION_EDGE_PT,
-                        ) {
-                            intents.push(ViewerUiIntent::Domain(cmd));
-                        }
-                    } else {
-                        intents.push(ViewerUiIntent::RegionSelectionUnsupported);
+                if resp.hovered() && state.load_status == LoadStatus::Ready {
+                    ctx.set_cursor_icon(CursorIcon::Crosshair);
+                }
+                if resp.drag_started_by(egui::PointerButton::Primary)
+                    && let Some(pos) = resp.interact_pointer_pos()
+                {
+                    ctx.data_mut(|d| d.insert_temp(region_origin_id, pos));
+                }
+                if resp.dragged_by(egui::PointerButton::Primary)
+                    && let Some(current) = resp.interact_pointer_pos()
+                {
+                    let origin = ctx
+                        .data(|d| d.get_temp::<Pos2>(region_origin_id))
+                        .unwrap_or(current);
+                    region_drag = Some((origin, current));
+                } else if resp.drag_stopped_by(egui::PointerButton::Primary)
+                    && let Some(current) = resp.interact_pointer_pos()
+                {
+                    let origin = ctx
+                        .data(|d| d.get_temp::<Pos2>(region_origin_id))
+                        .unwrap_or(current);
+                    finished_ocr_drag = Some((origin, current));
+                    ctx.data_mut(|d| d.remove::<Pos2>(region_origin_id));
+                } else {
+                    ctx.data_mut(|d| d.remove::<Pos2>(region_origin_id));
+                    if resp.clicked() {
+                        intents.push(ViewerUiIntent::RegionSelectionTooSmall);
                     }
                 }
-            } else if state.region_tool.is_capturing()
-                && pointer_mode == super::region_tool::CanvasPointer::Select
-                && resp.clicked()
-            {
-                intents.push(ViewerUiIntent::RegionSelectionTooSmall);
+            } else {
+                ctx.data_mut(|d| d.remove::<Pos2>(region_origin_id));
             }
 
             if !block_canvas_pointer && resp.hovered() {
@@ -1236,6 +1257,36 @@ pub fn render_canvas_stage(
                             state.current_path.as_deref(),
                             BannerKind::Loading,
                         );
+                    }
+                }
+
+                if let Some((origin, current)) = finished_ocr_drag {
+                    let effective_kind = match state.region_tool {
+                        viewer_protocol::RegionToolState::Armed { tool }
+                        | viewer_protocol::RegionToolState::Dragging { tool, .. }
+                            if tool == viewer_protocol::RegionToolKind::Translate =>
+                        {
+                            tool
+                        }
+                        _ if ocr_config.translate_enabled => viewer_protocol::RegionToolKind::Both,
+                        _ => viewer_protocol::RegionToolKind::Ocr,
+                    };
+                    let drag = super::region_tool::drag_rect(origin, current);
+                    if let Some(mapper) = page_transform {
+                        if let Some(cmd) = super::region_tool::commit_command_with_config(
+                            effective_kind,
+                            &mapper,
+                            drag,
+                            MIN_REGION_EDGE_PT,
+                            ocr_config,
+                            ocr_params,
+                        ) {
+                            intents.push(ViewerUiIntent::Domain(cmd));
+                        } else {
+                            intents.push(ViewerUiIntent::RegionSelectionTooSmall);
+                        }
+                    } else {
+                        intents.push(ViewerUiIntent::RegionSelectionUnsupported);
                     }
                 }
             }

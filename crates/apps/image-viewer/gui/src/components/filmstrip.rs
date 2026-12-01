@@ -16,8 +16,8 @@ use egui::{
 use viewer_protocol::{LoadStatus, ViewerCommand, ViewerState};
 
 use super::ViewerUiIntent;
-use crate::thumbnail_coordinator::{DemandedTile, ThumbKey, ThumbTileState, ThumbnailCoordinator};
-use crate::thumbnail_textures::ThumbnailTextureCache;
+use crate::thumbnail_coordinator::{DemandedTile, ThumbTileState, ThumbnailCoordinator};
+use comp_egui_viewport::ThumbnailTexturePool;
 
 const OVERSCAN_TILES: usize = 3;
 const TILE_SPACING: f32 = 6.0;
@@ -39,7 +39,7 @@ pub struct FilmstripRenderCtx<'a> {
     pub overlay_rect: Option<Rect>,
     pub max_right_x: Option<f32>,
     pub coordinator: &'a mut ThumbnailCoordinator,
-    pub tex_cache: &'a mut ThumbnailTextureCache,
+    pub tex_cache: &'a mut ThumbnailTexturePool,
     pub view_state: &'a mut FilmstripViewState,
 }
 
@@ -279,14 +279,13 @@ pub fn render_filmstrip_panel(
                             let pb = Path::new(path_str);
                             let status_tag = match coordinator.tile_state(pb, bucket_px) {
                                 ThumbTileState::Ready(decoded) => {
-                                    let key = ThumbKey {
-                                        path: pb.to_path_buf(),
-                                        bucket_px,
-                                    };
-                                    if let Some((tex, [tw, th])) = tex_cache.get_or_try_upload(
+                                    if let Some((tex, [tw, th])) = tex_cache.get_or_upload_rgba(
                                         &ctx,
-                                        &key,
-                                        decoded,
+                                        pb,
+                                        bucket_px,
+                                        decoded.width,
+                                        decoded.height,
+                                        &decoded.rgba8,
                                         !main_loading,
                                     ) {
                                         ready_visible += 1;
@@ -562,7 +561,8 @@ mod tests {
             8 * 1024 * 1024,
             std::sync::Arc::new(|| {}),
         );
-        let mut tex_cache = ThumbnailTextureCache::new(4 * 1024 * 1024);
+        let mut tex_cache =
+            ThumbnailTexturePool::new(4 * 1024 * 1024).with_max_uploads_per_frame(3);
         let mut view_state = FilmstripViewState::default();
         let mut semantics = SemanticCollector::default();
         let mut intents = Vec::new();

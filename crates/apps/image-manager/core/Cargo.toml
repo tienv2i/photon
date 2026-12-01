@@ -7,7 +7,7 @@ rust-version.workspace = true
 
 [dependencies]
 manager-protocol = { workspace = true }
-comp-dir-scan = { workspace = true }
+comp-dir-scan = { workspace = true, features = ["async-io"] }
 comp-image = { workspace = true }
 comp-open = { workspace = true }
 fw-protocol = { workspace = true }

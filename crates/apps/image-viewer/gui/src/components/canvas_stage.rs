@@ -6,8 +6,8 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use comp_egui_kit::{
-    BannerKind, active_palette, edge_nav_button, paint_alpha_checkerboard, paint_drop_overlay,
-    status_banner,
+    BannerKind, EmptyStateSpec, Icon, active_palette, edge_nav_button, empty_state,
+    paint_alpha_checkerboard, paint_drop_overlay, status_banner,
 };
 use comp_egui_viewport::{
     EDGE_NAV_ZONE_WIDTH, GenerationTextureCache, ManhwaFitKind, OVERVIEW_TEXTURE_OPTIONS,
@@ -20,8 +20,8 @@ use comp_egui_viewport::{
 };
 use comp_image::{ColorAdjustLut, extract_padded_tile_rgba8};
 use egui::{
-    Align, Align2, ColorImage, CornerRadius, FontId, Frame, Pos2, Rect, ScrollArea, Sense, Stroke,
-    StrokeKind, TextureHandle, Ui, Vec2,
+    Align, Align2, ColorImage, CornerRadius, CursorIcon, FontId, Frame, Pos2, Rect, ScrollArea,
+    Sense, Stroke, StrokeKind, TextureHandle, Ui, Vec2, scroll_area::ScrollSource,
 };
 use viewer_core::{ActiveDecodedFrame, SharedReaderHub};
 use viewer_protocol::{
@@ -134,6 +134,13 @@ pub struct CanvasStageCtx<'a> {
     pub quick_edit_preview: &'a mut QuickEditPreviewCache,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ManhwaScrollMetrics {
+    pub scroll_y: f32,
+    pub max_scroll_y: f32,
+    pub programmatic_jump: bool,
+}
+
 pub struct CanvasStageOutcome {
     pub painted_generation: u64,
     pub pending_more_tiles: bool,
@@ -144,6 +151,8 @@ pub struct CanvasStageOutcome {
     pub page_transform: Option<RegionMapper>,
     /// Marquee drag in progress (canvas points), already resolved against pan priority.
     pub region_drag: Option<(Pos2, Pos2)>,
+    /// Current vertical scroll metrics when rendering in Manhwa strip mode.
+    pub manhwa_scroll: Option<ManhwaScrollMetrics>,
 }
 
 pub fn render_canvas_stage(
@@ -209,6 +218,7 @@ pub fn render_canvas_stage(
     let mut active_image_rect: Option<Rect> = None;
     let mut page_transform: Option<RegionMapper> = None;
     let mut region_drag: Option<(Pos2, Pos2)> = None;
+    let mut manhwa_scroll: Option<ManhwaScrollMetrics> = None;
 
     egui::CentralPanel::default()
         .frame(Frame::NONE.fill(viewport_bg))
@@ -274,11 +284,31 @@ pub fn render_canvas_stage(
                 let top_pad = fit_top_inset_pt + 2.0;
                 let bot_pad = fit_bottom_inset_pt + 2.0;
 
+                let is_trackpad_scroll =
+                    ctx.input(|i| i.scroll_source() == Some(egui::MouseWheelSource::Trackpad));
+                let base_line_speed = ctx.options(|o| o.input_options.line_scroll_speed);
+                let wheel_mult = compute_manhwa_wheel_scroll_multiplier(
+                    canvas_rect.height(),
+                    base_line_speed,
+                    is_trackpad_scroll,
+                );
+
                 ui.scope_builder(egui::UiBuilder::new().max_rect(canvas_rect), |ui| {
-                    ScrollArea::vertical()
+                    let mut scroll_area = ScrollArea::vertical()
                         .id_salt(("manhwa_scroll", state.collection_epoch))
                         .auto_shrink([false, false])
-                        .show_viewport(ui, |ui, viewport| {
+                        .wheel_scroll_multiplier(Vec2::new(1.0, wheel_mult))
+                        .scroll_source(if block_canvas_pointer {
+                            ScrollSource::NONE
+                        } else {
+                            ScrollSource::ALL
+                        });
+                    if !block_canvas_pointer {
+                        scroll_area = scroll_area
+                            .on_hover_cursor(CursorIcon::Grab)
+                            .on_drag_cursor(CursorIcon::Grabbing);
+                    }
+                    scroll_area.show_viewport(ui, |ui, viewport| {
                             let content_w = canvas_rect.width().max(col_w + 16.0);
                             let (strip_rect, _) = ui.allocate_exact_size(
                                 Vec2::new(content_w, total_h + top_pad + bot_pad),
@@ -303,6 +333,13 @@ pub fn render_canvas_stage(
 
                             let vis_min_y = viewport.min.y - top_pad;
                             let vis_max_y = viewport.max.y - top_pad;
+                            let max_scroll_y =
+                                (total_h + top_pad + bot_pad - canvas_rect.height()).max(0.0);
+                            manhwa_scroll = Some(ManhwaScrollMetrics {
+                                scroll_y: viewport.min.y,
+                                max_scroll_y,
+                                programmatic_jump: scroll_target.is_some(),
+                            });
                             let overscan_min_y = vis_min_y - 480.0;
                             let overscan_max_y = vis_max_y + 480.0;
 
@@ -1078,13 +1115,30 @@ pub fn render_canvas_stage(
                         tex_cache.clear();
                         tiled_pool.clear();
                         painted_generation = state.content_generation;
-                        status_banner(
+                        let empty_out = empty_state(
                             ui,
                             canvas_rect,
-                            "Photon Viewer — 0.1-dev (Framework Stage)",
-                            Some("Open file/folder (Ctrl+O), drag & drop, or pass HEIC / WebP / PNG / JPEG / RAW via CLI"),
-                            BannerKind::Idle,
+                            &EmptyStateSpec::new(Icon::Viewer, "No image open")
+                                .subtitle("Open an image, archive, or folder, or drop files here")
+                                .action("Open Image…", Some(Icon::OpenFile))
+                                .shortcut("Ctrl+O")
+                                .hint("Supports HEIC / WebP / PNG / JPEG / RAW / CBZ / PDF"),
                         );
+                        if empty_out.action_rect != Rect::NOTHING {
+                            semantics.push(ViewportSemanticNode {
+                                id: "btn-empty-open-image".to_owned(),
+                                role: "button".to_owned(),
+                                label: "Open Image".to_owned(),
+                                rect: Some(empty_out.action_rect),
+                                enabled: ui.is_enabled(),
+                                selected: false,
+                                visible: true,
+                                value: None,
+                            });
+                        }
+                        if empty_out.action_clicked {
+                            intents.push(ViewerUiIntent::OpenDialogRequested);
+                        }
                     }
                     LoadStatus::Loading => {
                         status_banner(
@@ -1183,6 +1237,7 @@ pub fn render_canvas_stage(
         diagnostics,
         page_transform,
         region_drag,
+        manhwa_scroll,
     }
 }
 
@@ -1217,6 +1272,21 @@ pub fn compute_edge_nav_zones(
     (left_zone, right_zone)
 }
 
+/// Normalize discrete mouse-wheel scroll speed for tall Manhwa strips while keeping
+/// trackpad 1:1 natural pixel scrolling untouched.
+fn compute_manhwa_wheel_scroll_multiplier(
+    viewport_h: f32,
+    line_scroll_speed: f32,
+    is_trackpad: bool,
+) -> f32 {
+    if is_trackpad {
+        return 1.0;
+    }
+    let base_step = line_scroll_speed.max(1.0);
+    let target_step = (viewport_h * 0.18).clamp(110.0, 220.0);
+    (target_step / base_step).clamp(1.5, 6.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1237,5 +1307,17 @@ mod tests {
         let (left_dk, right_dk) = compute_edge_nav_zones(docked_canvas, 38.0, 2.0, None);
         assert!(left_dk.bottom() <= overlay_filmstrip.top());
         assert!(right_dk.bottom() <= overlay_filmstrip.top());
+    }
+
+    #[test]
+    fn manhwa_wheel_scroll_multiplier_normalizes_mouse_and_preserves_trackpad() {
+        // Trackpad stays 1:1 regardless of viewport height.
+        assert_eq!(compute_manhwa_wheel_scroll_multiplier(900.0, 40.0, true), 1.0);
+        // Typical 900pt viewport with egui default 40pt/line -> 162pt/notch -> 4.05x.
+        let m900 = compute_manhwa_wheel_scroll_multiplier(900.0, 40.0, false);
+        assert!((m900 - 4.05).abs() < 1e-3, "m900={m900}");
+        // Clamped on very small and very tall viewports.
+        assert_eq!(compute_manhwa_wheel_scroll_multiplier(300.0, 40.0, false), 2.75);
+        assert_eq!(compute_manhwa_wheel_scroll_multiplier(2000.0, 40.0, false), 5.5);
     }
 }

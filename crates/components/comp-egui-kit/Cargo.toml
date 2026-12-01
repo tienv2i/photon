@@ -1,0 +1,28 @@
+[package]
+name = "comp-egui-kit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+# Default uses the single embedded NotoSans-Regular.ttf (`0` OS font cache scan, `0` background threads).
+# Enable `system-fonts` in future builds when OS font catalog / CJK fallback is desired.
+default = ["native-dialogs"]
+system-fonts = ["dep:egui_system_font_provider", "dep:fontique"]
+native-dialogs = ["dep:rfd"]
+
+[dependencies]
+arboard = { workspace = true }
+comp-dir-scan = { workspace = true }
+egui = { workspace = true }
+egui_system_font_provider = { workspace = true, optional = true }
+fontique = { workspace = true, optional = true }
+resvg = { workspace = true }
+rfd = { workspace = true, optional = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+usvg = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }

@@ -9,7 +9,9 @@
 use std::collections::{HashSet, VecDeque};
 use std::time::Instant;
 
-use comp_egui_kit::{DesignTokens, active_palette, paint_alpha_checkerboard};
+use comp_egui_kit::{
+    DesignTokens, EmptyStateSpec, Icon, active_palette, empty_state, paint_alpha_checkerboard,
+};
 use comp_egui_viewport::{
     MAX_TILE_UPLOADS_PER_FRAME, MutableTiledPaintCtx, SemanticCollector, TiledViewportPool,
     VIEWPORT_TILE_SIZE_PX, ViewportTransform, compute_scroll_zoom_factor,
@@ -248,13 +250,29 @@ pub fn render_canvas_stage(
             pipeline.in_flight_overview = false;
         }
         sync_diagnostics_slot(diag_slot, pipeline, (p50, p95, p99));
-        painter.text(
-            avail.center(),
-            Align2::CENTER_CENTER,
-            "No document open — Press Ctrl+N to create or Ctrl+V to paste",
-            FontId::proportional(DesignTokens::TEXT_BODY),
-            pal.text_muted,
+        let empty_out = empty_state(
+            ui,
+            avail,
+            &EmptyStateSpec::new(Icon::Edit, "No document open")
+                .subtitle("Open an image or project, or create a new canvas")
+                .action("Open Image…", Some(Icon::OpenFile))
+                .shortcut("Ctrl+O")
+                .hint("Press Ctrl+N for a new document or Ctrl+V to paste"),
         );
+        let mut intents = Vec::new();
+        if empty_out.action_rect != Rect::NOTHING {
+            push_semantic(
+                semantics,
+                "btn-empty-open-image",
+                "button",
+                "Open Image",
+                empty_out.action_rect,
+                false,
+            );
+        }
+        if empty_out.action_clicked {
+            intents.push(EditorUiIntent::OpenFileDialog);
+        }
         let context_menu_click = if resp.secondary_clicked() {
             resp.interact_pointer_pos()
                 .or_else(|| ui.input(|i| i.pointer.hover_pos()))
@@ -263,7 +281,7 @@ pub fn render_canvas_stage(
             None
         };
         return CanvasInteractionOutput {
-            intents: Vec::new(),
+            intents,
             cursor_doc_px: None,
             context_menu_click,
         };

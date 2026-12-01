@@ -4,13 +4,14 @@
 
 use comp_egui_kit::{
     AntiAliasingMode, DesignTokens, DialogAction, DialogFooterSpec, FONT_SCALE_PCT_MAX,
-    FONT_SCALE_PCT_MIN, FontChoice, Icon, OrganizerItem, ScrubberSpec, SegmentOption, ThemeMode,
-    UI_SCALE_PCT_MAX, UI_SCALE_PCT_MIN, active_palette, dual_list_organizer, labeled_scrubber,
-    section_heading, segmented_control_sized, setting_companion_app_row, setting_dimensions_row,
-    setting_row, setting_toggle_row, settings_dialog, sized_button,
+    FONT_SCALE_PCT_MIN, FontChoice, Icon, InputActionSizing, OrganizerItem, ScrubberSpec,
+    SegmentOption, ThemeMode, UI_SCALE_PCT_MAX, UI_SCALE_PCT_MIN, active_palette,
+    dual_list_organizer, labeled_scrubber, section_heading, segmented_control_sized,
+    setting_companion_app_row, setting_dimensions_row, setting_input_action_row, setting_row,
+    setting_toggle_row, settings_dialog,
 };
 use comp_egui_viewport::{SemanticCollector, ViewportSemanticNode};
-use egui::{ComboBox, Context, Id, TextEdit};
+use egui::{ComboBox, Context, Id};
 use fw_protocol::CompanionAppMode;
 use manager_protocol::{
     IoModeSetting, ManagerConfig, ManagerQuickActionId, ManagerSortField, ManagerSortOrder,
@@ -485,44 +486,33 @@ pub fn render_manager_settings_dialog(
                             });
                     });
                     if config.manager.startup_folder_mode == StartupFolderMode::CustomFolder {
-                        setting_row(ui, "Custom Folder", |ui, ctrl_w| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0;
-                                let btn_w = 68.0_f32;
-                                let edit_w = (ctrl_w - btn_w - 6.0).max(80.0);
-                                let mut path_buf = config
-                                    .manager
-                                    .custom_startup_folder
-                                    .clone()
-                                    .unwrap_or_default();
-                                let resp = ui.add(
-                                    TextEdit::singleline(&mut path_buf)
-                                        .hint_text("/path/to/folder")
-                                        .desired_width(edit_w),
-                                );
-                                if resp.changed() {
-                                    let trimmed = path_buf.trim().to_owned();
-                                    config.manager.custom_startup_folder = if trimmed.is_empty() {
-                                        None
-                                    } else {
-                                        Some(trimmed)
-                                    };
-                                }
-                                if sized_button(
-                                    ui,
-                                    "Browse…",
-                                    None,
-                                    comp_egui_kit::ButtonVariant::Secondary,
-                                    true,
-                                    DesignTokens::CONTROL_HEIGHT,
-                                    8.0,
-                                )
-                                .clicked()
-                                {
-                                    browse_custom_folder_requested = true;
-                                }
-                            });
-                        });
+                        let mut path_buf = config
+                            .manager
+                            .custom_startup_folder
+                            .clone()
+                            .unwrap_or_default();
+                        let row = setting_input_action_row(
+                            ui,
+                            "mgr_custom_folder",
+                            "Custom Folder",
+                            &mut path_buf,
+                            "/path/to/folder",
+                            InputActionSizing::Fluid,
+                            "Browse…",
+                            None,
+                            true,
+                        );
+                        if row.input.changed() {
+                            let trimmed = path_buf.trim().to_owned();
+                            config.manager.custom_startup_folder = if trimmed.is_empty() {
+                                None
+                            } else {
+                                Some(trimmed)
+                            };
+                        }
+                        if row.action.clicked() {
+                            browse_custom_folder_requested = true;
+                        }
                     }
 
                     let mut min_w = u32::from(config.manager.min_width_pt);

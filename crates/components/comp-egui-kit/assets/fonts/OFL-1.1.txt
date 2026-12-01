@@ -1,0 +1,4 @@
+Copyright 2012-2026 The Noto Project Authors (https://github.com/notofonts/latin-greek-cyrillic)
+
+This Font Software (`NotoSans-Regular.ttf`) is licensed under the SIL Open Font License, Version 1.1.
+Full license text: https://openfontlicense.org/open-font-license-official-text/

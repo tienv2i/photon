@@ -1,7 +1,7 @@
-# AI Agent Instructions — Photon Image Suite (`0.1.7-dev`, L3 Applications)
+# AI Agent Instructions — Photon Image Suite (`0.1.7-dev`, L1 + L2 + L3 Monorepo)
 
 > **Entry point chung cho mọi coding agent** (Antigravity, OpenCode, Codex, v.v.).
-> **Phạm vi kho mã nguồn**: Repository **`photon`** (`tienv2i/photon`) chứa bộ **3 ứng dụng sản phẩm L3** (**`photon-image-viewer`**, **`photon-image-manager`**, **`photon-image-editor`**), phụ thuộc trực tiếp vào tầng hạ tầng L1 (`fw-*`) và thư viện dùng chung L2 (`comp-*`) từ [`tienv2i/photon-framework`](https://github.com/tienv2i/photon-framework) qua Cargo Git dependency. Nhánh mã nguồn cũ (`iced`/`wgpu`) được bảo toàn tại nhánh `legacy` (`wip-legacy` cho bản local trước tách).
+> **Phạm vi kho mã nguồn**: Repository **`photon`** (`tienv2i/photon`) chứa đầy đủ cả 3 tầng kiến trúc trong cùng một workspace và một nhánh `main`: **L1** (`crates/framework/fw-*`), **L2** (`crates/components/comp-*`), và **L3** (`crates/apps/{image-viewer,image-manager,image-editor}`). Ranh giới phụ thuộc giữa 3 tầng vẫn được giữ nghiêm ngặt để có thể tách `photon-framework` ra repo riêng sau này khi hoàn chỉnh. Nhánh mã nguồn cũ (`iced`/`wgpu`) được bảo toàn tại nhánh `legacy` (`wip-legacy` cho bản local trước tách).
 
 ## 0. Progressive Disclosure (Tiết kiệm Token & Context)
 
@@ -15,20 +15,19 @@
    - Lệnh CLI (`*ctl`) & MCP tools: [`docs/CLI.md`](docs/CLI.md)
    - Kế hoạch / backlog: [`docs/plans/post-phase-9-backlog.md`](docs/plans/post-phase-9-backlog.md), `docs/plans/phase-9-*.md`
    - Lịch sử / trạng thái / benchmark: [`docs/STATE.md`](docs/STATE.md), [`docs/TEST-REPORT.md`](docs/TEST-REPORT.md), [`docs/WALKTHROUGH.md`](docs/WALKTHROUGH.md)
-   - API L2 shared components (nằm ở repo anh em): `/home/huynhat/Projects/photon-framework/docs/COMPONENTS.md`
+   - API L2 shared components: [`docs/COMPONENTS.md`](docs/COMPONENTS.md)
+   - Quy tắc L1/L2: [`crates/framework/AGENTS.md`](crates/framework/AGENTS.md), [`crates/components/AGENTS.md`](crates/components/AGENTS.md)
 
-## Application-Driven Parallel Development
+## Application-Driven Parallel Development (Single Repo, 3 Layers)
 
-- `photon` và `photon-framework` được phát triển song song như một hệ sinh thái thống nhất.
+- L1 (`crates/framework`), L2 (`crates/components`), và L3 (`crates/apps`) được phát triển song song trong cùng một repository và một nhánh `main` (không co-dev qua 2 repo hay Cargo `[patch]`).
 - Ưu tiên hoàn thiện tính năng, UX/UI và workflow thực tế tại tầng ứng dụng L3.
 - Framework L1/L2 được mở rộng theo nhu cầu thực tế của ứng dụng.
 - Không trì hoãn tính năng ứng dụng chỉ để hoàn thiện framework mang tính giả định.
 - Không trừu tượng hóa quá sớm hoặc tạo abstraction không có nhu cầu rõ ràng.
-- Cho phép thay đổi đồng thời cả hai repository thông qua local Cargo patch.
-- Giữ nghiêm ranh giới trách nhiệm và hướng phụ thuộc L1/L2/L3.
+- Giữ nghiêm ranh giới trách nhiệm và hướng phụ thuộc một chiều `L3 -> L2 -> L1` (L1 không phụ thuộc L2/L3; L2 không phụ thuộc L3) để sau này tách `photon-framework` ra đơn giản.
 - Bảo toàn Automation-First, CLI, Headless, MCP, Journal và Replay.
-- Mọi thay đổi framework phải có kiểm thử và không gây hồi quy cho các ứng dụng hiện có.
-- Khi thay đổi cả hai repository, commit framework trước, đồng bộ dependency tại Photon sau.
+- Mọi thay đổi L1/L2 phải có kiểm thử và không gây hồi quy cho các ứng dụng L3 hiện có.
 - Cập nhật tài liệu và trạng thái triển khai theo bằng chứng kiểm thử thực tế.
 
 ## 1. Ranh giới Kiến trúc & Quy tắc Phát triển L3
@@ -37,9 +36,8 @@
    - `*-protocol`, `*-core`, `*-host`, `*-headless` tuyệt đối `0%` phụ thuộc GUI (`egui`, `eframe`, `rfd`, `comp-egui-kit`, `comp-egui-viewport`, `*-gui`).
    - `*-cli` (`*ctl`) tuyệt đối `0%` GUI, `0%` image decoder (`comp-image`, `image`, `png`...), `0%` `fw-runtime`/`*-core`/`*-host`/`*-gui`.
    - `*-protocol` không kéo `tokio` hay `fw-runtime`; mọi kiểm tra thực thi tự động qua `python3 scripts/check_deps.py`.
-2. **Tái sử dụng tối đa L2 Shared Components (`photon-framework`)**:
-   - Widget dùng chung nhiều app, DPI/Font/Theme/Icons, `DialogFooterSpec`, `color_picker_dialog`, `dual_list_organizer_with_priority`, `TiledViewportPool`, `compute_scroll_zoom_factor`, `comp-image`, `comp-dir-scan`, `comp-open` nằm tại [`tienv2i/photon-framework`](https://github.com/tienv2i/photon-framework). Không nhân bản logic L2 sang L3.
-   - Khi cần đồng phát triển L1/L2 local với L3, bỏ comment `[patch."https://github.com/tienv2i/photon-framework.git"]` trong [`.cargo/config.toml`](.cargo/config.toml) để trỏ tới `../photon-framework`, sau đó push `photon-framework` và cập nhật `Cargo.lock` trước khi commit `photon`.
+2. **Tái sử dụng tối đa L2 Shared Components (`crates/components/`)**:
+   - Widget dùng chung nhiều app, DPI/Font/Theme/Icons, `DialogFooterSpec`, `color_picker_dialog`, `dual_list_organizer_with_priority`, `empty_state`, `TiledViewportPool`, `compute_scroll_zoom_factor`, `comp-image`, `comp-dir-scan`, `comp-open` nằm tại `crates/components/`. Không nhân bản logic L2 sang L3.
 3. **Config & State cô lập từng App**:
    - Mỗi ứng dụng đọc/ghi `config.json` riêng (`~/.config/photon-image-{viewer,manager,editor}[-dev]/config.json`), tách biệt với `ui_state.json`.
    - Kênh phát triển `just install-dev <app>` cài hậu tố `-dev` + `.Dev.desktop` chạy song song không ghi đè kênh Prod.
@@ -69,7 +67,6 @@ Khi chạy kiểm chứng đầy đủ, ưu tiên bản **`dev` (`target/debug`)
 - **Agent tự làm**: build / test / clippy / script verify / screenshot / `ui-tree` / `debug resize` (với kích thước `>= min_inner_size` trên cửa sổ floating/maximized/fullscreen) / `debug wake-up` / `debug restore`.
 - **Phải dừng và nhờ người dùng**: thao tác kéo thả/gỡ tile cứng trên WM khi compositor từ chối resize, test dưới `min_inner_size` nếu không dùng cờ debug, đổi theme desktop trên WM, đổi resolution, sửa config người dùng, hoặc thao tác cần quyền root — nêu "cần gì – vì sao – cách làm – tiêu chí kiểm chứng", rồi chờ.
 - Không dựng workaround (Xvfb, DBus/WM script, `kwinrulesrc`, vá config người dùng) để đủ checklist; ghi `[manual]` + "chưa kiểm chứng + lý do" thay vì tuyên bố đạt.
-- Bản đầy đủ: `photon-framework/AGENTS.md` §2.1.
 
 ## 3. Versioning, Docs & Git sau mỗi Phase
 

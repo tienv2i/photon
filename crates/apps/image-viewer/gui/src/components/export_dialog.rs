@@ -9,7 +9,8 @@ use std::path::PathBuf;
 
 use comp_egui_kit::{
     ButtonVariant, DialogAction, DialogFooterButton, DialogFooterSpec, FileFilterSpec,
-    SegmentOption, active_palette, modal_dialog_with_footer, segmented_control, setting_row,
+    InputActionSizing, SegmentOption, active_palette, modal_dialog_with_footer, segmented_control,
+    setting_input_action_row, setting_row,
 };
 use comp_egui_viewport::{SemanticCollector, ViewportSemanticNode};
 use egui::{Context, Ui};
@@ -446,40 +447,39 @@ fn render_body(
                 }
             });
 
-            setting_row(ui, "Output File", |ui, ctrl_w| {
-                let resp = ui.add(
-                    egui::TextEdit::singleline(&mut draft.output)
-                        .desired_width(ctrl_w)
-                        .hint_text("Choose a destination…"),
-                );
-                if resp.changed() {
-                    draft.output_edited = true;
-                }
-                semantics.record_response(
-                    "input-export-output",
-                    "textbox",
-                    "Output File",
-                    &resp,
-                    false,
-                    None,
-                );
-            });
-            ui.horizontal(|ui| {
-                ui.add_space(4.0);
-                let browse =
-                    comp_egui_kit::button(ui, "Choose File…", None, ButtonVariant::Secondary, true);
-                semantics.record_response(
-                    "btn-export-browse",
-                    "button",
-                    "Choose Export Destination",
-                    &browse,
-                    false,
-                    None,
-                );
-                if browse.clicked() {
-                    effects.browse_requested = true;
-                }
-            });
+            let row = setting_input_action_row(
+                ui,
+                "export_output",
+                "Output File",
+                &mut draft.output,
+                "Choose a destination…",
+                InputActionSizing::Fluid,
+                "Choose File…",
+                None,
+                true,
+            );
+            if row.input.changed() {
+                draft.output_edited = true;
+            }
+            semantics.record_response(
+                "input-export-output",
+                "textbox",
+                "Output File",
+                &row.input,
+                false,
+                None,
+            );
+            semantics.record_response(
+                "btn-export-browse",
+                "button",
+                "Choose Export Destination",
+                &row.action,
+                false,
+                None,
+            );
+            if row.action.clicked() {
+                effects.browse_requested = true;
+            }
 
             if matches!(
                 draft.format,
@@ -583,16 +583,23 @@ fn render_body(
                 draft.keep_pdf = keep;
             }
             if draft.keep_pdf {
-                setting_row(ui, "PDF Path", |ui, ctrl_w| {
-                    let resp = ui.add(
-                        egui::TextEdit::singleline(&mut draft.output)
-                            .desired_width(ctrl_w)
-                            .hint_text("Choose where to keep the PDF…"),
-                    );
-                    if resp.changed() {
-                        draft.output_edited = true;
-                    }
-                });
+                let row = setting_input_action_row(
+                    ui,
+                    "print_pdf_path",
+                    "PDF Path",
+                    &mut draft.output,
+                    "Choose where to keep the PDF…",
+                    InputActionSizing::Fluid,
+                    "Choose File…",
+                    None,
+                    true,
+                );
+                if row.input.changed() {
+                    draft.output_edited = true;
+                }
+                if row.action.clicked() {
+                    effects.browse_requested = true;
+                }
             }
         }
     }

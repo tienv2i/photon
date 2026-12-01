@@ -18,8 +18,8 @@ use comp_egui_kit::size_presets::{
     RATIO_PRESETS, fit_ratio_to_grid, lora_presets_for, lora_tier_for,
 };
 use comp_egui_kit::{
-    ButtonVariant, Icon, SegmentOption, SizeBinding, SizeUnit, active_palette, button, icon_button,
-    section_heading, segmented_control, width_height_ratio,
+    ButtonVariant, DesignTokens, Icon, SegmentOption, SizeBinding, SizeUnit, active_palette,
+    button, icon_button, section_heading, segmented_control_sized, width_height_ratio,
 };
 use comp_egui_viewport::{SemanticCollector, ViewportSemanticNode};
 use egui::{Align, RichText, Ui, Vec2};
@@ -426,38 +426,63 @@ pub fn render_quick_edit_panel(
         }
         publish_nodes(semantics, nodes, "qe-crop");
 
-        // Ratio presets: a centered box of that aspect, snapped to the LoRA 64 grid.
+        // Ratio presets: dropdown of aspect ratios (snapped to the LoRA 64 grid) + Free.
         ui.add_space(2.0);
-        ui.horizontal_wrapped(|ui| {
-            for (label, ratio) in RATIO_PRESETS {
-                let resp = button(ui, label, None, ButtonVariant::Secondary, true);
-                if resp.clicked()
-                    && let Some(src) = source
-                {
-                    let [w, h] = fit_ratio_to_grid(ratio, src);
-                    draft.crop.set_pixels(w, h, src);
-                    draft.crop.x = ((src[0] - w) as f32 / src[0] as f32 * 0.5).max(0.0);
-                    draft.crop.y = ((src[1] - h) as f32 / src[1] as f32 * 0.5).max(0.0);
-                    crop_changed = true;
-                }
-            }
-            // "Free" drops the aspect constraint: the whole frame, no ratio follow.
-            let free = button(ui, "Free", None, ButtonVariant::Secondary, true);
+        let (selected_crop_label, selected_crop_text) = if !draft.crop.is_modified() {
+            ("Free", "Free".to_owned())
+        } else if let Some(src) = source {
+            let cur = draft.crop.pixels(src);
+            RATIO_PRESETS
+                .iter()
+                .find(|(_, ratio)| fit_ratio_to_grid(*ratio, src) == cur)
+                .map_or_else(
+                    || ("Custom", format!("Custom · {}×{}", cur[0], cur[1])),
+                    |(label, _)| (*label, format!("{label} · {}×{}", cur[0], cur[1])),
+                )
+        } else {
+            ("Custom", "Custom".to_owned())
+        };
+        quick_edit_row(ui, "Preset", |ui, ctrl_w| {
+            let combo = egui::ComboBox::from_id_salt("qe-crop-ratio-preset")
+                .width(ctrl_w)
+                .truncate()
+                .selected_text(&selected_crop_text)
+                .show_ui(ui, |ui| {
+                    let is_free = selected_crop_label == "Free";
+                    if ui.selectable_label(is_free, "Free").clicked() {
+                        draft.crop = CropDraft {
+                            enabled: draft.crop.enabled,
+                            ..CropDraft::default()
+                        };
+                        crop_changed = true;
+                    }
+                    for (label, ratio) in RATIO_PRESETS {
+                        let text = if let Some(src) = source {
+                            let [w, h] = fit_ratio_to_grid(ratio, src);
+                            format!("{label} · {w}×{h}")
+                        } else {
+                            label.to_owned()
+                        };
+                        let selected = selected_crop_label == label;
+                        if ui.selectable_label(selected, text).clicked()
+                            && let Some(src) = source
+                        {
+                            let [w, h] = fit_ratio_to_grid(ratio, src);
+                            draft.crop.set_pixels(w, h, src);
+                            draft.crop.x = ((src[0] - w) as f32 / src[0] as f32 * 0.5).max(0.0);
+                            draft.crop.y = ((src[1] - h) as f32 / src[1] as f32 * 0.5).max(0.0);
+                            crop_changed = true;
+                        }
+                    }
+                });
             semantics.record_response(
-                "btn-qe-crop-free",
-                "button",
-                "Free Crop",
-                &free,
+                "combo-qe-crop-preset",
+                "combobox",
+                "Crop Ratio Preset",
+                &combo.response,
                 false,
-                None,
+                Some(selected_crop_label.to_owned()),
             );
-            if free.clicked() {
-                draft.crop = CropDraft {
-                    enabled: draft.crop.enabled,
-                    ..CropDraft::default()
-                };
-                crop_changed = true;
-            }
         });
     }
 
@@ -527,9 +552,7 @@ pub fn render_quick_edit_panel(
     if draft.resize.tier != 768 && draft.resize.tier != 1024 {
         draft.resize.tier = default_tier;
     }
-    ui.horizontal(|ui| {
-        ui.label(RichText::new("LoRA").small().color(pal.text_secondary));
-        ui.add_space(2.0);
+    quick_edit_row(ui, "LoRA", |ui, ctrl_w| {
         let tiers = [1024u32, 768];
         let options: Vec<SegmentOption> = tiers
             .iter()
@@ -550,7 +573,7 @@ pub fn render_quick_edit_panel(
             .iter()
             .position(|t| *t == draft.resize.tier)
             .unwrap_or(0);
-        let out = segmented_control(ui, &options, selected, 24.0);
+        let out = segmented_control_sized(ui, &options, selected, ctrl_w, DesignTokens::CONTROL_HEIGHT);
         semantics.record_response(
             "seg-qe-lora-tier",
             "segmented",
@@ -564,48 +587,41 @@ pub fn render_quick_edit_panel(
         }
     });
     ui.add_space(2.0);
-    ui.horizontal_wrapped(|ui| {
-        for preset in lora_presets_for(draft.resize.tier, source) {
-            let tip = format!("{} · {}", preset.label, preset.dimensions_text());
-            let resp = button(ui, preset.label, None, ButtonVariant::Secondary, true);
-            semantics.record_response(
-                format!(
-                    "btn-qe-preset-{}-{}x{}",
-                    preset.label.replace(':', "x"),
-                    preset.width,
-                    preset.height
-                ),
-                "button",
-                &tip,
-                &resp,
-                false,
-                Some(preset.dimensions_text()),
-            );
-
-            if resp.clicked() {
-                draft.resize.binding.set_pixels(preset.width, preset.height);
-            }
-        }
-    });
-    if let Some(preset) = lora_presets_for(draft.resize.tier, source)
-        .into_iter()
-        .find(|p| [p.width, p.height] == draft.resize.binding.pixel_size())
-    {
-        ui.label(
-            RichText::new(format!(
-                "Bucket {} · {}",
-                preset.label,
-                preset.dimensions_text()
-            ))
-            .small()
-            .color(pal.text_secondary),
+    let resize_presets = lora_presets_for(draft.resize.tier, source);
+    let cur_resize_px = draft.resize.binding.pixel_size();
+    let selected_resize_text = resize_presets
+        .iter()
+        .find(|p| [p.width, p.height] == cur_resize_px)
+        .map_or_else(
+            || format!("Custom · {}×{}", cur_resize_px[0], cur_resize_px[1]),
+            |p| format!("{} · {}", p.label, p.dimensions_text()),
         );
-    }
+    quick_edit_row(ui, "Preset", |ui, ctrl_w| {
+        let combo = egui::ComboBox::from_id_salt("qe-resize-preset")
+            .width(ctrl_w)
+            .truncate()
+            .selected_text(&selected_resize_text)
+            .show_ui(ui, |ui| {
+                for preset in &resize_presets {
+                    let item_text = format!("{} · {}", preset.label, preset.dimensions_text());
+                    let selected = [preset.width, preset.height] == cur_resize_px;
+                    if ui.selectable_label(selected, item_text).clicked() {
+                        draft.resize.binding.set_pixels(preset.width, preset.height);
+                    }
+                }
+            });
+        semantics.record_response(
+            "combo-qe-resize-preset",
+            "combobox",
+            "Resize Preset",
+            &combo.response,
+            false,
+            Some(selected_resize_text),
+        );
+    });
 
     ui.add_space(2.0);
-    ui.horizontal(|ui| {
-        ui.label(RichText::new("Filter").small().color(pal.text_secondary));
-        ui.add_space(4.0);
+    quick_edit_row(ui, "Filter", |ui, ctrl_w| {
         let filters = [
             (ViewerResample::Nearest, "Nearest"),
             (ViewerResample::Bilinear, "Bilinear"),
@@ -625,7 +641,7 @@ pub fn render_quick_edit_panel(
             .iter()
             .position(|(r, _)| *r == draft.resize.resample)
             .unwrap_or(2);
-        let out = segmented_control(ui, &options, selected, 24.0);
+        let out = segmented_control_sized(ui, &options, selected, ctrl_w, DesignTokens::CONTROL_HEIGHT);
         semantics.record_response(
             "seg-qe-resample",
             "segmented",
@@ -761,6 +777,32 @@ fn crop_binding(crop: &CropDraft, source: Option<[u32; 2]>) -> SizeBinding {
 }
 
 /// One normalized offset scrubber (`X` / `Y`), labelled in pixels of the source.
+/// Two-column row matching `comp_egui_kit::size_binding` (`64 pt` label + `6 pt` gap + `ctrl_w`).
+fn quick_edit_row(ui: &mut Ui, label: &str, add_control: impl FnOnce(&mut Ui, f32)) {
+    let pal = active_palette(ui.ctx());
+    let row_w = ui.available_width().max(200.0);
+    let label_w = 64.0_f32;
+    let gap = 6.0_f32;
+    let ctrl_w = (row_w - label_w - gap).max(110.0);
+    ui.horizontal(|ui| {
+        ui.set_min_width(row_w);
+        ui.spacing_mut().item_spacing.x = gap;
+        ui.add_sized(
+            Vec2::new(label_w, DesignTokens::CONTROL_HEIGHT),
+            egui::Label::new(RichText::new(label).small().color(pal.text_secondary)),
+        );
+        ui.allocate_ui_with_layout(
+            Vec2::new(ctrl_w, DesignTokens::CONTROL_HEIGHT),
+            egui::Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.set_min_size(Vec2::new(ctrl_w, DesignTokens::CONTROL_HEIGHT));
+                ui.set_max_size(Vec2::new(ctrl_w, DesignTokens::CONTROL_HEIGHT));
+                add_control(ui, ctrl_w);
+            },
+        );
+    });
+}
+
 fn offset_scrubber(
     ui: &mut Ui,
     value: &mut f32,

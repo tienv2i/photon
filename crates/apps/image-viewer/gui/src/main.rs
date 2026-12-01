@@ -40,7 +40,7 @@ use comp_image::{
 use comp_open::{VirtualEntryRef, decode_uri_or_path, viewer_dialog_filter_groups};
 use components::{
     ViewerUiIntent,
-    canvas_stage::{CanvasStageCtx, ReaderTextureCache, render_canvas_stage},
+    canvas_stage::{CanvasStageCtx, ManhwaScrollMetrics, ReaderTextureCache, render_canvas_stage},
     color_panel::render_color_body,
     export_dialog::{self, ExportDialogDraft, ExportMode, render_export_dialog},
     filmstrip::{
@@ -196,6 +196,88 @@ enum PendingConfirmOp {
     OverwriteMove { src: PathBuf, dest_dir: PathBuf },
 }
 
+/// Scroll-direction-aware ("headroom") visibility state for Manhwa vertical strip chrome.
+/// Scrolling down past a threshold hides the bars; scrolling up reveals them immediately.
+#[derive(Clone, Copy, Debug)]
+struct ManhwaChromeHeadroom {
+    last_scroll_y: Option<f32>,
+    scroll_accum: f32,
+    revealed_by_scroll: bool,
+    last_epoch: u64,
+}
+
+impl Default for ManhwaChromeHeadroom {
+    fn default() -> Self {
+        Self {
+            last_scroll_y: None,
+            scroll_accum: 0.0,
+            revealed_by_scroll: true,
+            last_epoch: 0,
+        }
+    }
+}
+
+impl ManhwaChromeHeadroom {
+    const TOP_PIN_PT: f32 = 16.0;
+    const HIDE_DOWN_PT: f32 = 20.0;
+    const SHOW_UP_PT: f32 = 14.0;
+    const DEADZONE_PT: f32 = 0.5;
+    const BOTTOM_BOUNCE_MARGIN_PT: f32 = 2.0;
+
+    fn reset(&mut self) {
+        self.last_scroll_y = None;
+        self.scroll_accum = 0.0;
+        self.revealed_by_scroll = true;
+    }
+
+    fn update(&mut self, epoch: u64, metrics: ManhwaScrollMetrics) -> bool {
+        if self.last_epoch != epoch {
+            self.last_epoch = epoch;
+            self.reset();
+        }
+        if metrics.programmatic_jump {
+            self.last_scroll_y = Some(metrics.scroll_y);
+            self.scroll_accum = 0.0;
+            if metrics.scroll_y <= Self::TOP_PIN_PT {
+                self.revealed_by_scroll = true;
+            }
+            return self.revealed_by_scroll;
+        }
+        if metrics.scroll_y <= Self::TOP_PIN_PT || metrics.max_scroll_y <= Self::TOP_PIN_PT {
+            self.last_scroll_y = Some(metrics.scroll_y);
+            self.scroll_accum = 0.0;
+            self.revealed_by_scroll = true;
+            return true;
+        }
+        let Some(prev_y) = self.last_scroll_y else {
+            self.last_scroll_y = Some(metrics.scroll_y);
+            return self.revealed_by_scroll;
+        };
+        self.last_scroll_y = Some(metrics.scroll_y);
+        let dy = metrics.scroll_y - prev_y;
+        if dy.abs() < Self::DEADZONE_PT {
+            return self.revealed_by_scroll;
+        }
+        // Ignore upward rubber-band bounce at/past the bottom edge of the strip.
+        if dy < 0.0 && metrics.scroll_y >= (metrics.max_scroll_y - Self::BOTTOM_BOUNCE_MARGIN_PT) {
+            self.scroll_accum = 0.0;
+            return self.revealed_by_scroll;
+        }
+        if (dy > 0.0 && self.scroll_accum < 0.0) || (dy < 0.0 && self.scroll_accum > 0.0) {
+            self.scroll_accum = 0.0;
+        }
+        self.scroll_accum += dy;
+        if self.scroll_accum >= Self::HIDE_DOWN_PT {
+            self.revealed_by_scroll = false;
+            self.scroll_accum = 0.0;
+        } else if self.scroll_accum <= -Self::SHOW_UP_PT {
+            self.revealed_by_scroll = true;
+            self.scroll_accum = 0.0;
+        }
+        self.revealed_by_scroll
+    }
+}
+
 struct ViewerEguiApp {
     rt_handle: tokio::runtime::Handle,
     core: CoreHandle<ViewerCore>,
@@ -280,6 +362,7 @@ struct ViewerEguiApp {
     last_effective_pixel_scale: f32,
     last_top_bar_visible: bool,
     last_bottom_bar_visible: bool,
+    manhwa_headroom: ManhwaChromeHeadroom,
     is_fullscreen: bool,
     focus_seq: Arc<AtomicU64>,
     handled_focus_seq: u64,
@@ -1530,6 +1613,8 @@ impl eframe::App for ViewerEguiApp {
                 } else if input.modifiers.command && input.key_pressed(Key::P) {
                     intents.push(ViewerUiIntent::OpenPrintDialog);
                 } else if input.key_pressed(Key::I) && !input.modifiers.command {
+                    intents.push(ViewerUiIntent::ToggleInfo);
+                } else if input.key_pressed(Key::N) && !input.modifiers.command {
                     intents.push(ViewerUiIntent::ToggleInspector);
                 } else if input.modifiers.command && input.key_pressed(Key::Comma) {
                     intents.push(ViewerUiIntent::ToggleAppearance);
@@ -2664,6 +2749,12 @@ impl eframe::App for ViewerEguiApp {
                 });
             let overlay_filmstrip_hovered =
                 overlay_filmstrip_rect.is_some_and(|r| ptr_pos.is_some_and(|p| r.contains(p)));
+            let docked_sidebar_hovered =
+                docked_sidebar_rect.is_some_and(|r| ptr_pos.is_some_and(|p| r.contains(p)));
+            let panel_hovered = docked_sidebar_hovered || floating_hovered;
+            let top_hovered = top_hovered && (self.last_top_bar_visible || !panel_hovered);
+            let bottom_hovered =
+                bottom_hovered && (self.last_bottom_bar_visible || !panel_hovered);
             let block_canvas_pointer = (self.last_top_bar_visible && top_hovered)
                 || (self.last_bottom_bar_visible && bottom_hovered)
                 || overlay_filmstrip_hovered
@@ -2726,6 +2817,26 @@ impl eframe::App for ViewerEguiApp {
                 &mut self.semantics,
                 &mut intents,
             );
+            if let Some(r) = self
+                .semantics
+                .nodes()
+                .iter()
+                .find(|n| n.id == "btn-appearance")
+                .and_then(|n| n.rect)
+            {
+                self.workspace_btn_rect = Some(r);
+                self.workspace_menu_anchor = egui::Pos2::new(r.left(), r.bottom() + 4.0);
+            }
+            if let Some(r) = self
+                .semantics
+                .nodes()
+                .iter()
+                .find(|n| n.id == "btn-reader-options")
+                .and_then(|n| n.rect)
+            {
+                self.reader_options_btn_rect = Some(r);
+                self.reader_options_anchor = egui::Pos2::new(r.left(), r.bottom() + 4.0);
+            }
 
             // Region overlay: painted above the page texture, never baked into pixels.
             let mut region_layout =
@@ -2777,19 +2888,34 @@ impl eframe::App for ViewerEguiApp {
                 *guard = vp_diag;
             }
 
-            // 4. Auto-hiding overlay Toolbar (top) & Status Bar (bottom): visible when unobstructed,
-            //    auto-hide when zoomed/panned image reaches their edge, and reveal cleanly on hover.
+            // 4. Auto-hiding overlay Toolbar (top) & Status Bar (bottom):
+            //    - Manhwa (Vertical): scroll-direction-aware headroom (scroll down hides, scroll up reveals),
+            //      always pinned at top of strip, plus hover/popup/dialog overrides.
+            //    - Single & Dual: visible when unobstructed, auto-hide when zoomed/panned image reaches edge.
             let (img_overlaps_top, img_overlaps_bot) =
                 stage_out.active_image_rect.map_or((false, false), |img_r| {
                     compute_top_bottom_bar_overlap(img_r, top_zone, status_zone)
                 });
-            let top_visible = !img_overlaps_top
-                || top_hovered
+            let bar_forced_open = top_hovered
                 || self.toolbar_overflow_open
                 || self.reader_options_open
                 || self.workspace_menu_open
+                || self.canvas_context_menu_open
                 || any_dialog_open;
-            let bottom_visible = self.prefs.show_filmstrip || !img_overlaps_bot || bottom_hovered;
+            let (top_visible, bottom_visible) = if state.view_mode == ViewerViewMode::Vertical {
+                let manhwa_revealed = stage_out.manhwa_scroll.is_none_or(|metrics| {
+                    self.manhwa_headroom.update(state.collection_epoch, metrics)
+                });
+                let top_vis = manhwa_revealed || bar_forced_open;
+                let bot_vis =
+                    self.prefs.show_filmstrip || manhwa_revealed || bottom_hovered || any_dialog_open;
+                (top_vis, bot_vis)
+            } else {
+                self.manhwa_headroom.reset();
+                let top_vis = !img_overlaps_top || bar_forced_open;
+                let bot_vis = self.prefs.show_filmstrip || !img_overlaps_bot || bottom_hovered;
+                (top_vis, bot_vis)
+            };
             if top_visible != self.last_top_bar_visible
                 || bottom_visible != self.last_bottom_bar_visible
             {
@@ -2835,6 +2961,26 @@ impl eframe::App for ViewerEguiApp {
                 &mut self.semantics,
                 &mut intents,
             );
+            if let Some(r) = self
+                .semantics
+                .nodes()
+                .iter()
+                .find(|n| n.id == "btn-appearance")
+                .and_then(|n| n.rect)
+            {
+                self.workspace_btn_rect = Some(r);
+                self.workspace_menu_anchor = egui::Pos2::new(r.left(), r.bottom() + 4.0);
+            }
+            if let Some(r) = self
+                .semantics
+                .nodes()
+                .iter()
+                .find(|n| n.id == "btn-reader-options")
+                .and_then(|n| n.rect)
+            {
+                self.reader_options_btn_rect = Some(r);
+                self.reader_options_anchor = egui::Pos2::new(r.left(), r.bottom() + 4.0);
+            }
             let notice_txt = self.status_notice.as_ref().map(|(s, _)| s.as_str());
             render_status_bar(
                 ui,
@@ -3024,14 +3170,14 @@ impl eframe::App for ViewerEguiApp {
                     (
                         "ws-panel-info",
                         "Info",
-                        "",
+                        "I",
                         Icon::Info,
                         self.prefs.show_info,
                     ),
                     (
                         "ws-panel-inspector",
                         "Inspector",
-                        "I",
+                        "N",
                         Icon::Search,
                         self.prefs.show_inspector,
                     ),
@@ -3997,6 +4143,7 @@ fn main() -> ExitCode {
                 last_effective_pixel_scale: 1.0,
                 last_top_bar_visible: true,
                 last_bottom_bar_visible: true,
+                manhwa_headroom: ManhwaChromeHeadroom::default(),
                 is_fullscreen: false,
                 focus_seq,
                 handled_focus_seq: 0,
@@ -4317,5 +4464,39 @@ mod tests {
             min_window_pt: viewer_min_window_pt(&cfg),
         });
         assert_eq!(small.target_window_pt, [480.0, 384.0]);
+    }
+
+    #[test]
+    fn manhwa_headroom_hides_on_scroll_down_and_reveals_on_scroll_up_with_edge_guards() {
+        let mut h = ManhwaChromeHeadroom::default();
+        let m = |scroll_y: f32| ManhwaScrollMetrics {
+            scroll_y,
+            max_scroll_y: 1000.0,
+            programmatic_jump: false,
+        };
+
+        // At top of strip: always revealed.
+        assert!(h.update(1, m(0.0)));
+        assert!(h.update(1, m(10.0)));
+
+        // Scroll past TOP_PIN_PT with delta < HIDE_DOWN_PT (10pt) stays revealed,
+        // then accumulating >= HIDE_DOWN_PT hides.
+        assert!(h.update(1, m(20.0)));
+        assert!(!h.update(1, m(35.0)));
+
+        // Small upward jitter below SHOW_UP_PT keeps it hidden.
+        assert!(!h.update(1, m(30.0)));
+        // Larger upward scroll >= SHOW_UP_PT -> reveals again.
+        assert!(h.update(1, m(15.0)));
+
+        // Scroll down again to hide, then test bottom-bounce guard near max_scroll_y.
+        assert!(!h.update(1, m(980.0)));
+        assert!(!h.update(1, m(1005.0)));
+        assert!(!h.update(1, m(999.0)));
+
+        // Returning to top or switching collection epoch resets to revealed.
+        assert!(h.update(1, m(5.0)));
+        assert!(!h.update(1, m(35.0)));
+        assert!(h.update(2, m(90.0)));
     }
 }

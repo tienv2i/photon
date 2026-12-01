@@ -10,8 +10,9 @@ use comp_dir_scan::browser::{
     entry_name_matches_filter, format_bytes, format_modified_ms, thumb_card_min_width,
 };
 use comp_egui_kit::{
-    ButtonVariant, DesignTokens, DetailsTableColumn, Icon, ListRowSpec, ThumbnailCardSpec,
-    active_palette, button, details_table_header, details_table_row, list_row, thumbnail_card,
+    DesignTokens, DetailsTableColumn, EmptyStateSpec, Icon, ListRowSpec, ThumbnailCardSpec,
+    active_palette, details_table_header, details_table_row, empty_state, list_row,
+    thumbnail_card,
 };
 use comp_egui_viewport::{SemanticCollector, ViewportSemanticNode};
 use egui::{ScrollArea, TextureId, Ui};
@@ -387,39 +388,31 @@ fn render_empty_stage_state(
     intents: &mut Vec<ManagerUiIntent>,
 ) {
     let stage_rect = ui.available_rect_before_wrap();
-    ScrollArea::vertical()
-        .id_salt((id_salt, state.current_folder.as_deref()))
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            let top_pad =
-                ((ui.available_height() - 120.0) * 0.35).clamp(DesignTokens::SPACE_MD, 96.0);
-            ui.vertical_centered(|ui| {
-                ui.add_space(top_pad);
-                ui.label(egui::RichText::new(message).color(color));
-                if show_open_folder {
-                    ui.add_space(DesignTokens::SPACE_SM);
-                    let open_resp = button(
-                        ui,
-                        "Open Folder",
-                        Some(Icon::FolderOpen),
-                        ButtonVariant::Primary,
-                        true,
-                    );
-                    semantics.record_response(
-                        "btn-empty-open-folder",
-                        "button",
-                        "Open Folder",
-                        &open_resp,
-                        false,
-                        None,
-                    );
-                    if open_resp.clicked() {
-                        intents.push(ManagerUiIntent::OpenFolderDialogRequested);
-                    }
-                }
-                ui.add_space(DesignTokens::SPACE_MD);
-            });
+    let _ = (id_salt, color);
+    let (_alloc_rect, _) = ui.allocate_exact_size(stage_rect.size(), egui::Sense::hover());
+    let mut spec = EmptyStateSpec::new(Icon::FolderOpen, message);
+    if show_open_folder {
+        spec = spec
+            .subtitle("Choose a folder from the sidebar or open one directly")
+            .action("Open Folder", Some(Icon::FolderOpen))
+            .shortcut("Ctrl+O");
+    }
+    let empty_out = empty_state(ui, stage_rect, &spec);
+    if show_open_folder && empty_out.action_rect != egui::Rect::NOTHING {
+        semantics.push(ViewportSemanticNode {
+            id: "btn-empty-open-folder".to_owned(),
+            role: "button".to_owned(),
+            label: "Open Folder".to_owned(),
+            rect: Some(empty_out.action_rect),
+            enabled: ui.is_enabled(),
+            selected: false,
+            visible: true,
+            value: None,
         });
+    }
+    if empty_out.action_clicked {
+        intents.push(ManagerUiIntent::OpenFolderDialogRequested);
+    }
     semantics.push(ViewportSemanticNode {
         id: "manager-stage".to_owned(),
         role: "region".to_owned(),

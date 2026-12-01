@@ -650,7 +650,7 @@ fn describe_action(
         ToolbarAction::Info => ActionMeta {
             semantic_id: "btn-info",
             label: "Info",
-            shortcut: "",
+            shortcut: "I",
             icon: Icon::Info,
             active: prefs.show_info,
             enabled: true,
@@ -659,7 +659,7 @@ fn describe_action(
         ToolbarAction::Inspector => ActionMeta {
             semantic_id: "btn-inspector",
             label: "Inspector",
-            shortcut: "I",
+            shortcut: "N",
             icon: Icon::Search,
             active: prefs.show_inspector,
             enabled: true,

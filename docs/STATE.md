@@ -1,12 +1,10 @@
 # Trạng thái Dự án — Photon Image Suite (`STATE.md`)
 
-- **Phiên bản**: `0.1.7-dev` (`main` @ `9603a72`, 2026-12-01)
+- **Phiên bản**: `0.1.7-dev` (`main` @ `eefe01e`, 2026-12-01)
 - **Mô hình repo**: monorepo 3 tầng trong **một** workspace — L1 `crates/framework/fw-*` (8 crate),
   L2 `crates/components/comp-*` (5 crate), L3 `crates/apps/image-{viewer,manager,editor}` (18 crate).
   L1/L2 nối bằng `path` dependency; việc tách sang repo `photon-framework` **chưa thực hiện**.
-- **Nguồn sự thật cho số liệu**: `cargo test --workspace` → **283 passed / 0 failed** (2026-12-01);
-  `cargo clippy --workspace --all-targets -- -D warnings` → 0 warning (đã sửa `unused_imports` ở
-  `manager-gui`); `cargo fmt --all -- --check` còn đỏ do nợ có sẵn (**T14**).
+- **Nguồn sự thật cho số liệu**: `just check` **PASS (4/4 cổng)** — `check_deps.py` PASS, `cargo fmt --all -- --check` PASS (`rust-toolchain.toml` `1.100.0` + `rustfmt.toml`), `cargo clippy --workspace --all-targets -- -D warnings` 0 cảnh báo, `cargo test --workspace` → **54 suites, 299 passed / 0 failed**; cả **9/9 script `verify_*.py`** PASS trên bản `dev` (`2026-12-01`).
 
 ---
 
@@ -23,15 +21,15 @@
 | Container `.cbz` / `.zip` / `.pdf` qua `VirtualEntryRef` | ✅ Verified |
 | Filmstrip ảo hoá `O(visible)`, mặc định OFF, huỷ VRAM khi ẩn | ✅ Verified |
 | Reader: `Single` / `Dual` (manga RTL–LTR, tách bìa) / `Vertical` (manhwa fit auto/width/original) | ✅ Verified |
-| Color & Light (panel `A`) | ✅ Preview verified — **chưa nướng màu vào export** (nợ T2) |
+| Color & Light (panel `A`: `Apply`/`Reset`, `save_edited_in_place`, nướng vào Export/Print) | ✅ Verified (`T2`/`T18` — đồng bộ preview & export) |
 | Info + Inspector là hai panel độc lập, dock/floating | ✅ Verified |
-| Quick Actions **32 mục** (`ViewerQuickActionId::ALL`) + `Spring` + `pinned` (ưu tiên giữ khi toolbar hẹp) + nhóm `ZoomGroup`/`ActionGroup`/`NavGroup`/`ViewModeGroup`; cỡ icon 20–256 pt | ✅ Verified (mặc định 24 pt) |
-| Settings footer `Restore Default --- OK \| Cancel \| Apply` + staged draft | ✅ Verified |
-| Quick Edit (`Q`): Transform / Crop / Resize + binder 2-trong-3 + 9 ratio preset + LoRA 1024/768 | ✅ Verified (`verify_viewer_quick_edit_export.py` — xem nợ T1) |
-| Export (14 định dạng + PDF) / Print CUPS | ✅ Verified ở core/CLI; GUI `[manual]` (nợ T1) |
-| OCR & Translate region plugin (Phase A–J + O) | ✅ Verified (headless + GUI lazy discovery), Phase K/L/N **chưa** (nợ T6) |
-| Toolbar HUD Phase 1 (cỡ icon + Spring) | ✅ Partial — `Bottom`/`HUD`, `ToolbarConfig`, `hud_*` **chưa** (nợ T5) |
-| Wayland `xdg_activation_v1` / gom `window_focus` lên L2 | ❌ Chưa (nợ T4) — `window_focus.rs` còn trùng trong viewer + manager GUI |
+| Quick Actions **32 mục** (`ViewerQuickActionId::ALL`) + `Spring` + `pinned` + `Print` + nhóm `ZoomGroup`/`ActionGroup`/`NavGroup`/`ViewModeGroup`; cỡ icon 20–256 pt | ✅ Verified (mặc định 24 pt) |
+| Settings 5 tab (`DEFAULT_SETTINGS_WIDTH = 620.0 pt`), Tab `Plugins`, footer `Restore Default --- OK \| Cancel \| Apply` + staged draft | ✅ Verified (`T15`/`T19`/`T23`) |
+| Quick Edit (`Q`): Transform / Crop / Resize + binder 2-trong-3 (`SizeBinding`) + 9 ratio preset + LoRA 1024/768 + Export 14 định dạng / PDF / Print CUPS | ✅ Verified (`verify_viewer_quick_edit_export.py` PASS; inQueue thật `[manual]`) |
+| OCR & Translate (`T17b`): Tool Strip `[Region \| Pointer]` + Options popover + 4 ComboBox + box `Original`/`Translated` tách đôi + danh sách `Translation Regions` nhiều vùng (`Vec<RegionOverlayEntry>`) | ✅ Verified (`verify_viewer_ocr_translate.py` PASS); Phase K/L/M(khó)/N **tạm ngưng** (`T6`) |
+| Toolbar Placement (`Top` / `Bottom` / Floating `HUD` 6 anchor, `Always`/`AutoHide`, `Ctrl+Shift+T`, Info Chip, 0 idle repaint) | ✅ Verified (`T5` — `top_bar` + `settings_dialog` tests PASS) |
+| Wayland `xdg_activation_v1` + `window_focus` hợp nhất tại L2 `comp-egui-kit` | ✅ Verified (`T4` — 3 app dùng chung) |
+| Menu Options auto-close (`stay_open_ids: &[]`, `trailing_check: true`) | ✅ Đồng bộ 3 app (`T22`) |
 
 ### 1.2 Photon Manager — `crates/apps/image-manager/*`
 
@@ -43,8 +41,8 @@
 | Quick Access, Explorer từ `/`, filter `Ctrl+F`, reveal file | ✅ Verified |
 | Preview / Info & Inspector (dock + floating resize đa cạnh) | ✅ Verified |
 | Thao tác tệp: Copy/Paste/Copy To/Move To/Rename/Duplicate/Trash/Delete | ✅ Verified |
-| Settings + staged draft + Companion Apps | ✅ Verified |
-| Batch & Plugins | ❌ Deferred có chủ đích (nợ T8) — phụ thuộc T9 |
+| Settings + Tab `Plugins` + staged draft + Companion Apps + Quick Actions `Pin`/`Spring` + Options popover auto-close | ✅ Verified (`T19`/`T22`/`T23`) |
+| Batch & Plugins (nền pipeline) | ⏸ Tạm ngưng theo yêu cầu (2026-12-01, `T8`) |
 
 ### 1.3 Photon Editor — `crates/apps/image-editor/*`
 
@@ -61,7 +59,7 @@
 | Clipboard: Copy Layer / Copy Merged / Cut / Paste + context menu + `Paste Options` | ✅ Verified |
 | Panel nhiều tab (`Layers` / `History` / `<Tool> Options`), Seamless IDE Dock | ✅ Verified |
 | Tool hoạt động: **`Move` · `Hand` · `Zoom`** | ✅ Verified |
-| Tool `SelectRect` / `Crop` / `Brush` / `Eraser` / `Gradient` / `Eyedropper` / `Text` / `Shape` | ❌ Disabled, tooltip “Post-Phase 9” (nợ T7) |
+| Tool `SelectRect` / `Crop` / `Brush` / `Eraser` / `Gradient` / `Eyedropper` / `Text` / `Shape` | ⏸ Tạm ngưng theo yêu cầu (2026-12-01, `T7` — disabled kèm tooltip "Post-Phase 9") |
 
 ---
 
@@ -78,8 +76,8 @@
 | MCP JSON-RPC 2.0 stdio, protocol `2024-11-05` — Viewer 16 / Manager 9 / Editor 7 tool | ✅ Verified |
 | DPI chống double-scaling (GNOME/KDE/Windows) | ✅ Verified KDE Wayland 1.25×, X11 Xwayland, GNOME sim `GDK_SCALE=2` |
 | Font: chỉ nhúng `NotoSans-Regular.ttf`, `0` lượt mở font hệ thống | ✅ Verified (strace) |
-| L1 Child Process Supervisor + flow control | ❌ Deferred (nợ T9) |
-| Windows `*-{host,gui,headless}` | ❌ Chưa (nợ T10) |
+| L1 Child Process Supervisor + flow control | ⏸ Tạm ngưng theo yêu cầu (2026-12-01, `T9`) |
+| Windows `*-{host,gui,headless}` | ⏸ Tạm ngưng theo yêu cầu (2026-12-01, `T10`) |
 
 ---
 
@@ -87,18 +85,16 @@
 
 1. **Môi trường đã kiểm chứng**: KDE Plasma Wayland (`1.25×`), X11 qua Xwayland (`1.25×`, 3 app),
    GNOME X11/Wayland **mô phỏng** (`GDK_SCALE=2`). **GNOME Shell thật**, **Windows 10/11 native GUI**
-   và **macOS** chưa chạy trực tiếp.
+   (`T10`/`T11` tạm ngưng) và **macOS** chưa chạy trực tiếp.
 2. **CI Windows** chỉ `cargo check`/`cargo test` 9 crate `*-{protocol,core,cli}`; `*-{host,gui,headless}`
    chờ transport `not(unix)` của `fw-ipc::server`.
-3. **Script verify GUI** cần cửa sổ đủ lớn; trên VM bị WM thu về ~`529×414` một số script fail do
-   toolbar overflow/auto-hide — là **giới hạn môi trường**, không phải hồi quy.
-4. **`verify_phase4_open_and_formats.py`** cần binary `magick` (ImageMagick).
+3. **Script verify GUI (`T12`)**: đã bổ sung `scripts/verify_window_guard.py` (`debug resize` + `[manual]` skip nếu WM cố định/ép cửa sổ < `1024×680` trên VM) trên 9 script GUI.
+4. **`verify_phase4_open_and_formats.py`** cần binary `magick` (ImageMagick; đã có trong `.github/workflows/ci.yml`).
 5. **Định dạng nén khối vượt `ram_budget_mib`** (WebP/AVIF/JXL/EXR) trả lỗi có cấu trúc
    `RamBudgetExceeded` thay vì âm thầm downscale.
-6. **Color & Light** chỉ ảnh hưởng hiển thị, không nằm trong tệp xuất (nợ T2).
-7. **Editor** chỉ có 3 tool hoạt động (nợ T7).
-8. **Session policy 2026-11-30**: agent **không tự kiểm GUI**; mọi kiểm chứng giao diện do người
-   dùng thực hiện và được đánh dấu `[manual]`.
+6. **Color & Light** nay đồng bộ với Export/Print và lưu nguyên tử qua `Apply` (`save_edited_in_place` + `.bak`).
+7. **Editor** giữ 3 tool hoạt động (`Move` / `Hand` / `Zoom`); mở rộng tool (`T7`) và OCR Phase K–N (`T6`) đang tạm ngưng theo yêu cầu `2026-12-01`.
+8. **Thao tác OS/WM/CUPS thật** (Save-As dialog, máy in CUPS thật, resize thủ công dưới `min_inner_size`, đổi theme OS) vẫn giữ nhãn `[manual]`.
 
 ---
 
@@ -106,7 +102,7 @@
 
 | Tệp | Nội dung |
 |---|---|
-| [`plans/technical-debt-and-remaining-work.md`](plans/technical-debt-and-remaining-work.md) | Backlog T1–T14 có ưu tiên, ước lượng, tiêu chí nghiệm thu |
+| [`plans/technical-debt-and-remaining-work.md`](plans/technical-debt-and-remaining-work.md) | Backlog T1–T23 (trạng thái hoàn tất & tạm ngưng) |
 | [`HANDOFF.md`](HANDOFF.md) | Trạng thái phiên làm việc & việc đang dở |
 | [`TEST-REPORT.md`](TEST-REPORT.md) | Số liệu kiểm thử & benchmark |
 | [`WALKTHROUGH.md`](WALKTHROUGH.md) | Nhật ký theo phase (phase cũ ở `archive/`) |

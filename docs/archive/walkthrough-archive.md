@@ -148,3 +148,27 @@ Lưu trữ chi tiết các giai đoạn trước của dự án.
   - **Chuẩn hóa Giao diện (9 UI Rules + Quy ước màu 3 tầng & Spacing/Border Model)**: Editor right dock chuyển sang **Seamless IDE Dock** (`SidebarDockStyle::Seamless` + `PanelChrome::Seamless` + `sidebar_seamless_splitter` overlay, `0pt` gap, single `1pt` divider, bỏ outer sidebar scrollbar khi bung panel + header `30pt`, `layer_controls_reserve` giữ controls `>= 8pt` trên đáy panel, `Layers` & `History` full-width rows, floating vẫn giữ `Card`), top menu/doc-tabs/status bar dùng hairline liền mạch + attached tabs; `labeled_scrubber` `< [num] >` đồng đều `22pt`; Manager `Explorer` full-height `sidebar_spring`, empty-folder wrapper full-height giữ inset `>= 12pt`, root `clear_color = bg_app` + wrapper `CentralPanel` & sidebar `CardTransparent` đồng màu `bg_app` (`#141619`/`#f3f4f6`), chỉ khối chức năng giữ `bg_surface`; Viewer & Manager bảo toàn **Card Model** (`>= 8pt` gutter); kiểm chứng Dark/Light ở `1920×988` & `1200×775` (DPI `1.25×`), `Cargo.lock` khóa `photon-framework#e898bae`.
   - **Docs & Archive**: Chuẩn hóa `README.md`, `AGENTS.md`, `docs/{ARCHITECTURE,CLI,STATE,HANDOFF,TEST-REPORT}.md`, xoay vòng lịch sử cũ vào `docs/archive/walkthrough-archive.md`.
 
+## Phase 10.6 — Hoàn thiện UI/UX Đa Ứng dụng, Toolbar HUD, Plugins Tab & OCR Redesign (`0.1.7-dev`)
+
+- **Ngày**: 2026-12-01 · **Nhánh**: `main` @ `eefe01e`
+- **Mục tiêu**: Triển khai toàn bộ `T1–T5`, `T12`, `T14–T23` và đồng bộ tài liệu (`T21`), tạm ngưng `T6–T11` theo yêu cầu người dùng.
+- **Kết quả chính**:
+  1. **Toolchain & CI (`T14`)**: ghim `rust-toolchain.toml` (`1.100.0`) + `rustfmt.toml`, bổ sung `imagemagick` vào `.github/workflows/ci.yml`, format đồng nhất toàn workspace.
+  2. **L2 Dialogs, Wayland Focus & Shared Promotion (`T4`, `T15`, `T20`)**:
+     - Hợp nhất `window_focus::{WindowFocusHelper, launch_companion_app_with_activation}` (`XDG_ACTIVATION_TOKEN`) lên `comp-egui-kit`, bỏ `window_focus.rs` trùng trong Viewer/Manager và gắn thêm cho Editor.
+     - Sửa `modal_dialog*` / `settings_dialog` / `SizeBinding` / `color_picker_dialog` (Quy tắc UI 10–13), promote `CommonUiPrefs`, `CommonAppearanceConfig`, `ThumbnailTexturePool` (Viewer), `format_bytes`, và helpers L1 (`fw-storage`, `fw-protocol`).
+  3. **Settings 3 App, Tab `Plugins` & Auto-Close Menu Options (`T19`, `T22`, `T23`)**:
+     - Đồng bộ GPU Acceleration / Min Window Size (Editor), `Pin`/`Spring`/`OrganizerHeight::Fill` (Manager/Editor), `FontChoice::CustomFile` cho cả 3 app, Quick Action `Print`, `To Top`/`To Bottom`.
+     - Mở rộng `DEFAULT_SETTINGS_WIDTH = 620.0 pt` để thanh 5 tab không bị cắt khi vừa mở dialog.
+     - Bổ sung Tab `Plugins` (index 4) thống nhất cả 3 app (`PluginSettingsHost` + modal `Order::Tooltip` cài thư mục/bật tắt/gỡ plugin & tải/huỷ/xoá AI model).
+     - Thống nhất mọi menu Options/Workspace/Overflow cả 3 app dùng `stay_open_ids: &[]` để tự động đóng menu ngay sau khi chọn tính năng.
+  4. **Viewer Toolbar HUD, Color Bake, Shortcuts & OCR Redesign (`T1–T3`, `T5`, `T16–T18`)**:
+     - Hoàn tất Toolbar Placement `Top` / `Bottom` / Floating `HUD` (6 anchor, `Always`/`AutoHide`, `Ctrl+Shift+T`, `HUD Info Chip`, 0 idle repaint, test tránh va chạm).
+     - Bổ sung `Apply`/`Reset` cho `Color & Light` (`save_edited_in_place` + `.bak`) và nối `ColorAdjustParams` vào `Export`/`Print`.
+     - Sửa xung đột phím tắt 3 app, `CropDraft`, zoom `Ctrl+Scroll` Manhwa (`[0.2, 6.0]`), dọn dead code `EditTool::Transform`.
+     - Tái thiết kế `OCR & Translate`: `[Region | Pointer]`, Options popover, 4 ComboBox (`OCR Model`, `Source`, `Target` kèm `-- None --` + Swap, `Engine`), split box `Original`/`Translated`, `plugin_job_progress_row`, và danh sách đồng bộ `Translation Regions` (`Vec<RegionOverlayEntry>`).
+  5. **Hạ tầng kiểm chứng (`T12`)**: thêm `scripts/verify_window_guard.py` (`debug resize` + `[manual]` skip nếu VM ép cửa sổ hẹp) và đồng bộ 9/9 script `verify_*.py`.
+- **Kiểm chứng**: `[auto]` — `just check` **PASS (4/4 cổng, 54 suites / 299 tests passed, 0 failed)**; `just build {viewer,manager,editor} --with-headless` **PASS**; **`9/9` script `verify_*.py` PASS** trên KDE Plasma Wayland (`1.25×`).
+
+---
+

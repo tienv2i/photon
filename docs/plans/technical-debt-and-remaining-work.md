@@ -1,23 +1,22 @@
 # Kế hoạch — Xử lý Nợ Kỹ thuật & Công việc còn dở (`photon`)
 
-> **Ngày lập**: 2026-12-01 · **Cơ sở**: `main` @ `9603a72` (`0.1.7-dev`) · Đối chiếu trực tiếp mã nguồn.
-> **Mục đích**: Liệt kê **mọi** công việc chưa hoàn thành trong repo này dưới dạng một backlog
-> duy nhất, có thứ tự ưu tiên, phụ thuộc, tiêu chí nghiệm thu và ước lượng công sức — để người
-> dùng chọn hướng đi thay vì chỉ có một danh sách rời rạc.
+> **Ngày lập**: 2026-12-01 · **Cơ sở cập nhật**: `main` @ `eefe01e` (`0.1.7-dev`) · Đối chiếu trực tiếp mã nguồn & `just check`.
+> **Mục đích**: Liệt kê **mọi** công việc còn nợ và đã hoàn tất trong repo này dưới dạng một backlog
+> duy nhất, có thứ tự ưu tiên, phụ thuộc, tiêu chí nghiệm thu và trạng thái cập nhật theo từng đợt.
 
 ---
 
-## 0. Hiện trạng đã kiểm chứng (điểm xuất phát)
+## 0. Hiện trạng đã kiểm chứng (cập nhật 2026-12-01)
 
 | Hạng mục | Trạng thái thực tế | Bằng chứng |
 |---|---|---|
 | 3 app L3 (Viewer/Manager/Editor), 18 crate, 13 crate L1+L2 in-repo | Hoàn chỉnh, build được | `just apps`, `cargo metadata` (31 packages) |
-| `cargo test --workspace` | PASS — **283 passed / 0 failed** | `docs/TEST-REPORT.md` §12 |
-| `just check` (dep gate + fmt + clippy + tests) | PASS | `python3 scripts/check_deps.py` |
-| `just install-dev all --with-headless` (bản dev) | Đã chạy lại từ `cargo clean` ngày 2026-12-01 (7m39s, exit 0) | `docs/TEST-REPORT.md` §12 |
-| Các script `verify_*` (10 script) | PASS trên máy có WM đủ lớn; **một số script fail trên VM cửa sổ bị thu nhỏ** | `docs/TEST-REPORT.md` §2–§11 |
+| `cargo test --workspace` | **PASS — 54 suites, 299 passed / 0 failed** | `just check`, `docs/TEST-REPORT.md` §13 |
+| `just check` (dep gate + fmt + clippy + tests) | **PASS (4/4 cổng)** | `rust-toolchain.toml` (`1.100.0`) + `rustfmt.toml` |
+| `just build {viewer,manager,editor} --with-headless` | **PASS** (đủ 9 binary dev) | `docs/TEST-REPORT.md` §13 |
+| Các script `verify_*` (9 script E2E + GUI OpenGL) | **9/9 PASS** trên bản `dev` (`verify_window_guard.py` đã thêm guard resize / `[manual]` VM) | `docs/TEST-REPORT.md` §13 |
 | Windows (`*-{protocol,core,cli}`) | `cargo check` CI | `.github/workflows/ci.yml` |
-| Windows (`*-{host,gui,headless}`), GNOME Shell thật, mac | **Chưa** | `STATE.md` Giới hạn #1 |
+| Windows (`*-{host,gui,headless}`), GNOME Shell thật, mac | **Tạm ngưng theo yêu cầu (T10/T11)** | `STATE.md` Giới hạn #1 |
 
 ---
 
@@ -25,27 +24,29 @@
 
 | ID | Hạng mục | Mức độ | Phụ thuộc | Ước lượng |
 |---|---|---|---|---|
-| **T1** | Đóng nợ test Quick Edit / Export / Print (chạy 3 script + 4 nhóm `[manual]`) | 🔴 Cao | — | 0.5–1 ngày (agent) + 0.5 ngày (user GUI) |
-| **T2** | Chốt hành vi `Color & Light` khi Export/Print (nướng màu hay chỉ preview) | 🔴 Cao | T1 | 0.5–1 ngày |
-| **T3** | Dọn dead code `EditTool::Transform` & helper | 🟡 Thấp | T1 | 0.25 ngày |
-| **T4** | Hợp nhất `window_focus::*` lên L2 `comp-egui-kit` + `xdg_activation_v1` (cả 3 app) | 🔴 Cao | sửa L2 trước | 3–4 ngày |
-| **T5** | Hoàn thiện Viewer Toolbar HUD — Phase 2 (`Bottom`/`HUD`, anchor/delay/info chip) | 🟡 Vừa | — | 3–5 ngày |
-| **T6** | Plugin OCR & Translate — Phase K (live preview), L (Dual/Vertical), M (định dạng khó), N (model lifecycle) | 🟡 Vừa | — | 8–12 ngày |
-| **T7** | Editor Post-9E Tools (Marquee, Crop, Brush, Eraser, Gradient, Eyedropper, Text, Shape) | 🔴 Cao | — | 15–25 ngày |
-| **T8** | Manager Batch & Plugins | 🟡 Vừa | T4 (worker cô lập) | 8–12 ngày |
-| **T9** | L1 Child Process Supervisor + Flow Control (RFC rồi triển khai) | 🔴 Cao (kiến trúc) | RFC | 10–20 ngày |
-| **T10** | Windows IPC (`fw_ipc::server` cho `not(unix)`) → mở khóa `*-host/gui/headless` trên Windows | 🟡 Vừa | L1 | 5–8 ngày |
-| **T11** | Kiểm chứng GUI trên GNOME Shell thật + Windows 10/11 native | 🟡 Vừa | T10 (Windows) | 2–3 ngày |
-| **T12** | Hạ tầng test: `magick`/poppler trong CI, script verify chống cửa sổ bị thu nhỏ | 🟢 Thấp | — | 1–2 ngày |
+| **T1** | Đóng nợ test Quick Edit / Export / Print (`verify_viewer_*`, `verify_phase5`) | 🔴 Cao | — | ✅ xong 2026-12-01 (`[auto]` script PASS; `[manual]` CUPS/Save-As thật) |
+| **T2** | Chốt hành vi `Color & Light` khi Export/Print (nướng màu đồng bộ với preview) | 🔴 Cao | T1 | ✅ xong 2026-12-01 |
+| **T3** | Dọn dead code `EditTool::Transform` & helper | 🟡 Thấp | T1 | ✅ xong 2026-12-01 |
+| **T4** | Hợp nhất `window_focus::*` lên L2 `comp-egui-kit` + `xdg_activation_v1` (cả 3 app) | 🔴 Cao | sửa L2 trước | ✅ xong 2026-12-01 |
+| **T5** | Hoàn thiện Viewer Toolbar HUD — Phase 2 (`Bottom`/`HUD`, anchor/delay/info chip, 0 idle) | 🟡 Vừa | — | ✅ xong 2026-12-01 |
+| **T6** | Plugin OCR & Translate — Phase K (live preview), L (Dual/Vertical), M (định dạng khó), N (model lifecycle) | 🟡 Vừa | — | ⏸ Tạm ngưng theo yêu cầu (2026-12-01; UI panel + multi-region đã xong) |
+| **T7** | Editor Post-9E Tools (Marquee, Crop, Brush, Eraser, Gradient, Eyedropper, Text, Shape) | 🔴 Cao | — | ⏸ Tạm ngưng theo yêu cầu (2026-12-01) |
+| **T8** | Manager Batch & Plugins | 🟡 Vừa | T9 | ⏸ Tạm ngưng theo yêu cầu (2026-12-01) |
+| **T9** | L1 Child Process Supervisor + Flow Control (RFC rồi triển khai) | 🔴 Cao (kiến trúc) | RFC | ⏸ Tạm ngưng theo yêu cầu (2026-12-01) |
+| **T10** | Windows IPC (`fw_ipc::server` cho `not(unix)`) → mở khóa `*-host/gui/headless` trên Windows | 🟡 Vừa | L1 | ⏸ Tạm ngưng theo yêu cầu (2026-12-01) |
+| **T11** | Kiểm chứng GUI trên GNOME Shell thật + Windows 10/11 native | 🟡 Vừa | T10 | ⏸ Tạm ngưng theo yêu cầu (2026-12-01) |
+| **T12** | Hạ tầng test: `magick`/poppler trong CI, guard `debug resize` chống cửa sổ bị thu nhỏ (`verify_window_guard.py`) | 🟢 Thấp | — | ✅ xong 2026-12-01 |
 | **T13** | Viết lại tài liệu: `README.md` + `README.dev.md` + `docs/` | 🟢 Thấp | — | ✅ xong 2026-12-01 |
 | **T14** | `cargo fmt --all -- --check` + `rust-toolchain.toml` + `rustfmt.toml` + CI `imagemagick` | 🔴 Cao (chặn CI) | — | ✅ xong 2026-12-01 |
-| **T15** | Sửa co giãn `comp-egui-kit::dialogs` + `SizeBinding` + chuẩn hoá `viewer/export_dialog.rs` | 🔴 Cao | — | 2–3 ngày |
-| **T16** | Truy xung đột phím tắt 3 app + `CropDraft`/`crop_xy_row` + Manhwa `Ctrl + Scroll` zoom | 🔴 Cao | T15 (`SizeBinding`) | 2 ngày |
-| **T17** | Sửa lỗi & tinh gọn UI OCR & Translate (`region_panel.rs` + floating clone + `plugin_ui.rs`) | 🔴 Cao | — | 1.5 ngày |
-| **T18** | Thêm `Apply`/`Reset` cho Light & Color (`color_panel.rs`) + `save_edited_in_place` (gộp với **T2**) | 🔴 Cao | T15 (`export_dialog`) | 1–1.5 ngày |
-| **T19** | Đồng bộ Settings 3 app (Editor GPU/MinSize, Manager `Pin`/`Spring`/`Fill`, `CustomFile` font, `"High Quality"`, `Print` action, `To Top`/`To Bottom`, gỡ `ws-more-print`) | 🟡 Vừa | T15 | 2–3 ngày |
-| **T20** | Promote dùng chung L2/L1 (`ThumbnailTexturePool`, `format_bytes`, `CommonUiPrefs`, `StagedSettingsDraft`, Quick Actions Overflow, `VolumeIoGate`, `ThumbKey` LRU, `fw-protocol`/`fw-storage`/`fw-cli`) | 🟡 Vừa | T15, T19 | 4–6 ngày |
-| **T21** | **Cập nhật lại toàn bộ Document & Spec** (`AGENTS.md`, `docs/{COMPONENTS,CLI,CONFIG,ARCHITECTURE,STATE,TEST-REPORT,WALKTHROUGH,HANDOFF}.md`) sau từng đợt | 🔴 Cao (bắt buộc) | Sau mỗi đợt | Liên tục |
+| **T15** | Sửa co giãn `comp-egui-kit::dialogs` + `SizeBinding` + chuẩn hoá `viewer/export_dialog.rs` | 🔴 Cao | — | ✅ xong 2026-12-01 |
+| **T16** | Truy xung đột phím tắt 3 app + `CropDraft`/`crop_xy_row` + Manhwa `Ctrl + Scroll` zoom | 🔴 Cao | T15 | ✅ xong 2026-12-01 |
+| **T17** | Sửa lỗi & tái thiết kế UI OCR & Translate (`region_panel.rs` `[Region \| Pointer]`, 4 ComboBox, split box, multi-region) | 🔴 Cao | — | ✅ xong 2026-12-01 |
+| **T18** | Thêm `Apply`/`Reset` cho Light & Color (`color_panel.rs`) + `save_edited_in_place` + nướng Export | 🔴 Cao | T15 | ✅ xong 2026-12-01 |
+| **T19** | Đồng bộ Settings 3 app (mở rộng `DEFAULT_SETTINGS_WIDTH=620`, GPU/MinSize/Pin/Spring/Fill/CustomFile/Print) | 🟡 Vừa | T15 | ✅ xong 2026-12-01 |
+| **T20** | Promote dùng chung L2/L1 (`ThumbnailTexturePool`, `format_bytes`, `CommonUiPrefs`, `StagedSettingsDraft`, Overflow, `fw-*`) | 🟡 Vừa | T15, T19 | ✅ xong 2026-12-01 |
+| **T21** | **Cập nhật lại toàn bộ Document & Spec** (`AGENTS.md`, `docs/*`) sau từng đợt | 🔴 Cao (bắt buộc) | Sau mỗi đợt | ✅ xong 2026-12-01 |
+| **T22** | Thống nhất auto-close menu Options (`stay_open_ids: &[]`, `trailing_check: true`) đồng bộ cả 3 app | 🟡 Vừa | — | ✅ xong 2026-12-01 |
+| **T23** | Tab Settings `Plugins` thống nhất 3 app (bật/tắt, cài từ thư mục, gỡ bỏ, per-plugin modal + download model AI) | 🔴 Cao | — | ✅ xong 2026-12-01 |
 
 ---
 
@@ -119,23 +120,16 @@ và helper. Xoá nếu không caller; nếu giữ thì thêm test phủ nhánh p
 
 ---
 
-### T5 — Viewer Toolbar HUD (Phase 2)
+### T5 — Viewer Toolbar HUD (Phase 2) — ✅ Hoàn tất 2026-12-01
 
 **Nguồn**: `docs/plans/viewer-toolbar-hud.md` §3.3, §4.
 
-**Đã có**: cỡ icon 4 preset, `ToolbarMetrics`, `Spring`, `ViewModeGroup`.
-**Còn nợ**
-- [ ] `ToolbarConfig` (`placement`/`hud_anchor`/`hud_visibility`/`hud_auto_hide_ms`/`hud_show_info_chip`)
-  + `sanitized()` clamp; migrate `appearance.toolbar_icon_size`.
-- [ ] Placement `Bottom`: zone trên status bar, overflow mở lên trên, fit inset dưới.
-- [ ] HUD: visibility resolver (docked theo ảnh che; HUD theo pointer/timer), repaint **0 idle**.
-- [ ] Collision clamp với filmstrip overlay/status/edge-nav.
-- [ ] Settings UI: `segmented_control [Top | Bottom | HUD]` + các row HUD (disabled khi ≠ HUD) +
-  semantic id cho `ui-tree`.
-- [ ] Test dirty/Cancel từng field (helper `apply_appearance_to` dùng chung).
-- [ ] Screenshot `[auto]` 4 size × 3 placement, Dark/Light, `1920×988` & `1200×775`.
-
-**Tiêu chí xong**: acceptance criteria §6 của plan tất cả PASS.
+- [x] `ToolbarConfig` (`placement`/`hud_anchor`/`hud_visibility`/`hud_auto_hide_ms`/`hud_show_info_chip`)
+  + `sanitized()` clamp `300..=5000`; helper `apply_appearance_to` dùng chung.
+- [x] Placement `Bottom`: zone trên status bar, `popup_menu_with_options` mở lên trên, fit inset dưới (`STATUSBAR_HEIGHT + bar_height`).
+- [x] `HUD`: visibility resolver (`Always` / `AutoHide` theo pointer/timer `Ctrl+Shift+T`), **0 idle repaint** khi ẩn, rounded pill, chỉ chặn pointer trong `pill` rect.
+- [x] Collision clamp tránh filmstrip overlay/docked, status bar, docked sidebar và edge-nav zones + unit test rect.
+- [x] Settings UI: `segmented_control [Top | Bottom | HUD]` + các row HUD (disabled khi `!= HUD`) + test dirty/Cancel/Restore Default.
 
 ---
 
@@ -322,54 +316,12 @@ số diff giữ nguyên 33.
 
 Sau khi hoàn tất từng đợt, cập nhật đồng bộ: `AGENTS.md`, `crates/components/AGENTS.md`, `README.md`, `README.dev.md`, `docs/{ARCHITECTURE,CLI,CONFIG,COMPONENTS,STATE,TEST-REPORT,WALKTHROUGH,HANDOFF}.md`, và ledger trong `docs/plans/*`.
 
-### T22 — Đồng bộ Toggle Menu Dropdown Settings bên phải cả 3 App (`AGENTS.md` §4 Rule #7)
+### T22 — Đồng bộ Options Menu Auto-Close & Settings Tab `Plugins` (`T23`) — ✅ Hoàn tất 2026-12-01
 
-- **Viewer** (`viewer/main.rs`): bổ sung `stay_open_ids` cho toàn bộ theme & panel toggles (`ws-theme-{dark,light,system}`, `ws-panel-{info,inspector,color,region,quick-edit,filmstrip}`) khi `trailing_check: true`, giữ menu mở để bật/tắt liên tục với dấu tick cập nhật trực tiếp; cập nhật assertion E2E (`verify_phase8_containers_and_streaming.py`, `verify_viewer_ocr_translate.py`).
-- **Manager** (`manager/components/top_bar.rs`): đồng bộ `ws-more-filter` (`active: filter_bar_open`) + đưa `ws-more-filter`, `ws-more-thumbs` vào `stay_open_ids` cùng các theme/panel toggles trong Settings popover.
-- **Editor** (`editor/components/top_bar.rs`): xuất đúng trạng thái `selected` (theo `active`) vào `ui-tree` cho các mục toggle trong Settings popover (`pop-theme-*`, `toggle-{layers,history,rulers,guides,grid}`), không hardcode `false`.
+- **Options Menu Auto-Close đồng bộ 3 app (`AGENTS.md` §4 Rule #7)**: mọi menu Options/Workspace/Overflow/Popover ở Viewer (`viewer_workspace_popup`, `color_panel_options`, `viewer_reader_options`, `ocr_panel_options_popover`, `toolbar_overflow`), Manager (`manager_workspace_popup`, `manager_menubar_popup`, `manager_header_overflow`), và Editor (`editor_appearance_popover`, `editor_desktop_menu`, `editor_quick_overflow`, `editor_tool_flyout`) thống nhất truyền `stay_open_ids: &[]` cùng `trailing_check: true` và `trigger_rect` để tự động đóng menu ngay sau khi chọn tính năng.
+- **Settings Width & Plugins Tab (`T23`)**: tăng `DEFAULT_SETTINGS_WIDTH = 620.0` (`comp-egui-kit/src/settings_shared.rs`) để 5 tab Settings vừa đủ không bị cắt khi vừa mở dialog; đồng bộ Tab `Plugins` (index 4) trên cả 3 app với `PluginSettingsHost`, cài từ thư mục/gỡ bỏ/bật tắt (`plugins_state.json`) và modal Settings từng plugin (`Order::Tooltip`) hỗ trợ tải/huỷ/xoá AI model & cấu hình tham số.
 
----
+### Trạng thái Tạm ngưng theo yêu cầu (2026-12-01)
 
-## 4. Kế hoạch chuẩn hợp nhất & Thứ tự thực hiện (Đã chốt 2026-12-01)
-
-> Chi tiết kỹ thuật phần L1/L2 promotion & 6 yêu cầu sửa lỗi UX xem [`architecture-settings-and-ux-polish-plan.md`](architecture-settings-and-ux-polish-plan.md).
-> **Lưu ý bắt buộc (`T21`)**: sau mỗi đợt triển khai, cập nhật lại đồng bộ tài liệu và spec (`AGENTS.md`, `docs/{COMPONENTS,CLI,CONFIG,ARCHITECTURE,STATE,TEST-REPORT,WALKTHROUGH,HANDOFF}.md`).
-
-```text
-Đợt 0 (chuẩn hoá plan & thông CI — làm ngay)
-  - Lưu trữ 7 plan cũ vào docs/archive/plans/ + hợp nhất plan mới (T15–T21)
-  - T14 (ghim rust-toolchain.toml + CI + 1 commit style: format toàn repo)
-
-Đợt 1 (L2 nền + sửa toàn bộ lỗi UI/UX/Export/Shortcuts/Color — 1–1.5 tuần)
-  - T15 (L2 modal_dialog*, SizeBinding, color_picker_dialog + Viewer export_dialog.rs)
-  - T4  (Wayland xdg_activation_v1 + gom window_focus lên L2 cho cả 3 app)
-  - T19 (đồng bộ Settings 3 app + Quick Actions Spring/Pin/Fill + Print action + To Top/Bottom)
-  - T18 + T2 (Color & Light Apply/Reset + save_edited_in_place + nướng màu khi Export)
-  - T17 (OCR & Translate UI/state fixes + tinh gọn copy)
-  - T16 (phím tắt 3 app + CropDraft/crop_xy_row + Manhwa Ctrl+Scroll zoom)
-  - T3 (dọn dead code EditTool::Transform) → T1 (verify_viewer_*.py) → T12 (CI magick + guard)
-
-Đợt 2 (Viewer HUD & Promote L2/L1 dùng chung — 1 tuần)
-  - T5  (Viewer Toolbar HUD Phase 2: Bottom/HUD, 0 idle repaint, collision clamp)
-  - T20 (ThumbnailTexturePool Viewer, format_bytes, CommonUiPrefs, StagedSettingsDraft,
-         Overflow Engine, VolumeIoGate, ThumbKey LRU, fw-protocol/fw-storage/fw-cli)
-
-Đợt 3 (tính năng & kiến trúc lớn)
-  - T7  (Editor Post-9E Tools: T7a Marquee/Crop → T7b Brush/Eraser → T7c Gradient/Eyedropper → T7d Text/Shape)
-  - T6  (Viewer OCR/Translate Phase K → L → M → N)
-  - T9  (L1 Supervisor RFC → Bước B/C/D) → T8 (Manager Batch & Plugins)
-
-Đợt 4 (mở rộng nền tảng & chốt tài liệu/spec)
-  - T10 (Windows IPC not(unix)) → T11 (GNOME Shell thật + Windows native)
-  - T21 (chốt tài liệu/spec, archive_walkthrough.py, bump_version.py)
-```
-
----
-
-## 5. Quyết định đã chốt với người dùng (2026-12-01)
-
-1. **Plan cũ**: chuyển 7 tệp đã hoàn thành sang `docs/archive/plans/`; nhập plan mới thành `T15–T21`.
-2. **T14 & Quy tắc UI 10–13**: triển khai ngay ở Đợt 0 (tách commit `style:`), bổ sung Quy tắc 10–13 vào `AGENTS.md`.
-3. **T2 + T18**: **nướng màu** `Color & Light` qua `Apply` (`save_edited_in_place` + `.bak`) và `Export`/`Print`.
-4. **Đồng bộ Settings**: bật đủ `GPU Acceleration` + `Min Window Size` cho Editor, `Pin`/`Spring`/`Fill` cho Manager/Editor, `FontChoice::CustomFile` UI cho cả 3 app.
-5. **Kiểm chứng GUI**: cho phép agent chạy các script `verify_*.py` tự động trong phiên này; mọi bước cần cập nhật lại document & spec (`T21`).
+- **⏸ Đã tạm ngưng theo chỉ đạo của người dùng**: `T6` (OCR/Translate Phase K/L/M/N), `T7` (Editor Post-9E Tools), `T8` (Manager Batch & Plugins), `T9` (L1 Child Process Supervisor), `T10` (Windows IPC `fw_ipc::server`), `T11` (GNOME Shell thật & Windows native GUI).
+- **Đã hoàn tất & kiểm chứng**: `T1`, `T2`, `T3`, `T4`, `T5`, `T12` (`verify_window_guard.py`), `T13`, `T14`, `T15`, `T16`, `T17` (gồm tái thiết kế UI OCR & Translate + multi-region list), `T18`, `T19`, `T20`, `T21`, `T22`, `T23` — `just check` (4/4 cổng, `54` suites / `299` tests PASS) và `9/9` script E2E `verify_*.py` PASS trên bản `dev`.

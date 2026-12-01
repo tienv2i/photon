@@ -3,7 +3,7 @@
 > Áp dụng cho **Photon Viewer / Manager / Editor** phiên bản **`0.1.7-dev`**.
 > Mọi giá trị mặc định, khóa JSON và khoảng hợp lệ dưới đây được đọc **trực tiếp từ mã nguồn**
 > (`crates/apps/*/protocol/src/config.rs`) và đối chiếu với `*ctl config show` chạy trên bản `dev`
-> build từ `main` @ `9603a72` (2026-12-01).
+> build từ `main` @ `eefe01e` (2026-12-01).
 
 ---
 
@@ -143,6 +143,11 @@ chứ không crash, và trường `version`/`config_version` được ghi lại 
 | | `viewport_custom_rgb` | `[18, 20, 24]` | — |
 | | `use_svg_icons` | `false` | — |
 | | `toolbar_icon_size` | `24` | số nguyên 20 – 256 pt (preset cũ `compact`/`default`/`large`/`x_large` → 20/24/28/32) |
+| | `toolbar.placement` | `top` | `top` · `bottom` · `hud` |
+| | `toolbar.hud_anchor` | `top_center` | `top_center` · `top_left` · `top_right` · `bottom_center` · `bottom_left` · `bottom_right` |
+| | `toolbar.hud_visibility` | `auto_hide` | `auto_hide` · `always` |
+| | `toolbar.hud_auto_hide_ms` | `900` | 300 – 5000 ms |
+| | `toolbar.hud_show_info_chip` | `false` | `true` · `false` |
 | | `hardware_acceleration` | `true` | — |
 | | `anti_aliasing` | `smooth` | `off` · `smooth` · `high_quality` |
 | `window` | `instance_mode` | `multi_window` | `multi_window` · `single_window_reuse` |
@@ -157,8 +162,10 @@ chứ không crash, và trường `version`/`config_version` được ghi lại 
 | | `manga_cover_separate` | `true` | — |
 | | `manga_page_gap_pt` | `8` | 0 – 64 |
 | | `manhwa_fit_mode` | `auto` | `auto` · `width` · `original` |
-| `region` | `source_language` / `target_language` | `auto` / `vi` | — |
-| | `preferred_plugin` | `""` (plugin đầu tiên phù hợp) | — |
+| `region` | `translate_enabled` | `true` | — (`target_language = "--none--"` tương đương tắt dịch) |
+| | `source_language` / `target_language` | `auto` / `vi` | — |
+| | `model` | `auto` | model ID theo manifest plugin |
+| | `preferred_plugin` / `translation_plugin` | `""` | plugin OCR / Translate ưu tiên (rỗng = auto) |
 | | `job_timeout_s` | `120` | 5 – 900 |
 | | `max_region_pt` | `4096` | 64 – 16 384 |
 | | `show_ocr_overlay` / `show_translation_overlay` | `true` / `true` | — |

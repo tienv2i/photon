@@ -5,12 +5,12 @@ Người dùng cuối: xem [README.md](README.md).
 
 | | |
 |---|---|
-| Phiên bản | `0.1.7-dev` (`main` @ `9603a72`) |
-| Ngôn ngữ | Rust `edition = "2024"`, MSRV `1.95` |
+| Phiên bản | `0.1.7-dev` (`main` @ `eefe01e`) |
+| Ngôn ngữ | Rust `edition = "2024"`, Toolchain `1.100.0` (MSRV `1.95`) |
 | UI | `egui 0.37` + `eframe 0.37` (Glow / OpenGL 3.3+) |
 | Workspace | 31 package: 8 L1 + 5 L2 + 18 L3, **một** `Cargo.toml`, `resolver = "2"` |
-| Baseline test | `cargo test --workspace` → **283 passed / 0 failed** |
-| Cổng CI hôm nay | `check_deps.py` ✅ · `clippy -D warnings` ✅ · `test` ✅ · `cargo fmt --check` ❌ (**T14**, nợ có sẵn) |
+| Baseline test | `cargo test --workspace` → **54 suites, 299 passed / 0 failed** |
+| Cổng CI hôm nay | `check_deps.py` ✅ · `fmt --check` ✅ (`T14`) · `clippy -D warnings` ✅ · `test` ✅ |
 
 ---
 
@@ -495,44 +495,44 @@ cargo test --workspace
 | `verify_viewer_quick_edit_export.py` | Quick Edit stack, export/print, semantic node | headless + GUI |
 | `bench_phase3_storage.py` | Ma trận tmpfs/SSD/HDD/NTFS, đếm `stat` | 4 ổ đĩa thật |
 
-Các script GUI cần cửa sổ **đủ lớn**. Trên VM bị WM thu về ~`529×414`, toolbar auto-hide làm script
-fail — ghi nhận là **giới hạn môi trường**, không phải hồi quy; đánh dấu `[manual]`.
+Các script GUI được bọc `scripts/verify_window_guard.py` (`debug resize` trước khi đo layout; nếu VM/WM
+cố định kích thước quá nhỏ dưới `1024×680`, script tự chuyển `[manual]` skip thay vì fail giả).
 `verify_phase4_open_and_formats.py` cần binary `magick` (ImageMagick).
 
 ### 6.3 Ma trận môi trường
 
 | Môi trường | Trạng thái |
 |---|---|
-| KDE Plasma Wayland (`1.25×`) | ✅ PASS — GUI + benchmark |
+| KDE Plasma Wayland (`1.25×`) | ✅ PASS — GUI + benchmark (`9/9 verify_*.py` PASS) |
 | X11 qua Xwayland (`1.25×`) | ✅ PASS — 3 app |
 | GNOME X11/Wayland mô phỏng (`GDK_SCALE=2`) | ✅ PASS — 0 double-scaling |
-| GNOME Shell thật | ❌ Chưa kiểm |
-| Windows 10/11 native GUI | ❌ Chưa — CI chỉ `cargo check` 9 crate `*-{protocol,core,cli}` |
+| GNOME Shell thật | ⏸ Tạm ngưng kiểm (T11) |
+| Windows 10/11 native GUI | ⏸ Tạm ngưng (T10/T11 — CI check 9 crate `*-{protocol,core,cli}`) |
 | macOS | ❌ Chưa hỗ trợ |
 
 ### 6.4 Baseline hiện tại
 
 ```text
-cargo test --workspace     283 passed / 0 failed
+just check                                        PASS (54 suites / 299 passed / 0 failed)
 python3 scripts/check_deps.py                     PASS
-cargo clean + install-dev all --with-headless     7m39s, exit 0
+verify_*.py (9 scripts trên bản dev)              9/9 PASS
 ```
 
 ---
 
 ## 7. Quy ước code
 
-### 7.1 Chín luật UI (`comp-egui-kit`)
+### 7.1 13 Luật UI (`comp-egui-kit` — chi tiết trong [`AGENTS.md`](AGENTS.md) §4)
 
 1. `segmented_control` cho **2–3** tuỳ chọn ngang cấp; `ComboBox` khi **≥ 4** mục hoặc có `Custom…`.
-2. Settings là grid 2 cột; mọi ô value/toggle canh **một mép phải chung**.
+2. Settings là grid 2 cột (`DEFAULT_SETTINGS_WIDTH = 620.0 pt`); mọi ô value/toggle canh **một mép phải chung**; tab Settings đồng bộ cả Tab `Plugins`.
 3. Chọn màu: **một** dropdown duy nhất; `Custom…` mở `color_picker_dialog`, hiển thị `Custom #RRGGBB`.
 4. Quick Actions: `dual_list_organizer_with_priority` (`Add >` / `< Remove` / `↑` `↓` / `Pin`).
-5. Modal: backdrop `Order::Middle` dưới dialog `Order::Foreground`; resize chỉ qua góc dưới phải.
-6. Popover: truyền `trigger_rect` (bấm 1 mở, bấm 2 đóng), `trailing_check: true`.
-7. Footer dialog: `DialogFooterSpec::restore_ok_cancel_apply` → `Restore Default --- OK | Cancel | Apply`.
-8. Mọi widget chỉ sửa `draft`; chỉ `Apply`/`OK` mới commit. `Cancel` không để rò giá trị.
-9. Spacing/border theo app ở §7.2.
+5. Modal: backdrop `Order::Middle` dưới dialog `Order::Foreground`; modal con ở `Order::Tooltip`; resize chỉ qua góc dưới phải.
+6. Popover Options: truyền `trigger_rect` (bấm 1 mở, bấm 2 đóng), `trailing_check: true`, các menu Options 3 app thống nhất `stay_open_ids: &[]` (tự động đóng sau khi chọn).
+7. Footer dialog: `DialogFooterSpec::restore_ok_cancel_apply` → `Restore Default --- OK | Cancel | Apply` (đồng bộ `.with_enabled(can_confirm)`).
+8. Mọi widget chỉ sửa `draft`; chỉ `Apply`/`OK` mới commit. `Cancel`/`Esc` không để rò giá trị; `fixed_height` ổn định giữa các tab/mode.
+9. Spacing/border theo app ở §7.2; tách `id_salt` ổn định khỏi `title`, không `return` sớm giữa dialog body, trả `dialog_rect` thật cho `ui-tree`.
 
 ### 7.2 Spacing & màu theo app
 

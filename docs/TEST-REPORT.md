@@ -214,5 +214,25 @@ Kiểm chứng căn chỉnh **`AutoFit` Startup Window Sizing trên KDE Plasma W
    `rustfmt` sạch.
 
 > Các mục §2–§11 là benchmark lịch sử đo trên máy có WM đủ lớn (KDE Wayland `1.25×`). Trên VM bị WM
-> thu nhỏ (`~529×414`), một số script GUI fail do toolbar overflow/auto-hide — ghi nhận là **giới hạn
-> môi trường**, không phải hồi quy. `verify_phase4_open_and_formats.py` cần thêm binary `magick`.
+> thu nhỏ (`~529×414`), `verify_window_guard.py` (`T12`) thử `debug resize` và chuyển sang `[manual]`
+> skip nếu compositor từ chối thay vì fail giả.
+
+---
+
+## 13. Kết quả kiểm chứng sau Đợt T1–T5, T12, T14–T23 (`0.1.7-dev`, `eefe01e`, bản `dev`) — 2026-12-01
+
+| Kiểm chứng | Lệnh | Kết quả |
+|---|---|---|
+| Cổng đầy đủ workspace (`4/4`) | `just check` (`check_deps.py` + `cargo fmt --all -- --check` + `cargo clippy --workspace --all-targets -- -D warnings` + `cargo test --workspace`) | **PASS** — `18` crate L3 đạt 100% ranh giới; `0` warning clippy; `fmt --check` sạch theo `rust-toolchain.toml` (`1.100.0`); **54 suites, 299 passed / 0 failed / 0 ignored** |
+| Build 3 app dev + headless (`9` binaries) | `just build viewer --with-headless && just build manager --with-headless && just build editor --with-headless` | **PASS** |
+| E2E & Benchmarks (`verify_e2e_and_bench.py`) | `python3 scripts/verify_e2e_and_bench.py` | **PASS** — Scenario A/B/C/D + `16` MCP tools + 10-run headless/GUI (`replay_divergences=0`, `ui_tree_node_count=33`) |
+| Formats, `strace` & AutoFit (`verify_phase4_open_and_formats.py`) | `python3 scripts/verify_phase4_open_and_formats.py` | **PASS** — 21 nhóm / 61 đuôi / 48 MIME, `os_font_cache_opens=0`, `libheif_loaded_during_png_open=false`, `autofit=1258×918` |
+| Tiled LOD & Huge Streaming (`verify_phase5_glow_tiled_lod.py`) | `python3 scripts/verify_phase5_glow_tiled_lod.py` | **PASS** — `1080p single_texture`, `6000×4000 tiled_lod`, `20000×3000` panorama, `16384×16384 streamed_overview` |
+| Reader Modes & Color Panel (`verify_phase6_ux_reader_modes.py`) | `python3 scripts/verify_phase6_ux_reader_modes.py` | **PASS** |
+| Manager GUI & Disk Cache (`verify_phase7_manager.py`) | `python3 scripts/verify_phase7_manager.py` | **PASS** |
+| Containers `.cbz`/`.pdf`, Options Auto-Close & Quick Actions (`verify_phase8_containers_and_streaming.py`) | `python3 scripts/verify_phase8_containers_and_streaming.py` | **PASS** |
+| Editor Core, `.ora` & GUI (`verify_phase9_editor.py`) | `python3 scripts/verify_phase9_editor.py` | **PASS** — `idle_gpu_uploads=0`, `pan_zoom_recomposite_delta=0`, Settings footer `Restore \| OK \| Cancel \| Apply` |
+| Viewer OCR & Translate (`verify_viewer_ocr_translate.py`) | `python3 scripts/verify_viewer_ocr_translate.py` | **PASS** — headless + GUI IPC + redesigned `[Region \| Pointer]` & auto-close menu |
+| Viewer Quick Edit / Export / Print (`verify_viewer_quick_edit_export.py`) | `python3 scripts/verify_viewer_quick_edit_export.py` | **PASS** — headless PNG/PDF + GUI `btn-qe-*` stack/export/print |
+
+> Mục còn giữ `[manual]`: marquee drag bằng chuột thật trên canvas, queue máy in CUPS vật lý, Save-As hệ thống, và kiểm chứng GNOME Shell thật / Windows native (`T10`/`T11` đang tạm ngưng).

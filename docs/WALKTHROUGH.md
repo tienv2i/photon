@@ -9,6 +9,8 @@ bằng `python3 scripts/archive_walkthrough.py` (ngưỡng mặc định `220` d
 
 ---
 
+- Lịch sử các phase trước đã được lưu trữ tại: [docs/archive/walkthrough-archive.md](archive/walkthrough-archive.md)
+
 ## Phase 10.5 — Chuẩn hoá tài liệu & Baseline `0.1.7-dev` trên `main` (`0.1.7-dev`)
 
 - **Ngày**: 2026-12-01 · **Nhánh**: `main` @ `9603a72`

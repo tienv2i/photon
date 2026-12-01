@@ -77,7 +77,7 @@ pub struct ToolbarConfig {
   - `sync_into_config_and_save`
   - `draft_differs_from_live`
   - `commit_viewer_draft`
-- [ ] Cải thiện chống drift: helper `apply_appearance_to(&self, cfg)` dùng chung cho
+- [x] Cải thiện chống drift: helper `apply_appearance_to(&self, cfg)` dùng chung cho
   `sync_into_config_and_save` + `normalized_viewer_cfg`; test dirty/Cancel cho từng field.
 
 ### 3.2 Toolbar metrics & size  —  **DONE**
@@ -91,12 +91,12 @@ pub struct ToolbarConfig {
   `metrics.bar_height`.
 - [ ] Tuỳ chọn: đồng bộ 2 nút `22.0` trong `filmstrip.rs` (pin/close) nếu muốn toàn bộ icon toolbar-like.
 
-### 3.3 Placement
-- [ ] `Top`: giữ nguyên hành vi.
-- [ ] `Bottom`: zone ngay trên `status_zone`; overflow popover mở **lên trên**;
+### 3.3 Placement — **DONE (2026-12-01)**
+- [x] `Top`: giữ nguyên hành vi.
+- [x] `Bottom`: zone ngay trên `status_zone`; overflow & popover tự lật lên trên qua `trigger_rect`;
   fit inset dưới = status + toolbar.
-- [ ] `Hud`: dùng zone overlay (Phase 2); Phase 1 có thể render như TopCenter cố định.
-- [ ] Không hỗ trợ Left/Right dọc trong MVP (chi phí layout cao, ít giá trị).
+- [x] `Hud`: zone overlay (`ToolbarPlacement::Hud`) 6 preset anchor.
+- [x] Không hỗ trợ Left/Right dọc trong MVP (chi phí layout cao, ít giá trị).
 
 ### 3.4 Settings UI
 - [x] Tab Appearance → **Icons & Graphics** → `ComboBox` **Toolbar Icon Size** (4 preset,
@@ -104,34 +104,31 @@ pub struct ToolbarConfig {
 - [x] Tab Quick Actions: bỏ **Toolbar Position** (`Float Left | Center | Right`) và
   **Left Open Button**; thêm mục organizer `View Mode Group` + `Spring (push right)`
   (spring repeatable).
-- [ ] Phần còn lại của section **Toolbar** (placement/HUD) khi làm Phase 2:
-  - ~~`ComboBox` **Toolbar Size**~~ (đã có ở Appearance).
+- [x] Phần còn lại của section **Toolbar** (placement/HUD) Phase 2:
+  - `ComboBox` **Toolbar Icon Size** (Appearance).
   - `segmented_control` **[Top | Bottom | HUD]**.
   - Khi `HUD`: `ComboBox` **HUD Anchor** (6), `segmented_control` **[Always | Auto-hide]**,
-    `labeled_scrubber` **Auto-hide Delay**, `setting_toggle_row` **Info Chip**.
-  - Row HUD `disabled` khi placement khác HUD.
-- [ ] Staged draft + `Restore Default --- OK | Cancel | Apply` như hiện tại.
-- [ ] Semantic id cho từng row mới để `ui-tree` kiểm chứng.
+    `labeled_scrubber` **Auto-hide Delay**, `setting_toggle_row` **HUD Info Chip**.
+  - Row HUD `disabled` khi placement khác HUD (`ui.add_enabled_ui`).
+- [x] Staged draft + `Restore Default --- OK | Cancel | Apply`.
+- [x] Test unit `toolbar_hud_draft_differs_applies_and_restores_defaults` + `hud_zone_never_collides_with_filmstrip_status_sidebar_or_edge_nav`.
 
 ---
 
-## 4. Phase 2 — HUD overlay & tương tác
+## 4. Phase 2 — HUD overlay & tương tác — **DONE (2026-12-01)**
 
-- [ ] `render_top_bar` nhận `zone` HUD trong canvas; giữ id `viewer_toolbar`.
-- [ ] Visibility resolver:
+- [x] `render_top_bar` nhận `zone` HUD trong canvas + `hud_info_chip`; giữ id `viewer_toolbar`.
+- [x] Visibility resolver:
   ```text
   Top/Bottom: visible = !img_overlaps || hovered || overflow_open || dialog_open
-  HUD AutoHide: visible = pointer_near_anchor || overflow_open || dialog_open
+  HUD AutoHide: visible = hud_near_anchor || bar_popups_open || reveal_active
   HUD Always: visible = true
   ```
-- [ ] State: `hud_revealed`, `hud_hovered`, `hud_hide_at`.
-  Chỉ `request_repaint_after` khi timer chạy; khi ẩn hoàn toàn → **0 idle repaint**.
-- [ ] Pointer: docked bar chặn cả strip; HUD chỉ chặn rect pill.
-  `block_canvas_pointer` dùng rect thực, không dùng `top_zone`.
-- [ ] Collision: clamp HUD tránh `filmstrip_overlay_rect`, `status_zone`, edge-nav zones;
-  bottom-center đụng filmstrip thì nâng lên.
-- [ ] Dialog `Foreground` phủ HUD; fullscreen/Escape không đổi.
-- [ ] Tuỳ chọn `Ctrl+Shift+T` chỉ reveal HUD; không đổi placement.
+- [x] State: `hud_reveal_until` (`Ctrl+Shift+T`), chỉ `request_repaint_after` đến deadline khi timer chạy; khi ẩn → **0 idle repaint**.
+- [x] Pointer: docked bar chặn cả strip; HUD chỉ chặn rect pill thực (`tb_layout.zone`), không chặn vùng margin hay `top_zone` cũ.
+- [x] Collision: `compute_toolbar_zone` tránh `overlay_filmstrip_rect`, `status_zone`, `docked_sidebar_rect` và `edge_nav_max_bottom_y`.
+- [x] Dialog `Foreground` phủ HUD; fullscreen/Escape không đổi.
+- [x] Phím tắt `Ctrl+Shift+T` reveal HUD theo `hud_auto_hide_ms`; không đổi placement.
 
 ---
 

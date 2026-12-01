@@ -55,7 +55,7 @@ pub use plugin_ui::{
     PluginSettingsModalOutcome, PluginsTabControllerOutcome, PluginsTabOutcome, param_control,
     param_widget_id, plugin_catalog_row, plugin_job_progress_row, plugin_result_card,
     plugin_settings_dialog, plugins_management_section, render_plugin_detail_modal_step,
-    render_plugins_tab_step,
+    render_plugins_tab_step, request_open_plugin_settings_modal,
 };
 pub use settings_shared::{
     AppearanceSectionOptions, AppearanceSectionOutcome, CommonUiPrefs, CompanionAppField,

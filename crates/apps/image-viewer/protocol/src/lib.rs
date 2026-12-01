@@ -31,10 +31,10 @@ pub use edit::{
 };
 pub use plugin::{
     MAX_SNAPSHOT_BYTES, MAX_SNAPSHOT_EDGE, MIN_REGION_EDGE_PT, PREVIEW_DEBOUNCE_MS,
-    PREVIEW_MOVE_EPSILON_PT, RegionJobRequest, RegionJobStatus, RegionToolKind, RegionToolState,
-    VIEWER_HOST_CAPABILITIES, ViewerOcrBlock, ViewerPluginCatalog, ViewerPluginParam,
-    ViewerPluginSummary, ViewerRegionOperation, ViewerRegionResult, ViewerRejectedPlugin,
-    ViewerTranslation,
+    PREVIEW_MOVE_EPSILON_PT, RegionJobRequest, RegionJobStatus, RegionOverlayEntry, RegionToolKind,
+    RegionToolState, VIEWER_HOST_CAPABILITIES, ViewerOcrBlock, ViewerPluginCatalog,
+    ViewerPluginParam, ViewerPluginSummary, ViewerRegionOperation, ViewerRegionResult,
+    ViewerRejectedPlugin, ViewerTranslation,
 };
 
 pub const VIEWER_APP_SLUG: &str = "photon-image-viewer";
@@ -120,6 +120,12 @@ pub struct ViewerState {
     /// Latest committed region result (cleared on image change).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub region_result: Option<ViewerRegionResult>,
+    /// Multi-region OCR/Translate overlays for the current image.
+    #[serde(default)]
+    pub region_entries: Vec<RegionOverlayEntry>,
+    /// Currently selected region entry shown in the OCR/Translate sidebar boxes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_region_id: Option<String>,
     /// Live job status for the sidebar progress row.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub region_job: Option<RegionJobStatus>,
@@ -173,6 +179,8 @@ impl Default for ViewerState {
             region_tool: RegionToolState::Inactive,
             region_tool_kind: RegionToolKind::default(),
             region_result: None,
+            region_entries: Vec::new(),
+            selected_region_id: None,
             region_job: None,
             region_show_ocr: true,
             region_show_translation: true,
@@ -317,8 +325,20 @@ pub enum ViewerCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         job_id: Option<String>,
     },
-    /// Clear the committed result + overlay boxes.
+    /// Clear all committed region entries, overlay boxes, and active result.
     ClearRegionResult,
+    /// Select an existing region entry so its OCR/translation populates the sidebar & highlight.
+    SelectRegionEntry {
+        region_id: String,
+    },
+    /// Toggle an individual region overlay's canvas visibility (eye icon).
+    ToggleRegionEntryVisibility {
+        region_id: String,
+    },
+    /// Remove a single region entry from the current image.
+    RemoveRegionEntry {
+        region_id: String,
+    },
     /// Patch OCR/Translate options (languages, live policy, overlay toggles).
     SetRegionOptions {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -393,6 +413,9 @@ impl ProtocolCommand for ViewerCommand {
             Self::RunRegionJob { .. } => "run_region_job",
             Self::CancelRegionJob { .. } => "cancel_region_job",
             Self::ClearRegionResult => "clear_region_result",
+            Self::SelectRegionEntry { .. } => "select_region_entry",
+            Self::ToggleRegionEntryVisibility { .. } => "toggle_region_entry_visibility",
+            Self::RemoveRegionEntry { .. } => "remove_region_entry",
             Self::SetRegionOptions { .. } => "set_region_options",
             Self::ApplyEditStep { .. } => "apply_edit_step",
             Self::ApplyEdits { .. } => "apply_edits",

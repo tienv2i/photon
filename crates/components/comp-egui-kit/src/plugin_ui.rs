@@ -1066,7 +1066,22 @@ pub struct PluginsTabControllerOutcome {
 #[derive(Debug, Clone, Default)]
 struct PluginModalSessionState {
     open_plugin_id: Option<String>,
+    pending_open_plugin_id: Option<String>,
     draft_params: Vec<PluginParamField>,
+}
+
+/// Request that the level-2 Per-Plugin Settings modal open automatically for `plugin_id`
+/// on the next `render_plugin_detail_modal_step` frame once Settings discovers `plugin_id`.
+pub fn request_open_plugin_settings_modal(ctx: &egui::Context, plugin_id: impl Into<String>) {
+    let sess_id = Id::unique("photon_plugins_settings_modal_session");
+    let pid = plugin_id.into();
+    ctx.data_mut(|d| {
+        let mut sess = d
+            .get_temp::<PluginModalSessionState>(sess_id)
+            .unwrap_or_default();
+        sess.pending_open_plugin_id = (!pid.trim().is_empty()).then_some(pid);
+        d.insert_temp(sess_id, sess);
+    });
 }
 
 /// Handle the open level-2 (`Order::Tooltip`) per-plugin settings modal BEFORE the parent Settings
@@ -1085,6 +1100,14 @@ pub fn render_plugin_detail_modal_step(
         ctx.data(|d| d.get_temp::<PluginModalSessionState>(sess_id))
             .unwrap_or_default()
     };
+
+    if let Some(pending_pid) = sess.pending_open_plugin_id.clone()
+        && let Some(entry) = plugins.iter().find(|p| p.id == pending_pid)
+    {
+        sess.open_plugin_id = Some(pending_pid);
+        sess.pending_open_plugin_id = None;
+        sess.draft_params = entry.params.clone();
+    }
 
     if let Some(pid) = sess.open_plugin_id.clone() {
         if let Some(entry) = plugins.iter().find(|p| p.id == pid) {

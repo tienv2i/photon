@@ -259,6 +259,12 @@ impl PluginHost {
                         default: param.default.clone(),
                     })
                     .collect(),
+                models: plugin
+                    .manifest
+                    .models
+                    .iter()
+                    .map(|m| m.id.clone())
+                    .collect(),
             };
             summaries.push(summary.clone());
             resolved.push(ResolvedPlugin {
@@ -379,7 +385,13 @@ impl PluginHost {
         self.next_job += 1;
         self.latest_generation = self.next_job;
         let job_id = format!("region-job-{}", self.next_job);
-        let region_id = format!("region-{}", self.next_job);
+        let region_id = request
+            .target_region_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("region-{}", self.next_job));
 
         let (width, height, pixels) =
             snapshot.crop_to_png(request.x, request.y, request.width, request.height)?;
@@ -971,6 +983,7 @@ mod tests {
             canvas_width: 0.0,
             canvas_height: 0.0,
             preview: false,
+            target_region_id: None,
         }
     }
 

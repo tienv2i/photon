@@ -449,6 +449,7 @@ pub struct ViewerCore {
     /// Pending snapshot request assembled during dispatch (decoder runs off-thread).
     pending_region_job: Option<PendingRegionJob>,
     plugin_tick_inflight: bool,
+    next_region_seq: u64,
 }
 
 impl Drop for ViewerCore {
@@ -534,6 +535,7 @@ impl ViewerCore {
             plugin_snapshot_root: opts.plugin_snapshot_root.unwrap_or_else(std::env::temp_dir),
             pending_region_job: None,
             plugin_tick_inflight: false,
+            next_region_seq: 0,
         }
     }
 
@@ -833,14 +835,94 @@ impl ViewerCore {
         self.pending_region_job = None;
         self.plugins.reset_for_image_change();
         if self.state.region_result.is_none()
+            && self.state.region_entries.is_empty()
+            && self.state.selected_region_id.is_none()
             && self.state.region_job.is_none()
             && self.state.region_tool.is_inactive()
         {
             return;
         }
         self.state.region_result = None;
+        self.state.region_entries.clear();
+        self.state.selected_region_id = None;
         self.state.region_job = None;
         self.state.region_tool = RegionToolState::Inactive;
+    }
+
+    fn ensure_region_entry_for_request(&mut self, clean: &mut RegionJobRequest) -> String {
+        let reuse_id = clean
+            .target_region_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .filter(|id| self.state.region_entries.iter().any(|e| e.region_id == *id))
+            .map(str::to_owned);
+        let region_id = match reuse_id {
+            Some(id) => id,
+            None => {
+                self.next_region_seq = self.next_region_seq.wrapping_add(1);
+                format!("region-{}", self.next_region_seq)
+            }
+        };
+        clean.target_region_id = Some(region_id.clone());
+        if let Some(existing) = self
+            .state
+            .region_entries
+            .iter_mut()
+            .find(|e| e.region_id == region_id)
+        {
+            existing.x = clean.x;
+            existing.y = clean.y;
+            existing.width = clean.width;
+            existing.height = clean.height;
+            existing.status = RegionJobStatus::Queued;
+            existing.error_message = None;
+        } else {
+            self.state
+                .region_entries
+                .push(viewer_protocol::RegionOverlayEntry {
+                    region_id: region_id.clone(),
+                    x: clean.x,
+                    y: clean.y,
+                    width: clean.width,
+                    height: clean.height,
+                    result: viewer_protocol::ViewerRegionResult {
+                        region_id: region_id.clone(),
+                        operation: clean.operation,
+                        ..Default::default()
+                    },
+                    visible: true,
+                    status: RegionJobStatus::Queued,
+                    error_message: None,
+                });
+        }
+        self.state.selected_region_id = Some(region_id.clone());
+        region_id
+    }
+
+    fn sync_region_entry_outcome(
+        &mut self,
+        region_id: &str,
+        status: &RegionJobStatus,
+        projected: Option<&viewer_protocol::ViewerRegionResult>,
+        error_msg: Option<&str>,
+    ) {
+        if let Some(entry) = self
+            .state
+            .region_entries
+            .iter_mut()
+            .find(|e| e.region_id == region_id)
+        {
+            entry.status = status.clone();
+            entry.error_message = error_msg.map(str::to_owned);
+            if let Some(res) = projected {
+                entry.result = res.clone();
+            }
+        }
+        if let Some(res) = projected {
+            self.state.region_result = Some(res.clone());
+            self.state.selected_region_id = Some(region_id.to_owned());
+        }
     }
 
     fn decode_budget(&self) -> DecodeBudget {
@@ -1772,7 +1854,7 @@ impl AppCore for ViewerCore {
                 )
             }
             ViewerCommand::RunRegionJob { request } => {
-                let clean = request.sanitized();
+                let mut clean = request.sanitized();
                 if clean.is_degenerate() {
                     return CommandResponse::failed(
                         envelope.id,
@@ -1798,6 +1880,9 @@ impl AppCore for ViewerCore {
                         ProtocolError::new(ERR_NOT_READY, "image content is not ready"),
                     );
                 };
+                if !clean.preview {
+                    let _ = self.ensure_region_entry_for_request(&mut clean);
+                }
                 let materials = viewer_protocol::plugin::RegionJobMaterials {
                     request: clean.clone(),
                     document_id,
@@ -1856,6 +1941,14 @@ impl AppCore for ViewerCore {
                 if cancelled || self.state.region_job.is_some() {
                     self.state.region_job = Some(RegionJobStatus::Cancelled);
                     self.state.region_tool = RegionToolState::Inactive;
+                    if let Some(sel) = self.state.selected_region_id.clone() {
+                        self.sync_region_entry_outcome(
+                            &sel,
+                            &RegionJobStatus::Cancelled,
+                            None,
+                            None,
+                        );
+                    }
                 }
                 self.state.revision += 1;
                 CommandResponse::accepted(
@@ -1907,10 +2000,60 @@ impl AppCore for ViewerCore {
             ViewerCommand::ClearRegionResult => {
                 self.plugins.cancel(None);
                 self.state.region_result = None;
+                self.state.region_entries.clear();
+                self.state.selected_region_id = None;
                 self.state.region_job = None;
                 self.state.region_tool = RegionToolState::Inactive;
                 self.state.revision += 1;
                 CommandResponse::accepted(envelope.id, self.state.revision, "region-result-cleared")
+            }
+            ViewerCommand::SelectRegionEntry { region_id } => {
+                if let Some(entry) = self
+                    .state
+                    .region_entries
+                    .iter()
+                    .find(|e| e.region_id == region_id)
+                {
+                    self.state.selected_region_id = Some(entry.region_id.clone());
+                    self.state.region_result = (!entry.result.ocr_blocks.is_empty()
+                        || !entry.result.translations.is_empty())
+                    .then(|| entry.result.clone());
+                    self.state.revision += 1;
+                }
+                CommandResponse::completed(envelope.id, self.state.revision)
+            }
+            ViewerCommand::ToggleRegionEntryVisibility { region_id } => {
+                if let Some(entry) = self
+                    .state
+                    .region_entries
+                    .iter_mut()
+                    .find(|e| e.region_id == region_id)
+                {
+                    entry.visible = !entry.visible;
+                    self.state.revision += 1;
+                }
+                CommandResponse::completed(envelope.id, self.state.revision)
+            }
+            ViewerCommand::RemoveRegionEntry { region_id } => {
+                let prev_len = self.state.region_entries.len();
+                self.state
+                    .region_entries
+                    .retain(|e| e.region_id != region_id);
+                if self.state.region_entries.len() != prev_len {
+                    if self.state.selected_region_id.as_deref() == Some(region_id.as_str()) {
+                        if let Some(last) = self.state.region_entries.last() {
+                            self.state.selected_region_id = Some(last.region_id.clone());
+                            self.state.region_result = (!last.result.ocr_blocks.is_empty()
+                                || !last.result.translations.is_empty())
+                            .then(|| last.result.clone());
+                        } else {
+                            self.state.selected_region_id = None;
+                            self.state.region_result = None;
+                        }
+                    }
+                    self.state.revision += 1;
+                }
+                CommandResponse::completed(envelope.id, self.state.revision)
             }
             ViewerCommand::ApplyEditStep { op } => {
                 let Some(op) = op.sanitized() else {
@@ -2509,10 +2652,14 @@ impl ViewerCore {
 
     fn fail_region_job(&mut self, message: &str, reset_tool: bool) {
         self.plugin_tick_inflight = false;
-        self.state.region_job = Some(RegionJobStatus::Failed {
+        let status = RegionJobStatus::Failed {
             code: "region_unavailable".to_owned(),
             message: message.to_owned(),
-        });
+        };
+        self.state.region_job = Some(status.clone());
+        if let Some(sel) = self.state.selected_region_id.clone() {
+            self.sync_region_entry_outcome(&sel, &status, None, Some(message));
+        }
         self.state.region_tool = if reset_tool {
             RegionToolState::Inactive
         } else {
@@ -2566,20 +2713,37 @@ impl ViewerCore {
                 let status = match outcome {
                     plugin_host::JobOutcome::Result(result) => {
                         let projected = self.plugins.project(&job_id, &region_id, &result);
-                        self.state.region_result = Some(projected);
+                        self.state.region_result = Some(projected.clone());
                         self.state.region_tool = RegionToolState::ShowingResult {
                             job_id: job_id.clone(),
                         };
+                        self.sync_region_entry_outcome(
+                            &region_id,
+                            &RegionJobStatus::Done,
+                            Some(&projected),
+                            None,
+                        );
                         RegionJobStatus::Done
                     }
                     plugin_host::JobOutcome::Failed { code, message } => {
                         self.state.region_tool = RegionToolState::Error {
                             message: message.clone(),
                         };
-                        RegionJobStatus::Failed { code, message }
+                        let status = RegionJobStatus::Failed {
+                            code,
+                            message: message.clone(),
+                        };
+                        self.sync_region_entry_outcome(&region_id, &status, None, Some(&message));
+                        status
                     }
                     plugin_host::JobOutcome::Cancelled => {
                         self.state.region_tool = RegionToolState::Inactive;
+                        self.sync_region_entry_outcome(
+                            &region_id,
+                            &RegionJobStatus::Cancelled,
+                            None,
+                            None,
+                        );
                         RegionJobStatus::Cancelled
                     }
                 };
@@ -2607,15 +2771,19 @@ impl ViewerCore {
         request: &RegionJobRequest,
         snapshot: &dyn plugin_host::RegionSnapshotSource,
     ) -> Result<viewer_protocol::ViewerRegionResult, String> {
+        let mut clean = request.sanitized();
+        if !clean.preview {
+            let _ = self.ensure_region_entry_for_request(&mut clean);
+        }
         let materials = viewer_protocol::plugin::RegionJobMaterials {
-            request: request.sanitized(),
+            request: clean.clone(),
             document_id: self.state.current_path.clone().unwrap_or_default(),
             page_index: self.state.current_index.unwrap_or(0),
             orientation_applied: true,
             virtual_entry: self.current_entry_is_virtual(),
         };
         let job_id = self.plugins.start_region_job(
-            request,
+            &clean,
             &materials,
             snapshot,
             self.state.content_generation,
@@ -2640,6 +2808,12 @@ impl ViewerCore {
                                 job_id: job_id.clone(),
                             };
                             self.state.region_job = Some(RegionJobStatus::Done);
+                            self.sync_region_entry_outcome(
+                                &region_id,
+                                &RegionJobStatus::Done,
+                                Some(&projected),
+                                None,
+                            );
                             self.state.revision += 1;
                             return Ok(projected);
                         }
@@ -2647,13 +2821,21 @@ impl ViewerCore {
                             self.state.region_tool = RegionToolState::Error {
                                 message: message.clone(),
                             };
-                            RegionJobStatus::Failed {
+                            let st = RegionJobStatus::Failed {
                                 code: code.clone(),
                                 message: message.clone(),
-                            }
+                            };
+                            self.sync_region_entry_outcome(&region_id, &st, None, Some(&message));
+                            st
                         }
                         plugin_host::JobOutcome::Cancelled => {
                             self.state.region_tool = RegionToolState::Inactive;
+                            self.sync_region_entry_outcome(
+                                &region_id,
+                                &RegionJobStatus::Cancelled,
+                                None,
+                                None,
+                            );
                             RegionJobStatus::Cancelled
                         }
                     };
@@ -3124,6 +3306,7 @@ mod tests {
                 canvas_width: 50.0,
                 canvas_height: 50.0,
                 preview: false,
+                target_region_id: None,
             };
             let resp = core.dispatch(Envelope::new(
                 id,
@@ -3192,6 +3375,7 @@ mod tests {
             canvas_width: 30.0,
             canvas_height: 40.0,
             preview: false,
+            target_region_id: None,
         };
         let a = viewer_protocol::plugin::RegionJobJournalEntry::from_request(
             &request, "page.png", 0, 1, false,
@@ -3326,6 +3510,7 @@ mod tests {
                 canvas_width: 100.0,
                 canvas_height: 100.0,
                 preview: false,
+                target_region_id: None,
             };
             let run = core.apply_sync_for_replay(Envelope::new(
                 "run",
@@ -3369,6 +3554,114 @@ mod tests {
                 .map(|r| r.ocr_blocks.len()),
             Some(1)
         );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn multi_region_entries_support_select_visibility_retry_and_remove() {
+        let tmp = std::env::temp_dir().join(format!(
+            "photon-multi-region-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let page = write_test_png(&tmp.join("in"));
+        let frames = SharedFrameStore::new();
+        let mut core = ViewerCore::new(DecodeLimits::default(), frames.clone(), None);
+        let open = core.apply_sync_for_replay(Envelope::new(
+            "open",
+            ClientKind::Cli,
+            ViewerCommand::Open {
+                path: page.to_string_lossy().into_owned(),
+            },
+        ));
+        assert!(open.ok);
+        let frame = frames.latest().expect("frame");
+        let source = plugin_host::FrameSnapshotSource::new(
+            frame.image.width,
+            frame.image.height,
+            frame.image.rgba8.clone(),
+            None,
+        );
+
+        with_fixture_plugin_dirs(|| {
+            let mut req1 = RegionJobRequest {
+                operation: viewer_protocol::ViewerRegionOperation::Ocr,
+                plugin_id: None,
+                params: Default::default(),
+                x: 0.05,
+                y: 0.05,
+                width: 0.3,
+                height: 0.2,
+                layout: "single".to_owned(),
+                canvas_x: 0.0,
+                canvas_y: 0.0,
+                canvas_width: 100.0,
+                canvas_height: 100.0,
+                preview: false,
+                target_region_id: None,
+            };
+            let _ = core.run_region_job_blocking(&req1, &source).expect("r1");
+            req1.x = 0.5;
+            let _ = core.run_region_job_blocking(&req1, &source).expect("r2");
+
+            assert_eq!(core.state().region_entries.len(), 2);
+            let id1 = core.state().region_entries[0].region_id.clone();
+            let id2 = core.state().region_entries[1].region_id.clone();
+            assert_eq!(
+                core.state().selected_region_id.as_deref(),
+                Some(id2.as_str())
+            );
+
+            // Select region 1 cleanly
+            let sel = core.dispatch(Envelope::new(
+                "sel-1",
+                ClientKind::Cli,
+                ViewerCommand::SelectRegionEntry {
+                    region_id: id1.clone(),
+                },
+            ));
+            assert!(sel.ok);
+            assert_eq!(
+                core.state().selected_region_id.as_deref(),
+                Some(id1.as_str())
+            );
+
+            // Toggle visibility on region 1
+            core.dispatch(Envelope::new(
+                "eye-1",
+                ClientKind::Cli,
+                ViewerCommand::ToggleRegionEntryVisibility {
+                    region_id: id1.clone(),
+                },
+            ));
+            assert!(!core.state().region_entries[0].visible);
+
+            // Retry region 1 in-place
+            let mut retry_req = req1.clone();
+            retry_req.target_region_id = Some(id1.clone());
+            retry_req.operation = viewer_protocol::ViewerRegionOperation::OcrTranslate;
+            let _ = core
+                .run_region_job_blocking(&retry_req, &source)
+                .expect("retry r1");
+            assert_eq!(core.state().region_entries.len(), 2);
+            assert_eq!(
+                core.state().selected_region_id.as_deref(),
+                Some(id1.as_str())
+            );
+
+            // Remove region 1 -> selects remaining region 2
+            core.dispatch(Envelope::new(
+                "rm-1",
+                ClientKind::Cli,
+                ViewerCommand::RemoveRegionEntry { region_id: id1 },
+            ));
+            assert_eq!(core.state().region_entries.len(), 1);
+            assert_eq!(
+                core.state().selected_region_id.as_deref(),
+                Some(id2.as_str())
+            );
+        });
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

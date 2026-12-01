@@ -38,6 +38,16 @@ impl RegionSelection {
         }
     }
 
+    pub fn from_entry(entry: &viewer_protocol::RegionOverlayEntry) -> Self {
+        Self {
+            x: entry.x,
+            y: entry.y,
+            width: entry.width,
+            height: entry.height,
+            canvas: Rect::NOTHING,
+        }
+    }
+
     /// Rebuild a runnable request with the current operation, plugin, and language options.
     pub fn request(
         self,
@@ -46,14 +56,27 @@ impl RegionSelection {
         config: &RegionOcrConfig,
         params: &std::collections::BTreeMap<String, serde_json::Value>,
     ) -> RegionJobRequest {
+        self.request_for_region(operation, plugin_id, config, params, None)
+    }
+
+    pub fn request_for_region(
+        self,
+        operation: ViewerRegionOperation,
+        plugin_id: Option<String>,
+        config: &RegionOcrConfig,
+        params: &std::collections::BTreeMap<String, serde_json::Value>,
+        target_region_id: Option<String>,
+    ) -> RegionJobRequest {
         let mut merged: std::collections::BTreeMap<String, serde_json::Value> = params.clone();
         // Config languages are the baseline; explicit manifest edits in `params` win.
         merged
             .entry("source_language".to_owned())
             .or_insert_with(|| serde_json::json!(config.source_language));
-        merged
-            .entry("target_language".to_owned())
-            .or_insert_with(|| serde_json::json!(config.target_language));
+        if config.translate_enabled {
+            merged
+                .entry("target_language".to_owned())
+                .or_insert_with(|| serde_json::json!(config.target_language));
+        }
         if !config.ocr_model.is_empty() {
             merged
                 .entry("model".to_owned())
@@ -73,6 +96,7 @@ impl RegionSelection {
             canvas_width: self.canvas.width(),
             canvas_height: self.canvas.height(),
             preview: false,
+            target_region_id,
         }
         .sanitized()
     }

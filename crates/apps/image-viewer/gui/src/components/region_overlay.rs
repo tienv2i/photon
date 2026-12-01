@@ -19,9 +19,19 @@ const TRANSLATION_MASK_FILL: Color32 = Color32::from_rgba_premultiplied(18, 26, 
 const TRANSLATION_STROKE: Color32 = Color32::from_rgb(120, 230, 160);
 const MASK_TEXT_COLOR: Color32 = Color32::from_rgb(245, 246, 248);
 
+/// One region frame box already projected into canvas space.
+#[derive(Debug, Clone)]
+pub struct OverlayRegionFrame {
+    pub region_id: String,
+    pub index_one_based: usize,
+    pub rect: Rect,
+    pub selected: bool,
+}
+
 /// One result box already projected into canvas space.
 #[derive(Debug, Clone)]
 pub struct OverlayBox {
+    pub region_id: String,
     pub rect: Rect,
     pub text: String,
 }
@@ -30,13 +40,51 @@ pub struct OverlayBox {
 #[derive(Debug, Default, Clone)]
 pub struct OverlayLayout {
     pub selection: Option<Rect>,
+    pub frames: Vec<OverlayRegionFrame>,
     pub ocr: Vec<OverlayBox>,
     pub translations: Vec<OverlayBox>,
     pub badge: Option<String>,
 }
 
+fn push_result_boxes(
+    layout: &mut OverlayLayout,
+    mapper: &RegionMapper,
+    state: &ViewerState,
+    result: &viewer_protocol::ViewerRegionResult,
+) {
+    let mut translations_by_block: HashMap<usize, &str> = HashMap::new();
+    if state.region_show_translation {
+        for seg in &result.translations {
+            translations_by_block
+                .entry(seg.block_index)
+                .or_insert(seg.translated_text.as_str());
+        }
+    }
+    for (idx, block) in result.ocr_blocks.iter().enumerate() {
+        let rect = mapper.source_rect_to_canvas(SourceRegion {
+            x: block.x,
+            y: block.y,
+            width: block.width,
+            height: block.height,
+        });
+        if let Some(translated_text) = translations_by_block.get(&idx) {
+            layout.translations.push(OverlayBox {
+                region_id: result.region_id.clone(),
+                rect,
+                text: (*translated_text).to_owned(),
+            });
+        } else if state.region_show_ocr {
+            layout.ocr.push(OverlayBox {
+                region_id: result.region_id.clone(),
+                rect,
+                text: block.text.clone(),
+            });
+        }
+    }
+}
+
 /// Build overlay boxes from state. Returns `None` when the tool is inactive *and* there is no
-/// committed result, so an idle canvas pays nothing.
+/// committed result or visible region entry, so an idle canvas pays nothing.
 pub fn layout_overlay(state: &ViewerState, mapper: Option<&RegionMapper>) -> Option<OverlayLayout> {
     let capturing = state.region_tool.is_capturing();
     let dragging = match &state.region_tool {
@@ -55,6 +103,7 @@ pub fn layout_overlay(state: &ViewerState, mapper: Option<&RegionMapper>) -> Opt
     if !capturing
         && dragging.is_none()
         && state.region_result.is_none()
+        && state.region_entries.is_empty()
         && state.region_job.is_none()
     {
         return None;
@@ -63,35 +112,33 @@ pub fn layout_overlay(state: &ViewerState, mapper: Option<&RegionMapper>) -> Opt
         selection: dragging,
         ..OverlayLayout::default()
     };
-    if let Some(mapper) = mapper
-        && let Some(result) = &state.region_result
-    {
-        let mut translations_by_block: HashMap<usize, &str> = HashMap::new();
-        if state.region_show_translation {
-            for seg in &result.translations {
-                translations_by_block
-                    .entry(seg.block_index)
-                    .or_insert(seg.translated_text.as_str());
+    let show_global_overlay = state.region_show_ocr || state.region_show_translation;
+    if let Some(mapper) = mapper {
+        if !state.region_entries.is_empty() {
+            if show_global_overlay {
+                for (idx, entry) in state.region_entries.iter().enumerate() {
+                    if !entry.visible {
+                        continue;
+                    }
+                    let frame_rect = mapper.source_rect_to_canvas(SourceRegion {
+                        x: entry.x,
+                        y: entry.y,
+                        width: entry.width,
+                        height: entry.height,
+                    });
+                    let selected =
+                        state.selected_region_id.as_deref() == Some(entry.region_id.as_str());
+                    layout.frames.push(OverlayRegionFrame {
+                        region_id: entry.region_id.clone(),
+                        index_one_based: idx + 1,
+                        rect: frame_rect,
+                        selected,
+                    });
+                    push_result_boxes(&mut layout, mapper, state, &entry.result);
+                }
             }
-        }
-        for (idx, block) in result.ocr_blocks.iter().enumerate() {
-            let rect = mapper.source_rect_to_canvas(SourceRegion {
-                x: block.x,
-                y: block.y,
-                width: block.width,
-                height: block.height,
-            });
-            if let Some(translated_text) = translations_by_block.get(&idx) {
-                layout.translations.push(OverlayBox {
-                    rect,
-                    text: (*translated_text).to_owned(),
-                });
-            } else if state.region_show_ocr {
-                layout.ocr.push(OverlayBox {
-                    rect,
-                    text: block.text.clone(),
-                });
-            }
+        } else if show_global_overlay && let Some(result) = &state.region_result {
+            push_result_boxes(&mut layout, mapper, state, result);
         }
     }
     layout.badge = match &state.region_job {
@@ -130,6 +177,33 @@ pub fn paint_overlay(painter: &Painter, layout: &OverlayLayout, ppp: f32, fit_te
                 SELECTION_STROKE,
             );
         }
+    }
+
+    for frame in &layout.frames {
+        let stroke = if frame.selected {
+            Stroke::new(hair * 1.75, SELECTION_STROKE)
+        } else {
+            Stroke::new(hair, Color32::from_rgba_premultiplied(150, 175, 200, 180))
+        };
+        painter.rect_stroke(frame.rect, 3.0, stroke, StrokeKind::Inside);
+        let tag = format!("#{}", frame.index_one_based);
+        let tag_font = FontId::proportional(10.0 * ppp);
+        let galley = painter.layout_no_wrap(tag, tag_font, Color32::WHITE);
+        let tag_bg = Rect::from_min_size(
+            frame.rect.left_top(),
+            galley.size() + egui::vec2(6.0, 2.0) * ppp,
+        );
+        let bg_col = if frame.selected {
+            SELECTION_STROKE
+        } else {
+            Color32::from_rgba_premultiplied(36, 40, 48, 220)
+        };
+        painter.rect_filled(tag_bg, 2.0, bg_col);
+        painter.galley(
+            tag_bg.min + egui::vec2(3.0, 1.0) * ppp,
+            galley,
+            Color32::WHITE,
+        );
     }
 
     for box_ in &layout.ocr {
@@ -241,12 +315,39 @@ fn fit_mask_font(
 }
 
 /// Helper for hit-testing an OCR or translation overlay box (click → focus result item in the sidebar).
+#[cfg(test)]
 pub fn hit_test(layout: &OverlayLayout, pos: Pos2) -> Option<usize> {
     layout
         .translations
         .iter()
         .position(|b| b.rect.contains(pos))
         .or_else(|| layout.ocr.iter().position(|b| b.rect.contains(pos)))
+}
+
+/// Hit-test a visible overlay region (`frames` / `translations` / `ocr`) and return its `region_id`.
+pub fn hit_test_region_id(layout: &OverlayLayout, pos: Pos2) -> Option<&str> {
+    layout
+        .translations
+        .iter()
+        .rev()
+        .find(|b| b.rect.contains(pos))
+        .map(|b| b.region_id.as_str())
+        .or_else(|| {
+            layout
+                .ocr
+                .iter()
+                .rev()
+                .find(|b| b.rect.contains(pos))
+                .map(|b| b.region_id.as_str())
+        })
+        .or_else(|| {
+            layout
+                .frames
+                .iter()
+                .rev()
+                .find(|f| f.rect.contains(pos))
+                .map(|f| f.region_id.as_str())
+        })
 }
 
 #[cfg(test)]

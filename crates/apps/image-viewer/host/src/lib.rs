@@ -742,6 +742,7 @@ pub fn run_region_job_headless(
         canvas_width: 0.0,
         canvas_height: 0.0,
         preview: false,
+        target_region_id: None,
     }
     .sanitized();
     if job_request.is_degenerate() {

@@ -1653,6 +1653,7 @@ async fn run(
                     canvas_width: 0.0,
                     canvas_height: 0.0,
                     preview: false,
+                    target_region_id: None,
                 }
                 .sanitized();
                 let resp = {
@@ -2231,6 +2232,7 @@ async fn run_mcp_bridge(socket: PathBuf, timeout_ms: u64) -> Result<(), String> 
                         canvas_width: 0.0,
                         canvas_height: 0.0,
                         preview: false,
+                        target_region_id: None,
                     }
                     .sanitized();
                     let cmd = ViewerCommand::RunRegionJob { request };

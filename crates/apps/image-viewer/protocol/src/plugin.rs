@@ -173,6 +173,47 @@ pub struct ViewerRegionResult {
     pub target_language: Option<String>,
 }
 
+impl Default for ViewerRegionResult {
+    fn default() -> Self {
+        Self {
+            job_id: String::new(),
+            region_id: String::new(),
+            operation: RegionOperation::Ocr,
+            ocr_blocks: Vec::new(),
+            translations: Vec::new(),
+            source_language: None,
+            target_language: None,
+        }
+    }
+}
+
+fn default_entry_visible() -> bool {
+    true
+}
+
+fn default_entry_status() -> RegionJobStatus {
+    RegionJobStatus::Done
+}
+
+/// One persisted/committed OCR + Translation region card synchronized between canvas and sidebar.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct RegionOverlayEntry {
+    pub region_id: String,
+    /// Normalized source rect `[0.0..=1.0]`.
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    #[serde(default)]
+    pub result: ViewerRegionResult,
+    #[serde(default = "default_entry_visible")]
+    pub visible: bool,
+    #[serde(default = "default_entry_status")]
+    pub status: RegionJobStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_message: Option<String>,
+}
+
 /// Registry entry projected for CLI/MCP/GUI listings.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ViewerPluginSummary {
@@ -188,6 +229,8 @@ pub struct ViewerPluginSummary {
     pub operations: Vec<RegionOperation>,
     #[serde(default)]
     pub params: Vec<ViewerPluginParam>,
+    #[serde(default)]
+    pub models: Vec<String>,
 }
 
 /// Declarative plugin parameter (protocol-shaped, decoder-free).
@@ -343,6 +386,9 @@ pub struct RegionJobRequest {
     /// When true, the job is a live preview (`false` = committed full-quality job).
     #[serde(default)]
     pub preview: bool,
+    /// Optional existing region id to update/retry in-place instead of appending a new region.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_region_id: Option<String>,
 }
 
 fn default_layout() -> String {
@@ -491,6 +537,7 @@ mod tests {
             canvas_width: 0.0,
             canvas_height: 0.0,
             preview: false,
+            target_region_id: None,
         };
         let clean = request.sanitized();
         assert!((clean.x - 0.8).abs() < 1e-6);
@@ -590,6 +637,7 @@ mod tests {
                 hooks: vec![HOOK_IMAGE_REGION_ACTION.to_owned()],
                 operations: vec![RegionOperation::Ocr],
                 params: Vec::new(),
+                models: Vec::new(),
             }],
             rejected: Vec::new(),
             search_dirs: Vec::new(),

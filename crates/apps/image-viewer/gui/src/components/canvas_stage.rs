@@ -134,8 +134,10 @@ pub struct CanvasStageCtx<'a> {
     pub quick_edit_preview: &'a mut QuickEditPreviewCache,
     /// `true` when Quick Edit's Crop tab is active (left-drag draws crop; Space/Middle-drag pans).
     pub crop_mode_active: bool,
-    /// `true` when OCR & Translate panel is active (left-drag draws OCR frame; Space/Middle-drag pans).
+    /// `true` when OCR & Translate panel is active (`!ocr_pointer_mode` draws OCR frame; `Space`/Middle pans).
     pub ocr_mode_active: bool,
+    /// `true` when user switched OCR sidebar to Pointer mode (left-drag pans, clicks select region boxes).
+    pub ocr_pointer_mode: bool,
     /// Effective OCR/Translate config (for preferred plugin/model/languages when committing a drag).
     pub ocr_config: &'a viewer_protocol::RegionOcrConfig,
     /// Active plugin manifest parameters for OCR/Translate.
@@ -198,6 +200,7 @@ pub fn render_canvas_stage(
         quick_edit_preview,
         crop_mode_active,
         ocr_mode_active,
+        ocr_pointer_mode,
         ocr_config,
         ocr_params,
     } = stage;
@@ -554,8 +557,8 @@ pub fn render_canvas_stage(
             let crop_capturing = crop_mode_active
                 && state.view_mode == ViewerViewMode::Single
                 && !state.region_tool.is_capturing();
-            let ocr_capturing =
-                !crop_capturing && (ocr_mode_active || state.region_tool.is_capturing());
+            let ocr_capturing = !crop_capturing
+                && ((ocr_mode_active && !ocr_pointer_mode) || state.region_tool.is_capturing());
             let tool_capturing = ocr_capturing || crop_capturing;
             let (space_down, middle_down, ptr_delta) = ctx.input(|i| {
                 (
@@ -652,7 +655,33 @@ pub fn render_canvas_stage(
                 } else {
                     ctx.data_mut(|d| d.remove::<Pos2>(region_origin_id));
                     if resp.clicked() {
-                        intents.push(ViewerUiIntent::RegionSelectionTooSmall);
+                        let clicked_existing = page_transform
+                            .as_ref()
+                            .zip(resp.interact_pointer_pos())
+                            .and_then(|(mapper, click_pos)| {
+                                state.region_entries.iter().rev().find(|entry| {
+                                    entry.visible
+                                        && mapper
+                                            .source_rect_to_canvas(
+                                                super::region_mapper::SourceRegion {
+                                                    x: entry.x,
+                                                    y: entry.y,
+                                                    width: entry.width,
+                                                    height: entry.height,
+                                                },
+                                            )
+                                            .contains(click_pos)
+                                })
+                            });
+                        if let Some(entry) = clicked_existing {
+                            intents.push(ViewerUiIntent::Domain(
+                                ViewerCommand::SelectRegionEntry {
+                                    region_id: entry.region_id.clone(),
+                                },
+                            ));
+                        } else {
+                            intents.push(ViewerUiIntent::RegionSelectionTooSmall);
+                        }
                     }
                 }
             } else {

@@ -53,8 +53,8 @@ use components::{
         hit_test_crop_handle, paint_crop_overlay, render_quick_edit_panel,
     },
     region_mapper::SourceRegion,
-    region_overlay::{layout_overlay, paint_overlay},
-    region_panel::{RegionDraft, RegionPanelCtx, render_region_panel},
+    region_overlay::{hit_test_region_id, layout_overlay, paint_overlay},
+    region_panel::{RegionPanelCtx, render_region_panel},
     region_tool::RegionSelection,
     settings_dialog::{
         ViewerCompanionRole, apply_picked_companion_command_to_draft,
@@ -382,8 +382,10 @@ struct ViewerEguiApp {
     close_sent: bool,
     /// OCR & Translate sidebar visibility (session state, opened from the View menu).
     show_region_panel: bool,
-    /// Staged Tool Options draft; `None` = nothing staged.
-    region_draft: Option<RegionDraft>,
+    /// `false` = default `Region` marquee draw mode; `true` = `Pointer` pan/select mode.
+    ocr_pointer_mode: bool,
+    /// Secondary popover toggle state on the OCR & Translate panel tool strip.
+    ocr_options_menu_open: bool,
     /// Plugin parameter values (key → JSON) edited in Tool Options.
     region_params: std::collections::BTreeMap<String, serde_json::Value>,
     /// Last committed selection (normalized source rect + canvas rect) for `Retry`.
@@ -761,9 +763,19 @@ impl ViewerEguiApp {
                     self.sidebar_dock.set_floating("region_ocr", false);
                     if self.show_region_panel {
                         self.sidebar_dock.set_collapsed("region_ocr", false);
+                        self.ocr_pointer_mode = false;
                         // Lazy: discovering plugins is the first thing that touches disk.
                         self.submit_command(ViewerCommand::PluginList { refresh: false });
+                        let tool_kind = if self.config.region.translate_enabled {
+                            viewer_protocol::RegionToolKind::Both
+                        } else {
+                            viewer_protocol::RegionToolKind::Ocr
+                        };
+                        self.submit_command(ViewerCommand::SetRegionTool {
+                            tool: Some(tool_kind),
+                        });
                     } else {
+                        self.ocr_options_menu_open = false;
                         self.submit_command(ViewerCommand::CancelRegionJob { job_id: None });
                         if !self.state_rx.borrow().region_tool.is_inactive() {
                             self.submit_command(ViewerCommand::SetRegionTool { tool: None });
@@ -837,6 +849,20 @@ impl ViewerEguiApp {
                 ViewerUiIntent::RegionToolToggled(_disarmed) => {
                     ctx.request_repaint();
                 }
+                ViewerUiIntent::SetOcrPointerMode(pointer_mode) => {
+                    self.ocr_pointer_mode = pointer_mode;
+                    ctx.request_repaint();
+                }
+                ViewerUiIntent::OpenOcrPluginSettings(plugin_id) => {
+                    self.prefs.settings_tab = 4;
+                    self.prefs.show_settings_dialog = true;
+                    if let Some(pid) = plugin_id
+                        && !pid.trim().is_empty()
+                    {
+                        comp_egui_kit::request_open_plugin_settings_modal(ctx, pid);
+                    }
+                    ctx.request_repaint();
+                }
                 ViewerUiIntent::ApplyRegionOptions(cfg) => {
                     self.config.region = cfg.clone().sanitized();
                     self.prefs
@@ -856,11 +882,23 @@ impl ViewerEguiApp {
                         .sync_into_config_and_save(&mut self.config, &self.config_file_path);
                     self.submit_command(ViewerCommand::SetRegionOptions { config: Some(cfg) });
                 }
-                ViewerUiIntent::RetryRegionJob => {
-                    if let Some(last) = self.last_region_rect {
+                ViewerUiIntent::RetryRegionEntry(target_id) => {
+                    let state_snap = self.state_rx.borrow().clone();
+                    let rid = target_id.or_else(|| state_snap.selected_region_id.clone());
+                    let selection = rid
+                        .as_deref()
+                        .and_then(|id| state_snap.region_entries.iter().find(|e| e.region_id == id))
+                        .map(RegionSelection::from_entry)
+                        .or(self.last_region_rect);
+                    if let Some(sel) = selection {
                         let preferred = self.config.region.preferred_plugin.trim().to_owned();
-                        let request = last.request(
-                            self.state_rx.borrow().region_tool_kind.operation(),
+                        let op = if self.config.region.translate_enabled {
+                            viewer_protocol::ViewerRegionOperation::OcrTranslate
+                        } else {
+                            viewer_protocol::ViewerRegionOperation::Ocr
+                        };
+                        let request = sel.request_for_region(
+                            op,
                             if preferred.is_empty() {
                                 None
                             } else {
@@ -868,35 +906,20 @@ impl ViewerEguiApp {
                             },
                             &self.config.region,
                             &self.region_params,
+                            rid,
                         );
                         self.submit_command(ViewerCommand::RunRegionJob { request });
                     } else {
-                        self.set_notice("No previous region to retry");
+                        self.set_notice("No region to retry");
                     }
                 }
-                ViewerUiIntent::CopyRegionText => {
-                    let text = self.state_rx.borrow().region_result.as_ref().map(|r| {
-                        let mut parts: Vec<String> = Vec::new();
-                        if self.state_rx.borrow().region_show_ocr {
-                            parts.extend(r.ocr_blocks.iter().map(|b| b.text.clone()));
-                        }
-                        if self.state_rx.borrow().region_show_translation {
-                            if !parts.is_empty() && !r.translations.is_empty() {
-                                parts.push(String::new());
-                            }
-                            parts.extend(r.translations.iter().map(|t| t.translated_text.clone()));
-                        }
-                        parts.join("\n")
-                    });
-                    match text {
-                        Some(text) if !text.is_empty() => {
-                            if let Err(e) = self.clipboard.copy_text(ctx, &text) {
-                                self.set_notice(format!("Copy failed: {e}"));
-                            } else {
-                                self.set_notice("Copied OCR text");
-                            }
-                        }
-                        _ => self.set_notice("No OCR text to copy"),
+                ViewerUiIntent::CopyText(text) => {
+                    if text.trim().is_empty() {
+                        self.set_notice("No text to copy");
+                    } else if let Err(e) = self.clipboard.copy_text(ctx, &text) {
+                        self.set_notice(format!("Copy failed: {e}"));
+                    } else {
+                        self.set_notice("Copied text");
                     }
                 }
                 ViewerUiIntent::RegionSelectionTooSmall => {
@@ -904,6 +927,11 @@ impl ViewerEguiApp {
                 }
                 ViewerUiIntent::RegionSelectionUnsupported => {
                     self.set_notice("Region OCR is available in Single page view");
+                }
+                ViewerUiIntent::RegionNoPluginInstalled => {
+                    self.set_notice(
+                        "No OCR plugin installed. Open Settings → Plugins to install one.",
+                    );
                 }
                 ViewerUiIntent::QuitRequested => {
                     self.thumb_coord.shutdown();
@@ -2160,9 +2188,10 @@ impl eframe::App for ViewerEguiApp {
                                             RegionPanelCtx {
                                                 state: &state,
                                                 catalog: catalog.as_ref(),
-                                                draft: &mut self.region_draft,
                                                 params: &mut self.region_params,
                                                 config: &self.config.region,
+                                                ocr_pointer_mode: self.ocr_pointer_mode,
+                                                options_menu_open: &mut self.ocr_options_menu_open,
                                             },
                                             &mut region_intents,
                                             &mut self.semantics,
@@ -2553,9 +2582,10 @@ impl eframe::App for ViewerEguiApp {
                                     RegionPanelCtx {
                                         state: &state,
                                         catalog: catalog.as_ref(),
-                                        draft: &mut self.region_draft,
                                         params: &mut self.region_params,
                                         config: &self.config.region,
+                                        ocr_pointer_mode: self.ocr_pointer_mode,
+                                        options_menu_open: &mut self.ocr_options_menu_open,
                                     },
                                     &mut region_intents,
                                     &mut self.semantics,
@@ -2928,6 +2958,7 @@ impl eframe::App for ViewerEguiApp {
                     crop_mode_active: self.show_quick_edit_panel
                         && self.quick_edit_draft.active_tab == QuickEditTab::Crop,
                     ocr_mode_active: self.show_region_panel,
+                    ocr_pointer_mode: self.ocr_pointer_mode,
                     ocr_config: &self.config.region,
                     ocr_params: &self.region_params,
                 },
@@ -2967,6 +2998,7 @@ impl eframe::App for ViewerEguiApp {
             if state.region_tool.is_capturing()
                 || region_layout.selection.is_some()
                 || region_layout.badge.is_some()
+                || !region_layout.frames.is_empty()
                 || !region_layout.ocr.is_empty()
                 || !region_layout.translations.is_empty()
             {
@@ -3042,18 +3074,22 @@ impl eframe::App for ViewerEguiApp {
             } else {
                 self.crop_drag_session = None;
             }
-            // Click an OCR box on the canvas to focus its result line in the sidebar.
-            if !state
-                .region_result
-                .as_ref()
-                .is_none_or(|r| r.ocr_blocks.is_empty())
+            // Click an OCR/Translation overlay frame or box on the canvas to select its region in the sidebar.
+            if (!state.region_entries.is_empty() || state.region_result.is_some())
+                && !ui_locked
+                && !block_canvas_pointer
                 && let Some(pos) = ctx.input(|i| i.pointer.interact_pos())
                 && ctx.input(|i| i.pointer.primary_clicked())
-                && let Some(layout) = layout_overlay(&state, stage_out.page_transform.as_ref())
-                && components::region_overlay::hit_test(&layout, pos).is_some()
-                && !self.show_region_panel
+                && let Some(rid) = hit_test_region_id(&region_layout, pos)
             {
-                intents.push(ViewerUiIntent::ToggleRegionPanel);
+                if state.region_entries.iter().any(|e| e.region_id == rid) {
+                    intents.push(ViewerUiIntent::Domain(ViewerCommand::SelectRegionEntry {
+                        region_id: rid.to_owned(),
+                    }));
+                }
+                if !self.show_region_panel {
+                    intents.push(ViewerUiIntent::ToggleRegionPanel);
+                }
             }
 
             self.rendered_generation = stage_out.painted_generation;
@@ -4531,7 +4567,8 @@ fn main() -> ExitCode {
                 startup_fit_done: init_startup_fit_done,
                 close_sent: false,
                 show_region_panel: false,
-                region_draft: None,
+                ocr_pointer_mode: false,
+                ocr_options_menu_open: false,
                 region_params: std::collections::BTreeMap::new(),
                 last_region_rect: None,
                 show_quick_edit_panel: false,

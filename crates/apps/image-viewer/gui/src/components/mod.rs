@@ -48,19 +48,23 @@ pub enum ViewerUiIntent {
         button_rect: Rect,
     },
     ManhwaVisibleIndexChanged(usize),
-    /// Arm/disarm confirmed by the sidebar (`true` = disarmed).
+    /// Arm/disarm confirmed by the sidebar (`true` = disarmed / pointer mode).
     RegionToolToggled(bool),
-    /// Apply staged OCR/Translate options (languages, live policy).
+    /// Explicitly switch OCR canvas mode (`false` = draw Region marquee, `true` = Pointer pan/select).
+    SetOcrPointerMode(bool),
+    /// Apply OCR/Translate options immediately on dropdown/popover selection.
     ApplyRegionOptions(viewer_protocol::RegionOcrConfig),
     /// Show/hide overlay layers without resubmitting the job.
     ToggleRegionOverlay {
         ocr: Option<bool>,
         translation: Option<bool>,
     },
-    /// Re-run the last committed region job.
-    RetryRegionJob,
-    /// Copy the projected OCR + translation text to the clipboard.
-    CopyRegionText,
+    /// Open Settings directly on Tab `Plugins` (and optional plugin detail modal).
+    OpenOcrPluginSettings(Option<String>),
+    /// Re-run a specific region entry (or last region if `None`).
+    RetryRegionEntry(Option<String>),
+    /// Copy arbitrary text (from Original / Translated box) to the clipboard.
+    CopyText(String),
     /// Show/hide the OCR & Translate sidebar card stack.
     ToggleRegionPanel,
     /// Show/hide the Quick Edit (rotate / flip / crop / resize) sidebar card.
@@ -73,6 +77,8 @@ pub enum ViewerUiIntent {
     RegionSelectionTooSmall,
     /// The current layout (Dual / Vertical) has no region mapper yet.
     RegionSelectionUnsupported,
+    /// User clicked Region tool when no OCR plugin is installed/enabled.
+    RegionNoPluginInstalled,
     ManhwaScrollToIndex(usize),
     Domain(ViewerCommand),
     ToggleFullscreen,

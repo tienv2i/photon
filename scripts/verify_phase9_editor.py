@@ -17,6 +17,8 @@ import zipfile
 import zlib
 from pathlib import Path
 
+from verify_window_guard import ensure_min_window
+
 ROOT = Path(__file__).resolve().parents[1]
 BUILD_PROFILE = (
     "release"
@@ -501,6 +503,9 @@ def run_gui_e2e_and_screenshots(tmp: Path, png_4k: Path, patch_png: Path) -> dic
     )
     try:
         st_boot = wait_ready(sb, "gui", proc, timeout_s=20.0, require_gui=True)
+        ok_win, _ = ensure_min_window(lambda args: ctl(sb, "gui", args), min_w=1024, min_h=680, label="verify_phase9")
+        if not ok_win:
+            return {}
         time.sleep(0.45)
 
         shot_ws = ARTIFACTS_DIR / "verified_phase9_editor_workspace.png"

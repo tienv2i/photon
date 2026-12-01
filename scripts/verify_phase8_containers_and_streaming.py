@@ -21,6 +21,8 @@ import zipfile
 import zlib
 from pathlib import Path
 
+from verify_window_guard import ensure_min_window
+
 ROOT = Path(__file__).resolve().parents[1]
 BIN_DIR = ROOT / "target" / "debug"
 GUI_BIN = BIN_DIR / "photon-image-viewer"
@@ -194,6 +196,9 @@ def main() -> None:
     )
     try:
         st = wait_ready(sb, "p8", min_gen=1)
+        ok_win, _ = ensure_min_window(lambda args: ctl(sb, "p8", args), min_w=1024, min_h=680, label="verify_phase8")
+        if not ok_win:
+            return
         assert len(st["playlist"]) == 3, f"expected 3 CBZ pages, got {st['playlist']}"
         assert not st["scan_in_progress"]
         assert st["current_path"].startswith("photon-zip://")

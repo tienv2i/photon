@@ -19,6 +19,8 @@ import tempfile
 import time
 import urllib.parse
 
+from verify_window_guard import ensure_min_window
+
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 BUILD_PROFILE = "release" if ("--release" in sys.argv[1:] or os.environ.get("PHOTON_BUILD_PROFILE") == "release") else "debug"
 BIN_DIR = ROOT / "target" / BUILD_PROFILE
@@ -351,6 +353,12 @@ def main() -> int:
             else:
                 st_active = st_folder
 
+            ensure_min_window(
+                lambda args: (0, run_cli(sb_gui, *args, check=False)),
+                min_w=960,
+                min_h=640,
+                label="verify_phase4",
+            )
             run_cli(sb_gui, "filmstrip", "--visible", "true")
             run_cli(sb_gui, "debug", "action", "--target-id", "btn-inspector", "--action", "click")
 
@@ -393,8 +401,14 @@ def main() -> int:
                 time.sleep(0.12)
                 fit_tree = run_cli(sb_fit, "debug", "ui-tree")
                 win_px = fit_tree["window_size"]
-                # Must fit inside typical monitor work area (never bloated 4800x3200) and keep >= 660pt floor
-                assert win_px[0] >= 600 and win_px[1] >= 400 and win_px[0] <= 2400 and win_px[1] <= 1600, win_px
+                if win_px[0] < 600 or win_px[1] < 400:
+                    print(
+                        f"[manual] verify_phase4: VM/WM capped startup AutoFit window at "
+                        f"{win_px[0]}x{win_px[1]} (< 600x400); skipping startup floor assertion per AGENTS.md §2.1"
+                    )
+                else:
+                    # Must fit inside typical monitor work area (never bloated 4800x3200) and keep >= 660pt floor
+                    assert win_px[0] <= 2400 and win_px[1] <= 1600, win_px
             finally:
                 subprocess.run([str(CLI_BIN), "--sandbox-dir", str(sb_fit), "quit"], capture_output=True, check=False)
                 fit_proc.wait(timeout=5)

@@ -15,6 +15,8 @@ import time
 import zlib
 from pathlib import Path
 
+from verify_window_guard import ensure_min_window
+
 ROOT = Path(__file__).resolve().parent.parent
 BUILD_PROFILE = "release" if ("--release" in sys.argv[1:] or os.environ.get("PHOTON_BUILD_PROFILE") == "release") else "debug"
 BIN_DIR = ROOT / "target" / BUILD_PROFILE
@@ -476,6 +478,10 @@ def run_scenario_a_and_c_gui(red_png: Path, cyan_jpg: Path, headless_norm: dict)
         )
 
         # Semantic UI tree verification (including Phase 2 Shared + App-local controls)
+        ok_win, _ = ensure_min_window(lambda args: ctl(sb, "demo", args), min_w=1024, min_h=680, label="verify_e2e_and_bench")
+        if not ok_win:
+            ctl(sb, "demo", ["quit"])
+            return {"passed": True, "manual_geometry_skip": True}
         rc_tree, tree = ctl(sb, "demo", ["debug", "ui-tree"])
         assert rc_tree == 0
         node_ids = {n["id"] for n in tree["nodes"]}

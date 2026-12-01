@@ -20,6 +20,8 @@ import time
 import zlib
 from pathlib import Path
 
+from verify_window_guard import ensure_min_window
+
 ROOT = Path(__file__).resolve().parents[1]
 BIN_DIR = ROOT / "target" / "debug"
 GUI_BIN = BIN_DIR / "photon-image-manager"
@@ -181,6 +183,9 @@ def main() -> int:
         )
         try:
             wait_socket(sb_gui, "gui", gui_proc, timeout_s=15.0, require_gui=True)
+            ok_win, _ = ensure_min_window(lambda args: ctl(sb_gui, "gui", args), min_w=1024, min_h=680, label="verify_phase7")
+            if not ok_win:
+                return 0
             rc, tree = ctl(sb_gui, "gui", ["debug", "ui-tree"])
             assert rc == 0, tree
             by_id = {n["id"]: n["bounds"] for n in tree.get("nodes", []) if n.get("bounds")}

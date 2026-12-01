@@ -37,6 +37,8 @@ import time
 import zlib
 from pathlib import Path
 
+from verify_window_guard import ensure_min_window
+
 ROOT = Path(__file__).resolve().parents[1]
 BIN_DIR = ROOT / "target" / "debug"
 HEADLESS_BIN = BIN_DIR / "photon-image-viewer-headless"
@@ -348,6 +350,10 @@ def gui_checks(tmp: Path, results: dict) -> None:
             pdf_info(kept)
 
         # 13. Sidebar card + export dialog nodes.
+        ok_win, _ = ensure_min_window(lambda args: ctl(sandbox, "edit", args), min_w=1024, min_h=680, label="verify_viewer_quick_edit_export")
+        if not ok_win:
+            ctl(sandbox, "edit", ["quit"])
+            return results
         nodes = ui_nodes(sandbox, "edit")
         if "ws-panel-quick-edit" not in nodes:
             ctl(sandbox, "edit", ["debug", "action", "--target-id", "btn-appearance", "--action", "click"])

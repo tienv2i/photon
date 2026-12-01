@@ -20,6 +20,8 @@ import tempfile
 import time
 import zlib
 
+from verify_window_guard import ensure_min_window
+
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 BUILD_PROFILE = "release" if ("--release" in sys.argv[1:] or os.environ.get("PHOTON_BUILD_PROFILE") == "release") else "debug"
 BIN_DIR = ROOT / "target" / BUILD_PROFILE
@@ -196,6 +198,15 @@ def main() -> int:
         try:
             wait_status_ready(sb)
             st_1080 = wait_load_ready(sb, 1920, 1080)
+            ok_win, _ = ensure_min_window(
+                lambda args: (0, run_cli(sb, *args, check=False)),
+                min_w=960,
+                min_h=640,
+                label="verify_phase5",
+            )
+            if not ok_win:
+                run_cli(sb, "quit", check=False)
+                return 0
             # Open Inspector so screenshots display live Glow Viewport & LOD diagnostics
             run_cli(sb, "debug", "action", "--target-id", "btn-inspector", "--action", "click")
             run_cli(

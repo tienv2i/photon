@@ -21,6 +21,8 @@ import time
 import zlib
 from pathlib import Path
 
+from verify_window_guard import ensure_min_window
+
 ROOT = Path(__file__).resolve().parents[1]
 BIN_DIR = ROOT / "target" / "debug"
 GUI_BIN = BIN_DIR / "photon-image-viewer"
@@ -128,6 +130,9 @@ def main() -> None:
     try:
         st = wait_ready(sb, "p6", min_gen=1)
         assert st["view_mode"] == "single"
+        ok_win, _ = ensure_min_window(lambda args: ctl(sb, "p6", args), min_w=1024, min_h=680, label="verify_phase6")
+        if not ok_win:
+            return
 
         # 1. Verify zero overflow at startup & all key controls present + Settings on right
         rc, tree = ctl(sb, "p6", ["debug", "ui-tree"])

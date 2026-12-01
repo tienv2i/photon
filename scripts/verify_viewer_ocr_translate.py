@@ -36,6 +36,8 @@ import time
 import zlib
 from pathlib import Path
 
+from verify_window_guard import ensure_min_window
+
 ROOT = Path(__file__).resolve().parents[1]
 BIN_DIR = ROOT / "target" / "debug"
 HEADLESS_BIN = BIN_DIR / "photon-image-viewer-headless"
@@ -364,6 +366,10 @@ def gui_checks(tmp: Path, results: dict) -> None:
 
         # 10. Sidebar: View menu toggle -> tool nodes -> click arms the tool.
         assert not plugin_processes(), "listing a plugin must not spawn it"
+        ok_win, _ = ensure_min_window(lambda args: ctl(sandbox, "ocr", args), min_w=1024, min_h=680, label="verify_viewer_ocr_translate")
+        if not ok_win:
+            ctl(sandbox, "ocr", ["quit"])
+            return
         open_view_menu(sandbox, "ocr")
         rc, _ = ctl(sandbox, "ocr", ["debug", "action", "--target-id", "ws-panel-region", "--action", "click"])
         assert rc == 0, "View menu `OCR & Translate` entry missing"

@@ -48,6 +48,11 @@ impl ThumbnailTexturePool {
         }
     }
 
+    pub fn with_max_uploads_per_frame(mut self, max_uploads: usize) -> Self {
+        self.max_uploads_per_frame = max_uploads.max(1);
+        self
+    }
+
     pub fn set_budget_bytes(&mut self, budget_bytes: usize) {
         self.budget_bytes = budget_bytes.max(1024 * 1024);
         while self.used_bytes > self.budget_bytes {

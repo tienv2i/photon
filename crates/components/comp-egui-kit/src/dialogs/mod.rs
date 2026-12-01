@@ -12,15 +12,16 @@ pub mod system;
 pub use color_picker::{ColorPickerOutcome, color_picker_dialog};
 pub use custom::{
     DialogAction, DialogFooterButton, DialogFooterOutcome, DialogFooterSpec, MenubarItemSpec,
-    MenubarOutcome, ModalFooterOutcome, PopupMenuEntry, PopupMenuItem, PopupMenuOptions,
-    PopupMenuOutcome, SettingsDialogResponse, compute_context_menu_pos,
+    MenubarOutcome, ModalDialogOptions, ModalFooterOutcome, PopupMenuEntry, PopupMenuItem,
+    PopupMenuOptions, PopupMenuOutcome, SettingsDialogResponse, compute_context_menu_pos,
     compute_dialog_transition_rect, confirm_dialog, dialog_footer, menubar_row, modal_dialog,
-    modal_dialog_with_footer, popover_window, popup_menu, popup_menu_with_options,
-    popup_menu_with_rects, settings_dialog,
+    modal_dialog_with_footer, modal_dialog_with_footer_opts, popover_window, popup_menu,
+    popup_menu_with_options, popup_menu_with_rects, settings_dialog,
 };
 pub use system::{
     ClipboardService, CompanionAppLaunchSpec, CompanionLaunchMode, FileFilterSpec, PendingDialog,
     copy_file_to_dir, create_folder_safely, delete_file_permanently, duplicate_file_safely,
-    launch_companion_app, move_file_to_dir, move_to_trash, open_externally_system,
-    open_with_system_app_picker, rename_path_safely, reveal_in_file_manager,
+    launch_companion_app, launch_companion_app_with_activation, move_file_to_dir, move_to_trash,
+    open_externally_system, open_with_system_app_picker, rename_path_safely,
+    reveal_in_file_manager,
 };

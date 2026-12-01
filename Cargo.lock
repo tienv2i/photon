@@ -505,11 +505,14 @@ dependencies = [
  "egui_system_font_provider",
  "fontique",
  "libc",
+ "raw-window-handle",
  "resvg",
  "rfd",
  "serde",
  "serde_json",
  "usvg",
+ "wayland-client",
+ "wayland-protocols",
 ]
 
 [[package]]
@@ -2070,13 +2073,10 @@ dependencies = [
  "manager-core",
  "manager-host",
  "manager-protocol",
- "raw-window-handle",
  "serde",
  "serde_json",
  "tokio",
  "tracing",
- "wayland-client",
- "wayland-protocols",
 ]
 
 [[package]]
@@ -4119,7 +4119,6 @@ dependencies = [
  "fw-protocol",
  "fw-runtime",
  "fw-storage",
- "raw-window-handle",
  "serde",
  "serde_json",
  "tokio",
@@ -4127,8 +4126,6 @@ dependencies = [
  "viewer-core",
  "viewer-host",
  "viewer-protocol",
- "wayland-client",
- "wayland-protocols",
 ]
 
 [[package]]

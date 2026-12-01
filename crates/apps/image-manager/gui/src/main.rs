@@ -5,7 +5,6 @@
 mod components;
 mod thumbnail_coordinator;
 mod ui_prefs;
-mod window_focus;
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -19,10 +18,10 @@ use comp_dir_scan::browser::{ThumbSize, list_subdirectories, step_thumb_size};
 use comp_egui_kit::{
     ActiveFontInfo, ButtonVariant, ClipboardService, CompanionAppLaunchSpec, CompanionLaunchMode,
     DesignTokens, DialogAction, DialogFooterButton, DialogFooterSpec, DpiController, FontChoice,
-    FontManager, FontSourcePolicy, Icon, PendingDialog, PopupMenuEntry, PopupMenuItem, ScaleState,
-    ThemeController, active_palette, confirm_dialog, copy_file_to_dir, launch_companion_app,
-    modal_dialog_with_footer, open_externally_system, paint_drop_overlay, paint_modal_lock_scrim,
-    poll_file_drop, popup_menu,
+    FontManager, FontSourcePolicy, Icon, PendingActivationTokenSlot, PendingDialog, PopupMenuEntry,
+    PopupMenuItem, ScaleState, ThemeController, WindowFocusHelper, active_palette, confirm_dialog,
+    copy_file_to_dir, launch_companion_app_with_activation, modal_dialog_with_footer,
+    open_externally_system, paint_drop_overlay, paint_modal_lock_scrim, poll_file_drop, popup_menu,
 };
 use comp_egui_viewport::{
     SemanticCollector, ThumbnailTexturePool, ViewportSemanticNode, WindowCommandController,
@@ -57,7 +56,6 @@ use manager_protocol::{
 use thumbnail_coordinator::{DemandedThumb, ManagerThumbnailCoordinator};
 use tokio::sync::{oneshot, watch};
 use ui_prefs::{ManagerUiPrefs, load_manager_ui_state, save_manager_ui_state};
-use window_focus::{PendingActivationTokenSlot, WindowFocusHelper};
 
 use components::{
     ManagerMenuKind, ManagerUiIntent,
@@ -604,9 +602,23 @@ impl ManagerEguiApp {
         });
     }
 
+    fn mint_activation_token(
+        &mut self,
+        ctx: &egui::Context,
+        frame: &eframe::Frame,
+        app_id: Option<&str>,
+    ) -> Option<String> {
+        if !ctx.input(|i| i.focused) {
+            return None;
+        }
+        let win = frame.winit_window();
+        self.focus_helper.request_activation_token(win, app_id)
+    }
+
     fn process_intents(
         &mut self,
         ctx: &egui::Context,
+        frame: &eframe::Frame,
         state: &ManagerState,
         filtered: &[&ManagerEntry],
         intents: Vec<ManagerUiIntent>,
@@ -722,9 +734,15 @@ impl ManagerEguiApp {
                     self.status_notice = Some(format!("Copied path: {path}"));
                 }
                 ManagerUiIntent::RevealInFolderRequested(path) => {
+                    let token = self.mint_activation_token(
+                        ctx,
+                        frame,
+                        Some("io.github.tienv2i.Photon.ImageManager"),
+                    );
                     if let Err(e) = launch_manager_companion_manager(
                         &self.config.apps.manager,
                         Path::new(&path),
+                        token.as_deref(),
                     ) {
                         self.status_notice = Some(format!("Reveal failed: {e}"));
                     }
@@ -774,9 +792,15 @@ impl ManagerEguiApp {
                     self.delete_confirm_open = !self.delete_confirm_paths.is_empty();
                 }
                 ManagerUiIntent::OpenInViewerRequested(path) => {
+                    let token = self.mint_activation_token(
+                        ctx,
+                        frame,
+                        Some("io.github.tienv2i.Photon.ImageViewer"),
+                    );
                     match launch_manager_companion_viewer(
                         &self.config.apps.viewer,
                         Path::new(&path),
+                        token.as_deref(),
                     ) {
                         Ok(()) => {
                             self.status_notice = Some(format!("Opened in Image Viewer: {path}"))
@@ -785,9 +809,15 @@ impl ManagerEguiApp {
                     }
                 }
                 ManagerUiIntent::EditInEditorRequested(path) => {
+                    let token = self.mint_activation_token(
+                        ctx,
+                        frame,
+                        Some("io.github.tienv2i.Photon.ImageEditor"),
+                    );
                     match launch_manager_companion_editor(
                         &self.config.apps.editor,
                         Path::new(&path),
+                        token.as_deref(),
                     ) {
                         Ok(()) => {
                             self.status_notice = Some(format!("Opened in Image Editor: {path}"))
@@ -842,9 +872,15 @@ impl ManagerEguiApp {
                     if is_dir {
                         self.dispatch_cmd(ManagerCommand::OpenFolder { path });
                     } else if is_image {
+                        let token = self.mint_activation_token(
+                            ctx,
+                            frame,
+                            Some("io.github.tienv2i.Photon.ImageViewer"),
+                        );
                         if let Err(e) = launch_manager_companion_viewer(
                             &self.config.apps.viewer,
                             Path::new(&path),
+                            token.as_deref(),
                         ) {
                             self.status_notice = Some(e);
                         }
@@ -1303,7 +1339,13 @@ impl ManagerEguiApp {
                 .lock()
                 .ok()
                 .and_then(|mut g| g.take());
-            self.focus_helper.restore_and_focus(ctx, frame, token);
+            let winit_win = frame.winit_window();
+            if let Some(win) = &winit_win {
+                win.set_visible(true);
+                win.set_minimized(false);
+                win.focus_window();
+            }
+            self.focus_helper.restore_and_focus(ctx, winit_win, token);
         }
     }
 }
@@ -1338,8 +1380,9 @@ impl eframe::App for ManagerEguiApp {
         }
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.service_focus_request(&ctx, frame);
         self.thumb_coord.set_repaint_ctx(ctx.clone());
         self.frame_id += 1;
         if !self.first_frame_logged {
@@ -2265,7 +2308,7 @@ impl eframe::App for ManagerEguiApp {
         }
 
         self.poll_native_dialogs(ui, &ctx, &state);
-        self.process_intents(&ctx, &state, &filtered, intents);
+        self.process_intents(&ctx, frame, &state, &filtered, intents);
 
         // Keep window geometry tracked cleanly for optional ui_state persistence
         let sz = content_rect.size();
@@ -2310,6 +2353,7 @@ fn manager_profile_is_dev() -> bool {
 fn launch_manager_companion_viewer(
     spec: &fw_protocol::CompanionAppSpec,
     target: &Path,
+    activation_token: Option<&str>,
 ) -> Result<(), String> {
     let dev = manager_profile_is_dev();
     let candidates: [&str; 2] = if dev {
@@ -2317,7 +2361,7 @@ fn launch_manager_companion_viewer(
     } else {
         ["photon-image-viewer", "photon-image-viewer-dev"]
     };
-    launch_companion_app(
+    launch_companion_app_with_activation(
         &CompanionAppLaunchSpec {
             role_label: "Image Viewer",
             mode: to_kit_launch_mode(spec.mode),
@@ -2328,12 +2372,14 @@ fn launch_manager_companion_viewer(
             system_reveal_parent: false,
         },
         Some(target),
+        activation_token,
     )
 }
 
 fn launch_manager_companion_editor(
     spec: &fw_protocol::CompanionAppSpec,
     target: &Path,
+    activation_token: Option<&str>,
 ) -> Result<(), String> {
     let dev = manager_profile_is_dev();
     let candidates: [&str; 2] = if dev {
@@ -2341,7 +2387,7 @@ fn launch_manager_companion_editor(
     } else {
         ["photon-image-editor", "photon-image-editor-dev"]
     };
-    launch_companion_app(
+    launch_companion_app_with_activation(
         &CompanionAppLaunchSpec {
             role_label: "Image Editor",
             mode: to_kit_launch_mode(spec.mode),
@@ -2352,12 +2398,14 @@ fn launch_manager_companion_editor(
             system_reveal_parent: false,
         },
         Some(target),
+        activation_token,
     )
 }
 
 fn launch_manager_companion_manager(
     spec: &fw_protocol::CompanionAppSpec,
     target: &Path,
+    activation_token: Option<&str>,
 ) -> Result<(), String> {
     let dev = manager_profile_is_dev();
     let candidates: [&str; 2] = if dev {
@@ -2365,7 +2413,7 @@ fn launch_manager_companion_manager(
     } else {
         ["photon-image-manager", "photon-image-manager-dev"]
     };
-    launch_companion_app(
+    launch_companion_app_with_activation(
         &CompanionAppLaunchSpec {
             role_label: "File Manager",
             mode: to_kit_launch_mode(spec.mode),
@@ -2376,6 +2424,7 @@ fn launch_manager_companion_manager(
             system_reveal_parent: true,
         },
         Some(target),
+        activation_token,
     )
 }
 

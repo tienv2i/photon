@@ -20,15 +20,17 @@ pub mod size_binding;
 pub mod size_presets;
 pub mod theme;
 pub mod widgets;
+pub mod window_focus;
 
 pub use dialogs::{
     ClipboardService, ColorPickerOutcome, CompanionAppLaunchSpec, CompanionLaunchMode,
     DialogAction, DialogFooterButton, DialogFooterOutcome, DialogFooterSpec, FileFilterSpec,
-    MenubarItemSpec, MenubarOutcome, ModalFooterOutcome, PendingDialog, PopupMenuEntry,
-    PopupMenuItem, PopupMenuOptions, PopupMenuOutcome, SettingsDialogResponse, color_picker_dialog,
-    compute_context_menu_pos, confirm_dialog, copy_file_to_dir, create_folder_safely,
-    delete_file_permanently, dialog_footer, duplicate_file_safely, launch_companion_app,
-    menubar_row, modal_dialog, modal_dialog_with_footer, move_file_to_dir, move_to_trash,
+    MenubarItemSpec, MenubarOutcome, ModalDialogOptions, ModalFooterOutcome, PendingDialog,
+    PopupMenuEntry, PopupMenuItem, PopupMenuOptions, PopupMenuOutcome, SettingsDialogResponse,
+    color_picker_dialog, compute_context_menu_pos, confirm_dialog, copy_file_to_dir,
+    create_folder_safely, delete_file_permanently, dialog_footer, duplicate_file_safely,
+    launch_companion_app, launch_companion_app_with_activation, menubar_row, modal_dialog,
+    modal_dialog_with_footer, modal_dialog_with_footer_opts, move_file_to_dir, move_to_trash,
     open_externally_system, open_with_system_app_picker, popover_window, popup_menu,
     popup_menu_with_options, popup_menu_with_rects, rename_path_safely, reveal_in_file_manager,
     settings_dialog,
@@ -83,3 +85,4 @@ pub use widgets::{
     thumbnail_card, toggle_switch, toolbar_icon_button, toolbar_separator, toolbar_separator_sized,
     truncated_label,
 };
+pub use window_focus::{PendingActivationTokenSlot, WindowFocusHelper};

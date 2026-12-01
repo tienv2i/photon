@@ -8,7 +8,6 @@ mod components;
 mod thumbnail_coordinator;
 mod thumbnail_textures;
 mod ui_prefs;
-mod window_focus;
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -20,13 +19,13 @@ use std::time::{Duration, Instant};
 use clap::{Parser, ValueEnum};
 use comp_egui_kit::{
     ActiveFontInfo, ClipboardService, CompanionAppLaunchSpec, CompanionLaunchMode, DesignTokens,
-    DpiController, FileFilterSpec, FloatingPanelPlacement, FontManager, Icon, PendingDialog,
-    PopupMenuEntry, PopupMenuItem, PopupMenuOptions, SegmentOption, SidebarDockState,
-    SidebarDockStyle, SidebarPanelOutcome, SidebarPanelSpec, SidebarSide, ThemeController,
-    ThemeMode, confirm_dialog, copy_file_to_dir, delete_file_permanently, floating_panel,
-    launch_companion_app, move_file_to_dir, move_to_trash, paint_modal_lock_scrim, poll_file_drop,
-    popup_menu, popup_menu_with_options, sidebar_container_side_styled, sidebar_panel,
-    sidebar_splitter_styled,
+    DpiController, FileFilterSpec, FloatingPanelPlacement, FontManager, Icon,
+    PendingActivationTokenSlot, PendingDialog, PopupMenuEntry, PopupMenuItem, PopupMenuOptions,
+    SegmentOption, SidebarDockState, SidebarDockStyle, SidebarPanelOutcome, SidebarPanelSpec,
+    SidebarSide, ThemeController, ThemeMode, WindowFocusHelper, confirm_dialog, copy_file_to_dir,
+    delete_file_permanently, floating_panel, launch_companion_app_with_activation,
+    move_file_to_dir, move_to_trash, paint_modal_lock_scrim, poll_file_drop, popup_menu,
+    popup_menu_with_options, sidebar_container_side_styled, sidebar_panel, sidebar_splitter_styled,
 };
 use comp_egui_viewport::{
     GenerationTextureCache, SemanticCollector, StartupWindowFitInput, TiledViewportPool,
@@ -372,8 +371,8 @@ struct ViewerEguiApp {
     is_fullscreen: bool,
     focus_seq: Arc<AtomicU64>,
     handled_focus_seq: u64,
-    pending_activation_token: window_focus::PendingActivationTokenSlot,
-    focus_helper: window_focus::WindowFocusHelper,
+    pending_activation_token: PendingActivationTokenSlot,
+    focus_helper: WindowFocusHelper,
     last_monitor_saved: bool,
     startup_fit_attempts: u8,
     startup_fit_done: bool,
@@ -479,7 +478,12 @@ impl ViewerEguiApp {
             .unwrap_or_else(|| path.to_path_buf())
     }
 
-    fn apply_intents(&mut self, ctx: &egui::Context, intents: Vec<ViewerUiIntent>) {
+    fn apply_intents(
+        &mut self,
+        ctx: &egui::Context,
+        frame: &eframe::Frame,
+        intents: Vec<ViewerUiIntent>,
+    ) {
         for intent in intents {
             match intent {
                 ViewerUiIntent::OpenDialogRequested => {
@@ -794,9 +798,16 @@ impl ViewerEguiApp {
                     let target = self
                         .current_active_path()
                         .map(|p| Self::resolve_backing_fs_path(&p));
-                    if let Err(e) =
-                        launch_viewer_companion_editor(&self.config.apps.editor, target.as_deref())
-                    {
+                    let token = self.mint_activation_token(
+                        ctx,
+                        frame,
+                        Some("io.github.tienv2i.Photon.ImageEditor"),
+                    );
+                    if let Err(e) = launch_viewer_companion_editor(
+                        &self.config.apps.editor,
+                        target.as_deref(),
+                        token.as_deref(),
+                    ) {
                         self.set_notice(e);
                     }
                 }
@@ -804,9 +815,15 @@ impl ViewerEguiApp {
                     let target = self
                         .current_active_path()
                         .map(|p| Self::resolve_backing_fs_path(&p));
+                    let token = self.mint_activation_token(
+                        ctx,
+                        frame,
+                        Some("io.github.tienv2i.Photon.ImageManager"),
+                    );
                     if let Err(e) = launch_viewer_companion_manager(
                         &self.config.apps.manager,
                         target.as_deref(),
+                        token.as_deref(),
                     ) {
                         self.set_notice(e);
                     }
@@ -1353,6 +1370,19 @@ impl ViewerEguiApp {
         self.pending_screenshots = still_waiting;
     }
 
+    fn mint_activation_token(
+        &mut self,
+        ctx: &egui::Context,
+        frame: &eframe::Frame,
+        app_id: Option<&str>,
+    ) -> Option<String> {
+        if !ctx.input(|i| i.focused) {
+            return None;
+        }
+        let win = frame.winit_window();
+        self.focus_helper.request_activation_token(win, app_id)
+    }
+
     fn service_focus_request(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
         self.focus_helper.sync_attention_state(ctx);
         let seq = self.focus_seq.load(Ordering::Acquire);
@@ -1363,7 +1393,13 @@ impl ViewerEguiApp {
                 .lock()
                 .ok()
                 .and_then(|mut g| g.take());
-            self.focus_helper.restore_and_focus(ctx, frame, token);
+            let winit_win = frame.winit_window();
+            if let Some(win) = &winit_win {
+                win.set_visible(true);
+                win.set_minimized(false);
+                win.focus_window();
+            }
+            self.focus_helper.restore_and_focus(ctx, winit_win, token);
         }
     }
 }
@@ -3926,7 +3962,7 @@ impl eframe::App for ViewerEguiApp {
         }
 
         if !intents.is_empty() && !ui_locked {
-            self.apply_intents(&ctx, intents);
+            self.apply_intents(&ctx, frame, intents);
         }
 
         self.frame_id += 1;
@@ -4067,8 +4103,7 @@ fn main() -> ExitCode {
     });
 
     let focus_seq = Arc::new(AtomicU64::new(0));
-    let pending_activation_token: window_focus::PendingActivationTokenSlot =
-        Arc::new(Mutex::new(None));
+    let pending_activation_token: PendingActivationTokenSlot = Arc::new(Mutex::new(None));
     let focus_seq_hook = focus_seq.clone();
     let token_slot_hook = pending_activation_token.clone();
     let wake_on_focus = wake_fn.clone();
@@ -4415,7 +4450,7 @@ fn main() -> ExitCode {
                 focus_seq,
                 handled_focus_seq: 0,
                 pending_activation_token,
-                focus_helper: window_focus::WindowFocusHelper::new(),
+                focus_helper: WindowFocusHelper::new(),
                 last_monitor_saved: false,
                 startup_fit_attempts: 0,
                 // Always verify AutoFit once mapped so Wayland's real monitor_size & PPP apply.
@@ -4465,6 +4500,7 @@ fn to_kit_launch_mode(mode: fw_protocol::CompanionAppMode) -> CompanionLaunchMod
 fn launch_viewer_companion_editor(
     spec: &fw_protocol::CompanionAppSpec,
     target: Option<&Path>,
+    activation_token: Option<&str>,
 ) -> Result<(), String> {
     let profile_is_dev = std::env::var("PHOTON_VIEWER_PROFILE")
         .map(|p| p.eq_ignore_ascii_case("dev"))
@@ -4474,7 +4510,7 @@ fn launch_viewer_companion_editor(
     } else {
         ["photon-image-editor", "photon-image-editor-dev"]
     };
-    launch_companion_app(
+    launch_companion_app_with_activation(
         &CompanionAppLaunchSpec {
             role_label: "Image Editor",
             mode: to_kit_launch_mode(spec.mode),
@@ -4485,12 +4521,14 @@ fn launch_viewer_companion_editor(
             system_reveal_parent: false,
         },
         target,
+        activation_token,
     )
 }
 
 fn launch_viewer_companion_manager(
     spec: &fw_protocol::CompanionAppSpec,
     target: Option<&Path>,
+    activation_token: Option<&str>,
 ) -> Result<(), String> {
     let profile_is_dev = std::env::var("PHOTON_VIEWER_PROFILE")
         .map(|p| p.eq_ignore_ascii_case("dev"))
@@ -4500,7 +4538,7 @@ fn launch_viewer_companion_manager(
     } else {
         ["photon-image-manager", "photon-image-manager-dev"]
     };
-    launch_companion_app(
+    launch_companion_app_with_activation(
         &CompanionAppLaunchSpec {
             role_label: "File / Image Manager",
             mode: to_kit_launch_mode(spec.mode),
@@ -4511,6 +4549,7 @@ fn launch_viewer_companion_manager(
             system_reveal_parent: true,
         },
         target,
+        activation_token,
     )
 }
 

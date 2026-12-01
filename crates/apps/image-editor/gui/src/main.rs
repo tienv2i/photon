@@ -16,10 +16,11 @@ use clap::Parser;
 use comp_egui_kit::{
     ActiveFontInfo, ButtonVariant, ClipboardService, CompanionAppLaunchSpec, CompanionLaunchMode,
     DesignTokens, DialogAction, DialogFooterButton, DialogFooterSpec, DpiController,
-    FileFilterSpec, FontChoice, FontManager, FontSourcePolicy, Icon, PendingDialog, PopupMenuEntry,
-    PopupMenuItem, ScaleState, ThemeController, apply_anti_aliasing, color_picker_dialog,
-    launch_companion_app, modal_dialog_with_footer, paint_drop_overlay, paint_modal_lock_scrim,
-    poll_file_drop, popup_menu, set_use_svg_icons, setting_dimensions_row, setting_row,
+    FileFilterSpec, FontChoice, FontManager, FontSourcePolicy, Icon, PendingActivationTokenSlot,
+    PendingDialog, PopupMenuEntry, PopupMenuItem, ScaleState, ThemeController, WindowFocusHelper,
+    apply_anti_aliasing, color_picker_dialog, launch_companion_app_with_activation,
+    modal_dialog_with_footer, paint_drop_overlay, paint_modal_lock_scrim, poll_file_drop,
+    popup_menu, set_use_svg_icons, setting_dimensions_row, setting_row,
 };
 use comp_egui_viewport::{
     SemanticCollector, ViewportSemanticNode, WindowCommandController, WindowCommandOutcome,
@@ -243,6 +244,8 @@ struct EditorEguiApp {
     last_window_height: u16,
     focus_seq: Arc<AtomicU64>,
     handled_focus_seq: u64,
+    pending_activation_token: PendingActivationTokenSlot,
+    focus_helper: WindowFocusHelper,
     close_sent: bool,
     diag_slot: DiagnosticsSlot,
 }
@@ -394,9 +397,43 @@ impl EditorEguiApp {
         );
     }
 
+    fn mint_activation_token(
+        &mut self,
+        ctx: &egui::Context,
+        frame: &eframe::Frame,
+        app_id: Option<&str>,
+    ) -> Option<String> {
+        if !ctx.input(|i| i.focused) {
+            return None;
+        }
+        let win = frame.winit_window();
+        self.focus_helper.request_activation_token(win, app_id)
+    }
+
+    fn service_focus_request(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        self.focus_helper.sync_attention_state(ctx);
+        let seq = self.focus_seq.load(Ordering::Acquire);
+        if seq != self.handled_focus_seq {
+            self.handled_focus_seq = seq;
+            let token = self
+                .pending_activation_token
+                .lock()
+                .ok()
+                .and_then(|mut g| g.take());
+            let winit_win = frame.winit_window();
+            if let Some(win) = &winit_win {
+                win.set_visible(true);
+                win.set_minimized(false);
+                win.focus_window();
+            }
+            self.focus_helper.restore_and_focus(ctx, winit_win, token);
+        }
+    }
+
     fn handle_intents(
         &mut self,
         ctx: &egui::Context,
+        frame: &eframe::Frame,
         state: &EditorState,
         intents: Vec<EditorUiIntent>,
     ) {
@@ -620,9 +657,16 @@ impl EditorEguiApp {
                         .active_document()
                         .and_then(|d| d.save_path.as_deref().or(d.path.as_deref()))
                         .map(PathBuf::from);
-                    if let Err(e) =
-                        launch_editor_companion_viewer(&self.config.apps.viewer, target.as_deref())
-                    {
+                    let token = self.mint_activation_token(
+                        ctx,
+                        frame,
+                        Some("io.github.tienv2i.Photon.ImageViewer"),
+                    );
+                    if let Err(e) = launch_editor_companion_viewer(
+                        &self.config.apps.viewer,
+                        target.as_deref(),
+                        token.as_deref(),
+                    ) {
                         self.status_is_error = true;
                         self.status_notice = Some(e);
                     }
@@ -632,9 +676,15 @@ impl EditorEguiApp {
                         .active_document()
                         .and_then(|d| d.save_path.as_deref().or(d.path.as_deref()))
                         .map(PathBuf::from);
+                    let token = self.mint_activation_token(
+                        ctx,
+                        frame,
+                        Some("io.github.tienv2i.Photon.ImageManager"),
+                    );
                     if let Err(e) = launch_editor_companion_manager(
                         &self.config.apps.manager,
                         target.as_deref(),
+                        token.as_deref(),
                     ) {
                         self.status_is_error = true;
                         self.status_notice = Some(e);
@@ -674,7 +724,12 @@ impl EditorEguiApp {
         }
     }
 
-    fn handle_shortcuts(&mut self, ctx: &egui::Context, state: &EditorState) {
+    fn handle_shortcuts(
+        &mut self,
+        ctx: &egui::Context,
+        frame: &eframe::Frame,
+        state: &EditorState,
+    ) {
         if ctx.egui_wants_keyboard_input() || self.has_modal_open() {
             return;
         }
@@ -754,7 +809,7 @@ impl EditorEguiApp {
                 intents.push(EditorUiIntent::ToggleFullscreen);
             }
         });
-        self.handle_intents(ctx, state, intents);
+        self.handle_intents(ctx, frame, state, intents);
     }
 
     fn has_modal_open(&self) -> bool {
@@ -1234,7 +1289,8 @@ impl eframe::App for EditorEguiApp {
         }
     }
 
-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        self.service_focus_request(ctx, frame);
         self.drain_debug_commands(ctx);
         if self.pending_window_cmd.is_some()
             || !self.pending_screenshots.is_empty()
@@ -1246,7 +1302,7 @@ impl eframe::App for EditorEguiApp {
         }
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.frame_id += 1;
 
@@ -1256,11 +1312,7 @@ impl eframe::App for EditorEguiApp {
             return;
         }
 
-        let cur_focus = self.focus_seq.load(Ordering::Relaxed);
-        if cur_focus != self.handled_focus_seq {
-            self.handled_focus_seq = cur_focus;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-        }
+        self.service_focus_request(&ctx, frame);
 
         let win_rect = ctx.content_rect();
         if win_rect.width() > 200.0 && win_rect.height() > 200.0 {
@@ -1362,7 +1414,7 @@ impl eframe::App for EditorEguiApp {
             }
         }
 
-        self.handle_shortcuts(&ctx, &state);
+        self.handle_shortcuts(&ctx, frame, &state);
 
         // Prune thumbnail textures & compositor cache for closed documents
         let open_doc_ids: HashSet<_> = state.documents.iter().map(|d| d.id).collect();
@@ -1923,7 +1975,7 @@ impl eframe::App for EditorEguiApp {
             paint_drop_overlay(ui, ctx.content_rect(), "Drop image, .ora, or .psd to open");
         }
 
-        self.handle_intents(&ctx, &state, all_intents);
+        self.handle_intents(&ctx, frame, &state, all_intents);
         self.last_nodes = semantics.nodes().to_vec();
         self.process_pending_debug(&ctx, &state);
 
@@ -2021,12 +2073,23 @@ fn main() -> ExitCode {
 
     let focus_seq = Arc::new(AtomicU64::new(0));
     let focus_seq_hook = focus_seq.clone();
+    let pending_activation_token: PendingActivationTokenSlot = Arc::new(Mutex::new(None));
+    let token_slot_hook = pending_activation_token.clone();
     let focus_ctx_slot = egui_ctx_slot.clone();
-    let focus_hook: WindowFocusHook = Arc::new(move |_token| {
-        focus_seq_hook.fetch_add(1, Ordering::Relaxed);
+    let focus_hook: WindowFocusHook = Arc::new(move |token| {
+        if let Some(tok) = token.filter(|t| !t.trim().is_empty())
+            && let Ok(mut guard) = token_slot_hook.lock()
+        {
+            *guard = Some(tok);
+        }
+        focus_seq_hook.fetch_add(1, Ordering::Release);
         if let Ok(guard) = focus_ctx_slot.lock()
             && let Some(ctx) = guard.as_ref()
         {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
             ctx.request_repaint();
         }
     });
@@ -2213,6 +2276,8 @@ fn main() -> ExitCode {
                 last_window_height: init_h as u16,
                 focus_seq,
                 handled_focus_seq: 0,
+                pending_activation_token,
+                focus_helper: WindowFocusHelper::new(),
                 close_sent: false,
                 diag_slot,
             }))
@@ -2247,6 +2312,7 @@ fn editor_profile_is_dev() -> bool {
 fn launch_editor_companion_viewer(
     spec: &fw_protocol::CompanionAppSpec,
     target: Option<&Path>,
+    activation_token: Option<&str>,
 ) -> Result<(), String> {
     let dev = editor_profile_is_dev();
     let candidates: [&str; 2] = if dev {
@@ -2254,7 +2320,7 @@ fn launch_editor_companion_viewer(
     } else {
         ["photon-image-viewer", "photon-image-viewer-dev"]
     };
-    launch_companion_app(
+    launch_companion_app_with_activation(
         &CompanionAppLaunchSpec {
             role_label: "Image Viewer",
             mode: to_kit_launch_mode(spec.mode),
@@ -2265,12 +2331,14 @@ fn launch_editor_companion_viewer(
             system_reveal_parent: false,
         },
         target,
+        activation_token,
     )
 }
 
 fn launch_editor_companion_manager(
     spec: &fw_protocol::CompanionAppSpec,
     target: Option<&Path>,
+    activation_token: Option<&str>,
 ) -> Result<(), String> {
     let dev = editor_profile_is_dev();
     let candidates: [&str; 2] = if dev {
@@ -2278,7 +2346,7 @@ fn launch_editor_companion_manager(
     } else {
         ["photon-image-manager", "photon-image-manager-dev"]
     };
-    launch_companion_app(
+    launch_companion_app_with_activation(
         &CompanionAppLaunchSpec {
             role_label: "File / Image Manager",
             mode: to_kit_launch_mode(spec.mode),
@@ -2289,5 +2357,6 @@ fn launch_editor_companion_manager(
             system_reveal_parent: true,
         },
         target,
+        activation_token,
     )
 }

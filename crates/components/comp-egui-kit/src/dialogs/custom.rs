@@ -205,6 +205,9 @@ struct DialogLayoutState {
     prev_rect: Option<Rect>,
     pos: Option<Pos2>,
     size: Option<Vec2>,
+    /// User-dragged or initial preferred size, preserved separately from temporary viewport
+    /// clamping so expanding the OS window restores the dialog size instead of getting stuck.
+    preferred_size: Option<Vec2>,
     centered_once: bool,
     last_tab: Option<usize>,
     manual_resized: bool,
@@ -264,12 +267,12 @@ fn clamp_dialog_rect(rect: Rect, viewport: Rect, margin_pt: f32) -> Rect {
     Rect::from_min_size(Pos2::new(x, y), Vec2::new(w, h))
 }
 
-fn paint_modal_backdrop(ctx: &Context, title: &str) {
+fn paint_modal_backdrop(ctx: &Context, id_salt: &str) {
     let rect = ctx.content_rect();
     // Place the backdrop strictly on `Order::Middle` (and on top of other Middle layers such as
     // overlays/toolbars) so clicking outside the dialog can NEVER raise the backdrop into
     // `Order::Foreground` above the dialog `Window` itself.
-    let area_resp = egui::Area::new(egui::Id::unique(("photon_custom_modal_backdrop", title)))
+    let area_resp = egui::Area::new(egui::Id::unique(("photon_custom_modal_backdrop", id_salt)))
         .order(egui::Order::Middle)
         .fixed_pos(rect.min)
         .interactable(true)
@@ -280,6 +283,11 @@ fn paint_modal_backdrop(ctx: &Context, title: &str) {
                 .rect_filled(bg, 0.0, Color32::from_rgba_unmultiplied(0, 0, 0, 128));
         });
     ctx.move_to_top(area_resp.response.layer_id);
+}
+
+struct ManagedDialogResult<R> {
+    inner: Option<R>,
+    dialog_rect: Option<Rect>,
 }
 
 struct ManagedDialogSpec<'a> {
@@ -297,8 +305,8 @@ fn show_managed_dialog_window<R>(
     ctx: &Context,
     spec: ManagedDialogSpec<'_>,
     open: &mut bool,
-    add_contents: impl FnOnce(&mut Ui) -> R,
-) -> Option<R> {
+    add_contents: impl FnOnce(&mut Ui, bool) -> R,
+) -> ManagedDialogResult<R> {
     let ManagedDialogSpec {
         win_id,
         title,
@@ -347,37 +355,58 @@ fn show_managed_dialog_window<R>(
                 fh.clamp(eff_min_size.y, max_vp_size.y),
             )
         });
-    } else if dstate.last_viewport != Some(viewport) && !dstate.manual_resized {
-        // When the OS window is resized (e.g. unmaximized -> maximized), restore the dialog's
-        // target size and re-center it immediately instead of leaving it pinned to the old
-        // clamped corner or stretching gradually across frames.
+        dstate.preferred_size = dstate.size;
+    } else if dstate.last_viewport != Some(viewport) {
         dstate.last_viewport = Some(viewport);
-        let target_sz = fixed_height.map(|fh| {
-            Vec2::new(
-                default_width.clamp(eff_min_size.x, max_vp_size.x),
-                fh.clamp(eff_min_size.y, max_vp_size.y),
-            )
-        });
-        if let Some(sz) = target_sz {
-            dstate.size = Some(sz);
-        }
-        if center_on_open {
-            let sz = target_sz
-                .or(dstate.size)
-                .unwrap_or_else(|| Vec2::new(default_width.min(max_vp_size.x), 360.0));
-            let outer_est = sz + frame.inner_margin.sum();
-            let centered = Pos2::new(
-                (viewport.center().x - outer_est.x * 0.5).clamp(
-                    viewport.left() + margin_pt,
-                    (viewport.right() - margin_pt - outer_est.x).max(viewport.left() + margin_pt),
-                ),
-                (viewport.center().y - outer_est.y * 0.5).clamp(
-                    viewport.top() + margin_pt,
-                    (viewport.bottom() - margin_pt - outer_est.y).max(viewport.top() + margin_pt),
-                ),
-            );
-            dstate.pos = Some(centered);
-            force_reposition = true;
+        if dstate.manual_resized {
+            if let Some(pref) = dstate.preferred_size {
+                dstate.size = Some(Vec2::new(
+                    pref.x.clamp(eff_min_size.x, max_vp_size.x),
+                    pref.y.clamp(eff_min_size.y, max_vp_size.y),
+                ));
+            }
+        } else {
+            // When the OS window is resized (e.g. unmaximized -> maximized), restore the dialog's
+            // target size and re-center it immediately instead of leaving it pinned to the old
+            // clamped corner or stretching gradually across frames.
+            let target_sz = fixed_height
+                .map(|fh| {
+                    Vec2::new(
+                        default_width.clamp(eff_min_size.x, max_vp_size.x),
+                        fh.clamp(eff_min_size.y, max_vp_size.y),
+                    )
+                })
+                .or_else(|| {
+                    dstate.preferred_size.map(|pref| {
+                        Vec2::new(
+                            pref.x.clamp(eff_min_size.x, max_vp_size.x),
+                            pref.y.clamp(eff_min_size.y, max_vp_size.y),
+                        )
+                    })
+                });
+            if let Some(sz) = target_sz {
+                dstate.size = Some(sz);
+            }
+            if center_on_open {
+                let sz = target_sz
+                    .or(dstate.size)
+                    .unwrap_or_else(|| Vec2::new(default_width.min(max_vp_size.x), 360.0));
+                let outer_est = sz + frame.inner_margin.sum();
+                let centered = Pos2::new(
+                    (viewport.center().x - outer_est.x * 0.5).clamp(
+                        viewport.left() + margin_pt,
+                        (viewport.right() - margin_pt - outer_est.x)
+                            .max(viewport.left() + margin_pt),
+                    ),
+                    (viewport.center().y - outer_est.y * 0.5).clamp(
+                        viewport.top() + margin_pt,
+                        (viewport.bottom() - margin_pt - outer_est.y)
+                            .max(viewport.top() + margin_pt),
+                    ),
+                );
+                dstate.pos = Some(centered);
+                force_reposition = true;
+            }
         }
     } else if active_tab_key.is_some() && dstate.last_tab != Some(tab_key) {
         // Switching tabs must not translate the dialog. `top` and `left` are the anchors the user
@@ -462,6 +491,7 @@ fn show_managed_dialog_window<R>(
     let mut br_drag_delta = Vec2::ZERO;
     let pal = active_palette(ctx);
     let margin_outset = frame.inner_margin.right as f32;
+    let manual_resized = dstate.manual_resized;
     let resp = win.show(ctx, |ui| {
         let bounded_w = ui.available_width().min(eff_max_content_w);
         ui.set_max_width(bounded_w);
@@ -469,7 +499,7 @@ fn show_managed_dialog_window<R>(
             Rect::from_min_size(ui.cursor().min, Vec2::new(bounded_w, ui.available_height()));
         let out = ui
             .scope_builder(egui::UiBuilder::new().max_rect(bounded), |ui| {
-                add_contents(ui)
+                add_contents(ui, manual_resized)
             })
             .inner;
 
@@ -533,6 +563,7 @@ fn show_managed_dialog_window<R>(
             dstate.pos = Some(actual_rect.min);
             if dstate.size.is_none() {
                 dstate.size = Some(actual_rect.size());
+                dstate.preferred_size.get_or_insert(actual_rect.size());
             }
         }
 
@@ -545,7 +576,9 @@ fn show_managed_dialog_window<R>(
                 .clamp(eff_min_size.x, max_vp_size.x.min(max_w_from_pos));
             let new_h = (base_sz.y + br_drag_delta.y)
                 .clamp(eff_min_size.y, max_vp_size.y.min(max_h_from_pos));
-            dstate.size = Some(Vec2::new(new_w, new_h));
+            let new_sz = Vec2::new(new_w, new_h);
+            dstate.size = Some(new_sz);
+            dstate.preferred_size = Some(new_sz);
             dstate.manual_resized = true;
         }
         // Keep the real frame inside the safe box even when the window shrank after the layout
@@ -561,9 +594,9 @@ fn show_managed_dialog_window<R>(
         }
         dstate.prev_rect = Some(safe);
         dstate.last_viewport = Some(viewport);
-        ir.inner
+        (ir.inner, Some(safe))
     } else {
-        None
+        (None, None)
     };
 
     *open = is_open;
@@ -571,7 +604,20 @@ fn show_managed_dialog_window<R>(
         dstate = DialogLayoutState::default();
     }
     ctx.data_mut(|d| d.insert_temp(state_id, dstate));
-    inner
+    ManagedDialogResult {
+        inner: inner.0,
+        dialog_rect: inner.1,
+    }
+}
+
+/// Options for [`modal_dialog_with_footer_opts`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ModalDialogOptions<'a> {
+    /// Stable identifier salt independent of `title` (prevents position/resize reset on mode switch).
+    pub id_salt: Option<&'a str>,
+    /// Optional fixed height (clamped to viewport) so multi-mode dialogs keep a stable height and
+    /// pin the footer at the bottom.
+    pub fixed_height: Option<f32>,
 }
 
 /// Render a movable, resizable blocking in-app modal dialog with dimmed backdrop scrim and
@@ -583,7 +629,20 @@ pub fn modal_dialog<R>(
     open: &mut bool,
     add_contents: impl FnOnce(&mut Ui) -> R,
 ) -> Option<R> {
+    let win_id = Id::unique(("photon_custom_modal_win", title));
+    let state_id = win_id.with("photon_managed_dialog_state");
     if !*open {
+        ctx.data_mut(|d| {
+            d.insert_temp(state_id, DialogLayoutState::default());
+        });
+        return None;
+    }
+
+    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+        *open = false;
+        ctx.data_mut(|d| {
+            d.insert_temp(state_id, DialogLayoutState::default());
+        });
         return None;
     }
 
@@ -596,13 +655,7 @@ pub fn modal_dialog<R>(
         .corner_radius(CornerRadius::same(DesignTokens::RADIUS_MD))
         .stroke(Stroke::new(1.0, pal.border_strong));
 
-    let win_id = Id::unique(("photon_custom_modal_win", title));
     let max_body_h = (rect.height() - 96.0).max(48.0);
-    // Auto-sized windows measure their content with an effectively unbounded available width, so
-    // any width-filling child would stretch the dialog across the whole viewport. Pin the content
-    // width to the requested `default_width` so the auto-size pass only shrinks vertically.
-    // `default_width` is a *wish*: on a small window it must not force the dialog wider than
-    // the viewport, or the frame would paint outside its own margins while the window shrinks.
     let avail_w = (rect.width() - 16.0 - frame.inner_margin.sum().x).max(120.0);
     let body_w = (default_width - frame.inner_margin.sum().x).clamp(120.0, avail_w);
     show_managed_dialog_window(
@@ -618,21 +671,24 @@ pub fn modal_dialog<R>(
             frame,
         },
         open,
-        |ui| {
-            // Never claim more width than the (possibly viewport-clamped) window actually has:
-            // the frame is painted around the content rect, so an overflowing pinned width would
-            // render a body border wider than the title bar above it.
-            ui.set_width(body_w.min(ui.available_width()));
+        |ui, manual_resized| {
+            let target_w = if manual_resized {
+                ui.available_width().max(120.0)
+            } else {
+                body_w.min(ui.available_width())
+            };
+            ui.set_width(target_w);
             let cap = ui.available_height().max(48.0).min(max_body_h);
             ScrollArea::vertical()
                 .id_salt(("photon_modal_body_scroll", title))
-                .auto_shrink([true, true])
+                .auto_shrink([!manual_resized, !manual_resized])
                 .min_scrolled_height(cap.min(36.0))
                 .max_height(cap)
                 .show(ui, |ui| add_contents(ui))
                 .inner
         },
     )
+    .inner
 }
 
 /// Outcome returned by [`modal_dialog_with_footer`] when the dialog is open.
@@ -641,6 +697,7 @@ pub struct ModalFooterOutcome<R> {
     pub body: R,
     pub action: Option<DialogAction>,
     pub button_rects: Vec<(DialogAction, Rect)>,
+    pub dialog_rect: Option<Rect>,
 }
 
 /// Render a movable, resizable blocking in-app modal dialog with dimmed backdrop scrim,
@@ -653,11 +710,47 @@ pub fn modal_dialog_with_footer<R>(
     footer: &DialogFooterSpec<'_>,
     add_contents: impl FnOnce(&mut Ui) -> R,
 ) -> Option<ModalFooterOutcome<R>> {
+    modal_dialog_with_footer_opts(
+        ctx,
+        title,
+        default_width,
+        open,
+        footer,
+        ModalDialogOptions::default(),
+        add_contents,
+    )
+}
+
+/// Extended version of [`modal_dialog_with_footer`] supporting a stable `id_salt` and optional
+/// `fixed_height` so multi-mode dialogs keep a stable window rect and bottom-pinned footer.
+pub fn modal_dialog_with_footer_opts<R>(
+    ctx: &Context,
+    title: &str,
+    default_width: f32,
+    open: &mut bool,
+    footer: &DialogFooterSpec<'_>,
+    options: ModalDialogOptions<'_>,
+    add_contents: impl FnOnce(&mut Ui) -> R,
+) -> Option<ModalFooterOutcome<R>> {
+    let salt = options.id_salt.unwrap_or(title);
+    let win_id = Id::unique(("photon_custom_modal_win", salt));
+    let state_id = win_id.with("photon_managed_dialog_state");
     if !*open {
+        ctx.data_mut(|d| {
+            d.insert_temp(state_id, DialogLayoutState::default());
+        });
         return None;
     }
 
-    paint_modal_backdrop(ctx, title);
+    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+        *open = false;
+        ctx.data_mut(|d| {
+            d.insert_temp(state_id, DialogLayoutState::default());
+        });
+        return None;
+    }
+
+    paint_modal_backdrop(ctx, salt);
     let rect = ctx.content_rect();
     let pal = active_palette(ctx);
     let frame = Frame::NONE
@@ -666,55 +759,61 @@ pub fn modal_dialog_with_footer<R>(
         .corner_radius(CornerRadius::same(DesignTokens::RADIUS_MD))
         .stroke(Stroke::new(1.0, pal.border_strong));
 
-    let win_id = Id::unique(("photon_custom_modal_win", title));
     let footer_reserved_h = if footer.is_empty() {
         0.0
     } else {
         10.0 + 1.0 + 8.0 + DesignTokens::CONTROL_HEIGHT + 4.0
     };
+    let fixed_h = options
+        .fixed_height
+        .map(|fh| fh.clamp(160.0, (rect.height() - 48.0).max(160.0)));
     let max_body_h = (rect.height() - 96.0 - footer_reserved_h).max(48.0);
-    // See `modal_dialog`: pin the content width so the auto-size pass cannot expand the dialog to
-    // the full viewport width when the body contains width-filling widgets (grid rows, footers).
-    // `default_width` is a *wish*: on a small window it must not force the dialog wider than
-    // the viewport, or the frame would paint outside its own margins while the window shrinks.
     let avail_w = (rect.width() - 16.0 - frame.inner_margin.sum().x).max(120.0);
     let body_w = (default_width - frame.inner_margin.sum().x).clamp(120.0, avail_w);
-    show_managed_dialog_window(
+    let res = show_managed_dialog_window(
         ctx,
         ManagedDialogSpec {
             win_id,
             title,
             default_width,
-            fixed_height: None,
+            fixed_height: fixed_h,
             min_size: Vec2::new(260.0, 110.0),
             active_tab_key: None,
             center_on_open: true,
             frame,
         },
         open,
-        |ui| {
-            // Clamp to the live window width (see `modal_dialog`): the frame and title bar must
-            // shrink together when the dialog is limited by the viewport, not just the title bar.
-            ui.set_width(body_w.min(ui.available_width()));
+        |ui, manual_resized| {
+            let stretch = manual_resized || fixed_h.is_some();
+            let target_w = if manual_resized {
+                ui.available_width().max(120.0)
+            } else {
+                body_w.min(ui.available_width())
+            };
+            ui.set_width(target_w);
             let inner_w = ui.available_width().max(120.0);
             let cap = (ui.available_height() - footer_reserved_h)
                 .max(48.0)
                 .min(max_body_h);
             let body = ScrollArea::vertical()
-                .id_salt(("photon_modal_body_scroll", title))
-                .auto_shrink([true, true])
-                .min_scrolled_height(cap.min(36.0))
+                .id_salt(("photon_modal_body_scroll", salt))
+                .auto_shrink([!stretch, !stretch])
+                .min_scrolled_height(if stretch { cap } else { cap.min(36.0) })
                 .max_height(cap)
                 .show(ui, |ui| add_contents(ui))
                 .inner;
             let foot = dialog_footer(ui, inner_w, footer);
-            ModalFooterOutcome {
-                body,
-                action: foot.clicked,
-                button_rects: foot.button_rects,
-            }
+            (body, foot.clicked, foot.button_rects)
         },
-    )
+    );
+    let dialog_rect = res.dialog_rect;
+    res.inner
+        .map(|(body, action, button_rects)| ModalFooterOutcome {
+            body,
+            action,
+            button_rects,
+            dialog_rect,
+        })
 }
 
 #[derive(Debug, Clone, Default)]
@@ -725,6 +824,7 @@ pub struct SettingsDialogResponse {
     pub ok_clicked: bool,
     pub cancel_clicked: bool,
     pub apply_clicked: bool,
+    pub dialog_rect: Option<Rect>,
     pub tab_rects: Vec<Rect>,
     pub footer_button_rects: Vec<(DialogAction, Rect)>,
 }
@@ -792,7 +892,7 @@ pub fn settings_dialog(
         10.0 + 1.0 + 8.0 + DesignTokens::CONTROL_HEIGHT + 4.0
     };
 
-    show_managed_dialog_window(
+    let win_res = show_managed_dialog_window(
         ctx,
         ManagedDialogSpec {
             win_id,
@@ -805,7 +905,7 @@ pub fn settings_dialog(
             frame,
         },
         open,
-        |ui| {
+        |ui, _manual_resized| {
             let inner_w = ui.available_width().max(120.0);
             if !tabs.is_empty() {
                 ScrollArea::horizontal()
@@ -907,6 +1007,7 @@ pub fn settings_dialog(
         ok_clicked,
         cancel_clicked,
         apply_clicked,
+        dialog_rect: win_res.dialog_rect,
         tab_rects,
         footer_button_rects: footer_outcome.button_rects,
     }
@@ -970,8 +1071,9 @@ pub fn popover_window<R>(
             frame,
         },
         open,
-        add_contents,
+        |ui, _| add_contents(ui),
     )
+    .inner
 }
 
 /// Item descriptor rendered inside [`popup_menu`].
@@ -2690,5 +2792,63 @@ mod tests {
             frame_rect.height() >= 500.0,
             "expected dialog height restored immediately after maximize, got {frame_rect:?}"
         );
+    }
+
+    #[test]
+    fn modal_dialog_with_footer_opts_keeps_stable_rect_across_title_change_and_closes_on_escape() {
+        let ctx = Context::default();
+        install_builtin_noto(&ctx);
+        let mut open = true;
+        let vp = Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 800.0));
+        let footer = DialogFooterSpec::ok_cancel("Export", "Cancel");
+
+        let mut render = |title: &str, escape: bool| -> Option<ModalFooterOutcome<()>> {
+            let mut events = Vec::new();
+            if escape {
+                events.push(egui::Event::Key {
+                    key: egui::Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            let mut outcome = None;
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(vp),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    outcome = modal_dialog_with_footer_opts(
+                        ui.ctx(),
+                        title,
+                        480.0,
+                        &mut open,
+                        &footer,
+                        ModalDialogOptions {
+                            id_salt: Some("export_print_modal"),
+                            fixed_height: Some(460.0),
+                        },
+                        |ui| {
+                            ui.label("body");
+                        },
+                    );
+                },
+            );
+            out.textures_delta.clear();
+            outcome
+        };
+
+        let r1 = render("Export Image", false).expect("open");
+        let r2 = render("Print Image", false).expect("open after title switch");
+        assert!(r1.dialog_rect.is_some());
+        assert_eq!(r1.dialog_rect, r2.dialog_rect);
+        assert!(r2.dialog_rect.unwrap().height() >= 440.0);
+
+        let r3 = render("Print Image", true);
+        assert!(r3.is_none());
+        assert!(!open);
     }
 }

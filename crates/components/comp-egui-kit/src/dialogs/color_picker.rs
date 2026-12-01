@@ -179,281 +179,310 @@ pub fn color_picker_dialog(
         cancel_clicked = true;
     }
 
+    let margin = 8.0_f32;
+    let avail_outer_w = (viewport.width() - margin * 2.0).max(160.0);
+    let inner_pad_x = frame.inner_margin.sum().x;
+    let max_inner_w = (avail_outer_w - inner_pad_x).clamp(140.0, 344.0);
+    let min_inner_w = 240.0_f32.min(max_inner_w);
     let init_pos = Pos2::new(
-        (viewport.center().x - 172.0).max(viewport.left() + 8.0),
-        (viewport.center().y - 178.0).max(viewport.top() + 8.0),
+        (viewport.center().x - (max_inner_w + inner_pad_x) * 0.5).max(viewport.left() + margin),
+        (viewport.center().y - 178.0).max(viewport.top() + margin),
     );
+    let max_body_h = (viewport.height() - 96.0).max(80.0);
     Window::new("Custom Color")
         .id(Id::unique(("photon_color_picker_win", id_salt)))
         .order(Order::Tooltip)
         .open(&mut win_open)
         .collapsible(false)
         .resizable(false)
-        .constrain_to(viewport.shrink(8.0))
+        .constrain_to(viewport.shrink(margin))
         .default_pos(init_pos)
-        .min_width(344.0)
-        .max_width(344.0)
+        .min_width(min_inner_w)
+        .max_width(max_inner_w)
+        .max_height((viewport.height() - margin * 2.0).max(120.0))
         .auto_sized()
         .frame(frame)
         .show(ctx, |ui| {
-            let wheel_side = 172.0_f32;
-            let bar_w = 22.0_f32;
-            let cur_rgb = hsv_to_rgb(st.hsv);
+            egui::ScrollArea::vertical()
+                .id_salt(("photon_color_picker_scroll", id_salt))
+                .auto_shrink([true, true])
+                .max_height(max_body_h)
+                .show(ui, |ui| {
+                    let wheel_side = 172.0_f32;
+                    let bar_w = 22.0_f32;
+                    let cur_rgb = hsv_to_rgb(st.hsv);
 
-            // 1. Color Wheel (H + S) + Brightness Bar (V) + Preview column
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 12.0;
+                    // 1. Color Wheel (H + S) + Brightness Bar (V) + Preview column
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 12.0;
 
-                // Cached HSV Color Wheel texture keyed on quantized V
-                let v_key = (st.hsv[2].clamp(0.0, 1.0) * 255.0).round() as u32;
-                let wheel_tex = match &st.wheel_cache {
-                    Some((k, tex)) if *k == v_key => tex.clone(),
-                    _ => {
-                        let img = build_wheel_image(180, st.hsv[2]);
-                        let tex = ui.ctx().load_texture(
-                            format!("photon_hsv_wheel_{id_salt}"),
-                            img,
-                            TextureOptions::LINEAR,
+                        // Cached HSV Color Wheel texture keyed on quantized V
+                        let v_key = (st.hsv[2].clamp(0.0, 1.0) * 255.0).round() as u32;
+                        let wheel_tex = match &st.wheel_cache {
+                            Some((k, tex)) if *k == v_key => tex.clone(),
+                            _ => {
+                                let img = build_wheel_image(180, st.hsv[2]);
+                                let tex = ui.ctx().load_texture(
+                                    format!("photon_hsv_wheel_{id_salt}"),
+                                    img,
+                                    TextureOptions::LINEAR,
+                                );
+                                st.wheel_cache = Some((v_key, tex.clone()));
+                                tex
+                            }
+                        };
+
+                        let (w_rect, w_resp) = ui
+                            .allocate_exact_size(Vec2::splat(wheel_side), Sense::click_and_drag());
+                        ui.painter().image(
+                            wheel_tex.id(),
+                            w_rect,
+                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                            Color32::WHITE,
                         );
-                        st.wheel_cache = Some((v_key, tex.clone()));
-                        tex
-                    }
-                };
-
-                let (w_rect, w_resp) =
-                    ui.allocate_exact_size(Vec2::splat(wheel_side), Sense::click_and_drag());
-                ui.painter().image(
-                    wheel_tex.id(),
-                    w_rect,
-                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                    Color32::WHITE,
-                );
-                let wheel_radius = wheel_side * 0.5 - 2.0;
-                ui.painter().circle_stroke(
-                    w_rect.center(),
-                    wheel_radius,
-                    Stroke::new(1.0, pal.border_strong),
-                );
-                if (w_resp.clicked() || w_resp.dragged())
-                    && let Some(pos) = w_resp.interact_pointer_pos()
-                {
-                    let delta = pos - w_rect.center();
-                    let dist = (delta.length() / wheel_radius).clamp(0.0, 1.0);
-                    let mut angle = delta.y.atan2(delta.x) / std::f32::consts::TAU;
-                    if angle < 0.0 {
-                        angle += 1.0;
-                    }
-                    st.hsv[0] = angle;
-                    st.hsv[1] = dist;
-                    let nr = hsv_to_rgb(st.hsv);
-                    st.hex_text = format_hex(nr);
-                    *rgb = nr;
-                }
-                let marker_ang = st.hsv[0] * std::f32::consts::TAU;
-                let marker_pos = w_rect.center()
-                    + Vec2::new(marker_ang.cos(), marker_ang.sin()) * (st.hsv[1] * wheel_radius);
-                ui.painter()
-                    .circle_stroke(marker_pos, 6.0, Stroke::new(2.0, Color32::BLACK));
-                ui.painter()
-                    .circle_stroke(marker_pos, 4.5, Stroke::new(1.8, Color32::WHITE));
-
-                // Brightness / Value vertical bar
-                let hs_key = (((st.hsv[0] * 360.0).round() as u32) << 8)
-                    | ((st.hsv[1] * 255.0).round() as u32);
-                let vbar_tex = match &st.vbar_cache {
-                    Some((k, tex)) if *k == hs_key => tex.clone(),
-                    _ => {
-                        let img = build_value_bar_image(16, 172, st.hsv[0], st.hsv[1]);
-                        let tex = ui.ctx().load_texture(
-                            format!("photon_hsv_vbar_{id_salt}"),
-                            img,
-                            TextureOptions::LINEAR,
+                        let wheel_radius = wheel_side * 0.5 - 2.0;
+                        ui.painter().circle_stroke(
+                            w_rect.center(),
+                            wheel_radius,
+                            Stroke::new(1.0, pal.border_strong),
                         );
-                        st.vbar_cache = Some((hs_key, tex.clone()));
-                        tex
-                    }
-                };
-                let (v_rect, v_resp) =
-                    ui.allocate_exact_size(Vec2::new(bar_w, wheel_side), Sense::click_and_drag());
-                ui.painter().image(
-                    vbar_tex.id(),
-                    v_rect,
-                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                    Color32::WHITE,
-                );
-                ui.painter().rect_stroke(
-                    v_rect,
-                    CornerRadius::same(3),
-                    Stroke::new(1.0, pal.border_strong),
-                    StrokeKind::Inside,
-                );
-                if (v_resp.clicked() || v_resp.dragged())
-                    && let Some(pos) = v_resp.interact_pointer_pos()
-                {
-                    let rel = ((pos.y - v_rect.top()) / v_rect.height().max(1.0)).clamp(0.0, 1.0);
-                    st.hsv[2] = 1.0 - rel;
-                    let nr = hsv_to_rgb(st.hsv);
-                    st.hex_text = format_hex(nr);
-                    *rgb = nr;
-                }
-                let vy = v_rect.top() + (1.0 - st.hsv[2].clamp(0.0, 1.0)) * v_rect.height();
-                let ind = Rect::from_center_size(
-                    Pos2::new(v_rect.center().x, vy),
-                    Vec2::new(bar_w + 4.0, 6.0),
-                );
-                ui.painter().rect_stroke(
-                    ind,
-                    2.0,
-                    Stroke::new(1.8, Color32::WHITE),
-                    StrokeKind::Outside,
-                );
-                ui.painter().rect_stroke(
-                    ind,
-                    2.0,
-                    Stroke::new(1.0, Color32::BLACK),
-                    StrokeKind::Inside,
-                );
+                        if (w_resp.clicked() || w_resp.dragged())
+                            && let Some(pos) = w_resp.interact_pointer_pos()
+                        {
+                            let delta = pos - w_rect.center();
+                            let dist = (delta.length() / wheel_radius).clamp(0.0, 1.0);
+                            let mut angle = delta.y.atan2(delta.x) / std::f32::consts::TAU;
+                            if angle < 0.0 {
+                                angle += 1.0;
+                            }
+                            st.hsv[0] = angle;
+                            st.hsv[1] = dist;
+                            let nr = hsv_to_rgb(st.hsv);
+                            st.hex_text = format_hex(nr);
+                            *rgb = nr;
+                        }
+                        let marker_ang = st.hsv[0] * std::f32::consts::TAU;
+                        let marker_pos = w_rect.center()
+                            + Vec2::new(marker_ang.cos(), marker_ang.sin())
+                                * (st.hsv[1] * wheel_radius);
+                        ui.painter().circle_stroke(
+                            marker_pos,
+                            6.0,
+                            Stroke::new(2.0, Color32::BLACK),
+                        );
+                        ui.painter().circle_stroke(
+                            marker_pos,
+                            4.5,
+                            Stroke::new(1.8, Color32::WHITE),
+                        );
 
-                // Preview & RGB column
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 6.0;
-                    let (sw_r, _) = ui.allocate_exact_size(Vec2::new(72.0, 44.0), Sense::hover());
-                    let top_half =
-                        Rect::from_min_max(sw_r.min, Pos2::new(sw_r.right(), sw_r.center().y));
-                    let bot_half =
-                        Rect::from_min_max(Pos2::new(sw_r.left(), sw_r.center().y), sw_r.max);
-                    ui.painter().rect_filled(
-                        top_half,
-                        CornerRadius {
-                            nw: 4,
-                            ne: 4,
-                            sw: 0,
-                            se: 0,
-                        },
-                        Color32::from_rgb(cur_rgb[0], cur_rgb[1], cur_rgb[2]),
-                    );
-                    ui.painter().rect_filled(
-                        bot_half,
-                        CornerRadius {
-                            nw: 0,
-                            ne: 0,
-                            sw: 4,
-                            se: 4,
-                        },
-                        Color32::from_rgb(st.orig_rgb[0], st.orig_rgb[1], st.orig_rgb[2]),
-                    );
-                    ui.painter().rect_stroke(
-                        sw_r,
-                        CornerRadius::same(4),
-                        Stroke::new(1.0, pal.border_strong),
-                        StrokeKind::Inside,
-                    );
+                        // Brightness / Value vertical bar
+                        let hs_key = (((st.hsv[0] * 360.0).round() as u32) << 8)
+                            | ((st.hsv[1] * 255.0).round() as u32);
+                        let vbar_tex = match &st.vbar_cache {
+                            Some((k, tex)) if *k == hs_key => tex.clone(),
+                            _ => {
+                                let img = build_value_bar_image(16, 172, st.hsv[0], st.hsv[1]);
+                                let tex = ui.ctx().load_texture(
+                                    format!("photon_hsv_vbar_{id_salt}"),
+                                    img,
+                                    TextureOptions::LINEAR,
+                                );
+                                st.vbar_cache = Some((hs_key, tex.clone()));
+                                tex
+                            }
+                        };
+                        let (v_rect, v_resp) = ui.allocate_exact_size(
+                            Vec2::new(bar_w, wheel_side),
+                            Sense::click_and_drag(),
+                        );
+                        ui.painter().image(
+                            vbar_tex.id(),
+                            v_rect,
+                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                            Color32::WHITE,
+                        );
+                        ui.painter().rect_stroke(
+                            v_rect,
+                            CornerRadius::same(3),
+                            Stroke::new(1.0, pal.border_strong),
+                            StrokeKind::Inside,
+                        );
+                        if (v_resp.clicked() || v_resp.dragged())
+                            && let Some(pos) = v_resp.interact_pointer_pos()
+                        {
+                            let rel =
+                                ((pos.y - v_rect.top()) / v_rect.height().max(1.0)).clamp(0.0, 1.0);
+                            st.hsv[2] = 1.0 - rel;
+                            let nr = hsv_to_rgb(st.hsv);
+                            st.hex_text = format_hex(nr);
+                            *rgb = nr;
+                        }
+                        let vy = v_rect.top() + (1.0 - st.hsv[2].clamp(0.0, 1.0)) * v_rect.height();
+                        let ind = Rect::from_center_size(
+                            Pos2::new(v_rect.center().x, vy),
+                            Vec2::new(bar_w + 4.0, 6.0),
+                        );
+                        ui.painter().rect_stroke(
+                            ind,
+                            2.0,
+                            Stroke::new(1.8, Color32::WHITE),
+                            StrokeKind::Outside,
+                        );
+                        ui.painter().rect_stroke(
+                            ind,
+                            2.0,
+                            Stroke::new(1.0, Color32::BLACK),
+                            StrokeKind::Inside,
+                        );
 
-                    let mut r_v = cur_rgb[0];
-                    let mut g_v = cur_rgb[1];
-                    let mut b_v = cur_rgb[2];
-                    let mut rgb_changed = false;
-                    for (lbl, val) in [("R", &mut r_v), ("G", &mut g_v), ("B", &mut b_v)] {
-                        ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new(lbl).color(pal.text_muted));
-                            if ui
-                                .add_sized(
-                                    Vec2::new(50.0, 22.0),
-                                    egui::DragValue::new(val).range(0..=255),
-                                )
-                                .changed()
+                        // Preview & RGB column
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 6.0;
+                            let (sw_r, _) =
+                                ui.allocate_exact_size(Vec2::new(72.0, 44.0), Sense::hover());
+                            let top_half = Rect::from_min_max(
+                                sw_r.min,
+                                Pos2::new(sw_r.right(), sw_r.center().y),
+                            );
+                            let bot_half = Rect::from_min_max(
+                                Pos2::new(sw_r.left(), sw_r.center().y),
+                                sw_r.max,
+                            );
+                            ui.painter().rect_filled(
+                                top_half,
+                                CornerRadius {
+                                    nw: 4,
+                                    ne: 4,
+                                    sw: 0,
+                                    se: 0,
+                                },
+                                Color32::from_rgb(cur_rgb[0], cur_rgb[1], cur_rgb[2]),
+                            );
+                            ui.painter().rect_filled(
+                                bot_half,
+                                CornerRadius {
+                                    nw: 0,
+                                    ne: 0,
+                                    sw: 4,
+                                    se: 4,
+                                },
+                                Color32::from_rgb(st.orig_rgb[0], st.orig_rgb[1], st.orig_rgb[2]),
+                            );
+                            ui.painter().rect_stroke(
+                                sw_r,
+                                CornerRadius::same(4),
+                                Stroke::new(1.0, pal.border_strong),
+                                StrokeKind::Inside,
+                            );
+
+                            let mut r_v = cur_rgb[0];
+                            let mut g_v = cur_rgb[1];
+                            let mut b_v = cur_rgb[2];
+                            let mut rgb_changed = false;
+                            for (lbl, val) in [("R", &mut r_v), ("G", &mut g_v), ("B", &mut b_v)] {
+                                ui.horizontal(|ui| {
+                                    ui.label(egui::RichText::new(lbl).color(pal.text_muted));
+                                    if ui
+                                        .add_sized(
+                                            Vec2::new(50.0, 22.0),
+                                            egui::DragValue::new(val).range(0..=255),
+                                        )
+                                        .changed()
+                                    {
+                                        rgb_changed = true;
+                                    }
+                                });
+                            }
+                            if rgb_changed {
+                                let nr = [r_v, g_v, b_v];
+                                st.hsv = rgb_to_hsv(nr);
+                                st.hex_text = format_hex(nr);
+                                *rgb = nr;
+                            }
+
+                            let pick_label = if picker_picking { "Picking…" } else { "Pick" };
+                            if sized_button(
+                                ui,
+                                pick_label,
+                                Some(Icon::ColorTune),
+                                ButtonVariant::Secondary,
+                                !picker_picking,
+                                DesignTokens::CONTROL_HEIGHT,
+                                8.0,
+                            )
+                            .on_hover_text("Pick color from screen (XDG Portal)")
+                            .clicked()
                             {
-                                rgb_changed = true;
+                                st.notice = None;
+                                st.eyedropper.pick_screen_color(ui.ctx());
                             }
                         });
-                    }
-                    if rgb_changed {
-                        let nr = [r_v, g_v, b_v];
-                        st.hsv = rgb_to_hsv(nr);
-                        st.hex_text = format_hex(nr);
-                        *rgb = nr;
-                    }
+                    });
 
-                    let pick_label = if picker_picking { "Picking…" } else { "Pick" };
-                    if sized_button(
-                        ui,
-                        pick_label,
-                        Some(Icon::ColorTune),
-                        ButtonVariant::Secondary,
-                        !picker_picking,
-                        DesignTokens::CONTROL_HEIGHT,
-                        8.0,
-                    )
-                    .on_hover_text("Pick color from screen (XDG Portal)")
-                    .clicked()
-                    {
-                        st.notice = None;
-                        st.eyedropper.pick_screen_color(ui.ctx());
+                    ui.add_space(10.0);
+
+                    // 2. Hex Code row + Quick Studio Swatches
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        ui.label(egui::RichText::new("Hex").color(pal.text_secondary));
+                        let hex_edit = ui.add(
+                            TextEdit::singleline(&mut st.hex_text)
+                                .desired_width(82.0)
+                                .hint_text("#RRGGBB"),
+                        );
+                        if hex_edit.changed()
+                            && let Some(parsed) = parse_hex(&st.hex_text)
+                        {
+                            st.hsv = rgb_to_hsv(parsed);
+                            *rgb = parsed;
+                        }
+                        ui.add_space(4.0);
+                        for preset in [
+                            [0, 0, 0],
+                            [18, 20, 24],
+                            [24, 24, 28],
+                            [96, 96, 102],
+                            [212, 214, 220],
+                            [255, 255, 255],
+                        ] {
+                            let (sr, sresp) =
+                                ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
+                            ui.painter().rect_filled(
+                                sr,
+                                CornerRadius::same(3),
+                                Color32::from_rgb(preset[0], preset[1], preset[2]),
+                            );
+                            let border_col = if cur_rgb == preset {
+                                pal.accent
+                            } else {
+                                pal.border_strong
+                            };
+                            ui.painter().rect_stroke(
+                                sr,
+                                CornerRadius::same(3),
+                                Stroke::new(if cur_rgb == preset { 2.0 } else { 1.0 }, border_col),
+                                StrokeKind::Inside,
+                            );
+                            if sresp.on_hover_text(format_hex(preset)).clicked() {
+                                st.hsv = rgb_to_hsv(preset);
+                                st.hex_text = format_hex(preset);
+                                *rgb = preset;
+                            }
+                        }
+                    });
+
+                    if let Some(msg) = &st.notice {
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new(msg)
+                                .size(DesignTokens::TEXT_CAPTION)
+                                .color(pal.text_muted),
+                        );
                     }
                 });
-            });
 
-            ui.add_space(10.0);
-
-            // 2. Hex Code row + Quick Studio Swatches
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 5.0;
-                ui.label(egui::RichText::new("Hex").color(pal.text_secondary));
-                let hex_edit = ui.add(
-                    TextEdit::singleline(&mut st.hex_text)
-                        .desired_width(82.0)
-                        .hint_text("#RRGGBB"),
-                );
-                if hex_edit.changed()
-                    && let Some(parsed) = parse_hex(&st.hex_text)
-                {
-                    st.hsv = rgb_to_hsv(parsed);
-                    *rgb = parsed;
-                }
-                ui.add_space(4.0);
-                for preset in [
-                    [0, 0, 0],
-                    [18, 20, 24],
-                    [24, 24, 28],
-                    [96, 96, 102],
-                    [212, 214, 220],
-                    [255, 255, 255],
-                ] {
-                    let (sr, sresp) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
-                    ui.painter().rect_filled(
-                        sr,
-                        CornerRadius::same(3),
-                        Color32::from_rgb(preset[0], preset[1], preset[2]),
-                    );
-                    let border_col = if cur_rgb == preset {
-                        pal.accent
-                    } else {
-                        pal.border_strong
-                    };
-                    ui.painter().rect_stroke(
-                        sr,
-                        CornerRadius::same(3),
-                        Stroke::new(if cur_rgb == preset { 2.0 } else { 1.0 }, border_col),
-                        StrokeKind::Inside,
-                    );
-                    if sresp.on_hover_text(format_hex(preset)).clicked() {
-                        st.hsv = rgb_to_hsv(preset);
-                        st.hex_text = format_hex(preset);
-                        *rgb = preset;
-                    }
-                }
-            });
-
-            if let Some(msg) = &st.notice {
-                ui.add_space(4.0);
-                ui.label(
-                    egui::RichText::new(msg)
-                        .size(DesignTokens::TEXT_CAPTION)
-                        .color(pal.text_muted),
-                );
-            }
-
-            let inner_w = ui.available_width().max(180.0);
+            let inner_w = ui.available_width().max(140.0);
             let foot = dialog_footer(ui, inner_w, &DialogFooterSpec::ok_cancel("OK", "Cancel"));
             match foot.clicked {
                 Some(DialogAction::Ok) => apply_clicked = true,

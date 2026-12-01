@@ -409,6 +409,29 @@ impl SemanticCollector {
         self.nodes.push(node);
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_node(
+        &mut self,
+        id: impl Into<String>,
+        role: impl Into<String>,
+        label: impl Into<String>,
+        rect: Option<Rect>,
+        enabled: bool,
+        selected: bool,
+        value: Option<String>,
+    ) {
+        self.nodes.push(ViewportSemanticNode {
+            id: id.into(),
+            role: role.into(),
+            label: label.into(),
+            rect,
+            enabled,
+            selected,
+            visible: true,
+            value,
+        });
+    }
+
     /// Record a boolean control (checkbox / toggle) without needing a `Response`.
     pub fn record_checked(
         &mut self,

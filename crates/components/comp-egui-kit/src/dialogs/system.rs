@@ -1037,6 +1037,24 @@ pub fn launch_companion_app(
     spec: &CompanionAppLaunchSpec<'_>,
     target: Option<&Path>,
 ) -> Result<(), String> {
+    launch_companion_app_with_activation(spec, target, None)
+}
+
+fn apply_activation_env(cmd: &mut std::process::Command, activation_token: Option<&str>) {
+    if let Some(token) = activation_token
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+    {
+        cmd.env("XDG_ACTIVATION_TOKEN", token);
+    }
+}
+
+/// Launch a companion app, optionally forwarding a Wayland `XDG_ACTIVATION_TOKEN`.
+pub fn launch_companion_app_with_activation(
+    spec: &CompanionAppLaunchSpec<'_>,
+    target: Option<&Path>,
+    activation_token: Option<&str>,
+) -> Result<(), String> {
     match spec.mode {
         CompanionLaunchMode::BuiltInSibling => {
             let resolved_bin: PathBuf = std::env::current_exe()
@@ -1059,6 +1077,7 @@ pub fn launch_companion_app(
             if let Some((k, v)) = spec.sibling_profile_env {
                 cmd.env(k, v);
             }
+            apply_activation_env(&mut cmd, activation_token);
             if let Some(t) = target {
                 if t.is_dir() {
                     cmd.arg(t);
@@ -1096,6 +1115,7 @@ pub fn launch_companion_app(
             let tokens = parse_command_tokens(raw)?;
             let prog = &tokens[0];
             let mut cmd = std::process::Command::new(prog);
+            apply_activation_env(&mut cmd, activation_token);
             let mut replaced = false;
             let target_str = target.map(|p| p.to_string_lossy().into_owned());
             for tok in &tokens[1..] {
@@ -1180,5 +1200,32 @@ mod tests {
         );
         assert!(parse_command_tokens("   ").is_err());
         assert!(parse_command_tokens(r#""unclosed"#).is_err());
+    }
+
+    #[test]
+    fn apply_activation_env_only_sets_non_empty_tokens() {
+        let mut cmd_none = std::process::Command::new("true");
+        apply_activation_env(&mut cmd_none, None);
+        assert!(
+            cmd_none
+                .get_envs()
+                .all(|(k, _)| k != "XDG_ACTIVATION_TOKEN")
+        );
+
+        let mut cmd_blank = std::process::Command::new("true");
+        apply_activation_env(&mut cmd_blank, Some("   "));
+        assert!(
+            cmd_blank
+                .get_envs()
+                .all(|(k, _)| k != "XDG_ACTIVATION_TOKEN")
+        );
+
+        let mut cmd_tok = std::process::Command::new("true");
+        apply_activation_env(&mut cmd_tok, Some("tok-123"));
+        assert!(
+            cmd_tok
+                .get_envs()
+                .any(|(k, v)| k == "XDG_ACTIVATION_TOKEN" && v == Some("tok-123".as_ref()))
+        );
     }
 }

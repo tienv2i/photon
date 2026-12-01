@@ -256,18 +256,24 @@ pub fn plugin_catalog_row(
                 .layout(Layout::left_to_right(Align::Center)),
         );
         text_ui.vertical(|ui| {
-            ui.label(RichText::new(&entry.name).color(pal.text_primary).strong());
+            crate::widgets::truncated_label(
+                ui,
+                RichText::new(&entry.name).color(pal.text_primary).strong(),
+                ui.available_width(),
+            );
             let detail_color = match entry.availability {
                 PluginAvailabilityBadge::Available => pal.text_muted,
                 PluginAvailabilityBadge::Incompatible => pal.danger,
             };
-            ui.label(
+            crate::widgets::truncated_label(
+                ui,
                 RichText::new(format!(
                     "{} · v{} · {}",
                     entry.id, entry.version, entry.detail
                 ))
                 .size(DesignTokens::TEXT_CAPTION)
                 .color(detail_color),
+                ui.available_width(),
             );
         });
     }
@@ -360,11 +366,13 @@ pub fn plugin_job_progress_row(
         None => {
             ui.horizontal(|ui| {
                 ui.add(egui::Spinner::new().size(DesignTokens::TEXT_CAPTION));
-                ui.label(
-                    RichText::new("Working…")
-                        .size(DesignTokens::TEXT_CAPTION)
-                        .color(pal.text_muted),
-                );
+                if progress.stage.trim().is_empty() && progress.message.trim().is_empty() {
+                    ui.label(
+                        RichText::new("Working…")
+                            .size(DesignTokens::TEXT_CAPTION)
+                            .color(pal.text_muted),
+                    );
+                }
             });
         }
     }
@@ -432,21 +440,27 @@ pub fn plugin_result_card(
         );
         return outcome;
     }
-    for line in lines {
-        let color = if line.error {
-            pal.danger
-        } else {
-            pal.text_primary
-        };
-        ui.label(RichText::new(&line.text).color(color));
-        if !line.detail.is_empty() {
-            ui.label(
-                RichText::new(&line.detail)
-                    .size(DesignTokens::TEXT_CAPTION)
-                    .color(pal.text_muted),
-            );
-        }
-    }
+    egui::ScrollArea::vertical()
+        .id_salt(("plugin_result_card_lines", title))
+        .max_height(260.0)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            for line in lines {
+                let color = if line.error {
+                    pal.danger
+                } else {
+                    pal.text_primary
+                };
+                ui.label(RichText::new(&line.text).color(color));
+                if !line.detail.is_empty() {
+                    ui.label(
+                        RichText::new(&line.detail)
+                            .size(DesignTokens::TEXT_CAPTION)
+                            .color(pal.text_muted),
+                    );
+                }
+            }
+        });
     outcome
 }
 

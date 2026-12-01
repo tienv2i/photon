@@ -127,11 +127,12 @@ pub struct SizeLocks {
 }
 
 impl Default for SizeLocks {
-    /// Default binding: a box keeps its shape and its width (`Width + Ratio` locked).
+    /// Default binding: keep aspect ratio and height derived so `Width` is editable immediately
+    /// (`Height + Ratio` locked, `Width` free).
     fn default() -> Self {
         Self {
-            width: true,
-            height: false,
+            width: false,
+            height: true,
             ratio: true,
         }
     }
@@ -265,6 +266,14 @@ pub fn format_ratio(ratio: f32) -> String {
     format!("{ratio:.2}:1")
 }
 
+fn format_unit_value(unit: SizeUnit, value: f32) -> String {
+    if unit.decimals() == 0 {
+        format!("{}", value.round() as i64)
+    } else {
+        format!("{value:.prec$}", prec = unit.decimals())
+    }
+}
+
 /// Live, editable binding state. Owned by the caller and kept in *pixels*.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SizeBinding {
@@ -274,6 +283,10 @@ pub struct SizeBinding {
     pub height: f32,
     pub width_unit: SizeUnit,
     pub height_unit: SizeUnit,
+    /// In-progress text buffer for Width so decimals/partial edits aren't overwritten mid-typing.
+    pub width_text: String,
+    /// In-progress text buffer for Height so decimals/partial edits aren't overwritten mid-typing.
+    pub height_text: String,
     pub locks: SizeLocks,
     /// Last valid ratio (`width / height`), kept so unlocking/relocking is stable.
     pub ratio: f32,
@@ -286,7 +299,8 @@ pub struct SizeBinding {
 }
 
 impl SizeBinding {
-    /// A fresh binding for a `width × height` box (pixels) with the default `Width + Ratio` locks.
+    /// A fresh binding for a `width × height` box (pixels) with the default `Height + Ratio` locks
+    /// (`Width` editable).
     pub fn new(width_px: u32, height_px: u32) -> Self {
         let width = width_px.max(1) as f32;
         let height = height_px.max(1) as f32;
@@ -295,6 +309,8 @@ impl SizeBinding {
             height,
             width_unit: SizeUnit::Px,
             height_unit: SizeUnit::Px,
+            width_text: format_unit_value(SizeUnit::Px, width),
+            height_text: format_unit_value(SizeUnit::Px, height),
             locks: SizeLocks::default(),
             ratio: width / height,
             ratio_text: format_ratio(width / height),
@@ -307,6 +323,10 @@ impl SizeBinding {
     pub fn reset(&mut self, width_px: u32, height_px: u32) {
         self.width = width_px.max(1) as f32;
         self.height = height_px.max(1) as f32;
+        self.width_text =
+            format_unit_value(self.width_unit, self.width_unit.from_pixels(self.width));
+        self.height_text =
+            format_unit_value(self.height_unit, self.height_unit.from_pixels(self.height));
         self.ratio = self.width / self.height;
         self.ratio_text = format_ratio(self.ratio);
         self.ratio_invalid = false;
@@ -371,21 +391,23 @@ impl SizeBinding {
     pub fn derive_from(&mut self, edited: SizeField) {
         match edited {
             SizeField::Width => {
-                if self.locks.height {
-                    // Width + Height pinned: the ratio is derived.
+                if self.locks.ratio {
+                    // Ratio is pinned (e.g. Height + Ratio or Width + Ratio): height follows.
+                    self.height = (self.width / self.ratio.max(1e-6)).round().max(1.0);
+                } else {
+                    // Width + Height pinned (Ratio free): the ratio is derived.
                     self.ratio = self.width / self.height.max(1.0);
                     self.ratio_text = format_ratio(self.ratio);
-                } else if self.locks.ratio {
-                    // Width + Ratio pinned: height follows.
-                    self.height = (self.width / self.ratio.max(1e-6)).round().max(1.0);
                 }
             }
             SizeField::Height => {
-                if self.locks.width {
+                if self.locks.ratio {
+                    // Ratio is pinned: width follows.
+                    self.width = (self.height * self.ratio.max(1e-6)).round().max(1.0);
+                } else {
+                    // Width + Height pinned (Ratio free): the ratio is derived.
                     self.ratio = self.width / self.height.max(1.0);
                     self.ratio_text = format_ratio(self.ratio);
-                } else if self.locks.ratio {
-                    self.width = (self.height * self.ratio.max(1e-6)).round().max(1.0);
                 }
             }
             SizeField::Ratio => {
@@ -396,6 +418,14 @@ impl SizeBinding {
                     self.width = (self.height * self.ratio.max(1e-6)).round().max(1.0);
                 }
             }
+        }
+        if edited != SizeField::Width {
+            self.width_text =
+                format_unit_value(self.width_unit, self.width_unit.from_pixels(self.width));
+        }
+        if edited != SizeField::Height {
+            self.height_text =
+                format_unit_value(self.height_unit, self.height_unit.from_pixels(self.height));
         }
     }
 
@@ -413,6 +443,10 @@ impl SizeBinding {
     pub fn set_pixels(&mut self, width: u32, height: u32) {
         self.width = width.max(1) as f32;
         self.height = height.max(1) as f32;
+        self.width_text =
+            format_unit_value(self.width_unit, self.width_unit.from_pixels(self.width));
+        self.height_text =
+            format_unit_value(self.height_unit, self.height_unit.from_pixels(self.height));
         self.ratio = self.width / self.height;
         self.ratio_text = format_ratio(self.ratio);
         self.ratio_invalid = false;
@@ -458,12 +492,21 @@ fn unit_row(
         binding.height_unit
     };
     let shown = binding.display_value(field).unwrap_or(1.0);
-    let text = if unit.decimals() == 0 {
-        format!("{}", shown.round() as i64)
+    let formatted = format_unit_value(unit, shown);
+    let edit_id = ui.make_persistent_id(("size_binding_value", id_lc.as_str()));
+    let is_focused = !locked && ui.ctx().memory(|m| m.has_focus(edit_id));
+    if !is_focused {
+        if field == SizeField::Width {
+            binding.width_text = formatted.clone();
+        } else {
+            binding.height_text = formatted.clone();
+        }
+    }
+    let mut text_buf = if field == SizeField::Width {
+        binding.width_text.clone()
     } else {
-        format!("{shown:.prec$}", prec = unit.decimals())
+        binding.height_text.clone()
     };
-    let mut text_buf = text.clone();
 
     ui.horizontal(|ui| {
         let row_w = ui.available_width().max(170.0);
@@ -494,8 +537,12 @@ fn unit_row(
                             if resp.clicked() {
                                 if field == SizeField::Width {
                                     binding.width_unit = u;
+                                    binding.width_text =
+                                        format_unit_value(u, u.from_pixels(binding.width));
                                 } else {
                                     binding.height_unit = u;
+                                    binding.height_text =
+                                        format_unit_value(u, u.from_pixels(binding.height));
                                 }
                             }
                         }
@@ -512,12 +559,16 @@ fn unit_row(
 
                 // Value (fills remaining width without overflowing).
                 let edit_w = ui.available_width().max(36.0);
-                let resp = ui.add_sized(
-                    Vec2::new(edit_w, DesignTokens::CONTROL_HEIGHT),
-                    egui::TextEdit::singleline(&mut text_buf)
-                        .align(egui::Align2::RIGHT_CENTER)
-                        .interactive(!locked),
-                );
+                let resp = ui
+                    .add_enabled_ui(!locked, |ui| {
+                        ui.add_sized(
+                            Vec2::new(edit_w, DesignTokens::CONTROL_HEIGHT),
+                            egui::TextEdit::singleline(&mut text_buf)
+                                .id(edit_id)
+                                .align(egui::Align2::RIGHT_CENTER),
+                        )
+                    })
+                    .inner;
                 nodes.push(SizeBindingNode {
                     id: format!("size-{id_lc}-value"),
                     role: "textbox",
@@ -525,15 +576,39 @@ fn unit_row(
                     rect: resp.rect,
                     enabled: !locked,
                     selected: false,
-                    value: format!("{text} {}", unit.label()),
+                    value: format!("{formatted} {}", unit.label()),
                 });
-                if resp.changed()
-                    && !locked
-                    && let Ok(parsed) = text_buf.trim().parse::<f32>()
-                    && (parsed - shown).abs() > f32::EPSILON
-                {
-                    binding.set_field(field, parsed);
-                    changed = true;
+                if resp.changed() && !locked {
+                    if field == SizeField::Width {
+                        binding.width_text = text_buf.clone();
+                    } else {
+                        binding.height_text = text_buf.clone();
+                    }
+                    if let Ok(parsed) = text_buf.trim().parse::<f32>()
+                        && (parsed - shown).abs() > f32::EPSILON
+                    {
+                        binding.set_field(field, parsed);
+                        if field == SizeField::Width {
+                            binding.height_text = format_unit_value(
+                                binding.height_unit,
+                                binding.height_unit.from_pixels(binding.height),
+                            );
+                        } else {
+                            binding.width_text = format_unit_value(
+                                binding.width_unit,
+                                binding.width_unit.from_pixels(binding.width),
+                            );
+                        }
+                        changed = true;
+                    }
+                } else if resp.lost_focus() {
+                    let synced =
+                        format_unit_value(unit, binding.display_value(field).unwrap_or(1.0));
+                    if field == SizeField::Width {
+                        binding.width_text = synced;
+                    } else {
+                        binding.height_text = synced;
+                    }
                 }
             },
         );
@@ -573,13 +648,16 @@ fn ratio_row(ui: &mut Ui, binding: &mut SizeBinding, nodes: &mut Vec<SizeBinding
                 changed |= lock_button(ui, binding, SizeField::Ratio, "size-ratio-lock", nodes);
 
                 let edit_w = ui.available_width().max(48.0);
-                let resp = ui.add_sized(
-                    Vec2::new(edit_w, DesignTokens::CONTROL_HEIGHT),
-                    egui::TextEdit::singleline(&mut text)
-                        .text_color(text_color)
-                        .interactive(!locked)
-                        .hint_text("16:9, 1/2, 0.2"),
-                );
+                let resp = ui
+                    .add_enabled_ui(!locked, |ui| {
+                        ui.add_sized(
+                            Vec2::new(edit_w, DesignTokens::CONTROL_HEIGHT),
+                            egui::TextEdit::singleline(&mut text)
+                                .text_color(text_color)
+                                .hint_text("16:9, 1/2, 0.2"),
+                        )
+                    })
+                    .inner;
                 nodes.push(SizeBindingNode {
                     id: "size-ratio-value".to_owned(),
                     role: "textbox",
@@ -697,30 +775,33 @@ mod tests {
     fn locks_always_hold_exactly_two_fields() {
         let mut locks = SizeLocks::default();
         assert_eq!(locks.locked_count(), 2);
-        // Locking the free Height releases the oldest (Width): Ratio + Height stay pinned.
-        locks = locks.toggle(SizeField::Height);
-        assert_eq!(locks.locked_count(), 2);
+        assert!(!locks.is_locked(SizeField::Width));
         assert!(locks.is_locked(SizeField::Height));
         assert!(locks.is_locked(SizeField::Ratio));
-        assert!(!locks.is_locked(SizeField::Width));
-        // Unlocking is symmetric: the field becomes free and the released one comes back.
-        locks = locks.toggle(SizeField::Height);
+        // Locking the free Width releases its predecessor (Ratio): Width + Height stay pinned.
+        locks = locks.toggle(SizeField::Width);
         assert_eq!(locks.locked_count(), 2);
-        assert!(!locks.is_locked(SizeField::Height));
+        assert!(locks.is_locked(SizeField::Width));
+        assert!(locks.is_locked(SizeField::Height));
+        assert!(!locks.is_locked(SizeField::Ratio));
+        // Unlocking is symmetric: Width becomes free again and Ratio is re-pinned.
+        locks = locks.toggle(SizeField::Width);
+        assert_eq!(locks.locked_count(), 2);
+        assert!(!locks.is_locked(SizeField::Width));
     }
 
     #[test]
     fn binding_derives_the_other_dimension_from_the_locked_ratio() {
         let mut b = SizeBinding::new(1920, 1080);
-        // Default: Width + Ratio pinned, Height free.
-        assert_eq!(b.locks.free_field(), SizeField::Height);
+        // Default: Height + Ratio pinned, Width free.
+        assert_eq!(b.locks.free_field(), SizeField::Width);
         b.set_field(SizeField::Width, 960.0);
         assert_eq!(b.pixel_size(), [960, 540]);
         assert_eq!(b.ratio_text, "16:9");
 
-        // Swap the binding to Height + Ratio: width follows.
+        // Swap the binding to Width + Ratio pinned: Height becomes free and Width follows.
         b.toggle_lock(SizeField::Height);
-        assert_eq!(b.locks.free_field(), SizeField::Width);
+        assert_eq!(b.locks.free_field(), SizeField::Height);
         b.set_field(SizeField::Height, 270.0);
         assert_eq!(b.pixel_size(), [480, 270]);
     }
@@ -728,7 +809,7 @@ mod tests {
     #[test]
     fn typing_a_ratio_rederives_the_free_dimension() {
         let mut b = SizeBinding::new(1920, 1080);
-        b.toggle_lock(SizeField::Height); // Height + Ratio pinned, Width free
+        // Default: Height + Ratio pinned, Width free.
         assert!(b.set_ratio_value(1.0));
         b.derive_from(SizeField::Ratio);
         assert_eq!(b.pixel_size(), [1080, 1080]);
@@ -738,7 +819,6 @@ mod tests {
     #[test]
     fn width_and_height_locked_derives_the_ratio_instead() {
         let mut b = SizeBinding::new(1920, 1080);
-        b.toggle_lock(SizeField::Height); // releases Width, pins Height
         b.toggle_lock(SizeField::Width); // releases Ratio, pins Width -> W + H locked
         assert!(b.locks.is_locked(SizeField::Width));
         assert!(b.locks.is_locked(SizeField::Height));

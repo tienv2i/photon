@@ -65,7 +65,7 @@ use components::doc_tabs::render_doc_tabs;
 use components::right_panels::{LayerThumbTextureMap, LayersPanelUiState, render_right_panels};
 use components::settings_dialog::{
     EditorCompanionRole, apply_picked_companion_command_to_draft,
-    apply_picked_custom_font_to_draft, render_editor_settings_dialog,
+    apply_picked_custom_font_to_draft, apply_picked_plugin_install, render_editor_settings_dialog,
 };
 use components::status_bar::render_status_bar;
 use components::tool_rail::render_tool_rail;
@@ -197,6 +197,7 @@ struct EditorEguiApp {
     export_file_dialog: PendingDialog<Option<PathBuf>>,
     companion_app_dialog: PendingDialog<Option<PathBuf>>,
     custom_font_dialog: PendingDialog<Option<PathBuf>>,
+    install_plugin_dialog: PendingDialog<Option<PathBuf>>,
     pending_companion_role: Option<EditorCompanionRole>,
     paste_options: Option<PasteOptionsState>,
     pending_paste_meta: Option<PendingPasteMeta>,
@@ -812,6 +813,7 @@ impl EditorEguiApp {
             || self.export_file_dialog.is_open()
             || self.companion_app_dialog.is_open()
             || self.custom_font_dialog.is_open()
+            || self.install_plugin_dialog.is_open()
     }
 
     fn sync_os_clipboard_into_slot(&mut self) -> Option<(u32, u32)> {
@@ -1458,6 +1460,9 @@ impl eframe::App for EditorEguiApp {
         if let Some(Some(font_path)) = self.custom_font_dialog.poll() {
             apply_picked_custom_font_to_draft(&ctx, font_path.to_string_lossy().into_owned());
         }
+        if let Some(Some(plugin_dir)) = self.install_plugin_dialog.poll() {
+            let _ = apply_picked_plugin_install(&ctx, &plugin_dir);
+        }
 
         let drop_poll = poll_file_drop(&ctx);
         if !drop_poll.dropped_paths.is_empty() {
@@ -1609,6 +1614,13 @@ impl eframe::App for EditorEguiApp {
                 "Choose UI Font File",
                 None,
                 vec![FileFilterSpec::new("Font Files", &["ttf", "otf", "ttc"])],
+            );
+        }
+        if settings_out.browse_install_plugin {
+            let _ = self.install_plugin_dialog.pick_folder(
+                &ctx,
+                "Select Plugin Folder (containing plugin.json)",
+                None,
             );
         }
 
@@ -1959,6 +1971,7 @@ impl eframe::App for EditorEguiApp {
             || self.export_file_dialog.is_open()
             || self.companion_app_dialog.is_open()
             || self.custom_font_dialog.is_open()
+            || self.install_plugin_dialog.is_open()
         {
             render_modal_lock_scrim_with_rect(&ctx, "Waiting for file dialog…");
         }
@@ -2213,6 +2226,7 @@ fn main() -> ExitCode {
                 export_file_dialog: PendingDialog::new(),
                 companion_app_dialog: PendingDialog::new(),
                 custom_font_dialog: PendingDialog::new(),
+                install_plugin_dialog: PendingDialog::new(),
                 pending_companion_role: None,
                 paste_options: None,
                 pending_paste_meta: None,

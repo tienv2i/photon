@@ -5,11 +5,18 @@
 //! parameter values, draw them with the shared Studio design tokens, and return the
 //! edits as plain Rust values. All plugin process/registry logic stays in the host.
 
-use egui::{Align, Id, Layout, RichText, TextEdit, Ui, Vec2};
+use egui::{
+    Align, Color32, CornerRadius, Frame, Id, Layout, Margin, Order, Pos2, Rect, RichText, Sense,
+    Stroke, TextEdit, Ui, Vec2, Window,
+};
 
+use crate::dialogs::{DialogAction, DialogFooterSpec, dialog_footer};
+use crate::format_bytes;
+use crate::icons::Icon;
 use crate::theme::{DesignTokens, active_palette};
 use crate::widgets::{
-    ButtonVariant, SegmentOption, button, segmented_control_sized, setting_row, setting_toggle_row,
+    ButtonVariant, InlineNoticeTone, SegmentOption, button, inline_notice_banner, section_heading,
+    segmented_control_sized, setting_row, setting_toggle_row, toggle_switch, truncated_label,
 };
 
 // ---------------------------------------------------------------------------
@@ -55,6 +62,8 @@ pub struct PluginParamField {
     pub options: Vec<String>,
     /// Current draft value as a string (`"true"`, `"2"`, `"vi"`, `"#RRGGBB"`).
     pub value: String,
+    /// Manifest default serialized as a string (used by `Restore Default`).
+    pub default_value: String,
 }
 
 impl PluginParamField {
@@ -64,13 +73,20 @@ impl PluginParamField {
         kind: PluginParamKind,
         value: impl Into<String>,
     ) -> Self {
+        let value = value.into();
         Self {
             key: key.into(),
             label: label.into(),
             kind,
             options: Vec::new(),
-            value: value.into(),
+            default_value: value.clone(),
+            value,
         }
+    }
+
+    pub fn with_default(mut self, default_value: impl Into<String>) -> Self {
+        self.default_value = default_value.into();
+        self
     }
 
     pub fn with_options<I, S>(mut self, options: I) -> Self
@@ -464,6 +480,694 @@ pub fn plugin_result_card(
     outcome
 }
 
+// ---------------------------------------------------------------------------
+// Unified Settings `Plugins` tab & per-plugin modal (`Order::Tooltip`)
+// ---------------------------------------------------------------------------
+
+/// Current transfer state for an AI model declared by a plugin manifest.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum PluginModelDownloadState {
+    #[default]
+    Idle,
+    Downloading {
+        downloaded_bytes: u64,
+        total_bytes: u64,
+    },
+    Failed(String),
+}
+
+/// Pure UI view model for one downloadable AI model row inside Per-Plugin Settings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginModelUiItem {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub size_bytes: u64,
+    pub url: String,
+    pub installed: bool,
+    pub bytes_on_disk: u64,
+    pub download_state: PluginModelDownloadState,
+}
+
+/// Pure UI view model for one discovered plugin inside the Settings `Plugins` tab.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PluginManagementEntry {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub description: String,
+    pub hooks_label: String,
+    pub runtime_label: String,
+    pub availability: PluginAvailabilityBadge,
+    pub availability_detail: String,
+    pub enabled: bool,
+    pub removable: bool,
+    pub install_path: String,
+    pub models: Vec<PluginModelUiItem>,
+    pub params: Vec<PluginParamField>,
+}
+
+/// Actions emitted by [`plugins_management_section`] in Settings Tab `Plugins`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PluginsTabOutcome {
+    pub refresh_clicked: bool,
+    pub install_clicked: bool,
+    pub toggled_plugin: Option<(String, bool)>,
+    pub remove_plugin: Option<String>,
+    pub open_plugin_settings: Option<String>,
+}
+
+/// Render the shared `Plugins` tab body across Viewer, Manager, and Editor.
+pub fn plugins_management_section(
+    ui: &mut Ui,
+    plugins: &[PluginManagementEntry],
+    rejected_summary: Option<&str>,
+    notice: Option<&str>,
+    busy: bool,
+) -> PluginsTabOutcome {
+    let pal = active_palette(ui.ctx());
+    let mut outcome = PluginsTabOutcome::default();
+
+    ui.horizontal(|ui| {
+        section_heading(ui, "Installed Plugins");
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            if button(
+                ui,
+                "Install Plugin…",
+                Some(Icon::Plus),
+                ButtonVariant::Primary,
+                !busy,
+            )
+            .clicked()
+            {
+                outcome.install_clicked = true;
+            }
+            if button(
+                ui,
+                "Refresh",
+                Some(Icon::Refresh),
+                ButtonVariant::Secondary,
+                !busy,
+            )
+            .clicked()
+            {
+                outcome.refresh_clicked = true;
+            }
+        });
+    });
+
+    ui.add_space(4.0);
+    if let Some(msg) = notice
+        && !msg.trim().is_empty()
+    {
+        inline_notice_banner(ui, msg, InlineNoticeTone::Info);
+        ui.add_space(4.0);
+    }
+    if let Some(rej) = rejected_summary
+        && !rej.trim().is_empty()
+    {
+        inline_notice_banner(ui, rej, InlineNoticeTone::Danger);
+        ui.add_space(4.0);
+    }
+
+    if plugins.is_empty() {
+        inline_notice_banner(
+            ui,
+            "No plugins installed. Click Install Plugin… to add a plugin folder containing plugin.json.",
+            InlineNoticeTone::Info,
+        );
+        return outcome;
+    }
+
+    for entry in plugins {
+        let card = Frame::NONE
+            .fill(pal.bg_elevated)
+            .corner_radius(CornerRadius::same(DesignTokens::RADIUS_SM))
+            .stroke(Stroke::new(1.0, pal.border))
+            .inner_margin(Margin::symmetric(10, 8));
+        card.show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    let meta = format!(
+                        "{} · v{} · {}",
+                        entry.id, entry.version, entry.runtime_label
+                    );
+                    let title_w = (ui.available_width() - 188.0).max(110.0);
+                    truncated_label(
+                        ui,
+                        RichText::new(&entry.name).strong().color(if entry.enabled {
+                            pal.text_primary
+                        } else {
+                            pal.text_muted
+                        }),
+                        title_w,
+                    );
+                    truncated_label(
+                        ui,
+                        RichText::new(meta)
+                            .size(DesignTokens::TEXT_CAPTION)
+                            .color(pal.text_muted),
+                        title_w,
+                    );
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let mut en = entry.enabled;
+                    let sw_resp = ui
+                        .push_id(("plugin-enable-switch", &entry.id), |ui| {
+                            toggle_switch(ui, &mut en)
+                        })
+                        .inner;
+                    if sw_resp.changed() {
+                        outcome.toggled_plugin = Some((entry.id.clone(), en));
+                    }
+                    if button(
+                        ui,
+                        "Remove",
+                        None,
+                        ButtonVariant::Secondary,
+                        entry.removable && !busy,
+                    )
+                    .clicked()
+                    {
+                        outcome.remove_plugin = Some(entry.id.clone());
+                    }
+                    if button(
+                        ui,
+                        "Settings…",
+                        Some(Icon::Settings),
+                        ButtonVariant::Secondary,
+                        !busy,
+                    )
+                    .clicked()
+                    {
+                        outcome.open_plugin_settings = Some(entry.id.clone());
+                    }
+                });
+            });
+
+            let sub = if !entry.description.trim().is_empty() {
+                entry.description.as_str()
+            } else if !entry.hooks_label.is_empty() {
+                entry.hooks_label.as_str()
+            } else {
+                ""
+            };
+            if !sub.is_empty() {
+                ui.add_space(2.0);
+                truncated_label(
+                    ui,
+                    RichText::new(sub)
+                        .size(DesignTokens::TEXT_CAPTION)
+                        .color(pal.text_secondary),
+                    ui.available_width(),
+                );
+            }
+            if !entry.enabled {
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new("Disabled")
+                        .size(DesignTokens::TEXT_CAPTION)
+                        .color(pal.text_muted),
+                );
+            } else if entry.availability == PluginAvailabilityBadge::Incompatible {
+                ui.add_space(2.0);
+                truncated_label(
+                    ui,
+                    RichText::new(&entry.availability_detail)
+                        .size(DesignTokens::TEXT_CAPTION)
+                        .color(pal.danger),
+                    ui.available_width(),
+                );
+            } else if !entry.models.is_empty() {
+                let installed_cnt = entry.models.iter().filter(|m| m.installed).count();
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new(format!(
+                        "AI Models: {installed_cnt}/{} downloaded",
+                        entry.models.len()
+                    ))
+                    .size(DesignTokens::TEXT_CAPTION)
+                    .color(pal.text_muted),
+                );
+            }
+        });
+        ui.add_space(6.0);
+    }
+
+    outcome
+}
+
+/// Actions emitted by [`plugin_settings_dialog`] (`Order::Tooltip` above Settings modal).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PluginSettingsModalOutcome {
+    pub apply_clicked: bool,
+    pub ok_clicked: bool,
+    pub cancel_clicked: bool,
+    pub restore_default_clicked: bool,
+    pub download_model_id: Option<String>,
+    pub cancel_download_model_id: Option<String>,
+    pub delete_model_id: Option<String>,
+}
+
+/// Level-2 blocking modal (`Order::Tooltip`) for per-plugin AI model downloads & options.
+/// Uses a fixed `id_salt`, supports `Escape` close, and `Restore Default --- OK | Cancel | Apply`.
+pub fn plugin_settings_dialog(
+    ctx: &egui::Context,
+    open: &mut bool,
+    plugin: &PluginManagementEntry,
+    draft_params: &mut [PluginParamField],
+    is_dirty: bool,
+) -> PluginSettingsModalOutcome {
+    let mut outcome = PluginSettingsModalOutcome::default();
+    if !*open {
+        return outcome;
+    }
+
+    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+        *open = false;
+        outcome.cancel_clicked = true;
+        return outcome;
+    }
+
+    let viewport = ctx.content_rect();
+    let bd_resp = egui::Area::new(Id::unique("photon_plugin_detail_backdrop"))
+        .order(Order::Foreground)
+        .fixed_pos(viewport.min)
+        .interactable(true)
+        .show(ctx, |ui| {
+            ui.set_min_size(viewport.size());
+            let (bg, _) = ui.allocate_exact_size(viewport.size(), Sense::click_and_drag());
+            ui.painter()
+                .rect_filled(bg, 0.0, Color32::from_rgba_unmultiplied(0, 0, 0, 120));
+        });
+    ctx.move_to_top(bd_resp.response.layer_id);
+
+    let pal = active_palette(ctx);
+    let frame = Frame::NONE
+        .fill(pal.bg_surface)
+        .inner_margin(Margin::same(16))
+        .corner_radius(CornerRadius::same(DesignTokens::RADIUS_MD))
+        .stroke(Stroke::new(1.0, pal.border_strong));
+
+    let margin = 10.0_f32;
+    let width = (viewport.width() - margin * 2.0).clamp(320.0, 520.0);
+    let fixed_h = (viewport.height() - margin * 2.0).clamp(240.0, 480.0);
+    let init_pos = Pos2::new(
+        (viewport.center().x - width * 0.5).max(viewport.left() + margin),
+        (viewport.center().y - fixed_h * 0.5).max(viewport.top() + margin),
+    );
+    let mut win_open = *open;
+    let mut close_from_footer = false;
+    let footer_spec = DialogFooterSpec::restore_ok_cancel_apply(is_dirty);
+
+    Window::new(format!("{} Settings", plugin.name))
+        .id(Id::unique("photon_plugin_detail_settings_win"))
+        .order(Order::Tooltip)
+        .open(&mut win_open)
+        .collapsible(false)
+        .resizable(false)
+        .constrain_to(viewport.shrink(margin))
+        .default_pos(init_pos)
+        .fixed_size(Vec2::new(width, fixed_h))
+        .frame(frame)
+        .show(ctx, |ui| {
+            let body_h = (ui.available_height() - DesignTokens::CONTROL_HEIGHT - 16.0).max(80.0);
+            egui::ScrollArea::vertical()
+                .id_salt("photon_plugin_detail_scroll")
+                .max_height(body_h)
+                .show(ui, |ui| {
+                    section_heading(ui, "Plugin Info");
+                    ui.add_space(4.0);
+                    truncated_label(
+                        ui,
+                        RichText::new(format!(
+                            "{} · v{} · {}",
+                            plugin.id, plugin.version, plugin.runtime_label
+                        ))
+                        .size(DesignTokens::TEXT_CAPTION)
+                        .color(pal.text_secondary),
+                        ui.available_width(),
+                    );
+                    if !plugin.install_path.trim().is_empty() {
+                        truncated_label(
+                            ui,
+                            RichText::new(format!("Location: {}", plugin.install_path))
+                                .size(DesignTokens::TEXT_CAPTION)
+                                .color(pal.text_muted),
+                            ui.available_width(),
+                        );
+                    }
+                    if !plugin.description.trim().is_empty() {
+                        ui.add_space(2.0);
+                        ui.label(
+                            RichText::new(&plugin.description)
+                                .size(DesignTokens::TEXT_CAPTION)
+                                .color(pal.text_secondary),
+                        );
+                    }
+
+                    if !plugin.models.is_empty() {
+                        ui.add_space(8.0);
+                        ui.separator();
+                        ui.add_space(6.0);
+                        section_heading(ui, "AI Models");
+                        ui.add_space(4.0);
+                        for model in &plugin.models {
+                            let row_frame = Frame::NONE
+                                .fill(pal.bg_elevated)
+                                .corner_radius(CornerRadius::same(DesignTokens::RADIUS_SM))
+                                .stroke(Stroke::new(1.0, pal.border))
+                                .inner_margin(Margin::symmetric(8, 6));
+                            row_frame.show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    ui.vertical(|ui| {
+                                        let w = (ui.available_width() - 120.0).max(90.0);
+                                        truncated_label(
+                                            ui,
+                                            RichText::new(&model.name)
+                                                .strong()
+                                                .color(pal.text_primary),
+                                            w,
+                                        );
+                                        let size_lbl = if model.installed && model.bytes_on_disk > 0
+                                        {
+                                            format!(
+                                                "Installed ({})",
+                                                format_bytes(model.bytes_on_disk)
+                                            )
+                                        } else if model.size_bytes > 0 {
+                                            format!(
+                                                "Download size: {}",
+                                                format_bytes(model.size_bytes)
+                                            )
+                                        } else {
+                                            "Downloadable AI model".to_owned()
+                                        };
+                                        truncated_label(
+                                            ui,
+                                            RichText::new(size_lbl)
+                                                .size(DesignTokens::TEXT_CAPTION)
+                                                .color(if model.installed {
+                                                    pal.accent
+                                                } else {
+                                                    pal.text_muted
+                                                }),
+                                            w,
+                                        );
+                                    });
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        match &model.download_state {
+                                            PluginModelDownloadState::Downloading { .. } => {
+                                                if button(
+                                                    ui,
+                                                    "Cancel",
+                                                    None,
+                                                    ButtonVariant::Secondary,
+                                                    true,
+                                                )
+                                                .clicked()
+                                                {
+                                                    outcome.cancel_download_model_id =
+                                                        Some(model.id.clone());
+                                                }
+                                            }
+                                            PluginModelDownloadState::Failed(_) => {
+                                                let can_dl = !model.url.trim().is_empty();
+                                                if button(
+                                                    ui,
+                                                    "Retry",
+                                                    Some(Icon::ArrowDown),
+                                                    ButtonVariant::Primary,
+                                                    can_dl,
+                                                )
+                                                .clicked()
+                                                {
+                                                    outcome.download_model_id =
+                                                        Some(model.id.clone());
+                                                }
+                                            }
+                                            PluginModelDownloadState::Idle if model.installed => {
+                                                if button(
+                                                    ui,
+                                                    "Delete",
+                                                    Some(Icon::Trash),
+                                                    ButtonVariant::Secondary,
+                                                    true,
+                                                )
+                                                .clicked()
+                                                {
+                                                    outcome.delete_model_id =
+                                                        Some(model.id.clone());
+                                                }
+                                            }
+                                            PluginModelDownloadState::Idle => {
+                                                let can_dl = !model.url.trim().is_empty();
+                                                if button(
+                                                    ui,
+                                                    "Download",
+                                                    Some(Icon::ArrowDown),
+                                                    ButtonVariant::Primary,
+                                                    can_dl,
+                                                )
+                                                .clicked()
+                                                {
+                                                    outcome.download_model_id =
+                                                        Some(model.id.clone());
+                                                }
+                                            }
+                                        }
+                                    });
+                                });
+                                if !model.description.trim().is_empty() {
+                                    ui.label(
+                                        RichText::new(&model.description)
+                                            .size(DesignTokens::TEXT_CAPTION)
+                                            .color(pal.text_muted),
+                                    );
+                                }
+                                match &model.download_state {
+                                    PluginModelDownloadState::Downloading {
+                                        downloaded_bytes,
+                                        total_bytes,
+                                    } => {
+                                        let pct = if *total_bytes > 0 {
+                                            (*downloaded_bytes as f32 / *total_bytes as f32)
+                                                .clamp(0.0, 1.0)
+                                        } else {
+                                            0.0
+                                        };
+                                        let bar_w = ui.available_width();
+                                        let (bar_rect, _) = ui.allocate_exact_size(
+                                            Vec2::new(bar_w, 4.0),
+                                            Sense::hover(),
+                                        );
+                                        ui.painter().rect_filled(bar_rect, 2.0, pal.bg_canvas);
+                                        ui.painter().rect_filled(
+                                            Rect::from_min_size(
+                                                bar_rect.min,
+                                                Vec2::new(bar_w * pct, 4.0),
+                                            ),
+                                            2.0,
+                                            pal.accent,
+                                        );
+                                        let prog_lbl = if *total_bytes > 0 {
+                                            format!(
+                                                "Downloading {:.0}% ({} / {})",
+                                                pct * 100.0,
+                                                format_bytes(*downloaded_bytes),
+                                                format_bytes(*total_bytes)
+                                            )
+                                        } else {
+                                            format!(
+                                                "Downloading {}",
+                                                format_bytes(*downloaded_bytes)
+                                            )
+                                        };
+                                        ui.label(
+                                            RichText::new(prog_lbl)
+                                                .size(DesignTokens::TEXT_CAPTION)
+                                                .color(pal.text_muted),
+                                        );
+                                    }
+                                    PluginModelDownloadState::Failed(err) => {
+                                        truncated_label(
+                                            ui,
+                                            RichText::new(format!("Download failed: {err}"))
+                                                .size(DesignTokens::TEXT_CAPTION)
+                                                .color(pal.danger),
+                                            ui.available_width(),
+                                        );
+                                    }
+                                    PluginModelDownloadState::Idle => {}
+                                }
+                            });
+                            ui.add_space(4.0);
+                        }
+                    }
+
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+                    section_heading(ui, "Options");
+                    ui.add_space(4.0);
+                    if draft_params.is_empty() {
+                        ui.label(
+                            RichText::new("This plugin has no additional configurable options.")
+                                .size(DesignTokens::TEXT_CAPTION)
+                                .color(pal.text_muted),
+                        );
+                    } else {
+                        for field in draft_params.iter_mut() {
+                            param_control(ui, &plugin.id, field);
+                        }
+                    }
+                });
+
+            let footer_out = dialog_footer(ui, width - frame.inner_margin.sum().x, &footer_spec);
+            if let Some(act) = footer_out.clicked {
+                match act {
+                    DialogAction::RestoreDefault => outcome.restore_default_clicked = true,
+                    DialogAction::Ok => {
+                        outcome.ok_clicked = true;
+                        close_from_footer = true;
+                    }
+                    DialogAction::Cancel => {
+                        outcome.cancel_clicked = true;
+                        close_from_footer = true;
+                    }
+                    DialogAction::Apply => outcome.apply_clicked = true,
+                    DialogAction::Extra(_) => {}
+                }
+            }
+        });
+
+    *open = win_open && !close_from_footer;
+    outcome
+}
+
+/// High-level combined outcome for [`plugins_settings_tab_and_modal`], managing the level-2
+/// per-plugin settings modal state inside `egui::Context::data` so host dialogs need no boilerplate.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PluginsTabControllerOutcome {
+    pub refresh_clicked: bool,
+    pub install_clicked: bool,
+    pub toggled_plugin: Option<(String, bool)>,
+    pub remove_plugin: Option<String>,
+    pub save_plugin_params: Option<(String, Vec<(String, serde_json::Value)>)>,
+    pub download_model: Option<(String, String)>,
+    pub cancel_model_download: Option<(String, String)>,
+    pub delete_model: Option<(String, String)>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct PluginModalSessionState {
+    open_plugin_id: Option<String>,
+    draft_params: Vec<PluginParamField>,
+}
+
+/// Handle the open level-2 (`Order::Tooltip`) per-plugin settings modal BEFORE the parent Settings
+/// dialog runs so `Escape` closes only the level-2 modal.
+pub fn render_plugin_detail_modal_step(
+    ctx: &egui::Context,
+    settings_open: bool,
+    plugins: &[PluginManagementEntry],
+    out: &mut PluginsTabControllerOutcome,
+) {
+    let sess_id = Id::unique("photon_plugins_settings_modal_session");
+    let mut sess = if !settings_open {
+        ctx.data_mut(|d| d.remove::<PluginModalSessionState>(sess_id));
+        return;
+    } else {
+        ctx.data(|d| d.get_temp::<PluginModalSessionState>(sess_id))
+            .unwrap_or_default()
+    };
+
+    if let Some(pid) = sess.open_plugin_id.clone() {
+        if let Some(entry) = plugins.iter().find(|p| p.id == pid) {
+            let mut open = true;
+            let is_dirty = sess.draft_params != entry.params;
+            let modal_out =
+                plugin_settings_dialog(ctx, &mut open, entry, &mut sess.draft_params, is_dirty);
+            if modal_out.restore_default_clicked {
+                for field in &mut sess.draft_params {
+                    field.value = field.default_value.clone();
+                }
+            }
+            if modal_out.apply_clicked || modal_out.ok_clicked {
+                let pairs = sess
+                    .draft_params
+                    .iter()
+                    .map(|f| (f.key.clone(), f.json_value()))
+                    .collect();
+                out.save_plugin_params = Some((pid.clone(), pairs));
+            }
+            if let Some(mid) = modal_out.download_model_id {
+                out.download_model = Some((pid.clone(), mid));
+            }
+            if let Some(mid) = modal_out.cancel_download_model_id {
+                out.cancel_model_download = Some((pid.clone(), mid));
+            }
+            if let Some(mid) = modal_out.delete_model_id {
+                out.delete_model = Some((pid.clone(), mid));
+            }
+            if !open || modal_out.cancel_clicked || modal_out.ok_clicked {
+                sess.open_plugin_id = None;
+                sess.draft_params.clear();
+            }
+        } else {
+            sess.open_plugin_id = None;
+            sess.draft_params.clear();
+        }
+    }
+
+    ctx.data_mut(|d| d.insert_temp(sess_id, sess));
+}
+
+/// Render the shared `Plugins` tab inside Settings and open the level-2 modal session when clicked.
+pub fn render_plugins_tab_step(
+    ctx: &egui::Context,
+    ui: &mut Ui,
+    plugins: &[PluginManagementEntry],
+    rejected_summary: Option<&str>,
+    notice: Option<&str>,
+    busy: bool,
+    out: &mut PluginsTabControllerOutcome,
+) {
+    let sess_id = Id::unique("photon_plugins_settings_modal_session");
+    let tab_out = plugins_management_section(ui, plugins, rejected_summary, notice, busy);
+    out.refresh_clicked |= tab_out.refresh_clicked;
+    out.install_clicked |= tab_out.install_clicked;
+    if tab_out.toggled_plugin.is_some() {
+        out.toggled_plugin = tab_out.toggled_plugin;
+    }
+    if tab_out.remove_plugin.is_some() {
+        out.remove_plugin = tab_out.remove_plugin.clone();
+    }
+
+    ctx.data_mut(|d| {
+        let mut sess = d
+            .get_temp::<PluginModalSessionState>(sess_id)
+            .unwrap_or_default();
+        if let Some(ref removed_id) = tab_out.remove_plugin
+            && sess.open_plugin_id.as_deref() == Some(removed_id.as_str())
+        {
+            sess.open_plugin_id = None;
+            sess.draft_params.clear();
+        }
+        if let Some(pid) = tab_out.open_plugin_settings
+            && let Some(entry) = plugins.iter().find(|p| p.id == pid)
+        {
+            sess.open_plugin_id = Some(pid);
+            sess.draft_params = entry.params.clone();
+        }
+        d.insert_temp(sess_id, sess);
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -593,5 +1297,69 @@ mod tests {
             );
             let _ = plugin_result_card(ui, "Empty", &[], false);
         });
+    }
+
+    #[test]
+    fn plugins_management_and_detail_modal_render_without_panic() {
+        let entries = vec![PluginManagementEntry {
+            id: "org.photon.ocr.paddle".to_owned(),
+            name: "Paddle OCR".to_owned(),
+            version: "1.0.0".to_owned(),
+            description: "Local multi-language manga OCR & translation".to_owned(),
+            hooks_label: "viewer.image_region_action.v1".to_owned(),
+            runtime_label: "Local AI".to_owned(),
+            availability: PluginAvailabilityBadge::Available,
+            availability_detail: String::new(),
+            enabled: true,
+            removable: true,
+            install_path: "/tmp/plugins/org.photon.ocr.paddle".to_owned(),
+            models: vec![PluginModelUiItem {
+                id: "jp-v4".to_owned(),
+                name: "Manga JP OCR v4".to_owned(),
+                description: "Quantized ONNX weights".to_owned(),
+                size_bytes: 12 * 1024 * 1024,
+                url: "https://example.invalid/jp-v4.onnx".to_owned(),
+                installed: false,
+                bytes_on_disk: 0,
+                download_state: PluginModelDownloadState::Idle,
+            }],
+            params: vec![PluginParamField::new(
+                "threads",
+                "Worker Threads",
+                PluginParamKind::Int,
+                "4",
+            )],
+        }];
+        run_ui(|ui| {
+            let out = plugins_management_section(ui, &entries, None, Some("Ready"), false);
+            assert!(!out.install_clicked);
+            assert!(out.open_plugin_settings.is_none());
+        });
+
+        let ctx = Context::default();
+        install_builtin_noto(&ctx);
+        let mut open = true;
+        let mut draft = entries[0].params.clone();
+        let mut modal_out = PluginSettingsModalOutcome::default();
+        let mut raw = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(720.0, 620.0))),
+                events: vec![egui::Event::Key {
+                    key: egui::Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ui| {
+                modal_out =
+                    plugin_settings_dialog(ui.ctx(), &mut open, &entries[0], &mut draft, false);
+            },
+        );
+        raw.textures_delta.clear();
+        assert!(!open, "Escape must close per-plugin settings modal");
+        assert!(modal_out.cancel_clicked);
     }
 }

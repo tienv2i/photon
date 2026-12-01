@@ -9,7 +9,7 @@
 //! and [`PluginProcess::spawn`].
 
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,8 +20,10 @@ use std::time::{Duration, Instant};
 
 use fw_protocol::plugin::{
     JobProgress, MAX_PLUGIN_FRAME_BYTES, PLUGIN_API_VERSION, PLUGIN_SCHEMA_VERSION,
-    PluginAvailability, PluginEvent, PluginHook, PluginManifest, PluginRequest, RegionJobResult,
+    PluginAvailability, PluginEvent, PluginHook, PluginManifest, PluginModelSpec, PluginRequest,
+    PluginsUserConfig, RegionJobResult,
 };
+use fw_storage::{load_json_or_recover, write_json_atomically};
 use serde::{Deserialize, Serialize};
 
 /// File name of a plugin manifest inside a plugin directory.
@@ -760,6 +762,761 @@ pub fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+// ---------------------------------------------------------------------------
+// Plugin installation, removal, persisted state & AI model downloads
+// ---------------------------------------------------------------------------
+
+/// Default user-writable plugin installation directory (`~/.local/share/photon[-dev]/plugins`).
+pub fn user_plugin_dir(profile: Option<&str>) -> PathBuf {
+    let suffix = match profile {
+        Some("dev") => "-dev",
+        _ => "",
+    };
+    data_home().join(format!("photon{suffix}")).join("plugins")
+}
+
+/// Persisted user settings path (`plugins_state.json`) shared across Viewer / Manager / Editor.
+pub fn resolve_plugins_state_path(profile: Option<&str>) -> PathBuf {
+    let suffix = match profile {
+        Some("dev") => "-dev",
+        _ => "",
+    };
+    data_home()
+        .join(format!("photon{suffix}"))
+        .join("plugins_state.json")
+}
+
+pub fn load_plugins_user_config(path: Option<&Path>) -> PluginsUserConfig {
+    let target = path
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| resolve_plugins_state_path(None));
+    if !target.is_file() {
+        return PluginsUserConfig::default();
+    }
+    load_json_or_recover(
+        &target,
+        "plugins_state",
+        |c: PluginsUserConfig| (c, false),
+        PluginsUserConfig::default,
+    )
+    .0
+}
+
+pub fn save_plugins_user_config(
+    cfg: &PluginsUserConfig,
+    path: Option<&Path>,
+) -> std::io::Result<()> {
+    let target = path
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| resolve_plugins_state_path(None));
+    write_json_atomically(cfg, &target)
+}
+
+/// True if `plugin.dir` sits inside `user_plugin_dir(profile)` and can safely be deleted by UI.
+pub fn is_removable_user_plugin(plugin: &DiscoveredPlugin, profile: Option<&str>) -> bool {
+    let base = user_plugin_dir(profile);
+    let Ok(canon_base) = std::fs::canonicalize(&base) else {
+        return false;
+    };
+    let Ok(canon_dir) = std::fs::canonicalize(&plugin.dir) else {
+        return false;
+    };
+    canon_dir != canon_base && canon_dir.starts_with(&canon_base)
+}
+
+fn copy_dir_recursive_safe(src: &Path, dst: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(dst)
+        .map_err(|e| format!("failed to create plugin directory '{}': {e}", dst.display()))?;
+    let entries = std::fs::read_dir(src)
+        .map_err(|e| format!("failed to read source '{}': {e}", src.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("failed to read directory entry: {e}"))?;
+        let file_type = entry
+            .file_type()
+            .map_err(|e| format!("failed to inspect '{}': {e}", entry.path().display()))?;
+        if file_type.is_symlink() {
+            return Err(format!(
+                "symlinks are not allowed inside installable plugins ('{}')",
+                entry.path().display()
+            ));
+        }
+        let name = entry.file_name();
+        let src_path = entry.path();
+        let dst_path = dst.join(name);
+        if file_type.is_dir() {
+            copy_dir_recursive_safe(&src_path, &dst_path)?;
+        } else if file_type.is_file() {
+            std::fs::copy(&src_path, &dst_path)
+                .map_err(|e| format!("failed to copy '{}': {e}", src_path.display()))?;
+            #[cfg(unix)]
+            if let Ok(meta) = std::fs::metadata(&src_path) {
+                let _ = std::fs::set_permissions(&dst_path, meta.permissions());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Install a plugin from a folder (containing `plugin.json`) or direct path to `plugin.json`
+/// into `user_plugin_dir(profile)/<plugin.id>`.
+pub fn install_plugin_from_path_into(
+    src: &Path,
+    dest_plugins_root: &Path,
+    host_capabilities: &[String],
+) -> Result<DiscoveredPlugin, String> {
+    let src_dir = if src.is_file() && src.file_name().is_some_and(|n| n == PLUGIN_MANIFEST_FILE) {
+        src.parent()
+            .ok_or_else(|| "invalid plugin manifest parent directory".to_owned())?
+    } else if src.is_dir() {
+        src
+    } else {
+        return Err(format!(
+            "'{}' is not a plugin directory containing {PLUGIN_MANIFEST_FILE}",
+            src.display()
+        ));
+    };
+
+    let src_manifest = src_dir.join(PLUGIN_MANIFEST_FILE);
+    if !src_manifest.is_file() {
+        return Err(format!(
+            "missing {PLUGIN_MANIFEST_FILE} in '{}'",
+            src_dir.display()
+        ));
+    }
+    let validated = load_manifest(&src_manifest, host_capabilities)
+        .map_err(|rej| format!("invalid plugin manifest ({}): {}", rej.code, rej.message))?;
+
+    std::fs::create_dir_all(dest_plugins_root)
+        .map_err(|e| format!("cannot create '{}': {e}", dest_plugins_root.display()))?;
+    let plugin_id = validated.manifest.id.clone();
+    let final_dir = dest_plugins_root.join(&plugin_id);
+    let staging_dir =
+        dest_plugins_root.join(format!(".install-{}-{}", plugin_id, std::process::id()));
+    let _ = std::fs::remove_dir_all(&staging_dir);
+    if let Err(err) = copy_dir_recursive_safe(src_dir, &staging_dir) {
+        let _ = std::fs::remove_dir_all(&staging_dir);
+        return Err(err);
+    }
+    if final_dir.exists() {
+        std::fs::remove_dir_all(&final_dir).map_err(|e| {
+            let _ = std::fs::remove_dir_all(&staging_dir);
+            format!(
+                "cannot replace existing plugin '{}': {e}",
+                final_dir.display()
+            )
+        })?;
+    }
+    std::fs::rename(&staging_dir, &final_dir).map_err(|e| {
+        let _ = std::fs::remove_dir_all(&staging_dir);
+        format!("cannot finalize plugin install: {e}")
+    })?;
+
+    load_manifest(&final_dir.join(PLUGIN_MANIFEST_FILE), host_capabilities)
+        .map_err(|rej| format!("installed plugin failed reload: {}", rej.message))
+}
+
+/// Remove a plugin directory strictly inside `dest_plugins_root`.
+pub fn uninstall_plugin_from_root(plugin_id: &str, dest_plugins_root: &Path) -> Result<(), String> {
+    if !is_valid_plugin_id(plugin_id) {
+        return Err(format!("invalid plugin id '{plugin_id}'"));
+    }
+    let canon_root = std::fs::canonicalize(dest_plugins_root)
+        .map_err(|_| "only user-installed plugins can be removed".to_owned())?;
+    let target = canon_root.join(plugin_id);
+    if !target.exists() {
+        return Err(format!(
+            "plugin '{plugin_id}' is not in user plugin directory (external/system plugins cannot be deleted from UI)"
+        ));
+    }
+    let canon_target =
+        std::fs::canonicalize(&target).map_err(|e| format!("cannot resolve plugin dir: {e}"))?;
+    if canon_target == canon_root || !canon_target.starts_with(&canon_root) {
+        return Err("refusing to remove directory outside plugin root".to_owned());
+    }
+    std::fs::remove_dir_all(&canon_target)
+        .map_err(|e| format!("failed to remove plugin '{}': {e}", canon_target.display()))
+}
+
+fn sanitized_model_filename(spec: &PluginModelSpec) -> String {
+    let raw = if spec.filename.trim().is_empty() {
+        spec.id.as_str()
+    } else {
+        spec.filename.as_str()
+    };
+    let candidate = Path::new(raw)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("model.bin");
+    let cleaned: String = candidate
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        "model.bin".to_owned()
+    } else {
+        cleaned
+    }
+}
+
+pub fn plugin_model_path(plugin_dir: &Path, spec: &PluginModelSpec) -> PathBuf {
+    plugin_dir
+        .join("models")
+        .join(sanitized_model_filename(spec))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginModelStatus {
+    pub spec: PluginModelSpec,
+    pub installed: bool,
+    pub local_path: PathBuf,
+    pub bytes_on_disk: u64,
+}
+
+pub fn list_plugin_model_statuses(plugin: &DiscoveredPlugin) -> Vec<PluginModelStatus> {
+    plugin
+        .manifest
+        .models
+        .iter()
+        .map(|spec| {
+            let local_path = plugin_model_path(&plugin.dir, spec);
+            let bytes_on_disk = std::fs::metadata(&local_path)
+                .ok()
+                .filter(|m| m.is_file())
+                .map(|m| m.len())
+                .unwrap_or(0);
+            let installed = local_path.is_file() && bytes_on_disk > 0;
+            PluginModelStatus {
+                spec: spec.clone(),
+                installed,
+                local_path,
+                bytes_on_disk,
+            }
+        })
+        .collect()
+}
+
+pub fn remove_plugin_model(plugin: &DiscoveredPlugin, model_id: &str) -> Result<(), String> {
+    let spec = plugin
+        .manifest
+        .models
+        .iter()
+        .find(|m| m.id == model_id)
+        .ok_or_else(|| format!("unknown model '{model_id}'"))?;
+    let path = plugin_model_path(&plugin.dir, spec);
+    if path.is_file() {
+        std::fs::remove_file(&path)
+            .map_err(|e| format!("failed to remove model file '{}': {e}", path.display()))?;
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ModelDownloadProgress {
+    #[default]
+    Idle,
+    Downloading {
+        downloaded_bytes: u64,
+        total_bytes: u64,
+    },
+    Failed(String),
+}
+
+/// Download a declared plugin AI model (`file://` or `http://`/`https://`) atomically to `.part`.
+pub fn download_plugin_model_blocking(
+    plugin_dir: &Path,
+    spec: &PluginModelSpec,
+    cancel: &AtomicBool,
+    mut on_progress: impl FnMut(u64, u64),
+) -> Result<PathBuf, String> {
+    let url = spec.url.trim();
+    if url.is_empty() {
+        return Err(format!(
+            "model '{}' does not define a download URL",
+            spec.id
+        ));
+    }
+    let models_dir = plugin_dir.join("models");
+    std::fs::create_dir_all(&models_dir)
+        .map_err(|e| format!("failed to create '{}': {e}", models_dir.display()))?;
+    let dest = plugin_model_path(plugin_dir, spec);
+    let part = models_dir.join(format!("{}.part", sanitized_model_filename(spec)));
+    let _ = std::fs::remove_file(&part);
+
+    if let Some(src_path_str) = url.strip_prefix("file://") {
+        let src_path = Path::new(src_path_str);
+        let mut src = std::fs::File::open(src_path)
+            .map_err(|e| format!("cannot open local model '{}': {e}", src_path.display()))?;
+        let total = src.metadata().map(|m| m.len()).unwrap_or(spec.size_bytes);
+        let mut out = std::fs::File::create(&part)
+            .map_err(|e| format!("cannot create '{}': {e}", part.display()))?;
+        let mut buf = [0_u8; 64 * 1024];
+        let mut written = 0_u64;
+        loop {
+            if cancel.load(Ordering::Acquire) {
+                drop(out);
+                let _ = std::fs::remove_file(&part);
+                return Err("download cancelled".to_owned());
+            }
+            let n = src.read(&mut buf).map_err(|e| format!("read error: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            out.write_all(&buf[..n])
+                .map_err(|e| format!("write error: {e}"))?;
+            written += n as u64;
+            on_progress(written, total.max(written));
+        }
+        out.sync_all().map_err(|e| format!("sync error: {e}"))?;
+    } else if url.starts_with("https://") || url.starts_with("http://") {
+        let mut child = {
+            #[cfg(windows)]
+            {
+                let mut cmd = Command::new("powershell");
+                cmd.args([
+                    "-NoProfile",
+                    "-Command",
+                    &format!(
+                        "Invoke-WebRequest -Uri '{}' -OutFile '{}'",
+                        url.replace('\'', "''"),
+                        part.to_string_lossy().replace('\'', "''")
+                    ),
+                ]);
+                cmd.stdout(Stdio::null()).stderr(Stdio::piped()).spawn()
+            }
+            #[cfg(not(windows))]
+            {
+                let mut cmd = Command::new("curl");
+                cmd.args([
+                    "-f",
+                    "-L",
+                    "--silent",
+                    "--show-error",
+                    "-o",
+                    &part.to_string_lossy(),
+                    url,
+                ]);
+                cmd.stdout(Stdio::null()).stderr(Stdio::piped()).spawn()
+            }
+        }
+        .map_err(|e| format!("failed to launch downloader for model: {e}"))?;
+
+        loop {
+            if cancel.load(Ordering::Acquire) {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = std::fs::remove_file(&part);
+                return Err("download cancelled".to_owned());
+            }
+            let written = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+            on_progress(written, spec.size_bytes);
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    if !status.success() {
+                        let mut err_buf = String::new();
+                        if let Some(mut se) = child.stderr.take() {
+                            let _ = se.read_to_string(&mut err_buf);
+                        }
+                        let _ = std::fs::remove_file(&part);
+                        let msg = err_buf.trim();
+                        return Err(if msg.is_empty() {
+                            format!("model download failed with status {status}")
+                        } else {
+                            msg.to_owned()
+                        });
+                    }
+                    break;
+                }
+                Ok(None) => thread::sleep(Duration::from_millis(80)),
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = std::fs::remove_file(&part);
+                    return Err(format!("download wait error: {e}"));
+                }
+            }
+        }
+    } else {
+        return Err(format!("unsupported model URL scheme: {url}"));
+    }
+
+    std::fs::rename(&part, &dest).map_err(|e| {
+        let _ = std::fs::remove_file(&part);
+        format!("cannot finalize model '{}': {e}", dest.display())
+    })?;
+    Ok(dest)
+}
+
+type DownloadProgressMap = Arc<Mutex<BTreeMap<(String, String), ModelDownloadProgress>>>;
+type DownloadCancelMap = Arc<Mutex<BTreeMap<(String, String), Arc<AtomicBool>>>>;
+
+/// Shared non-GUI controller powering the unified Settings `Plugins` tab and per-plugin modal
+/// across Viewer, Manager, and Editor (`L1 fw-shell`).
+pub struct PluginSettingsHost {
+    profile: Option<String>,
+    host_capabilities: Vec<String>,
+    plugins_root: PathBuf,
+    state_path: PathBuf,
+    user_config: PluginsUserConfig,
+    registry: Option<PluginRegistry>,
+    downloads: DownloadProgressMap,
+    cancels: DownloadCancelMap,
+    pub last_notice: Option<String>,
+}
+
+impl PluginSettingsHost {
+    pub fn new(profile: Option<&str>, host_capabilities: Vec<String>) -> Self {
+        let state_path = resolve_plugins_state_path(profile);
+        let plugins_root = user_plugin_dir(profile);
+        Self {
+            profile: profile.map(str::to_owned),
+            host_capabilities,
+            plugins_root,
+            user_config: PluginsUserConfig::default(),
+            state_path,
+            registry: None,
+            downloads: Arc::new(Mutex::new(BTreeMap::new())),
+            cancels: Arc::new(Mutex::new(BTreeMap::new())),
+            last_notice: None,
+        }
+    }
+
+    pub fn ensure_discovered(&mut self, refresh: bool) {
+        if self.registry.is_some() && !refresh {
+            return;
+        }
+        self.user_config = load_plugins_user_config(Some(&self.state_path));
+        let env_value = std::env::var(ENV_PLUGIN_DIRS).ok();
+        let dirs = resolve_plugin_dirs(env_value.as_deref(), self.profile.as_deref());
+        self.registry = Some(PluginRegistry::discover(dirs, &self.host_capabilities));
+    }
+
+    pub fn registry(&self) -> Option<&PluginRegistry> {
+        self.registry.as_ref()
+    }
+
+    pub fn user_config(&self) -> &PluginsUserConfig {
+        &self.user_config
+    }
+
+    pub fn is_removable(&self, plugin: &DiscoveredPlugin) -> bool {
+        let Ok(canon_base) = std::fs::canonicalize(&self.plugins_root) else {
+            return false;
+        };
+        let Ok(canon_dir) = std::fs::canonicalize(&plugin.dir) else {
+            return false;
+        };
+        canon_dir != canon_base && canon_dir.starts_with(&canon_base)
+    }
+
+    pub fn model_statuses(
+        &self,
+        plugin: &DiscoveredPlugin,
+    ) -> Vec<(PluginModelStatus, ModelDownloadProgress)> {
+        let statuses = list_plugin_model_statuses(plugin);
+        let map = lock_unpoisoned(&self.downloads);
+        statuses
+            .into_iter()
+            .map(|st| {
+                let key = (plugin.manifest.id.clone(), st.spec.id.clone());
+                let prog = map.get(&key).cloned().unwrap_or_default();
+                (st, prog)
+            })
+            .collect()
+    }
+
+    pub fn set_enabled(&mut self, plugin_id: &str, enabled: bool) {
+        self.user_config.set_enabled(plugin_id, enabled);
+        let _ = save_plugins_user_config(&self.user_config, Some(&self.state_path));
+    }
+
+    pub fn save_params(&mut self, plugin_id: &str, params: BTreeMap<String, serde_json::Value>) {
+        self.user_config.set_params(plugin_id, params);
+        let _ = save_plugins_user_config(&self.user_config, Some(&self.state_path));
+    }
+
+    pub fn restore_default_params(&mut self, plugin_id: &str) {
+        self.user_config.set_params(plugin_id, BTreeMap::new());
+        let _ = save_plugins_user_config(&self.user_config, Some(&self.state_path));
+    }
+
+    pub fn install_from_path(&mut self, src: &Path) -> Result<String, String> {
+        let plugin =
+            install_plugin_from_path_into(src, &self.plugins_root, &self.host_capabilities)?;
+        let msg = format!(
+            "Installed {} v{}",
+            plugin.manifest.name, plugin.manifest.version
+        );
+        self.last_notice = Some(msg.clone());
+        self.ensure_discovered(true);
+        Ok(msg)
+    }
+
+    pub fn uninstall(&mut self, plugin_id: &str) -> Result<(), String> {
+        uninstall_plugin_from_root(plugin_id, &self.plugins_root)?;
+        self.last_notice = Some(format!("Removed plugin '{plugin_id}'"));
+        self.ensure_discovered(true);
+        Ok(())
+    }
+
+    pub fn delete_model(&mut self, plugin_id: &str, model_id: &str) -> Result<(), String> {
+        let plugin = self
+            .registry
+            .as_ref()
+            .and_then(|r| r.find(plugin_id))
+            .cloned()
+            .ok_or_else(|| format!("plugin '{plugin_id}' not found"))?;
+        remove_plugin_model(&plugin, model_id)?;
+        lock_unpoisoned(&self.downloads).remove(&(plugin_id.to_owned(), model_id.to_owned()));
+        self.last_notice = Some(format!("Removed model '{model_id}'"));
+        Ok(())
+    }
+
+    pub fn cancel_model_download(&mut self, plugin_id: &str, model_id: &str) {
+        let key = (plugin_id.to_owned(), model_id.to_owned());
+        if let Some(flag) = lock_unpoisoned(&self.cancels).get(&key) {
+            flag.store(true, Ordering::Release);
+        }
+    }
+
+    pub fn start_model_download(
+        &mut self,
+        plugin_id: &str,
+        model_id: &str,
+        on_update: Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<(), String> {
+        self.ensure_discovered(false);
+        let plugin = self
+            .registry
+            .as_ref()
+            .and_then(|r| r.find(plugin_id))
+            .ok_or_else(|| format!("plugin '{plugin_id}' not found"))?
+            .clone();
+        let spec = plugin
+            .manifest
+            .models
+            .iter()
+            .find(|m| m.id == model_id)
+            .ok_or_else(|| format!("model '{model_id}' not declared"))?
+            .clone();
+        let key = (plugin_id.to_owned(), model_id.to_owned());
+        {
+            let mut map = lock_unpoisoned(&self.downloads);
+            if matches!(
+                map.get(&key),
+                Some(ModelDownloadProgress::Downloading { .. })
+            ) {
+                return Ok(());
+            }
+            map.insert(
+                key.clone(),
+                ModelDownloadProgress::Downloading {
+                    downloaded_bytes: 0,
+                    total_bytes: spec.size_bytes,
+                },
+            );
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        lock_unpoisoned(&self.cancels).insert(key.clone(), Arc::clone(&cancel));
+
+        let downloads = Arc::clone(&self.downloads);
+        let cancels = Arc::clone(&self.cancels);
+        let plugin_dir = plugin.dir;
+        thread::Builder::new()
+            .name("photon-plugin-model-dl".to_owned())
+            .spawn(move || {
+                let res = download_plugin_model_blocking(&plugin_dir, &spec, &cancel, |dl, tot| {
+                    lock_unpoisoned(&downloads).insert(
+                        key.clone(),
+                        ModelDownloadProgress::Downloading {
+                            downloaded_bytes: dl,
+                            total_bytes: tot,
+                        },
+                    );
+                    on_update();
+                });
+                lock_unpoisoned(&cancels).remove(&key);
+                let mut map = lock_unpoisoned(&downloads);
+                match res {
+                    Ok(_) => {
+                        map.remove(&key);
+                    }
+                    Err(e) => {
+                        if cancel.load(Ordering::Acquire) {
+                            map.remove(&key);
+                        } else {
+                            map.insert(key, ModelDownloadProgress::Failed(e));
+                        }
+                    }
+                }
+                on_update();
+            })
+            .map_err(|e| format!("failed to spawn download thread: {e}"))?;
+        Ok(())
+    }
+
+    pub fn save_param_pairs(&mut self, plugin_id: &str, pairs: Vec<(String, serde_json::Value)>) {
+        let map: BTreeMap<String, serde_json::Value> = pairs.into_iter().collect();
+        self.save_params(plugin_id, map);
+    }
+
+    pub fn ui_rows(&self) -> (Vec<PluginViewRow>, Option<String>, Option<String>) {
+        let Some(registry) = self.registry.as_ref() else {
+            return (Vec::new(), None, self.last_notice.clone());
+        };
+        let mut rows: Vec<PluginViewRow> = registry
+            .plugins()
+            .iter()
+            .map(|plugin| {
+                let saved = self.user_config.params_for(&plugin.manifest.id);
+                let (compatible, availability_detail) = match &plugin.availability {
+                    PluginAvailability::Available => (true, String::new()),
+                    PluginAvailability::Incompatible { missing } => {
+                        (false, format!("Missing: {}", missing.join(", ")))
+                    }
+                };
+                let runtime_label = match plugin.manifest.model_runtime {
+                    fw_protocol::plugin::PluginModelRuntime::Local => "Local AI",
+                    fw_protocol::plugin::PluginModelRuntime::Remote => "Remote",
+                    fw_protocol::plugin::PluginModelRuntime::Hybrid => "Hybrid",
+                }
+                .to_owned();
+                let models = self
+                    .model_statuses(plugin)
+                    .into_iter()
+                    .map(|(st, prog)| PluginModelViewRow {
+                        id: st.spec.id,
+                        name: st.spec.name,
+                        description: st.spec.description,
+                        size_bytes: st.spec.size_bytes,
+                        url: st.spec.url,
+                        installed: st.installed,
+                        bytes_on_disk: st.bytes_on_disk,
+                        progress: prog,
+                    })
+                    .collect();
+                let params = plugin
+                    .manifest
+                    .params
+                    .iter()
+                    .map(|p| {
+                        let def_val = json_scalar_to_string(p.default.as_ref(), p.kind);
+                        let cur_val = saved
+                            .get(&p.key)
+                            .map(|v| json_scalar_to_string(Some(v), p.kind))
+                            .unwrap_or_else(|| def_val.clone());
+                        PluginParamViewRow {
+                            key: p.key.clone(),
+                            label: p.label.clone(),
+                            kind: match p.kind {
+                                fw_protocol::plugin::PluginParamKind::Bool => "bool",
+                                fw_protocol::plugin::PluginParamKind::Int => "int",
+                                fw_protocol::plugin::PluginParamKind::Float => "float",
+                                fw_protocol::plugin::PluginParamKind::Enum => "enum",
+                                fw_protocol::plugin::PluginParamKind::Color => "color",
+                                fw_protocol::plugin::PluginParamKind::Text => "text",
+                                fw_protocol::plugin::PluginParamKind::Path => "path",
+                                fw_protocol::plugin::PluginParamKind::Language => "language",
+                            },
+                            options: p.options.clone(),
+                            value: cur_val,
+                            default_value: def_val,
+                        }
+                    })
+                    .collect();
+                PluginViewRow {
+                    id: plugin.manifest.id.clone(),
+                    name: plugin.manifest.name.clone(),
+                    version: plugin.manifest.version.clone(),
+                    description: plugin.manifest.description.clone(),
+                    hooks_label: plugin.manifest.hooks.join(", "),
+                    runtime_label,
+                    compatible,
+                    availability_detail,
+                    enabled: self.user_config.is_enabled(&plugin.manifest.id),
+                    removable: self.is_removable(plugin),
+                    install_path: plugin.dir.to_string_lossy().into_owned(),
+                    models,
+                    params,
+                }
+            })
+            .collect();
+        rows.sort_by_key(|a| a.name.to_lowercase());
+        let rejected_summary = (!registry.rejected().is_empty()).then(|| {
+            format!(
+                "{} rejected manifest(s): {}",
+                registry.rejected().len(),
+                registry.rejected()[0].message
+            )
+        });
+        (rows, rejected_summary, self.last_notice.clone())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PluginModelViewRow {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub size_bytes: u64,
+    pub url: String,
+    pub installed: bool,
+    pub bytes_on_disk: u64,
+    pub progress: ModelDownloadProgress,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PluginParamViewRow {
+    pub key: String,
+    pub label: String,
+    pub kind: &'static str,
+    pub options: Vec<String>,
+    pub value: String,
+    pub default_value: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PluginViewRow {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub description: String,
+    pub hooks_label: String,
+    pub runtime_label: String,
+    pub compatible: bool,
+    pub availability_detail: String,
+    pub enabled: bool,
+    pub removable: bool,
+    pub install_path: String,
+    pub models: Vec<PluginModelViewRow>,
+    pub params: Vec<PluginParamViewRow>,
+}
+
+fn json_scalar_to_string(
+    val: Option<&serde_json::Value>,
+    kind: fw_protocol::plugin::PluginParamKind,
+) -> String {
+    let Some(v) = val else {
+        return match kind {
+            fw_protocol::plugin::PluginParamKind::Bool => "false".to_owned(),
+            fw_protocol::plugin::PluginParamKind::Int => "0".to_owned(),
+            fw_protocol::plugin::PluginParamKind::Float => "0".to_owned(),
+            _ => String::new(),
+        };
+    };
+    match v {
+        serde_json::Value::Bool(b) => if *b { "true" } else { "false" }.to_owned(),
+        serde_json::Value::Number(n) => n.to_string(),
+        serde_json::Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -880,6 +1637,8 @@ mod tests {
             ],
             optional: vec![CAP_PROGRESS_CANCEL.to_owned()],
             params: Vec::new(),
+            models: Vec::new(),
+            description: String::new(),
             runtime: Default::default(),
             model_runtime: Default::default(),
             network_required: false,
@@ -1075,6 +1834,88 @@ printf '{"type":"result","schema_version":1,"job_id":"%s","result":{"operation":
             other => panic!("expected timeout, got {other:?}"),
         }
         process.terminate(Duration::from_millis(100));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn install_uninstall_user_state_and_model_download_work() {
+        let root = temp_root("manage");
+        let src_dir = root.join("src_plugin");
+        let dest_plugins = root.join("installed_plugins");
+        let state_file = root.join("plugins_state.json");
+        let model_src = root.join("fixture_model.bin");
+        let model_bytes = b"photon-ai-model-payload-123456";
+        std::fs::write(&model_src, model_bytes).unwrap();
+
+        let manifest = serde_json::json!({
+            "id": "org.photon.test.installer",
+            "name": "Installer Test Plugin",
+            "version": "1.2.3",
+            "description": "Test OCR model downloader plugin",
+            "entrypoint": "./run-plugin",
+            "hooks": [HOOK_IMAGE_REGION_ACTION],
+            "operations": ["ocr"],
+            "models": [{
+                "id": "ocr-small",
+                "name": "OCR Small v1",
+                "description": "Lightweight test weights",
+                "size_bytes": model_bytes.len(),
+                "url": format!("file://{}", model_src.display()),
+                "filename": "ocr_small.bin"
+            }]
+        })
+        .to_string();
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::write(src_dir.join(PLUGIN_MANIFEST_FILE), manifest).unwrap();
+        std::fs::write(src_dir.join("run-plugin"), "#!/bin/sh\n").unwrap();
+
+        let installed = install_plugin_from_path_into(&src_dir, &dest_plugins, &host_caps())
+            .expect("install plugin");
+        assert_eq!(installed.manifest.id, "org.photon.test.installer");
+        assert!(
+            dest_plugins
+                .join("org.photon.test.installer/plugin.json")
+                .is_file()
+        );
+
+        let models = list_plugin_model_statuses(&installed);
+        assert_eq!(models.len(), 1);
+        assert!(!models[0].installed);
+
+        let cancel = AtomicBool::new(false);
+        let downloaded = download_plugin_model_blocking(
+            &installed.dir,
+            &installed.manifest.models[0],
+            &cancel,
+            |_, _| {},
+        )
+        .expect("model download");
+        assert!(downloaded.is_file());
+        assert_eq!(std::fs::read(&downloaded).unwrap(), model_bytes);
+        assert!(list_plugin_model_statuses(&installed)[0].installed);
+
+        remove_plugin_model(&installed, "ocr-small").expect("remove model");
+        assert!(!list_plugin_model_statuses(&installed)[0].installed);
+
+        let mut cfg = load_plugins_user_config(Some(&state_file));
+        assert!(cfg.is_enabled("org.photon.test.installer"));
+        cfg.set_enabled("org.photon.test.installer", false);
+        cfg.set_params(
+            "org.photon.test.installer",
+            BTreeMap::from([("threads".to_owned(), serde_json::json!(4))]),
+        );
+        save_plugins_user_config(&cfg, Some(&state_file)).expect("save state");
+        let reloaded = load_plugins_user_config(Some(&state_file));
+        assert!(!reloaded.is_enabled("org.photon.test.installer"));
+        assert_eq!(
+            reloaded
+                .params_for("org.photon.test.installer")
+                .get("threads"),
+            Some(&serde_json::json!(4))
+        );
+
+        uninstall_plugin_from_root("org.photon.test.installer", &dest_plugins).expect("uninstall");
+        assert!(!dest_plugins.join("org.photon.test.installer").exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

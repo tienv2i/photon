@@ -2,23 +2,181 @@
 //! [`comp_egui_kit::settings_dialog`], [`comp_egui_kit::segmented_control_sized`],
 //! [`comp_egui_kit::dual_list_organizer`], and clean two-column right-aligned grid rows.
 
+use std::sync::{Arc, Mutex};
+
 use comp_egui_kit::{
     AppearanceSectionOptions, CompanionAppField, DEFAULT_SETTINGS_WIDTH, DesignTokens,
     DialogFooterSpec, FontChoice, Icon, InputActionSizing, MinWindowFields, OrganizerHeight,
-    OrganizerItem, ScrubberSpec, SegmentOption, active_palette, appearance_settings_section,
+    OrganizerItem, PluginAvailabilityBadge, PluginManagementEntry, PluginModelDownloadState,
+    PluginModelUiItem, PluginParamField, PluginParamKind, PluginsTabControllerOutcome,
+    ScrubberSpec, SegmentOption, active_palette, appearance_settings_section,
     collect_settings_semantic_items, companion_apps_section, dual_list_organizer_with_priority,
-    labeled_scrubber, section_heading, segmented_control_sized, setting_input_action_row,
-    setting_row, setting_toggle_row, settings_dialog,
+    labeled_scrubber, render_plugin_detail_modal_step, render_plugins_tab_step, section_heading,
+    segmented_control_sized, setting_input_action_row, setting_row, setting_toggle_row,
+    settings_dialog,
 };
 use comp_egui_viewport::SemanticCollector;
 use egui::{ComboBox, Context, Id};
 use fw_protocol::CompanionAppMode;
+use fw_protocol::plugin::{CAP_FILE_PATH, CAP_INSPECTOR_KV, CAP_OPEN_OUTPUT, CAP_PROGRESS_CANCEL};
+use fw_shell::plugin::{ModelDownloadProgress, PluginSettingsHost};
 use manager_protocol::{
     IoModeSetting, ManagerConfig, ManagerQuickActionId, ManagerSortField, ManagerSortOrder,
     ManagerThumbSize, ManagerViewMode, StartupFolderMode,
 };
 
 use crate::ui_prefs::ManagerUiPrefs;
+
+fn manager_plugins_host(ctx: &Context) -> Arc<Mutex<PluginSettingsHost>> {
+    let host_id = Id::unique("manager_plugins_settings_host");
+    if let Some(existing) = ctx.data(|d| d.get_temp::<Arc<Mutex<PluginSettingsHost>>>(host_id)) {
+        return existing;
+    }
+    let caps = vec![
+        CAP_FILE_PATH.to_owned(),
+        CAP_PROGRESS_CANCEL.to_owned(),
+        CAP_OPEN_OUTPUT.to_owned(),
+        CAP_INSPECTOR_KV.to_owned(),
+    ];
+    let host = Arc::new(Mutex::new(PluginSettingsHost::new(None, caps)));
+    ctx.data_mut(|d| d.insert_temp(host_id, Arc::clone(&host)));
+    host
+}
+
+fn plugin_entries_from_host(
+    host: &PluginSettingsHost,
+) -> (Vec<PluginManagementEntry>, Option<String>, Option<String>) {
+    let (rows, rejected, notice) = host.ui_rows();
+    let entries = rows
+        .into_iter()
+        .map(|r| PluginManagementEntry {
+            id: r.id,
+            name: r.name,
+            version: r.version,
+            description: r.description,
+            hooks_label: r.hooks_label,
+            runtime_label: r.runtime_label,
+            availability: if r.compatible {
+                PluginAvailabilityBadge::Available
+            } else {
+                PluginAvailabilityBadge::Incompatible
+            },
+            availability_detail: r.availability_detail,
+            enabled: r.enabled,
+            removable: r.removable,
+            install_path: r.install_path,
+            models: r
+                .models
+                .into_iter()
+                .map(|m| PluginModelUiItem {
+                    id: m.id,
+                    name: m.name,
+                    description: m.description,
+                    size_bytes: m.size_bytes,
+                    url: m.url,
+                    installed: m.installed,
+                    bytes_on_disk: m.bytes_on_disk,
+                    download_state: match m.progress {
+                        ModelDownloadProgress::Idle => PluginModelDownloadState::Idle,
+                        ModelDownloadProgress::Downloading {
+                            downloaded_bytes,
+                            total_bytes,
+                        } => PluginModelDownloadState::Downloading {
+                            downloaded_bytes,
+                            total_bytes,
+                        },
+                        ModelDownloadProgress::Failed(err) => PluginModelDownloadState::Failed(err),
+                    },
+                })
+                .collect(),
+            params: r
+                .params
+                .into_iter()
+                .map(|p| {
+                    let kind = match p.kind {
+                        "bool" => PluginParamKind::Bool,
+                        "int" => PluginParamKind::Int,
+                        "float" => PluginParamKind::Float,
+                        "enum" => PluginParamKind::Enum,
+                        "color" => PluginParamKind::Color,
+                        "path" => PluginParamKind::Path,
+                        "language" => PluginParamKind::Language,
+                        _ => PluginParamKind::Text,
+                    };
+                    PluginParamField::new(p.key, p.label, kind, p.value)
+                        .with_options(p.options)
+                        .with_default(p.default_value)
+                })
+                .collect(),
+        })
+        .collect();
+    (entries, rejected, notice)
+}
+
+fn dispatch_plugins_outcome(
+    ctx: &Context,
+    host: &mut PluginSettingsHost,
+    out: &PluginsTabControllerOutcome,
+) -> bool {
+    let mut changed = false;
+    if out.refresh_clicked {
+        host.ensure_discovered(true);
+    }
+    if let Some((ref pid, enabled)) = out.toggled_plugin {
+        host.set_enabled(pid, enabled);
+        changed = true;
+    }
+    if let Some(ref pid) = out.remove_plugin {
+        if let Err(err) = host.uninstall(pid) {
+            host.last_notice = Some(err);
+        } else {
+            changed = true;
+        }
+    }
+    if let Some((ref pid, ref pairs)) = out.save_plugin_params {
+        host.save_param_pairs(pid, pairs.clone());
+        host.last_notice = Some(format!("Saved settings for '{pid}'"));
+        changed = true;
+    }
+    if let Some((ref pid, ref mid)) = out.download_model {
+        let repaint_ctx = ctx.clone();
+        if let Err(err) =
+            host.start_model_download(pid, mid, Arc::new(move || repaint_ctx.request_repaint()))
+        {
+            host.last_notice = Some(err);
+        }
+    }
+    if let Some((ref pid, ref mid)) = out.cancel_model_download {
+        host.cancel_model_download(pid, mid);
+    }
+    if let Some((ref pid, ref mid)) = out.delete_model {
+        if let Err(err) = host.delete_model(pid, mid) {
+            host.last_notice = Some(err);
+        } else {
+            changed = true;
+        }
+    }
+    if changed {
+        ctx.request_repaint();
+    }
+    out.install_clicked
+}
+
+/// Install a plugin folder chosen via the OS folder picker into the shared user plugins directory.
+pub fn apply_picked_plugin_install(ctx: &Context, path: &std::path::Path) -> bool {
+    let host_arc = manager_plugins_host(ctx);
+    let mut host = host_arc.lock().unwrap_or_else(|p| p.into_inner());
+    host.ensure_discovered(false);
+    let ok = match host.install_from_path(path) {
+        Ok(_) => true,
+        Err(err) => {
+            host.last_notice = Some(err);
+            false
+        }
+    };
+    ctx.request_repaint();
+    ok
+}
 
 /// Apply a `.ttf`/`.otf` font file picked via OS file chooser into the open Manager Settings draft.
 pub fn apply_picked_custom_font_to_draft(ctx: &Context, path: String) {
@@ -94,11 +252,12 @@ fn commit_manager_draft(
     *config = normalized_manager_cfg(&draft.prefs, &draft.config);
 }
 
-const SETTINGS_TABS: [(&str, &str); 4] = [
+const SETTINGS_TABS: [(&str, &str); 5] = [
     ("appearance", "Appearance"),
     ("manager", "Manager & Window"),
     ("quick_actions", "Quick Actions"),
     ("cache", "Cache & I/O"),
+    ("plugins", "Plugins"),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -135,6 +294,7 @@ pub struct ManagerSettingsOutcome {
     pub browse_custom_folder_requested: bool,
     pub browse_companion_role: Option<ManagerCompanionRole>,
     pub browse_custom_font: bool,
+    pub browse_install_plugin: bool,
 }
 
 fn thumb_size_label(s: ManagerThumbSize) -> &'static str {
@@ -186,6 +346,8 @@ pub fn render_manager_settings_dialog(
 ) -> ManagerSettingsOutcome {
     let draft_id = manager_draft_id();
     if !prefs.show_settings_dialog {
+        let mut noop = PluginsTabControllerOutcome::default();
+        render_plugin_detail_modal_step(ctx, false, &[], &mut noop);
         ctx.data_mut(|d| {
             d.remove::<ManagerSettingsDraft>(draft_id);
         });
@@ -195,6 +357,7 @@ pub fn render_manager_settings_dialog(
             browse_custom_folder_requested: false,
             browse_companion_role: None,
             browse_custom_font: false,
+            browse_install_plugin: false,
         };
     }
 
@@ -212,6 +375,22 @@ pub fn render_manager_settings_dialog(
     let mut browse_custom_folder_requested = false;
     let mut browse_companion_role: Option<ManagerCompanionRole> = None;
     let mut browse_custom_font = false;
+    let mut plugins_out = PluginsTabControllerOutcome::default();
+    let (plugin_entries, plugin_rejected, plugin_notice, plugins_active) = {
+        let host_arc = manager_plugins_host(ctx);
+        let mut host = host_arc.lock().unwrap_or_else(|p| p.into_inner());
+        let active = tab_idx == 4 || host.registry().is_some();
+        if active {
+            host.ensure_discovered(false);
+            let (entries, rejected, notice) = plugin_entries_from_host(&host);
+            (entries, rejected, notice, true)
+        } else {
+            (Vec::new(), None, None, false)
+        }
+    };
+    if plugins_active {
+        render_plugin_detail_modal_step(ctx, true, &plugin_entries, &mut plugins_out);
+    }
     let pal = active_palette(ctx);
     let is_dirty = manager_draft_differs_from_live(&draft, &before_prefs, &before_cfg);
     let footer_spec = DialogFooterSpec::restore_ok_cancel_apply(is_dirty);
@@ -535,7 +714,7 @@ pub fn render_manager_settings_dialog(
                             .collect();
                     }
                 }
-                _ => {
+                3 => {
                     section_heading(ui, "Thumbnail Cache & I/O");
                     ui.add_space(6.0);
                     setting_row(ui, "I/O Profile", |ui, ctrl_w| {
@@ -631,6 +810,18 @@ pub fn render_manager_settings_dialog(
                     );
                     config.cache.worker_threads = threads.round().clamp(1.0, 8.0) as u8;
                 }
+                4 => {
+                    render_plugins_tab_step(
+                        ctx,
+                        ui,
+                        &plugin_entries,
+                        plugin_rejected.as_deref(),
+                        plugin_notice.as_deref(),
+                        false,
+                        &mut plugins_out,
+                    );
+                }
+                _ => {}
             }
         },
     );
@@ -711,11 +902,18 @@ pub fn render_manager_settings_dialog(
         }
     }
 
+    let browse_install_plugin = {
+        let host_arc = manager_plugins_host(ctx);
+        let mut host = host_arc.lock().unwrap_or_else(|p| p.into_inner());
+        dispatch_plugins_outcome(ctx, &mut host, &plugins_out)
+    };
+
     ManagerSettingsOutcome {
         config_changed,
         io_mode_changed,
         browse_custom_folder_requested,
         browse_companion_role,
         browse_custom_font,
+        browse_install_plugin,
     }
 }

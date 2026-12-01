@@ -58,7 +58,7 @@ use components::{
     region_tool::RegionSelection,
     settings_dialog::{
         ViewerCompanionRole, apply_picked_companion_command_to_draft,
-        apply_picked_custom_font_to_draft, render_settings_dialog,
+        apply_picked_custom_font_to_draft, apply_picked_plugin_install, render_settings_dialog,
     },
     status_bar::render_status_bar,
     top_bar::{ToolbarMetrics, render_top_bar},
@@ -309,6 +309,7 @@ struct ViewerEguiApp {
     move_to_dialog: PendingDialog<Option<PathBuf>>,
     companion_app_dialog: PendingDialog<Option<PathBuf>>,
     custom_font_dialog: PendingDialog<Option<PathBuf>>,
+    install_plugin_dialog: PendingDialog<Option<PathBuf>>,
     pending_companion_role: Option<ViewerCompanionRole>,
     pending_copy_src: Option<PathBuf>,
     pending_move_src: Option<PathBuf>,
@@ -1525,6 +1526,12 @@ impl eframe::App for ViewerEguiApp {
         if let Some(Some(font_path)) = self.custom_font_dialog.poll() {
             apply_picked_custom_font_to_draft(&ctx, font_path.to_string_lossy().into_owned());
         }
+        if let Some(Some(plugin_dir)) = self.install_plugin_dialog.poll()
+            && apply_picked_plugin_install(&ctx, &plugin_dir)
+            && self.state_rx.borrow().plugin_catalog.is_some()
+        {
+            self.submit_command(ViewerCommand::PluginList { refresh: true });
+        }
 
         if let Some((_, expires)) = &self.status_notice
             && Instant::now() >= *expires
@@ -1539,7 +1546,8 @@ impl eframe::App for ViewerEguiApp {
             || self.copy_to_dialog.is_open()
             || self.move_to_dialog.is_open()
             || self.companion_app_dialog.is_open()
-            || self.custom_font_dialog.is_open();
+            || self.custom_font_dialog.is_open()
+            || self.install_plugin_dialog.is_open();
         let ui_locked = system_dialog_open
             || self.prefs.show_settings_dialog
             || self.confirm_open
@@ -3784,6 +3792,7 @@ impl eframe::App for ViewerEguiApp {
             let msg = if self.open_folder_dialog.is_open()
                 || self.copy_to_dialog.is_open()
                 || self.move_to_dialog.is_open()
+                || self.install_plugin_dialog.is_open()
             {
                 "Waiting for system folder dialog..."
             } else if self.open_with_dialog.is_open() {
@@ -4010,6 +4019,16 @@ impl eframe::App for ViewerEguiApp {
                     None,
                     vec![FileFilterSpec::new("Font Files", &["ttf", "otf", "ttc"])],
                 );
+            }
+            if outcome.browse_install_plugin {
+                let _ = self.install_plugin_dialog.pick_folder(
+                    &ctx,
+                    "Select Plugin Folder (containing plugin.json)",
+                    None,
+                );
+            }
+            if outcome.plugins_changed && self.state_rx.borrow().plugin_catalog.is_some() {
+                self.submit_command(ViewerCommand::PluginList { refresh: true });
             }
         }
 
@@ -4441,6 +4460,7 @@ fn main() -> ExitCode {
                 move_to_dialog: PendingDialog::new(),
                 companion_app_dialog: PendingDialog::new(),
                 custom_font_dialog: PendingDialog::new(),
+                install_plugin_dialog: PendingDialog::new(),
                 pending_companion_role: None,
                 pending_copy_src: None,
                 pending_move_src: None,

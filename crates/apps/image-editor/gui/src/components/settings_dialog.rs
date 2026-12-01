@@ -5,21 +5,179 @@
 //! - `dual_list_organizer_with_priority` for customizable Quick Actions with Pin priority
 //! - Right-aligned two-column `setting_row` grid with fixed dialog geometry.
 
+use std::sync::{Arc, Mutex};
+
 use comp_egui_kit::{
     AppearanceSectionOptions, ColorPresetOption, CompanionAppField, DEFAULT_SETTINGS_WIDTH,
     DesignTokens, DialogFooterSpec, FontChoice, MinWindowFields, OrganizerHeight, OrganizerItem,
-    ScrubberSpec, active_palette, appearance_settings_section, collect_settings_semantic_items,
-    color_picker_dialog, companion_apps_section, dual_list_organizer_with_priority,
-    labeled_scrubber, section_heading, setting_dimensions_row, setting_toggle_row, settings_dialog,
+    PluginAvailabilityBadge, PluginManagementEntry, PluginModelDownloadState, PluginModelUiItem,
+    PluginParamField, PluginParamKind, PluginsTabControllerOutcome, ScrubberSpec, active_palette,
+    appearance_settings_section, collect_settings_semantic_items, color_picker_dialog,
+    companion_apps_section, dual_list_organizer_with_priority, labeled_scrubber,
+    render_plugin_detail_modal_step, render_plugins_tab_step, section_heading,
+    setting_dimensions_row, setting_toggle_row, settings_dialog,
 };
 use comp_egui_viewport::SemanticCollector;
 use editor_protocol::{CanvasBackgroundMode, EditorConfig, EditorQuickActionId};
 use egui::{Context, Id};
 use fw_protocol::CompanionAppMode;
+use fw_protocol::plugin::{CAP_FILE_PATH, CAP_INSPECTOR_KV, CAP_OPEN_OUTPUT, CAP_PROGRESS_CANCEL};
+use fw_shell::plugin::{ModelDownloadProgress, PluginSettingsHost};
 
 use super::canvas_stage::parse_hex_rgb;
 use super::top_bar::quick_action_icon;
 use crate::ui_prefs::EditorUiPrefs;
+
+fn editor_plugins_host(ctx: &Context) -> Arc<Mutex<PluginSettingsHost>> {
+    let host_id = Id::unique("editor_plugins_settings_host");
+    if let Some(existing) = ctx.data(|d| d.get_temp::<Arc<Mutex<PluginSettingsHost>>>(host_id)) {
+        return existing;
+    }
+    let caps = vec![
+        CAP_FILE_PATH.to_owned(),
+        CAP_PROGRESS_CANCEL.to_owned(),
+        CAP_OPEN_OUTPUT.to_owned(),
+        CAP_INSPECTOR_KV.to_owned(),
+    ];
+    let host = Arc::new(Mutex::new(PluginSettingsHost::new(None, caps)));
+    ctx.data_mut(|d| d.insert_temp(host_id, Arc::clone(&host)));
+    host
+}
+
+fn plugin_entries_from_host(
+    host: &PluginSettingsHost,
+) -> (Vec<PluginManagementEntry>, Option<String>, Option<String>) {
+    let (rows, rejected, notice) = host.ui_rows();
+    let entries = rows
+        .into_iter()
+        .map(|r| PluginManagementEntry {
+            id: r.id,
+            name: r.name,
+            version: r.version,
+            description: r.description,
+            hooks_label: r.hooks_label,
+            runtime_label: r.runtime_label,
+            availability: if r.compatible {
+                PluginAvailabilityBadge::Available
+            } else {
+                PluginAvailabilityBadge::Incompatible
+            },
+            availability_detail: r.availability_detail,
+            enabled: r.enabled,
+            removable: r.removable,
+            install_path: r.install_path,
+            models: r
+                .models
+                .into_iter()
+                .map(|m| PluginModelUiItem {
+                    id: m.id,
+                    name: m.name,
+                    description: m.description,
+                    size_bytes: m.size_bytes,
+                    url: m.url,
+                    installed: m.installed,
+                    bytes_on_disk: m.bytes_on_disk,
+                    download_state: match m.progress {
+                        ModelDownloadProgress::Idle => PluginModelDownloadState::Idle,
+                        ModelDownloadProgress::Downloading {
+                            downloaded_bytes,
+                            total_bytes,
+                        } => PluginModelDownloadState::Downloading {
+                            downloaded_bytes,
+                            total_bytes,
+                        },
+                        ModelDownloadProgress::Failed(err) => PluginModelDownloadState::Failed(err),
+                    },
+                })
+                .collect(),
+            params: r
+                .params
+                .into_iter()
+                .map(|p| {
+                    let kind = match p.kind {
+                        "bool" => PluginParamKind::Bool,
+                        "int" => PluginParamKind::Int,
+                        "float" => PluginParamKind::Float,
+                        "enum" => PluginParamKind::Enum,
+                        "color" => PluginParamKind::Color,
+                        "path" => PluginParamKind::Path,
+                        "language" => PluginParamKind::Language,
+                        _ => PluginParamKind::Text,
+                    };
+                    PluginParamField::new(p.key, p.label, kind, p.value)
+                        .with_options(p.options)
+                        .with_default(p.default_value)
+                })
+                .collect(),
+        })
+        .collect();
+    (entries, rejected, notice)
+}
+
+fn dispatch_plugins_outcome(
+    ctx: &Context,
+    host: &mut PluginSettingsHost,
+    out: &PluginsTabControllerOutcome,
+) -> bool {
+    let mut changed = false;
+    if out.refresh_clicked {
+        host.ensure_discovered(true);
+    }
+    if let Some((ref pid, enabled)) = out.toggled_plugin {
+        host.set_enabled(pid, enabled);
+        changed = true;
+    }
+    if let Some(ref pid) = out.remove_plugin {
+        if let Err(err) = host.uninstall(pid) {
+            host.last_notice = Some(err);
+        } else {
+            changed = true;
+        }
+    }
+    if let Some((ref pid, ref pairs)) = out.save_plugin_params {
+        host.save_param_pairs(pid, pairs.clone());
+        host.last_notice = Some(format!("Saved settings for '{pid}'"));
+        changed = true;
+    }
+    if let Some((ref pid, ref mid)) = out.download_model {
+        let repaint_ctx = ctx.clone();
+        if let Err(err) =
+            host.start_model_download(pid, mid, Arc::new(move || repaint_ctx.request_repaint()))
+        {
+            host.last_notice = Some(err);
+        }
+    }
+    if let Some((ref pid, ref mid)) = out.cancel_model_download {
+        host.cancel_model_download(pid, mid);
+    }
+    if let Some((ref pid, ref mid)) = out.delete_model {
+        if let Err(err) = host.delete_model(pid, mid) {
+            host.last_notice = Some(err);
+        } else {
+            changed = true;
+        }
+    }
+    if changed {
+        ctx.request_repaint();
+    }
+    out.install_clicked
+}
+
+/// Install a plugin folder chosen via the OS folder picker into the shared user plugins directory.
+pub fn apply_picked_plugin_install(ctx: &Context, path: &std::path::Path) -> bool {
+    let host_arc = editor_plugins_host(ctx);
+    let mut host = host_arc.lock().unwrap_or_else(|p| p.into_inner());
+    host.ensure_discovered(false);
+    let ok = match host.install_from_path(path) {
+        Ok(_) => true,
+        Err(err) => {
+            host.last_notice = Some(err);
+            false
+        }
+    };
+    ctx.request_repaint();
+    ok
+}
 
 /// Apply a `.ttf`/`.otf` font file picked via OS file chooser into the open Editor Settings draft.
 pub fn apply_picked_custom_font_to_draft(ctx: &Context, path: String) {
@@ -80,11 +238,12 @@ fn commit_editor_draft(
     *config = normalized_editor_cfg(&draft.prefs, &draft.config);
 }
 
-const SETTINGS_TABS: [(&str, &str); 4] = [
+const SETTINGS_TABS: [(&str, &str); 5] = [
     ("appearance", "Appearance"),
     ("workspace", "Workspace"),
     ("quick_actions", "Quick Actions"),
     ("performance", "Performance"),
+    ("plugins", "Plugins"),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,6 +276,7 @@ pub struct EditorSettingsOutcome {
     pub config_changed: bool,
     pub browse_companion_role: Option<EditorCompanionRole>,
     pub browse_custom_font: bool,
+    pub browse_install_plugin: bool,
 }
 
 pub fn render_editor_settings_dialog(
@@ -128,6 +288,8 @@ pub fn render_editor_settings_dialog(
     let draft_id = Id::unique("editor_settings_draft_state");
     let picker_open_id = Id::unique("editor_settings_bg_picker_open");
     if !prefs.show_settings_dialog {
+        let mut noop = PluginsTabControllerOutcome::default();
+        render_plugin_detail_modal_step(ctx, false, &[], &mut noop);
         ctx.data_mut(|d| {
             d.insert_temp(picker_open_id, false);
             d.remove::<EditorSettingsDraft>(draft_id);
@@ -136,6 +298,7 @@ pub fn render_editor_settings_dialog(
             config_changed: false,
             browse_companion_role: None,
             browse_custom_font: false,
+            browse_install_plugin: false,
         };
     }
 
@@ -153,6 +316,22 @@ pub fn render_editor_settings_dialog(
     let mut tab_idx = prefs.settings_tab;
     let mut browse_companion_role: Option<EditorCompanionRole> = None;
     let mut browse_custom_font = false;
+    let mut plugins_out = PluginsTabControllerOutcome::default();
+    let (plugin_entries, plugin_rejected, plugin_notice, plugins_active) = {
+        let host_arc = editor_plugins_host(ctx);
+        let mut host = host_arc.lock().unwrap_or_else(|p| p.into_inner());
+        let active = tab_idx == 4 || host.registry().is_some();
+        if active {
+            host.ensure_discovered(false);
+            let (entries, rejected, notice) = plugin_entries_from_host(&host);
+            (entries, rejected, notice, true)
+        } else {
+            (Vec::new(), None, None, false)
+        }
+    };
+    if plugins_active {
+        render_plugin_detail_modal_step(ctx, true, &plugin_entries, &mut plugins_out);
+    }
     let pal = active_palette(ctx);
     let mut custom_picker_open = ctx
         .data(|d| d.get_temp::<bool>(picker_open_id))
@@ -412,7 +591,7 @@ pub fn render_editor_settings_dialog(
                         config.quick_actions = config.quick_actions.clone().sanitized();
                     }
                 }
-                _ => {
+                3 => {
                     section_heading(ui, "Memory & Tile Budgets");
                     ui.add_space(6.0);
                     let mut undo_mib = config.performance.undo_budget_mib as f32;
@@ -483,6 +662,18 @@ pub fn render_editor_settings_dialog(
                     );
                     config.performance.gpu_tile_budget_mib = gpu_mib.round() as u32;
                 }
+                4 => {
+                    render_plugins_tab_step(
+                        ctx,
+                        ui,
+                        &plugin_entries,
+                        plugin_rejected.as_deref(),
+                        plugin_notice.as_deref(),
+                        false,
+                        &mut plugins_out,
+                    );
+                }
+                _ => {}
             }
         },
     );
@@ -568,9 +759,16 @@ pub fn render_editor_settings_dialog(
         }
     }
 
+    let browse_install_plugin = {
+        let host_arc = editor_plugins_host(ctx);
+        let mut host = host_arc.lock().unwrap_or_else(|p| p.into_inner());
+        dispatch_plugins_outcome(ctx, &mut host, &plugins_out)
+    };
+
     EditorSettingsOutcome {
         config_changed,
         browse_companion_role,
         browse_custom_font,
+        browse_install_plugin,
     }
 }

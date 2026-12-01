@@ -63,8 +63,8 @@ use components::{
     nav_and_filter_bar::render_nav_and_filter_bar,
     settings_dialog::{
         ManagerCompanionRole, apply_picked_companion_command_to_draft,
-        apply_picked_custom_font_to_draft, apply_picked_startup_folder_to_draft,
-        render_manager_settings_dialog,
+        apply_picked_custom_font_to_draft, apply_picked_plugin_install,
+        apply_picked_startup_folder_to_draft, render_manager_settings_dialog,
     },
     sidebars::{render_left_sidebar, render_right_sidebar},
     status_bar::render_status_bar,
@@ -193,6 +193,7 @@ struct ManagerEguiApp {
     custom_startup_folder_dialog: PendingDialog<Option<PathBuf>>,
     companion_app_dialog: PendingDialog<Option<PathBuf>>,
     custom_font_dialog: PendingDialog<Option<PathBuf>>,
+    install_plugin_dialog: PendingDialog<Option<PathBuf>>,
     pending_companion_role: Option<ManagerCompanionRole>,
     pending_copy_paths: Option<Vec<String>>,
     pending_move_paths: Option<Vec<String>>,
@@ -446,6 +447,9 @@ impl ManagerEguiApp {
         }
         if let Some(Some(font_path)) = self.custom_font_dialog.poll() {
             apply_picked_custom_font_to_draft(ctx, font_path.to_string_lossy().into_owned());
+        }
+        if let Some(Some(plugin_dir)) = self.install_plugin_dialog.poll() {
+            let _ = apply_picked_plugin_install(ctx, &plugin_dir);
         }
 
         // Poll OS file/folder drops cleanly via comp-egui-kit::drop_target
@@ -2060,7 +2064,8 @@ impl eframe::App for ManagerEguiApp {
             || self.move_to_dialog.is_open()
             || self.custom_startup_folder_dialog.is_open()
             || self.companion_app_dialog.is_open()
-            || self.custom_font_dialog.is_open();
+            || self.custom_font_dialog.is_open()
+            || self.install_plugin_dialog.is_open();
         if sys_open {
             render_modal_lock_scrim_with_rect(&ctx, "Waiting for OS file dialog...");
         } else {
@@ -2108,6 +2113,13 @@ impl eframe::App for ManagerEguiApp {
                         "Choose UI Font File",
                         None,
                         vec![FileFilterSpec::new("Font Files", &["ttf", "otf", "ttc"])],
+                    );
+                }
+                if out.browse_install_plugin {
+                    let _ = self.install_plugin_dialog.pick_folder(
+                        &ctx,
+                        "Select Plugin Folder (containing plugin.json)",
+                        None,
                     );
                 }
             }
@@ -2699,6 +2711,7 @@ fn main() -> ExitCode {
                 custom_startup_folder_dialog: PendingDialog::new(),
                 companion_app_dialog: PendingDialog::new(),
                 custom_font_dialog: PendingDialog::new(),
+                install_plugin_dialog: PendingDialog::new(),
                 pending_companion_role: None,
                 pending_copy_paths: None,
                 pending_move_paths: None,

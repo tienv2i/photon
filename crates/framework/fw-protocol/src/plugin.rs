@@ -6,6 +6,7 @@
 //! Process lifecycle and manifest discovery live in `fw-shell`/host code so this
 //! module stays dependency-light (no runtime, GUI, or image decoder).
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use schemars::JsonSchema;
@@ -199,12 +200,81 @@ pub struct PluginParamSpec {
     pub default: Option<serde_json::Value>,
 }
 
+/// One downloadable AI model declared in `plugin.json` (`models: [...]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PluginModelSpec {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub size_bytes: u64,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub filename: String,
+    #[serde(default)]
+    pub sha256: Option<String>,
+}
+
+/// Persisted per-plugin user state (enabled/disabled toggle + configured parameters).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct PluginUserEntryConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub params: BTreeMap<String, serde_json::Value>,
+}
+
+impl Default for PluginUserEntryConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            params: BTreeMap::new(),
+        }
+    }
+}
+
+/// Shared user plugin enablement & parameter store (`plugins_state.json`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct PluginsUserConfig {
+    pub plugins: BTreeMap<String, PluginUserEntryConfig>,
+}
+
+impl PluginsUserConfig {
+    pub fn is_enabled(&self, plugin_id: &str) -> bool {
+        self.plugins.get(plugin_id).is_none_or(|e| e.enabled)
+    }
+
+    pub fn set_enabled(&mut self, plugin_id: &str, enabled: bool) {
+        self.plugins
+            .entry(plugin_id.to_owned())
+            .or_default()
+            .enabled = enabled;
+    }
+
+    pub fn params_for(&self, plugin_id: &str) -> BTreeMap<String, serde_json::Value> {
+        self.plugins
+            .get(plugin_id)
+            .map(|e| e.params.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn set_params(&mut self, plugin_id: &str, params: BTreeMap<String, serde_json::Value>) {
+        self.plugins.entry(plugin_id.to_owned()).or_default().params = params;
+    }
+}
+
 /// `plugin.json` manifest.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct PluginManifest {
     pub id: String,
     pub name: String,
     pub version: String,
+    #[serde(default)]
+    pub description: String,
     #[serde(default = "default_api_version")]
     pub api_version: String,
     pub entrypoint: String,
@@ -218,6 +288,8 @@ pub struct PluginManifest {
     pub optional: Vec<String>,
     #[serde(default)]
     pub params: Vec<PluginParamSpec>,
+    #[serde(default)]
+    pub models: Vec<PluginModelSpec>,
     #[serde(default)]
     pub runtime: PluginRuntime,
     #[serde(default)]

@@ -218,11 +218,17 @@ impl PluginHost {
         self.dirs = dirs.clone();
         let registry = PluginRegistry::discover(dirs.clone(), &host_caps);
 
+        let user_cfg = fw_shell::plugin::load_plugins_user_config(None);
         let mut resolved = Vec::new();
         let mut summaries = Vec::new();
         for plugin in registry.plugins() {
-            let (available, missing) =
+            let (cap_ok, mut missing) =
                 viewer_protocol::plugin::summarize_availability(&plugin.availability);
+            let user_enabled = user_cfg.is_enabled(&plugin.manifest.id);
+            if !user_enabled {
+                missing.push("disabled in Plugins settings".to_owned());
+            }
+            let available = cap_ok && user_enabled;
             let summary = ViewerPluginSummary {
                 id: plugin.manifest.id.clone(),
                 name: plugin.manifest.name.clone(),
@@ -283,12 +289,14 @@ impl PluginHost {
     fn find_plugin(&self, id: Option<&str>, operation: RegionOperation) -> Option<&ResolvedPlugin> {
         let registry = self.registry.as_ref()?;
         match id {
-            Some(id) => registry
-                .iter()
-                .find(|plugin| plugin.summary.id == id && plugin.summary.supports(operation)),
+            Some(id) => registry.iter().find(|plugin| {
+                plugin.summary.available
+                    && plugin.summary.id == id
+                    && plugin.summary.supports(operation)
+            }),
             None => registry
                 .iter()
-                .find(|plugin| plugin.summary.supports(operation)),
+                .find(|plugin| plugin.summary.available && plugin.summary.supports(operation)),
         }
     }
 
@@ -363,6 +371,7 @@ impl PluginHost {
                 plugin.summary.id
             ));
         }
+        let resolved_plugin_id = plugin.summary.id.clone();
         let spec = plugin.spec.clone();
 
         self.cancel_active();
@@ -385,7 +394,12 @@ impl PluginHost {
             source: None,
         });
         let geometry: RegionGeometry = materials.geometry();
-        let params = serde_json::to_value(&request.params).unwrap_or_default();
+        let user_cfg = fw_shell::plugin::load_plugins_user_config(None);
+        let mut merged_params = user_cfg.params_for(&resolved_plugin_id);
+        for (k, v) in &request.params {
+            merged_params.insert(k.clone(), v.clone());
+        }
+        let params = serde_json::to_value(&merged_params).unwrap_or_default();
         let granted = VIEWER_HOST_CAPABILITIES
             .iter()
             .map(|c| (*c).to_owned())

@@ -50,9 +50,12 @@ pub use fonts::{
 pub use icons::{Icon, paint_icon, set_use_svg_icons, use_svg_icons};
 pub use plugin_ui::{
     PluginAvailabilityBadge, PluginCatalogEntry, PluginCatalogRowOutcome, PluginJobProgress,
-    PluginJobProgressOutcome, PluginParamField, PluginParamKind, PluginResultCardOutcome,
-    PluginResultLine, param_control, param_widget_id, plugin_catalog_row, plugin_job_progress_row,
-    plugin_result_card,
+    PluginJobProgressOutcome, PluginManagementEntry, PluginModelDownloadState, PluginModelUiItem,
+    PluginParamField, PluginParamKind, PluginResultCardOutcome, PluginResultLine,
+    PluginSettingsModalOutcome, PluginsTabControllerOutcome, PluginsTabOutcome, param_control,
+    param_widget_id, plugin_catalog_row, plugin_job_progress_row, plugin_result_card,
+    plugin_settings_dialog, plugins_management_section, render_plugin_detail_modal_step,
+    render_plugins_tab_step,
 };
 pub use settings_shared::{
     AppearanceSectionOptions, AppearanceSectionOutcome, CommonUiPrefs, CompanionAppField,

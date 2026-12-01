@@ -10,9 +10,8 @@ use comp_dir_scan::browser::{
     entry_name_matches_filter, format_bytes, format_modified_ms, thumb_card_min_width,
 };
 use comp_egui_kit::{
-    DesignTokens, DetailsTableColumn, EmptyStateSpec, Icon, ListRowSpec, ThumbnailCardSpec,
-    active_palette, details_table_header, details_table_row, empty_state, list_row,
-    thumbnail_card,
+    DetailsTableColumn, EmptyStateSpec, Icon, ListRowSpec, ThumbnailCardSpec, active_palette,
+    details_table_header, details_table_row, empty_state, list_row, thumbnail_card,
 };
 use comp_egui_viewport::{SemanticCollector, ViewportSemanticNode};
 use egui::{ScrollArea, TextureId, Ui};
@@ -461,6 +460,7 @@ fn handle_entry_interactions(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use comp_egui_kit::DesignTokens;
 
     #[test]
     fn scroll_to_path_brings_offscreen_selected_entry_into_visible_range() {

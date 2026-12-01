@@ -557,7 +557,7 @@ def run_scenario_a_and_c_gui(red_png: Path, cyan_jpg: Path, headless_norm: dict)
         parsed_mcp = [json.loads(line) for line in mcp_out.strip().splitlines()]
         assert len(parsed_mcp) == 5, f"expected 5 pure JSON-RPC responses, got {len(parsed_mcp)}"
         assert parsed_mcp[0]["result"]["protocolVersion"] == "2024-11-05"
-        assert len(parsed_mcp[1]["result"]["tools"]) == 8
+        assert len(parsed_mcp[1]["result"]["tools"]) == 16
         assert parsed_mcp[4]["result"]["isError"] is False
 
         # Logs & trace startup check

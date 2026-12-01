@@ -166,12 +166,6 @@ fn render_tool_strip(
                 0 => {
                     if !any_ocr_plugin {
                         intents.push(ViewerUiIntent::RegionNoPluginInstalled);
-                    } else if region_selected && ctx.state.region_tool.is_capturing() {
-                        intents.push(ViewerUiIntent::SetOcrPointerMode(true));
-                        intents.push(ViewerUiIntent::Domain(ViewerCommand::SetRegionTool {
-                            tool: None,
-                        }));
-                        intents.push(ViewerUiIntent::RegionToolToggled(true));
                     } else {
                         intents.push(ViewerUiIntent::SetOcrPointerMode(false));
                         intents.push(ViewerUiIntent::Domain(ViewerCommand::SetRegionTool {

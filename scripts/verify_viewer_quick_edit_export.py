@@ -415,28 +415,21 @@ def gui_checks(tmp: Path, results: dict) -> None:
         assert rc == 0, out
         nodes = wait_node(sandbox, "edit", "quick-edit-panel")
         for node_id in (
-            "seg-quick-edit-rotate",
-            "seg-quick-edit-flip",
-            "btn-quick-edit-apply",
-            "btn-quick-edit-reset",
-            "btn-quick-edit-undo",
-            "btn-quick-edit-redo",
+            "seg-qe-tool-tab",
+            "btn-qe-rotate-cw",
+            "btn-qe-flip-h",
+            "btn-qe-reset-all",
+            "btn-qe-undo",
+            "btn-qe-redo",
+            "btn-qe-save-in-place",
         ):
             assert node_id in nodes, f"missing {node_id}; have {sorted(nodes)[:60]}"
 
-        # Apply through the panel: stage a rotation, then click Apply.
-        ctl(
-            sandbox,
-            "edit",
-            ["debug", "action", "--target-id", "seg-quick-edit-rotate", "--action", "click"],
-        )
-        time.sleep(0.2)
-        nodes = wait_node(sandbox, "edit", "btn-quick-edit-apply")
-        assert nodes["btn-quick-edit-apply"].get("enabled", True), nodes["btn-quick-edit-apply"]
+        # Apply through the panel: click instant Rotate CW 90° and verify edit stack grows.
         rc, _ = ctl(
             sandbox,
             "edit",
-            ["debug", "action", "--target-id", "btn-quick-edit-apply", "--action", "click"],
+            ["debug", "action", "--target-id", "btn-qe-rotate-cw", "--action", "click"],
         )
         assert rc == 0
         end = time.monotonic() + 10
@@ -446,13 +439,13 @@ def gui_checks(tmp: Path, results: dict) -> None:
             if applied.get("stack"):
                 break
             time.sleep(0.1)
-        assert applied.get("stack"), f"Apply did not commit a step: {applied}"
-        assert sha256(page) == page_hash, "Apply wrote to the source image"
+        assert applied.get("stack"), f"Rotate CW did not commit a step: {applied}"
+        assert sha256(page) == page_hash, "Rotate CW wrote to the source image"
 
         rc, _ = ctl(
             sandbox,
             "edit",
-            ["debug", "action", "--target-id", "btn-quick-edit-reset", "--action", "click"],
+            ["debug", "action", "--target-id", "btn-qe-reset-all", "--action", "click"],
         )
         assert rc == 0
 

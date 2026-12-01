@@ -1,48 +1,113 @@
 # Trạng thái Dự án — Photon Image Suite (`STATE.md`)
 
-- **Phiên bản hiện tại**: `0.1.7-dev`
-- **Giai đoạn hiện tại**: **Tách bộ L3 Image Suite (`image-viewer`, `image-manager`, `image-editor`) về `tienv2i/photon`, hoàn tất refactor `Photon Image Manager` & `DialogFooterSpec` staged drafts**
-- **Phạm vi ứng dụng hiện tại**:
-  - `image-viewer`: Triển khai và kiểm chứng đầy đủ kiến trúc 6-crate, 3 chế độ decode/hiển thị (`SingleTexture`, `TiledLod` `512×512` `glTexSubImage2D`, `StreamedOverview` `O(width)` / scaled JPEG cho PNG 8/16-bit, TIFF, JPEG via lazy `libturbojpeg.so.0`, QOI, BMP `BI_RGB`/`BI_BITFIELDS`, TGA type `2`/`10`, PNM, Farbfeld, SVG/SVGZ), mở trực tiếp **`.cbz`/`.zip`/`.pdf`** (`VirtualEntryRef` `photon-zip://` / `photon-pdf://`) hoạt động đồng nhất với Filmstrip, Manga Dual, Manhwa Vertical Strip & Color & Light, Quick Actions tách lẻ **31 mục** dạng nhóm (`Separator`) + **`Spring`** co giãn thay cho canh lề `Left/Center/Right` (đã bỏ cùng pin `Open File` bên trái; `View Mode Group` gom `Single/Manhwa/Dual/Options`) kèm `Prev`/`Fullscreen`/`Next`/`BackToManager`, và **thanh trượt cỡ icon toolbar 20–256 pt** (`appearance.toolbar_icon_size`, mặc định 24 pt), panel Info và Inspector độc lập, panel mặc định dock vào sidebar và có thể tách ra, popover `Appearance & Settings` đóng khi chọn mục, và Settings footer **`Restore Default --- OK | Cancel | Apply`** với **deferred staged draft**.
-  - `image-manager` *(refactor hoàn chỉnh từ `image-browser` -> `manager-*` / `photon-image-manager*`)*: Triển khai và kiểm chứng (`[Grid | List | Details]`, QOI `.phth` disk cache, Quick Access / Explorer `/`, Quick Actions & `Appearance & Settings` trailing check + Floating Panels kéo/resize đa cạnh, Settings footer + staged draft); phần **Batch & Plugins** tạm hoãn có chủ đích sang phase sau.
-  - `image-editor`: Triển khai và kiểm chứng đầy đủ **9A–9E** (`editor-{protocol,core,host,headless,cli,gui}`): đa tài liệu, `256×256` sparse CoW `TiledSurface`/`TiledMask` (`0` tile cho layer rỗng `16K×16K`), 7 W3C Straight-RGBA8 blend modes, mask liên kết/ngắt liên kết & clipping chain, `TilePixelDelta` + `gesture_id` Undo/Redo, `CompositorWorker` + `CpuCompositeCache` + GPU `TiledViewportPool` (`512×512` guard border, `0` idle GPU uploads, `0` recomposite khi rename/pan/zoom), **New Document**, **Open Image**, **Import Layer**, **OpenRaster (`.ora`) round-trip**, **`.psd` layer-stack import (`decode_psd_stack`)**, **Save / Save As / Export** an toàn (atomic `.tmp` + `.bak`, cảnh báo không silent flatten, chặn ghi đè file nguồn), Settings footer + staged draft, CLI/MCP đầy đủ & journal replay (`0` divergences).
+- **Phiên bản**: `0.1.7-dev` (`main` @ `9603a72`, 2026-12-01)
+- **Mô hình repo**: monorepo 3 tầng trong **một** workspace — L1 `crates/framework/fw-*` (8 crate),
+  L2 `crates/components/comp-*` (5 crate), L3 `crates/apps/image-{viewer,manager,editor}` (18 crate).
+  L1/L2 nối bằng `path` dependency; việc tách sang repo `photon-framework` **chưa thực hiện**.
+- **Nguồn sự thật cho số liệu**: `cargo test --workspace` → **283 passed / 0 failed** (2026-12-01);
+  `cargo clippy --workspace --all-targets -- -D warnings` → 0 warning (đã sửa `unused_imports` ở
+  `manager-gui`); `cargo fmt --all -- --check` còn đỏ do nợ có sẵn (**T14**).
 
-## Bảng Feature Parity & Deferred (Phase 9 vs Lộ trình Tiếp theo)
+---
 
-| Nhóm tính năng | Trạng thái | Ghi chú |
-|---|---|---|
-| Document/Layer Core (`256×256` sparse CoW, 7 W3C blend modes, mask linked/unlinked, clipping, Undo/Redo) | **Implemented & Verified** | Đối chiếu pixel-exact với W3C & `photon` legacy (`128/128` workspace tests) |
-| Tiled Canvas & Async Compositor (`CompositorWorker`, `512×512` guard tiles, `Nearest >= 4x`, DPI `1:1` physical) | **Implemented & Verified** | `0` idle GPU uploads, `0` recomposite khi rename/pan/zoom, `0` seam trên `510 px` |
-| Persistence (`.ora` round-trip, `.psd` stack import, flat Export, flatten modal, `.tmp`+`.bak`, source guard) | **Implemented & Verified** | Kiểm chứng cả `editor-core`, `editor-cli`, `editor-gui` & E2E script |
-| Backlog #1 (Scroll zoom FPS-independent) & Backlog #2 (Viewer Filmstrip vs Edge-Nav overlap) | **Implemented & Verified** | Chuẩn hoá tại `comp-egui-viewport` và áp dụng cho Viewer + Editor |
-| Brush, Eraser, Paint/Gradient/Eyedropper, Selection/Crop/Free Transform, Liquify, Healing, AI Plugins | **Deferred (Post-Phase 9)** | Nằm ngoài milestone 9E; UI hiển thị rõ tooltip/placeholder |
-| Vector/Text Editing (`VectorPlaceholder`, `TextPlaceholder`), Group/Adjustment Layers, Filters | **Deferred (Post-Phase 9)** | Bảo toàn `LayerKind` trong protocol cho giai đoạn mở rộng tiếp theo |
-| L1 Child Process Supervisor & Cross-System Flow Control (Backlog #3) | **Deferred (RFC Next)** | Cần viết RFC trước khi đụng tầng L1 (`docs/plans/post-phase-9-backlog.md` #3) |
-| **Refactor toàn diện `image-browser` -> `Photon Image Manager` & tách 2 repo (`photon-framework` + `photon`) (`0.1.7-dev`)** | **Implemented & Verified** | `just check` + `cargo check --locked` (`18` L3 crates lock `photon-framework#e898bae`), build + đủ 8 script kiểm thử/benchmark & CI `.github/workflows/ci.yml` PASS |
+## 1. Trạng thái theo ứng dụng
 
-## Bảng phân loại Trạng thái (`Implemented` / `Verified` / `Planned` / `Deferred`)
+### 1.1 Photon Viewer — `crates/apps/image-viewer/*`
 
-| Hạng mục | Phân loại | Bằng chứng kiểm chứng |
-|---|---|---|
-| **Phase 1**: L1 `fw-*` (8 crates), cô lập `(app_id, profile, instance_id)`, IPC/CLI/MCP `2024-11-05`, Journal/Replay/Automation | **Implemented & Verified** | Unit & integration tests pass, `check_deps.py` pass |
-| **Phase 2**: L2 `comp-egui-kit` (DPI chống Double Scaling GNOME/KDE/Windows, Studio Theme, Vector Icons, `rfd` Dialogs, Widgets) + App-local Viewer UI | **Implemented & Verified** | Kiểm chứng trực tiếp trên KDE Plasma Wayland 125% (`Native PPP = 1.25`), sửa triệt để tương phản chữ nút Light Theme |
-| **Phase 3**: Zero-Wait Single-File Open, `comp-dir-scan` (`0` eager `stat`), `VolumeIoGate` (SSD/HDD/NTFS), EXIF `1..=8`, Virtualized Filmstrip `O(1)`, Per-App `build/install/install-dev` & `ViewerConfig` | **Implemented & Verified** | Bằng chứng `strace` `0` sibling `stat`, ma trận `1..10.000` tệp trên 4 ổ đĩa thật, 4 screenshots OpenGL |
-| **Phase 4**: Built-in `NotoSans-Regular.ttf` duy nhất (`0` quét OS font cache) + `FontSourcePolicy` | **Implemented & Verified** | `strace` xác nhận **`0` lượt mở font hệ thống**, `Peak RSS` giảm về **`76.71 MiB`**, screenshot `verified_phase4_noto_multiformat.png` hiển thị chuẩn 100% tiếng Việt |
-| **Phase 4**: Shared `comp-open` + `comp-image` đa định dạng (`HEIC/HEIF` lazy `dlopen`, `AVIF/WebP/JXL/SVG/PSD/RAW`), `recent.json`, Drag-and-Drop, Open Folder & Full `44` MIME + `install-dev` nhanh | **Implemented & Verified** | `strace` chứng minh `libheif_loaded_during_png_open = false`, giải mã + Filmstrip đồng thời `AVIF/HEIC/PNG/SVG/TIFF/WebP`, `install-dev ~2.0s` / `relink-dev 94.3 ms` |
-| **Phase 4**: `StartupWindowFitMode::AutoFit`, `WindowInstanceMode::MultiWindow` (`win-2`.. + `--reuse-window` IPC `< 3.5 ms`), `paint_modal_lock_scrim` & Hệ thống Agents phân cấp | **Implemented & Verified** | Mở `4800×3200` tự thu khít `1258×918 px`, mở song song `default` + `win-2`, handoff `--reuse-window` `3.41 ms`, hoàn thiện `AGENTS.md` con & `.agents/skills/*` |
-| **Phase 5**: `comp-egui-kit::dialogs::{system, custom}` (`settings_dialog`), `Icon`-only Toolbar, Canvas Edge Back/Next Hover Nav, `Glow` Hardware Mipmaps, `512×512` Tiled Pyramid + LOD (`TiledViewportPool` `glTexSubImage2D`), `O(width)` PNG Streaming Guard, `ViewportDiagnostics` & sửa `AutoFit` Wayland + Dev-First Verification | **Implemented & Verified** | Mở & pan `20,000×3,000` panorama (`> GL_MAX_TEXTURE_SIZE=16384`), `6,000×4,000` (24 MP), streaming `16,384×16,384` (`1.07 GiB` raw, RSS `156.3 MiB`), `0` idle frames trong 1.0 s, `AutoFit` khớp chuẩn 6 tỷ lệ ảnh, toolbar icon + 2 nút edge nav ẩn/hiện theo vùng ảnh & hộp thoại `Settings` modal 3 tab |
-| **Phase 6**: Smooth Resize + Frame-0 `AutoFit` + Same-Image `FocusWindow`, Auto-Hide Toolbar/Status Bar, Inline Center Quick Toolbar + Progressive Overflow (`...` giữ Back/Fullscreen/Next), Canvas Right-Click Context Menu (`Open With...`/Clipboard/Trash/Delete), Reusable `sidebar` & `labeled_scrubber` (Color & Light phiên), Draggable/Resizable Tab-Anchored Dialogs, **Dual View (Manga RTL/LTR)** & **Vertical Strip (Manhwa)** | **Implemented & Verified** | Toàn bộ `just check` + `15/15 comp-egui-kit`, `9/9 comp-egui-viewport`, `6/6 comp-image`, `verify_e2e_and_bench.py`, `verify_phase4_open_and_formats.py`, `verify_phase5_glow_tiled_lod.py` & `verify_phase6_ux_reader_modes.py` + 4 OpenGL screenshots đều PASS |
-| **Phase 7**: L2 Shared Browser/Menu/Cache/Icons/AA Components (`comp-dir-scan::{browser,fs_ops}`, `comp-image::thumb_cache`, `comp-egui-viewport::thumb_pool`, `comp-egui-kit::{menubar_row,setting_row,breadcrumbs_bar,filter_search_bar,thumbnail_card,list_row,details_table_*,sidebar_container_side,AntiAliasingMode,svg icons}`), `photon-image-browser` (`browser-{protocol,core,host,headless,cli,gui}`) với Menu Bar + Quick Actions, vùng Address+Browser panel `bg_surface` nổi, Explorer toggle cây `/`, `StartupFolderMode` & `ui_state.json`, cùng nâng cấp Settings/Sidebar/Back-to-Browser cho Viewer | **Implemented & Verified** | `just check` pass trọn 25 crates (`check_deps.py`, `clippy -D warnings`, `19/19 comp-egui-kit`, workspace tests + `fw-ipc --features server`); `verify_phase7_browser.py` (`.phth` disk cache, filter & Explorer `/` toggle, 6 OpenGL screenshots); `verify_phase6_ux_reader_modes.py` & `verify_e2e_and_bench.py` PASS |
-| **Phase 8**: Container **`.cbz`/`.zip`/`.pdf`** (`comp-open::VirtualEntryRef`, `comp-image::container`, `viewer-core` + Filmstrip/Dual/Manhwa/Color), **Non-PNG Tier-3 Streaming** (`TIFF`, `JPEG` `libturbojpeg`, `QOI`, `BMP`, `TGA`, `PNM`, `Farbfeld`, `SVG`, `PNG` 16-bit), **Floating Panel Multi-Side Resize**, **Popover `Appearance & Settings`** (`trigger_rect`, `trailing_check`, `stay_open_ids`, UI Rule #7) & **Ungrouped Quick Actions + Pin Priority** | **Implemented & Verified** | `just check` pass trọn 25 crates (`28/28 comp-egui-kit`, `9/9 comp-image`, `3/3 comp-open`, `6/6 viewer-core`, `6/6 viewer-gui`, `2/2 viewer-protocol`, `fw-ipc --features server`); `verify_phase8_containers_and_streaming.py` (6 OpenGL screenshots), `verify_e2e_and_bench.py`, `verify_phase6_ux_reader_modes.py`, `verify_phase7_browser.py` đều PASS |
-| `photon-image-editor` (Phase 9A–9E) | **Implemented & Verified** | `just check` (`128/128` tests, `31` crates clean), `verify_phase9_editor.py` (`4K/8K/16K` benchmarks + 3 OpenGL screenshots + `0` journal divergences), Viewer/Browser non-regression PASS |
-| Browser Batch / Plugins & Editor Paint/Transform/Vector/Text/Filters | **Deferred** | Tạm hoãn có chủ đích sang các phase kế tiếp sau 9E |
-| **Editor panel nhiều tab & sidebar full-height (`0.1.7-dev`)** | **Implemented & Verified** | Tool Options dời vào right dock dạng tab động `<Tool> Options` + `History` (L2 `SidebarPanelTab` / `sidebar_panel_tabbed`), `sidebar_spring` / `sidebar_spring_reserving` giữ controls đáy panel, dock lấp đầy chiều cao & không khôi phục floating cũ; GUI thật Dark/Light 1920×988 & 1024×620, `just check` PASS |
-| **Command Wrappers, Window Control & UI Standardization (`0.1.7-dev`)** | **Implemented & Verified** | `just new-app`/`test`/`run`/`dev`/`build`, `scripts/check_deps.py` tự động nhận diện app L3; `debug resize`/`wake-up`/`restore`/`unmaximize` + MCP tools trên cả 3 app; chuẩn hóa Editor **Seamless IDE Dock** (`0pt` gap, single `1pt` divider, `controls.bottom <= panel.bottom - 8`) & Viewer/Manager **Card** (`>= 8pt` gutter) trên Dark/Light `1920×988` & `1200×775` |
-| **Phase 10.4 — Viewer CardTransparent/AutoFit, Edit & Action Groups, Companion Apps & Editor Clipboard (`0.1.7-dev`)** | **Implemented & Verified** | Docked sidebar Viewer đồng màu `bg_app` Dark/Light, `AutoFit` tôn trọng `min_width_pt`/`min_height_pt`; Viewer thêm `Edit`, `ZoomGroup`, `ActionGroup`, `NavGroup`; Companion Apps (`Photon`/`System`/`Custom`) trên Viewer/Manager/Editor; Editor Clipboard (`Copy`/`Copy Merged`/`Cut`/`Paste` + canvas context menu + `Paste Options` ở Tool Options); `just check` (`55` tests) + `cargo check --locked` + GUI live smoke (`photon-framework#8b4546fd`) PASS |
-| **Viewer Plugin Engine + OCR & Translate Region Plugin (`0.1.7-dev`, nhánh `feat/viewer-plugin-engine`)** | **Implemented & Verified (masked `[manual]`)** | L1/L2 plugin contracts + `fw-shell::{PluginRegistry,PluginProcess}` (framework `2a9a67a`); Viewer `viewer-protocol::plugin` (DTO/catalog/journal), `viewer-core::plugin_host` (lazy registry, NDJSON stdio, PNG snapshot + descriptor, `MAX_SNAPSHOT_EDGE=8192`, prune `10 min`, `0%` boot scan/spawn), `viewer-{cli,host,headless}` (MCP `viewer_plugins`/`viewer_region_job`, one-shot `--region-*`), GUI 3-card sidebar + gutter `>= 8pt` + overlay vẽ trên canvas + keybind `T`. Bằng chứng: `just check` PASS (viewer-core 22, viewer-gui 28, viewer-protocol 11), `check_deps.py` ALL PASSED, `scripts/verify_viewer_ocr_translate.py` PASS (headless OCR/Translate/chain/fail/no-plugin/virtual + GUI lazy discovery/sidebar/run/cancel/checksum). WM-only (marquee drag, Dark/Light screenshot, DPI `1.25×`, Dual/Vertical mapping) = `[manual]` |
-| L1 Full Child Process Supervisor (`post-phase-9-backlog.md` #3) | **Deferred (RFC Next)** | `photon-framework` đã có lớp sơ bộ `fw-shell::child` & `fw-ipc`; phần supervisor policy đầy đủ chờ RFC riêng |
+| Hạng mục | Trạng thái |
+|---|---|
+| Kiến trúc 6 crate, ranh giới `0%` GUI ở protocol/core/host/headless, `0%` decoder ở cli | ✅ Implemented & Verified (`check_deps.py`) |
+| Zero-wait single-file open + `VolumeIoGate` + quét nền `0` eager `stat()` | ✅ Verified (strace, ma trận 4 ổ đĩa) |
+| 3 chế độ decode: `SingleTexture` / `TiledLod` 512×512 / `StreamedOverview` `O(width)` | ✅ Verified (panorama 20000×3000, stream 16384×16384) |
+| Đa định dạng: **21 nhóm / 61 đuôi / 48 MIME**; HEIC lazy `dlopen`, AVIF/JXL/SVG/PSD/RAW | ✅ Verified |
+| Container `.cbz` / `.zip` / `.pdf` qua `VirtualEntryRef` | ✅ Verified |
+| Filmstrip ảo hoá `O(visible)`, mặc định OFF, huỷ VRAM khi ẩn | ✅ Verified |
+| Reader: `Single` / `Dual` (manga RTL–LTR, tách bìa) / `Vertical` (manhwa fit auto/width/original) | ✅ Verified |
+| Color & Light (panel `A`) | ✅ Preview verified — **chưa nướng màu vào export** (nợ T2) |
+| Info + Inspector là hai panel độc lập, dock/floating | ✅ Verified |
+| Quick Actions **32 mục** (`ViewerQuickActionId::ALL`) + `Spring` + `pinned` (ưu tiên giữ khi toolbar hẹp) + nhóm `ZoomGroup`/`ActionGroup`/`NavGroup`/`ViewModeGroup`; cỡ icon 20–256 pt | ✅ Verified (mặc định 24 pt) |
+| Settings footer `Restore Default --- OK \| Cancel \| Apply` + staged draft | ✅ Verified |
+| Quick Edit (`Q`): Transform / Crop / Resize + binder 2-trong-3 + 9 ratio preset + LoRA 1024/768 | ✅ Verified (`verify_viewer_quick_edit_export.py` — xem nợ T1) |
+| Export (14 định dạng + PDF) / Print CUPS | ✅ Verified ở core/CLI; GUI `[manual]` (nợ T1) |
+| OCR & Translate region plugin (Phase A–J + O) | ✅ Verified (headless + GUI lazy discovery), Phase K/L/N **chưa** (nợ T6) |
+| Toolbar HUD Phase 1 (cỡ icon + Spring) | ✅ Partial — `Bottom`/`HUD`, `ToolbarConfig`, `hud_*` **chưa** (nợ T5) |
+| Wayland `xdg_activation_v1` / gom `window_focus` lên L2 | ❌ Chưa (nợ T4) — `window_focus.rs` còn trùng trong viewer + manager GUI |
 
-## Giới hạn hiện tại (Ghi nhận trung thực)
-1. **Môi trường OS & Backend đã kiểm chứng**: Đã kiểm chứng trực tiếp GUI OpenGL và ma trận lưu trữ vật lý trên Linux **KDE Plasma Wayland (`1.25×`)**, **X11 via Xwayland (`1.25×`, 3 apps)**, và **mô phỏng biến môi trường GNOME X11/Wayland (`GDK_SCALE=2`, `0` double scaling)**. **Windows** (đã cấu hình CI `windows-latest` cho 9 crates `*-{protocol,core,cli}`; riêng `*-{host,gui,headless}` còn chờ transport/stub `fw_ipc::server` cho `not(unix)`) và **GNOME Shell thật** chưa chạy trực tiếp trên máy vật lý.
-2. **`editor-gui` idle `shutdown` trên X11**: **Đã sửa (`0.1.7-dev`)** — watcher `host.quit_rx.changed()` gọi `repaint_hook` để đánh thức UI loop; kiểm chứng X11 (`WAYLAND_DISPLAY` unset, `DISPLAY=:0`) thoát sạch trong `~110 ms`.
-3. **Định dạng nén đặc thù & Tier-3 Streaming**: Archive `.cbz`/`.zip` dùng chuẩn Zip deflate/store (`zip` crate), `.pdf` rasterize từng trang không file tạm qua Poppler (`pdfinfo` + `pdftoppm`); một số định dạng nén block phức tạp (`WebP`/`AVIF`/`JXL`/`EXR`) vượt `ram_budget_mib` vẫn giữ cơ chế báo lỗi có cấu trúc `RamBudgetExceeded` thay vì tự động downscale OOM.
+### 1.2 Photon Manager — `crates/apps/image-manager/*`
+
+| Hạng mục | Trạng thái |
+|---|---|
+| Refactor từ `image-browser` → `image-manager` (`manager-*`, `photon-image-manager*`) | ✅ Verified |
+| 3 chế độ xem `Grid` / `List` / `Details`, `O(visible)` | ✅ Verified |
+| Thumbnail cache QOI `.phth` trên đĩa (atomic, cắt trần) | ✅ Verified |
+| Quick Access, Explorer từ `/`, filter `Ctrl+F`, reveal file | ✅ Verified |
+| Preview / Info & Inspector (dock + floating resize đa cạnh) | ✅ Verified |
+| Thao tác tệp: Copy/Paste/Copy To/Move To/Rename/Duplicate/Trash/Delete | ✅ Verified |
+| Settings + staged draft + Companion Apps | ✅ Verified |
+| Batch & Plugins | ❌ Deferred có chủ đích (nợ T8) — phụ thuộc T9 |
+
+### 1.3 Photon Editor — `crates/apps/image-editor/*`
+
+| Hạng mục | Trạng thái |
+|---|---|
+| Phase 9A–9E: đa tài liệu dạng tab | ✅ Verified |
+| `256×256` sparse CoW `TiledSurface` / `TiledMask`; layer trống trên 16K×16K = **0 tile** | ✅ Verified |
+| 7 chế độ hoà trộn W3C Straight-RGBA8 | ✅ Verified (pixel-exact) |
+| Mask liên kết / ngắt liên kết, clipping chain | ✅ Verified |
+| Undo/Redo `TilePixelDelta` + `gesture_id` | ✅ Verified |
+| `CompositorWorker` + `CpuCompositeCache` + GPU tile 512×512 guard 1 px, `0` idle upload | ✅ Verified |
+| `.ora` round-trip đầy đủ, `.psd` layer-stack import | ✅ Verified |
+| Save / Save As / Export an toàn (`.tmp` + `.bak`, chặn silent flatten & ghi đè nguồn) | ✅ Verified |
+| Clipboard: Copy Layer / Copy Merged / Cut / Paste + context menu + `Paste Options` | ✅ Verified |
+| Panel nhiều tab (`Layers` / `History` / `<Tool> Options`), Seamless IDE Dock | ✅ Verified |
+| Tool hoạt động: **`Move` · `Hand` · `Zoom`** | ✅ Verified |
+| Tool `SelectRect` / `Crop` / `Brush` / `Eraser` / `Gradient` / `Eyedropper` / `Text` / `Shape` | ❌ Disabled, tooltip “Post-Phase 9” (nợ T7) |
+
+---
+
+## 2. Trạng thái theo tầng nền tảng
+
+| Hạng mục | Trạng thái |
+|---|---|
+| **L1** `fw-*` (8 crate): protocol, storage, runtime, observe, ipc, cli, shell, automation | ✅ Verified, `0%` GUI/decoder |
+| **L2** `comp-*` (5 crate): image, dir-scan, open, egui-viewport, egui-kit | ✅ Verified |
+| Cô lập `(app_id, profile, instance)`; Prod + Dev chạy song song | ✅ Verified |
+| IPC unix socket (Windows named pipe **chưa** — nợ T10), giới hạn khung NDJSON 1 MiB, socket `0o600` | ✅ (Linux) / ❌ (Windows) |
+| Journal JSONL + replay `0 divergence` | ✅ Verified |
+| Scenario engine `fw-automation` (6 loại bước) | ✅ Verified |
+| MCP JSON-RPC 2.0 stdio, protocol `2024-11-05` — Viewer 16 / Manager 9 / Editor 7 tool | ✅ Verified |
+| DPI chống double-scaling (GNOME/KDE/Windows) | ✅ Verified KDE Wayland 1.25×, X11 Xwayland, GNOME sim `GDK_SCALE=2` |
+| Font: chỉ nhúng `NotoSans-Regular.ttf`, `0` lượt mở font hệ thống | ✅ Verified (strace) |
+| L1 Child Process Supervisor + flow control | ❌ Deferred (nợ T9) |
+| Windows `*-{host,gui,headless}` | ❌ Chưa (nợ T10) |
+
+---
+
+## 3. Giới hạn đã ghi nhận (trung thực)
+
+1. **Môi trường đã kiểm chứng**: KDE Plasma Wayland (`1.25×`), X11 qua Xwayland (`1.25×`, 3 app),
+   GNOME X11/Wayland **mô phỏng** (`GDK_SCALE=2`). **GNOME Shell thật**, **Windows 10/11 native GUI**
+   và **macOS** chưa chạy trực tiếp.
+2. **CI Windows** chỉ `cargo check`/`cargo test` 9 crate `*-{protocol,core,cli}`; `*-{host,gui,headless}`
+   chờ transport `not(unix)` của `fw-ipc::server`.
+3. **Script verify GUI** cần cửa sổ đủ lớn; trên VM bị WM thu về ~`529×414` một số script fail do
+   toolbar overflow/auto-hide — là **giới hạn môi trường**, không phải hồi quy.
+4. **`verify_phase4_open_and_formats.py`** cần binary `magick` (ImageMagick).
+5. **Định dạng nén khối vượt `ram_budget_mib`** (WebP/AVIF/JXL/EXR) trả lỗi có cấu trúc
+   `RamBudgetExceeded` thay vì âm thầm downscale.
+6. **Color & Light** chỉ ảnh hưởng hiển thị, không nằm trong tệp xuất (nợ T2).
+7. **Editor** chỉ có 3 tool hoạt động (nợ T7).
+8. **Session policy 2026-11-30**: agent **không tự kiểm GUI**; mọi kiểm chứng giao diện do người
+   dùng thực hiện và được đánh dấu `[manual]`.
+
+---
+
+## 4. Tài liệu liên quan
+
+| Tệp | Nội dung |
+|---|---|
+| [`plans/technical-debt-and-remaining-work.md`](plans/technical-debt-and-remaining-work.md) | Backlog T1–T14 có ưu tiên, ước lượng, tiêu chí nghiệm thu |
+| [`HANDOFF.md`](HANDOFF.md) | Trạng thái phiên làm việc & việc đang dở |
+| [`TEST-REPORT.md`](TEST-REPORT.md) | Số liệu kiểm thử & benchmark |
+| [`WALKTHROUGH.md`](WALKTHROUGH.md) | Nhật ký theo phase (phase cũ ở `archive/`) |
+| [`ARCHITECTURE.md`](ARCHITECTURE.md) · [`CLI.md`](CLI.md) · [`CONFIG.md`](CONFIG.md) · [`COMPONENTS.md`](COMPONENTS.md) | Tham chiếu kỹ thuật |

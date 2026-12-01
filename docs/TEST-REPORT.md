@@ -1,9 +1,13 @@
 # Báo cáo Kiểm thử, Đồ thị Phụ thuộc & Đối chiếu Benchmark (`TEST-REPORT.md`)
 
-> **Ghi chú giai đoạn**: Báo cáo tổng hợp kết quả kiểm thử hồi quy từ **Phase 1 → Phase 10 (`0.1.7-dev`)** trên cùng máy kiểm chứng KDE Plasma Wayland (`Native PPP = 1.25`) và X11 via Xwayland (`DISPLAY=:0`). Kể từ `0.1.7-dev`, bộ 3 ứng dụng L3 được kiểm chứng trực tiếp trong repository `tienv2i/photon` khóa `Cargo.lock` tới `tienv2i/photon-framework` (`#6a437ade`) qua Cargo Git dependency. Quy ước kiểm chứng thường nhật sử dụng **bản `dev` (`target/debug`)**; bản `--release` chỉ build và benchmark khi có yêu cầu phát hành.
+> **Ghi chú giai đoạn**: Báo cáo tổng hợp kết quả kiểm thử hồi quy từ **Phase 1 → Phase 10 (`0.1.7-dev`)** trên cùng máy kiểm chứng KDE Plasma Wayland (`Native PPP = 1.25`) và X11 via Xwayland (`DISPLAY=:0`). Quy ước kiểm chứng thường nhật sử dụng **bản `dev` (`target/debug`)**; bản `--release` chỉ build và benchmark khi có yêu cầu phát hành.
+>
+> **Cập nhật 2026-12-01**: L1 (`fw-*`) và L2 (`comp-*`) nay nằm **trong repo này** (`crates/framework/`, `crates/components/`) dưới dạng `path` dependency — `Cargo.lock` **không** còn tham chiếu `photon-framework`. Các dòng "Git dependency" / hashtag commit framework trong các mục §1–§11 dưới đây là **bản ghi lịch sử** của thời kỳ tách repo, giữ nguyên để tham chiếu. Baseline hiện tại: xem §12.
+>
+> **Đổi tên trong lịch sử**: app từng có tên `image-browser` (`photon-image-browser*`, script `verify_phase7_browser.py`) nay là **`image-manager`** (`photon-image-manager*`, script `verify_phase7_manager.py`). Các dòng §1–§11 vẫn dùng tên cũ — đọc là tương đương.
 
 ## 1. Môi trường Máy & Phần cứng Lưu trữ Kiểm chứng
-- **Kho nguồn tham chiếu (`/home/huynhat/Projects/photon`)**: commit `8422969dab4ec73d9a2a9b1e618b84dafb8b1d31` *(giữ nguyên vẹn 100%)*.
+- **Kho nguồn tham chiếu (`/mnt/sdd-data/Projects/photon`, symlink `~/Projects/photon`)**: cột mốc lúc ghi = commit `8422969d`; `main` hiện tại = `9603a72`.
 - **Hệ điều hành & Hiển thị**: Arch Linux `x86_64` (`Linux 7.3.6-arch1-1`), KDE Plasma Wayland (`Native PPP = 1.25`).
 - **Toolchain & Stack**: `rustc 1.100.0` (`edition = "2024"`), `egui 0.37.0` + `eframe 0.37.0` (`Glow`), `strace 7.3`, `just 1.59.0`, `libheif.so.1` (`1.23.7`).
 - **Ma trận ổ đĩa vật lý thật trên máy**:
@@ -24,7 +28,7 @@
 | `cargo test --workspace && cargo test -p fw-ipc --features server` | `0` | **PASS** (đã bổ sung test `NotoSans` Unicode/VN, `paint_modal_lock_scrim`, `compute_startup_window_fit`, `comp-open` URI/magic `ftyp`, `comp-image` multi-format & `dimensions_exceeded`) |
 | `python3 scripts/bump_version.py --self-test` | `0` | **PASS** (`13/13` kịch bản chuyển bậc `0.1.0-dev -> 0.9.9-dev -> 0.1.0-alpha -> 0.1.0-beta`, chặn nhảy `1.0.0`) |
 | `python3 scripts/verify_e2e_and_bench.py` | `0` | **PASS** (Scenarios A, B, C, D + 9 fault checks + 8 MCP tools + 10-run release benchmarks) |
-| `python3 scripts/verify_phase4_open_and_formats.py` | `0` | **PASS** (`21` nhóm định dạng/`61` đuôi/`44` MIME, `strace` 0 OS font opens & `libheif_loaded_during_png_open=false`, giải mã & Filmstrip `AVIF/HEIC/PNG/SVG/TIFF/WebP`, `MultiWindow` `win-2`, `--reuse-window` IPC `3.41 ms`, `AutoFit` ảnh `4800×3200` -> `1258×918 px`, `relink-dev 94.29 ms`) |
+| `python3 scripts/verify_phase4_open_and_formats.py` | `0` | **PASS** (`21` nhóm định dạng/`61` đuôi/`48` MIME, `strace` 0 OS font opens & `libheif_loaded_during_png_open=false`, giải mã & Filmstrip `AVIF/HEIC/PNG/SVG/TIFF/WebP`, `MultiWindow` `win-2`, `--reuse-window` IPC `3.41 ms`, `AutoFit` ảnh `4800×3200` -> `1258×918 px`, `relink-dev 94.29 ms`) |
 
 ---
 
@@ -178,3 +182,37 @@ Kiểm chứng căn chỉnh **`AutoFit` Startup Window Sizing trên KDE Plasma W
 | **Phase 10.4 — Viewer AutoFit/Groups/Edit, Companion Apps & Editor Clipboard (`0.1.7-dev`)** | `just check` + `cargo check --locked --workspace --all-targets` + `just build {viewer,manager,editor}` + live GUI sandbox smoke screenshots | **PASS** — `18` L3 crates khóa `photon-framework#8b4546fd` (`comp-egui-kit` 39/39, `comp-egui-viewport` 17/17, `fw-ipc` 2/2); workspace `55` unit tests PASS (`24` `editor-core` gồm `clipboard_copy_layer_copy_merged_and_paste_undo_redo_work`, `11` `viewer-gui` gồm `startup_fit_respects_configured_min_window_for_portrait_and_small_images`, `7` `viewer-core`, `4` `editor-gui`, `3` `manager-gui`, `2` `viewer-protocol`, `1` mỗi `editor-host`/`editor-protocol`/`manager-core`/`manager-protocol`); GUI sống Wayland `1.25×` xác nhận toolbar Viewer (`btn-edit`, `ZoomGroup`, `ActionGroup`, `NavGroup`), menu File/Edit Editor và Settings cả 3 app sạch cảnh báo trùng widget ID |
 | **P5 — `editor-gui` idle `shutdown` trên X11 (`0.1.7-dev`)** | `just check` + `just build editor --with-headless` + `verify_phase9_editor.py` + sandbox GUI X11 (`WAYLAND_DISPLAY` unset, `DISPLAY=:0`) gửi `shutdown` khi idle | **PASS** — watcher `host.quit_rx.changed()` gọi `repaint_hook`; process thoát `exit=0` sau `~110 ms` (`shutdown` ctl rc `0`, không rơi về `terminate()`); toàn bộ `verify_phase9_editor.py` PASS |
 | **Viewer Plugin Engine + OCR & Translate region (`feat/viewer-plugin-engine`, `0.1.7-dev`, Bản `dev`)** | `just check` + `cargo check --locked --workspace --all-targets` + `scripts/verify_viewer_ocr_translate.py` + `verify_phase5_glow_tiled_lod.py` | **PASS** — `18` L3 crates khóa `photon-framework#2a9a67ab`; `check_deps.py` ALL PASSED (`viewer-{protocol,core,host,headless}` `0%` GUI, `viewer-cli` `0%` GUI/decoder/`fw-runtime`); `clippy -D warnings` + `fmt` clean; tests `viewer-core 22` (anti-aliasing `stale_decode`, boot-KPI `plugin registry == None` + không tạo `<cache>/plugin-snapshots`, journal checksum chỉ từ descriptor, virtual entry không có `file_path`, đổi language huỷ job in-flight), `viewer-gui 28` (semantic node `btn-ocr-tool-*`, click arm/disarm qua 1 command path, draft language không rò trước `Apply`, `RegionSelection` round-trip), `viewer-protocol 11`. Verify script: headless `ocr|translate|ocr_translate|fixture-fail|no-plugin|virtual-CBZ` + GUI lazy discovery → arm tool → run → `done` → cancel → checksum `fnv1a64:*` khớp phép băm descriptor độc lập, không lộ `iVBOR`/pixel trong journal. `verify_phase5_glow_tiled_lod.py` PASS. **`[manual]`**: marquee drag thật trên canvas, progress badge animation, screenshot Dark/Light, DPI `1.25×` overlay alignment, mapping Dual/Vertical — cần WM/GPU thật. **Ghi nhận trung thực**: `verify_e2e_and_bench.py`, `verify_phase6_ux_reader_modes.py`, `verify_phase8_containers_and_streaming.py` fail **y hệt bản `HEAD` sạch** trên VM này (cửa sổ bị WM thu về `529×414` → toolbar auto-hide/overflow, Filmstrip không có texture) nên **không phải hồi quy của nhánh**; `verify_phase4_open_and_formats.py` cần `magick` (không có trên VM) |
+
+---
+
+## 12. Baseline hiện tại (`0.1.7-dev`, `main` @ `9603a72`, monorepo in-repo) — 2026-12-01
+
+| Kiểm chứng | Lệnh | Kết quả |
+|---|---|---|
+| Workspace tests | `cargo test --workspace` | **PASS** — **283 passed / 0 failed** (31 package, gồm unit + integration) |
+| Clippy strict | `cargo clippy --workspace --all-targets -- -D warnings` | **PASS** — 0 warning, 0 error |
+| Cổng ranh giới phụ thuộc | `python3 scripts/check_deps.py` | **PASS** |
+| Build sạch từ đầu | `cargo clean` (44 131 file / 8.1 GiB) → `python3 scripts/app.py install-dev all --with-headless` | **PASS** — 7 phút 39 giây, exit `0`, 9 wrapper `-dev` + 3 `.Dev.desktop` + icon stage vào `~/.local` |
+| Smoke CLI offline | `photon-image-viewerctl --sandbox-dir … formats` / `config path` / `config init` / `config validate` (3 app) | **PASS** — 21 nhóm định dạng, 61 đuôi, 48 MIME |
+| `cargo fmt --all -- --check` | **FAIL (nợ có sẵn từ `HEAD`)** — xem ghi chú dưới | **`[known]`** |
+| Trạng thái cửa sổ | không chạy (chính sách: agent không tự kiểm GUI) | **`[manual]`** |
+
+**Hai phát hiện khi đối chiếu `HEAD` (`9603a72`) ngày 2026-12-01:**
+
+1. **Clippy strict đang đỏ ở `HEAD`** — `manager-gui` báo `unused import: DesignTokens`
+   (`crates/apps/image-manager/gui/src/components/views.rs:13`). `DesignTokens` chỉ được dùng trong
+   `#[cfg(test)] mod tests` (dòng 575), nên import cấp module là thừa ở build không-test.
+   CI job **Clippy** (`cargo clippy --locked --workspace --all-targets -- -D warnings`) sẽ fail vì lỗi này.
+   Đã sửa tối thiểu: bỏ khỏi `use comp_egui_kit::{…}` ở cấp module và thêm `use comp_egui_kit::DesignTokens;`
+   trong `mod tests`. Sau sửa: `clippy --workspace --all-targets -- -D warnings` **PASS**, `cargo test -p manager-gui` **4 passed**.
+2. **`cargo fmt --check` đỏ ở 13 file** (33 diff hunk) — **toàn bộ là nợ có sẵn**: kiểm chứng bằng
+   `git stash` cho thấy số diff **không đổi** khi stash thay đổi của phiên này. Nguyên nhân: repo
+   **không có `rustfmt.toml`/`rust-toolchain.toml`** và CI dùng `dtolnay/rust-toolchain@stable` mới nhất,
+   trong khi máy local chạy `rustfmt 1.11.0` / `rustc 1.100.0`; một số quy tắc format đã đổi giữa các bản.
+   Đây là **T14** trong backlog — thiết lập `rust-toolchain.toml` + format lại toàn repo một lần
+   (xem `docs/plans/technical-debt-and-remaining-work.md`). File do phiên này chạm (`views.rs`) đã được
+   `rustfmt` sạch.
+
+> Các mục §2–§11 là benchmark lịch sử đo trên máy có WM đủ lớn (KDE Wayland `1.25×`). Trên VM bị WM
+> thu nhỏ (`~529×414`), một số script GUI fail do toolbar overflow/auto-hide — ghi nhận là **giới hạn
+> môi trường**, không phải hồi quy. `verify_phase4_open_and_formats.py` cần thêm binary `magick`.

@@ -13,7 +13,9 @@
 3. **Chỉ đọc tài liệu sâu khi task yêu cầu**:
    - Kiến trúc, I/O & `install-dev`: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)
    - Lệnh CLI (`*ctl`) & MCP tools: [`docs/CLI.md`](docs/CLI.md)
-   - Kế hoạch / backlog: [`docs/plans/post-phase-9-backlog.md`](docs/plans/post-phase-9-backlog.md), `docs/plans/phase-9-*.md`
+   - Cấu hình, đường dẫn, biến môi trường: [`docs/CONFIG.md`](docs/CONFIG.md)
+   - Lệnh wrapper, automation, quy trình kiểm chứng: [`README.dev.md`](README.dev.md)
+   - Kế hoạch / backlog: [`docs/plans/technical-debt-and-remaining-work.md`](docs/plans/technical-debt-and-remaining-work.md), `docs/plans/post-phase-9-backlog.md`, `docs/plans/phase-9-*.md`
    - Lịch sử / trạng thái / benchmark: [`docs/STATE.md`](docs/STATE.md), [`docs/TEST-REPORT.md`](docs/TEST-REPORT.md), [`docs/WALKTHROUGH.md`](docs/WALKTHROUGH.md)
    - API L2 shared components: [`docs/COMPONENTS.md`](docs/COMPONENTS.md)
    - Quy tắc L1/L2: [`crates/framework/AGENTS.md`](crates/framework/AGENTS.md), [`crates/components/AGENTS.md`](crates/components/AGENTS.md)
@@ -53,6 +55,9 @@
 
 Khi chạy kiểm chứng đầy đủ, ưu tiên bản **`dev` (`target/debug`)**; chỉ dùng `--release` khi có yêu cầu phát hành/benchmark:
 1. `just check` (`scripts/check_deps.py`, `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`)
+   > ⚠️ Bước `cargo fmt --check` **đang đỏ ở `HEAD`** (nợ có sẵn, **T14** trong `docs/plans/technical-debt-and-remaining-work.md`).
+   > Ba bước còn lại đang PASS; khi chỉ cần kiểm phần logic, chạy lẻ `check_deps.py` + `clippy` + `test`.
+   > **Không** tự ý chạy `cargo fmt --all` để "làm xanh" — 13 file reformat sẽ lẫn vào diff chức năng.
 2. `just build viewer --with-headless && just build manager --with-headless && just build editor --with-headless`
 3. Chạy các script E2E & OpenGL screenshot tương ứng với vùng thay đổi:
    - `python3 scripts/verify_e2e_and_bench.py`
@@ -60,7 +65,7 @@ Khi chạy kiểm chứng đầy đủ, ưu tiên bản **`dev` (`target/debug`)
    - `python3 scripts/verify_phase7_manager.py`
    - `python3 scripts/verify_phase8_containers_and_streaming.py`
    - `python3 scripts/verify_phase9_editor.py`
-   - (Tuỳ chọn theo vùng chạm: `verify_phase4_open_and_formats.py`, `verify_phase5_glow_tiled_lod.py`, `bench_phase3_storage.py`)
+   - (Tuỳ chọn theo vùng chạm: `verify_phase4_open_and_formats.py`, `verify_phase5_glow_tiled_lod.py`, `verify_viewer_ocr_translate.py`, `verify_viewer_quick_edit_export.py`, `bench_phase3_storage.py`)
 
 ### 2.1 Thao tác Đặc biệt — Dừng và Nhờ Người dùng
 
@@ -71,7 +76,7 @@ Khi chạy kiểm chứng đầy đủ, ưu tiên bản **`dev` (`target/debug`)
 ## 3. Versioning, Docs & Git sau mỗi Phase
 
 1. `python3 scripts/bump_version.py` (`0.<minor>.<patch>-<stage>`, không nhảy lên `1.0.0`) + đồng bộ `Cargo.lock`.
-2. Cập nhật `README.md` và `docs/{ARCHITECTURE,CLI,STATE,TEST-REPORT,WALKTHROUGH,HANDOFF}.md`.
+2. Cập nhật `README.md`, `README.dev.md` và `docs/{ARCHITECTURE,CLI,CONFIG,COMPONENTS,STATE,TEST-REPORT,WALKTHROUGH,HANDOFF}.md`.
 3. Chạy `python3 scripts/archive_walkthrough.py`.
 4. Commit & push `main` lên `origin`; chỉ chặn push khi cổng kiểm chứng **đã chạy** và fail (xem §2 về việc lược bỏ test không cần thiết).
 
@@ -85,4 +90,4 @@ Khi chạy kiểm chứng đầy đủ, ưu tiên bản **`dev` (`target/debug`)
 6. **Modal Layering & Resize**: Backdrop `Order::Middle` dưới Dialog `Order::Foreground`; modal cấp 2 `Order::Tooltip`; resize dialog chỉ qua góc dưới phải.
 7. **Toggle Popover (`popup_menu_with_options`)**: Truyền `trigger_rect` (nhấn 1 mở, nhấn 2 đóng), dùng `trailing_check: true` + `stay_open_ids`.
 8. **Dialog Footer & Deferred Staged Draft (`DialogFooterSpec`)**: Mặc định dialog cấu hình dùng `DialogFooterSpec::restore_ok_cancel_apply` (`Restore Default` trái `---` `OK` | `Cancel` | `Apply` phải); mọi widget chỉ cập nhật `draft` cho tới khi bấm `Apply` hoặc `OK`.
-9. **Spacing & Border Model theo app & Quy ước Màu sắc 3 Tầng**: **Card/Dashboard** cho Viewer & Manager, **Seamless IDE Dock** cho Editor. Không dùng chung một bộ luật spacing cho cả 3 app; đọc chi tiết trong `crates/apps/image-{viewer,manager,editor}/AGENTS.md`, primitive/style do `comp-egui-kit::sidebar` ở repo framework sở hữu. Border không thay thế gap/padding. Chỉ khối chức năng (cards, toolbars, status bar, dialogs) dùng `bg_surface`/`bg_elevated`; các phần wrapper và sidebar ở `CardTransparent` không tô nền riêng mà trùng nền ứng dụng `bg_app`; `bg_canvas` chỉ dành cho viewport ảnh/canvas và thumbnail wells.
+9. **Spacing & Border Model theo app & Quy ước Màu sắc 3 Tầng**: **Card/Dashboard** cho Viewer & Manager, **Seamless IDE Dock** cho Editor. Không dùng chung một bộ luật spacing cho cả 3 app; đọc chi tiết trong `crates/apps/image-{viewer,manager,editor}/AGENTS.md`, primitive/style do `comp-egui-kit::sidebar` ở `crates/components/comp-egui-kit` sở hữu. Border không thay thế gap/padding. Chỉ khối chức năng (cards, toolbars, status bar, dialogs) dùng `bg_surface`/`bg_elevated`; các phần wrapper và sidebar ở `CardTransparent` không tô nền riêng mà trùng nền ứng dụng `bg_app`; `bg_canvas` chỉ dành cho viewport ảnh/canvas và thumbnail wells.

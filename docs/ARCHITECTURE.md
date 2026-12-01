@@ -1,51 +1,278 @@
-# Kiến trúc Photon Image Suite (`0.1.7-dev`)
+# Kiến trúc Photon Image Suite (`ARCHITECTURE.md`)
 
-> **Ghi chú giai đoạn**: Bộ **3 ứng dụng L3** (`photon-image-viewer`, `photon-image-manager`, `photon-image-editor`) trong repository `tienv2i/photon` phụ thuộc trực tiếp vào tầng hạ tầng **L1 (`fw-*`)** và thư viện dùng chung **L2 (`comp-*`)** từ [`tienv2i/photon-framework`](https://github.com/tienv2i/photon-framework) qua Cargo Git dependency. Phiên bản `0.1.7-dev` hoàn tất chuẩn hóa `DialogFooterSpec` + staged draft cho cả 3 app, refactor toàn diện `image-browser` -> `image-manager`, và tách kho mã nguồn L1+L2 / L3 độc lập.
-
-## 1. Mô hình Ba Tầng & Ranh giới Crate
-
-### L1 & L2 — Nền tảng từ `tienv2i/photon-framework`
-- **L1 (`fw-*`, 8 crates)**: `fw-protocol`, `fw-storage`, `fw-runtime`, `fw-observe` (kèm `ResizeWindow`, `WindowControl`), `fw-ipc` (gồm child readiness/shutdown), `fw-cli` (kèm MCP window tools), `fw-shell` (kèm `fw_shell::child`), `fw-automation` *(đặc tả chi tiết tại repository [`tienv2i/photon-framework`](https://github.com/tienv2i/photon-framework))*.
-- **L2 (`comp-*`, 5 crates)**: `comp-image` (24+ codecs, `.cbz`/`.zip`/`.pdf`, `.ora`/`.psd`, lazy `libheif.so.1`/`libturbojpeg.so.0`, `DecodeBudget` 3-tier, QOI `.phth` disk cache), `comp-dir-scan` (`name-first` `0` eager `stat()`, `SSD/HDD/FUSE/Network` probe, `browser`, `fs_ops`), `comp-open` (`48` MIME, `.cbz`/`.zip`/`.pdf`/`.ora`, `VirtualEntryRef`, magic sniffer, `file://` URI), `comp-egui-viewport` (`AutoFit`, `TiledViewportPool`, `ThumbnailTexturePool`, FPS-invariant `compute_scroll_zoom_factor`, `reader`, `window_control::WindowCommandController`), và `comp-egui-kit` (DPI, built-in `NotoSans-Regular.ttf`, Studio theme, icons, `dialogs::{system, custom, color_picker}` với `DialogFooterSpec`, `sidebar` dock/floating/tabbed/spring).
-
-### L3 — Applications, Per-App Config & App-Local Components (`crates/apps/*`)
-- **`viewer-protocol`**: Định nghĩa `ViewerCommand`, `ViewerQuery` (gồm `ViewportDiagnostics`), `ViewerEvent`, `ViewerState`, cùng cấu hình độc lập **`ViewerConfig` (`config.json` với `DecodeConfig::ram_budget_mib`, `CacheConfig::gpu_single_tex_max_edge` & `gpu_tile_budget_mib`, `WindowConfig`)**, **`ViewerUiState` (`ui_state.json`)**, `IoDiagnostics`, `FilmstripDiagnostics` và **`ViewportDiagnostics`**.
-- **`viewer-core` *(0% GUI)***:
-  - **Zero-Wait Single-File Open**: Mở 1 tệp đơn giải mã ngay ở Foreground với `ItemId` ổn định; quét thư mục cha chạy nền theo `collection_epoch` rồi hợp nhất danh sách quanh `ItemId` đang xem mà không giải mã lại hay làm giật zoom/pan. Mở danh sách nhiều tệp tường minh (`OpenFiles`) giữ nguyên danh sách truyền vào, không tự quét thư mục cha.
-  - **`VolumeIoGate` (`io_admission.rs`)**: Quản lý ngân sách I/O theo từng thiết bị lưu trữ (`volume_id`), dành riêng **1 slot ưu tiên cho Foreground (latest-wins)**, cache thông tin ổ đĩa theo thư mục cha và tự động chuyển giữa `Fast` (`SSD`/`tmpfs`: cho phép prefetch 1 ảnh kế tiếp và 2 worker thumbnail) với `Conservative` (`HDD ROTA=1` / `NTFS` / `FUSE` / `Network` / `Unknown`: giới hạn nền `1`, tắt prefetch, tự động hoãn quét/thumbnail khi Foreground đang đọc).
-- **`viewer-gui` *(App-local UI & Thumbnail Pipeline)***:
-  - `src/components/{top_bar,canvas_stage,filmstrip,inspector_panel,appearance_popover,status_bar}.rs`
-  - `src/thumbnail_coordinator.rs`: Khởi tạo lười (0 tác vụ khi Filmstrip OFF), khử trùng lặp, ưu tiên ô gần tâm vùng nhìn, hàng đợi tối đa `64`, RAM LRU `32 MiB`, Negative Error Cache `15s` TTL và huỷ hợp tác tức thì qua `visibility_epoch` / `collection_epoch`.
-  - `src/thumbnail_textures.rs`: GPU `TextureHandle` LRU `32 MiB` độc lập với ảnh chính, giới hạn tối đa `3` texture uploads/frame và giải phóng tức thì toàn bộ VRAM thumbnail khi ẩn Filmstrip.
-
-- **`editor-protocol` / `editor-core` / `editor-host` / `editor-headless` / `editor-cli` / `editor-gui` (`crates/apps/image-editor/*`)**:
-  - **Core Document & Sparse CoW Tiles (`editor-core`)**: Quản lý đa tài liệu (`SharedDocumentStore` dùng `Arc<RwLock<...>>` — `0` pixel payload qua IPC/watch/journal). Mỗi Raster layer lưu `TiledSurface` (`256×256` RGBA8 tiles) và `TiledMask` (`256×256` alpha tiles) dạng thưa: layer trống trên canvas `16384×16384` cấp phát **`0` tiles / `0 B`**; `DuplicateLayer` nhân bản con trỏ `Arc` (`0` byte pixel sao chép, tách tile đơn lẻ khi ghi). Hỗ trợ 7 chế độ hòa trộn W3C Straight-RGBA8 (`Normal`, `Multiply`, `Screen`, `Overlay`, `Darken`, `Lighten`, `Difference`), liên kết/ngắt liên kết mask, clipping chains và lịch sử `HistoryOp` + gộp thao tác kéo liên tục (`gesture_id`).
-  - **Incremental Compositor & GPU Stage (`editor-core::compositor`, `editor-gui::{compositor_worker,canvas_stage}`)**: `CompositorWorker` sở hữu `CpuCompositeCache` ngoài luồng UI, chỉ tái tổng hợp các tile bẩn, hủy ngay tác vụ cũ (`cancelled_jobs`) khi đổi document/revision/generation, và chỉ đánh thức repaint khi có kết quả hoàn tất (`0` idle GPU uploads). `TiledViewportPool` trình chiếu qua `512×512` (`510 + 1 px` guard border chống nứt đường ghép tại zoom lẻ, `Linear` `< 4.0×` và `Nearest` `>= 4.0×`), không bao giờ cộng dồn alpha giữa overview và tile chi tiết.
-  - **Persistence & Safe Export (`editor-core::io`, `comp-image::extended`)**: Đọc/ghi OpenRaster `.ora` (`mimetype` Stored đầu tiên, `stack.xml` + lồng `<stack>`, `data/layer_*.png` crop thưa + `1×1` cho layer trống, `mergedimage.png` stream theo dải, `Thumbnails/thumbnail.png <= 256×256`, kèm metadata `photon:*` bảo toàn mask/clipping), nhập layer stack `.psd` (`decode_psd_stack` bọc `catch_unwind`), từ chối silent flatten khi lưu định dạng phẳng (`flatten_confirmation_required`), chặn ghi đè tệp nguồn (`cannot_overwrite_source`), và ghi nguyên tử `.tmp` + sao lưu `.bak` qua `fw-storage`.
+> Phiên bản `0.1.7-dev` · Cập nhật 2026-12-01, đối chiếu trực tiếp `Cargo.toml` và mã nguồn.
+>
+> **Đính chính so với bản tài liệu cũ**: L1 (`fw-*`) và L2 (`comp-*`) **nằm ngay trong repo này**
+> (`crates/framework/`, `crates/components/`) dưới dạng `path` dependency. Repository
+> [`tienv2i/photon-framework`](https://github.com/tienv2i/photon-framework) là bản song song đang
+> được tách dần; ranh giới phụ thuộc vẫn được giữ nghiêm để việc tách không phá vỡ L3.
 
 ---
 
-## 2. Cơ chế Command Wrapper (`justfile` + `scripts/app.py`), Build, Install, `install-dev` Song Song & Config Riêng Từng App
+## 1. Mô hình 3 tầng
 
-1. **Command Wrapper & Scaffold (`justfile` + `scripts/app.py` + `scripts/check_deps.py`)**:
-   - `just new-app <name>`: tự động tạo ứng dụng L3 6-crate mới (`crates/apps/<name>/{protocol,core,host,headless,cli,gui}`), đăng ký vào `Cargo.toml` và được `scripts/app.py` / `scripts/check_deps.py` tự động nhận diện.
-   - `just build`, `just test`, `just run`, `just dev`, `just check`: thao tác chọn lọc theo từng app (`viewer`, `manager`, `editor`, app mới hoặc `all`), giữ nguyên nguyên tắc không kéo code ứng dụng khác hay kéo GUI vào bản `headless`/`cli`.
-2. **Cài đặt Prod vs `install-dev` Song Song Không Xung Đột**:
-   - **Kênh Prod (`just install viewer` / `just install-user viewer`)**: Biên dịch `--release`, cài `photon-image-viewer`, `photon-image-viewerctl` và `io.github.tienv2i.Photon.ImageViewer.desktop` chạy với `--profile prod` (`~/.config/photon-image-viewer/config.json`).
-   - **Kênh Dev (`just install-dev viewer`)**: Mặc định cài vào `~/.local` (không cần `sudo`), tạo bộ wrapper hậu tố `-dev` (`photon-image-viewer-dev`, `photon-image-viewerctl-dev`) tự gán `PHOTON_VIEWER_PROFILE=dev` liên kết trực tiếp tới `target/debug` (hoặc `--copy` sang `libexec/`), đi kèm `io.github.tienv2i.Photon.ImageViewer.Dev.desktop` (`StartupWMClass=io.github.tienv2i.Photon.ImageViewer.Dev` + icon gắn nhãn `DEV`). Bản Prod và bản Dev chạy đồng thời với icon taskbar, socket IPC, log và `config.json` tách rời 100%.
+```text
+L3  apps/          image-viewer · image-manager · image-editor        (6 crate mỗi app)
+     ▲ chỉ phụ thuộc xuống, không bao giờ ngược lên
+L2  components/    comp-image · comp-dir-scan · comp-open
+                   comp-egui-viewport · comp-egui-kit
+     ▲
+L1  framework/     fw-protocol · fw-storage · fw-runtime · fw-observe
+                   fw-ipc · fw-cli · fw-shell · fw-automation
+```
+
+### 1.1 L1 — Hạ tầng miền-agnostic (8 crate, 0% GUI)
+
+| Crate | Trách nhiệm | Thành phần chính |
+|---|---|---|
+| `fw-protocol` | Hợp đồng wire ổn định | `Envelope`, `PROTOCOL_VERSION`, `ClientKind`, `ProtocolError`, `CapabilitySet`, DTO plugin |
+| `fw-storage` | Danh tính & đường dẫn | `AppBranding`, `AppIdentity`, `Profile`, `AppPaths`, `write_*_atomically`, `RecentItemsFile` |
+| `fw-runtime` | Actor đơn tiến trình | `AppCore`, dispatch/query, journal hook, replay |
+| `fw-observe` | Quan sát | logging (`tracing`), milestones khởi động, `DebugRequest/Response`, `WindowControl*`, `ResizeUnit` |
+| `fw-ipc` | Vận chuyển | `IpcRequest`, `IpcResponse`, `send_once_timeout`, server lắng nghe unix socket / named pipe |
+| `fw-cli` | Tiện ích CLI | `McpServerConfig`, `McpToolDef`, `print_json`, `window_resize_tool_def`, helper MCP |
+| `fw-shell` | Vòng đời process | `LaunchLock` (`flock`), `InstanceRecord` (`instance.json`), `PluginRegistry`, `fw_shell::child` |
+| `fw-automation` | Scenario engine | `ScenarioFile`, `ScenarioStep::{Dispatch, QueryAssert, WaitStatus, Screenshot, ResizeWindow, WindowControl}` |
+
+### 1.2 L2 — Thư viện dùng chung (5 crate)
+
+| Crate | 0% GUI? | Trách nhiệm |
+|---|---|---|
+| `comp-image` | Có | decode 21 nhóm định dạng, container `.cbz`/`.zip`/`.pdf`, `.ora` round-trip, `.psd` stack, `DecodeBudget` 3-tier, `ColorAdjustParams`/`ColorAdjustLut`, `ThumbnailDiskCache` (QOI `.phth`), lazy `dlopen` libheif/libjpeg-turbo |
+| `comp-dir-scan` | Có | quét `name-first` theo lô, **0 eager `stat()`**, phân loại `SSD/HDD/FUSE/Network`, `browser`, `fs_ops` |
+| `comp-open` | Có | bảng MIME/định dạng duy nhất, `VirtualEntryRef` (`photon-zip://`, `photon-pdf://`), magic sniffer, giải mã `file://` |
+| `comp-egui-viewport` | Có | transform/fit DPI, `TiledViewportPool` (512×512 + guard border), `ThumbnailTexturePool`, `compute_scroll_zoom_factor` (FPS-invariant), layout Dual/Manhwa, `WindowCommandController` |
+| `comp-egui-kit` | Có | theme & token, DPI chống double-scaling, font nhúng Noto, icon vector+SVG, widgets, `sidebar`, `dialogs`, `size_binding`, `size_presets`, `plugin_ui` |
+
+`comp-egui-viewport`/`comp-egui-kit` phụ thuộc `egui` (toolkit) nhưng **không** kéo `eframe`/`winit`,
+nên vẫn dùng được từ headless. Cổng `check_deps.py` xếp chúng vào nhóm cấm với `*-core`/`*-cli`.
+
+### 1.3 L3 — 6 crate mỗi app
+
+| Crate | Vai trò | Đặc điểm bắt buộc |
+|---|---|---|
+| `*-protocol` | DTO, command, query, config, ui_state | không `tokio`, không `fw-runtime` |
+| `*-core` | nghiệp vụ thuần | 0% GUI; dùng `comp-image`, `comp-dir-scan`, `fw-*` |
+| `*-host` | IPC server + actor wiring | dùng `fw-ipc`, `fw-runtime`; 0% GUI |
+| `*-headless` | entry point một lần | 0% GUI; tái dùng `core`/`host` |
+| `*-cli` (`*ctl`) | điều khiển + MCP | 0% GUI, 0% decoder, 0% `fw-runtime`/`core`/`host` |
+| `*-gui` | giao diện `eframe` | được dùng tất cả |
 
 ---
 
-## 3. Cơ chế Chuẩn hóa DPI & Chống Double Scaling (GNOME / KDE / Windows)
+## 2. Cổng kiểm tra ranh giới (`scripts/check_deps.py`)
 
-`comp-egui-kit::dpi` duy trì 4 bất biến:
-1. Không bao giờ nhân `native_pixels_per_point`, `GDK_SCALE` hay `Xft.dpi / 96` vào `ctx.set_zoom_factor(...)` (`effective_zoom_factor == user_ui_scale`).
-2. Trên X11 và Windows, cố định `os_text_scale = 1.0`.
-3. Trên GNOME Wayland thuần, chỉ áp dụng `text-scaling-factor` vào `os_text_scale` khi chưa bị gộp vào `native_pixels_per_point`.
-4. Không nhân tích lũy `Style.text_styles` qua từng frame.
+Không chỉ đọc `Cargo.toml` trực tiếp mà chạy `cargo tree -e normal,build` cho **từng** package rồi
+kiểm tra bao đóng phụ thuộc bắc cầu:
 
-## 4. Tự động hóa CI & Tính sẵn sàng Đa nền tảng
+1. **`*-protocol`, `*-core`, `*-host`, `*-headless`** → cấm `FORBIDDEN_GUI_CRATES`:
+   `egui`, `eframe`, `epaint`, `egui-*`, `egui_system_font_provider`, `fontique`, `rfd`,
+   `comp-egui-kit`, `comp-egui-viewport`, `winit`, `glow`, `glutin*`, `wgpu`, `iced*`,
+   `wayland-client`, `x11rb`, `x11-dl`, cùng mọi `*-gui` khác.
+2. **`*-cli`** → cấm thêm `FORBIDDEN_IMAGE_CRATES` (`image`, `png`, `comp-image`, `jxl-oxide`,
+   `resvg`, `usvg`, `psd`) và `fw-runtime`, `*-core`, `*-host`, `*-gui`.
 
-- [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) chạy 2 job:
-  - `linux-check` (`ubuntu-24.04`): `scripts/check_deps.py`, `cargo fmt --check`, `clippy --locked -D warnings`, `cargo test --locked --workspace`, `scripts/app.py build all --role headless` và offline CLI smoke checks.
-  - `windows-core-cli-check` (`windows-latest`): `cargo check/test --locked` cho 9 crates `{viewer,manager,editor}-{protocol,core,cli}`. Các crate `*-{host,gui,headless}` đang chờ bổ sung `fw_ipc::server` cho `not(unix)` tại `photon-framework`.
+Fail = exit 1 kèm danh sách crate vi phạm. Chạy trong `just check` và CI.
+
+---
+
+## 3. Luồng thực thi
+
+```text
+                 ┌──────────────────────────── phía ngoài ─────────────────────────────┐
+GUI (eframe)     │  CLI (*ctl)                    Scenario (fw-automation)   MCP (stdio) │
+     │           └──────┬──────────────────────────────┬──────────────────────┬───────┘
+     │                  │ IPC (unix socket / pipe)     │ IPC                  │ IPC
+     ▼                  ▼                              ▼                      ▼
+ ┌───────────────── host (fw-ipc server) ───────────────────────────────────────────┐
+ │                        │                        │                     │          │
+ │                   AppCore actor ──► dispatch/query         journal (JSONL)       │
+ │                        │                                                   │
+ │                        ├──► decode (comp-image)                            │
+ │                        ├──► scan (comp-dir-scan)                           │
+ │                        ├──► edit stack (viewer-core / editor-core)        │
+ │                        └──► plugin host (viewer-core::plugin_host)       │
+ └──────────────────────────────────────────────────────────────────────────────────┘
+                              │ events (state, generation)
+                              ▼
+                        GUI repaint-on-demand
+```
+
+Nguyên tắc: mọi nguồn lệnh đi **cùng** một `AppCore`. Không có đường thực thi song song, nên hành
+vi qua CLI, MCP, scenario và thao tác tay luôn nhất quán và đều đi vào journal.
+
+---
+
+## 4. Các cơ chế cốt lõi
+
+### 4.1 Zero-Wait mở ảnh (Viewer)
+
+- Mở 1 tệp: giải mã **ngay** ở foreground với `ItemId` ổn định; không chờ quét thư mục.
+- Quét thư mục cha chạy nền theo `collection_epoch` rồi **hợp nhất** danh sách quanh `ItemId` đang
+  xem, không giải mã lại, không giật zoom/pan.
+- `OpenFiles` với danh sách tường minh giữ nguyên danh sách, không quét thêm.
+
+### 4.2 `VolumeIoGate` (Adaptive I/O)
+
+Ngân sách I/O theo **thiết bị** (`volume_id`):
+
+| Loại thiết bị | Chế độ | Hành vi |
+|---|---|---|
+| `tmpfs`, SSD | `Fast` | 1 slot foreground + prefetch 1 ảnh kế + 2 worker thumbnail |
+| HDD (`ROTA=1`), NTFS, FUSE, Network, Unknown | `Conservative` | nền giới hạn 1, tắt prefetch, hoãn scan/thumbnail khi foreground đang đọc |
+
+Foreground luôn có 1 slot riêng kiểu **latest-wins**; thông tin thiết bị được cache theo thư mục cha.
+
+### 4.3 Decode 3 tầng
+
+| Tầng | Điều kiện | Cách render |
+|---|---|---|
+| `SingleTexture` | ảnh vừa `gpu_single_tex_max_edge` | 1 texture + mipmap phần cứng |
+| `TiledLod` | ảnh lớn nhưng vừa `ram_budget_mib` | pyramid 512×512, `glTexSubImage2D` chỉ tile trong vùng nhìn |
+| `StreamedOverview` | ảnh vượt budget | đọc theo dải `O(width)`, overview giảm mức, RSS bounded |
+
+Với định dạng nén khối phức tạp (WebP/AVIF/JXL/EXR) vượt budget, hệ thống trả lỗi có cấu trúc
+`RamBudgetExceeded` thay vì downscale ngầm/OOM.
+
+### 4.4 Filmstrip ảo hoá
+
+- Mặc định **OFF** → 0 B RAM/VRAM.
+- Khi bật: `ScrollArea::show_viewport` chỉ dựng ô đang thấy (`O(visible)`).
+- RAM LRU `32 MiB` + GPU LRU `32 MiB`, tối đa **3** upload texture/frame, xoá sạch VRAM khi ẩn.
+- Negative cache 15 s cho ảnh lỗi; huỷ hợp tác qua `visibility_epoch` / `collection_epoch`.
+
+### 4.5 Editor: sparse CoW tiles
+
+- Mỗi Raster layer là `TiledSurface` (tile `256×256` RGBA8) **thưa**: layer trống trên canvas
+  `16384×16384` cấp phát **0 tile / 0 B**.
+- `DuplicateLayer` nhân bản con trỏ `Arc` (0 byte pixel); chỉ tách tile khi ghi (copy-on-write).
+- `TiledMask` (alpha tile 256×256), liên kết/ngắt liên kết mask, clipping chain.
+- 7 chế độ hoà trộn W3C Straight-RGBA8: Normal, Multiply, Screen, Overlay, Darken, Lighten, Difference.
+- Undo/redo dùng `TilePixelDelta` + `gesture_id` để gộp thao tác kéo liên tục thành một bước.
+
+### 4.6 Compositor ngoài luồng
+
+```text
+UI thread  ──(dirty tiles, generation)──►  CompositorWorker
+   ▲                                            │
+   │                                            ├─ CpuCompositeCache (chỉ tile bẩn)
+   └──(result, repaint)─────────────────────────┘
+                                               │
+                                          GPU 512×512 tiles
+                                          (510 + 1 px guard border)
+```
+
+- Huỷ ngay job cũ khi đổi document/revision/generation (`cancelled_jobs`).
+- Chỉ gọi repaint khi có kết quả → **0 idle GPU upload**.
+- Lọc `Linear` < 4.0×, `Nearest` ≥ 4.0×; không bao giờ cộng dồn alpha giữa overview và tile chi tiết.
+
+### 4.7 Persistence an toàn
+
+| Thao tác | Cơ chế |
+|---|---|
+| Ghi tệp | `.tmp` rồi `rename` nguyên tử; bản cũ thành `.bak` |
+| `.ora` | `mimetype` Stored đầu tiên, `stack.xml` lồng `<stack>`, `data/layer_*.png` crop thưa (`1×1` cho layer trống), `mergedimage.png` stream, `Thumbnails/thumbnail.png ≤ 256×256`, metadata `photon:*` bảo toàn mask/clipping |
+| `.psd` | `decode_psd_stack` bọc `catch_unwind` |
+| Export phẳng | `flatten_confirmation_required` — không silent flatten |
+| Ghi đè nguồn | `cannot_overwrite_source` |
+
+### 4.8 Nguồn cấu hình: một chiều, có sanitize
+
+`config.json` được đọc đúng 1 lần lúc khởi động, đi qua `sanitized()` (clamp mọi bound, nâng
+`version`), rồi chỉ đọc từ memory. Ghi lại chỉ khi người dùng bấm Apply/OK. `ui_state.json` tách
+riêng, chỉ ghi khi đóng app nếu `remember_ui_state`.
+
+---
+
+## 5. Cách ly danh tính: `(app_id, profile, instance)`
+
+| Thành phần | Ảnh hưởng |
+|---|---|
+| `AppBranding` | `prod_app_id`, `dev_app_id`, `sandbox_app_id`, `dir_name`, `env_prefix` |
+| `Profile` | `Prod` / `Dev` / `Sandbox(root)` — quyết định hậu tố `-dev` và gốc dữ liệu |
+| `AppIdentity` | ghép 3 thứ trên + `instance_id` (sanitize `[a-zA-Z0-9._-]`, ≤ 64 ký tự) |
+| `AppPaths` | suy ra config / state / cache / runtime / socket từ `AppIdentity` |
+
+Nhờ vậy Prod và Dev chạy song song với socket, config, log, icon taskbar tách biệt hoàn toàn.
+Chi tiết đường dẫn: [`CONFIG.md`](CONFIG.md).
+
+---
+
+## 6. DPI & font (chống double-scaling)
+
+`comp-egui-kit::dpi` giữ 4 bất biến:
+
+1. **Không** nhân `native_pixels_per_point`, `GDK_SCALE`, `Xft.dpi/96` vào `ctx.set_zoom_factor(...)`
+   → `effective_zoom_factor == user_ui_scale`.
+2. Trên X11 và Windows: `os_text_scale = 1.0` cố định.
+3. Trên GNOME Wayland thuần: chỉ áp `text-scaling-factor` khi nó **chưa** bị gộp vào
+   `native_pixels_per_point`.
+4. Không tích luỹ `Style.text_styles` qua các frame.
+
+Font: mặc định `FontSourcePolicy::BuiltinNotoOnly` (chỉ nhúng `NotoSans-Regular.ttf`) → **0 lượt
+mở font hệ thống** lúc khởi động. `CustomFontFiles` có sẵn cho người dùng muốn font riêng.
+
+---
+
+## 7. Plugin engine (OCR/Translate)
+
+```text
+Viewer core                      plugin process (NDJSON over stdio)
+──────────                       ─────────────────────────────────
+decode → crop (oriented RGBA)
+       → PNG snapshot (≤ 8192 px)
+       → descriptor ───────────►  stdin:  { request, snapshot_path, rect, langs }
+                                   stdout: { ocr_blocks[], translations[], progress }
+       ◄─────────────────────────
+overlay boxes (không bake pixel)
+journal: checksum FNV-1a 64 trên descriptor
+```
+
+- Registry **lazy**: `catalog() == None` lúc boot; không quét thư mục, không đọc manifest, không spawn.
+- Snapshot không bao giờ đi kèm source path (xử lý triệt để JP2/HEIC/AVIF và entry trong
+  `.cbz`/`.zip`/`.pdf`).
+- Snapshot tạm được prune sau 10 phút.
+- `generation`/`content_generation` guard để kết quả cũ không ghi đè kết quả mới.
+
+---
+
+## 8. Build, cài đặt & kênh Dev
+
+Chi tiết lệnh: [`README.dev.md`](../README.dev.md) §2.
+
+| Kênh | Binary | Profile | Config | Icon |
+|---|---|---|---|---|
+| Prod | `photon-image-viewer` | `prod` | `~/.config/photon-image-viewer/` | nhãn thường |
+| Dev | `photon-image-viewer-dev` | `dev` | `~/.config/photon-image-viewer-dev/` | nhãn `DEV` |
+| Sandbox | `target/debug/photon-image-viewer` + `--sandbox-dir` | `sandbox` | `<sandbox>/…` | — |
+
+`install-dev` mặc định dùng `--link`: wrapper là shell script `exec` trỏ `target/debug/<bin>`, nên
+mỗi lần `cargo build` là bản Dev cập nhật ngay, không cần cài lại (xem `just relink-dev`).
+
+---
+
+## 9. CI
+
+`.github/workflows/ci.yml` chạy 2 job:
+
+**`linux-check`** (`ubuntu-24.04`)
+1. `python3 scripts/check_deps.py`
+2. `cargo fmt --all -- --check`
+3. `cargo clippy --locked --workspace --all-targets -- -D warnings`
+4. `cargo test --locked --workspace`
+5. `python3 scripts/app.py build all --role headless`
+6. Smoke CLI offline (`formats`, `config init`, `config validate`) cho cả 3 app
+
+**`windows-core-cli-check`** (`windows-latest`)
+- `cargo check`/`cargo test` cho 9 crate `{viewer,manager,editor}-{protocol,core,cli}`.
+- `*-{host,gui,headless}` chờ `fw_ipc::server` hỗ trợ `not(unix)` (mục T10 trong kế hoạch nợ).
+
+---
+
+## 10. Giới hạn đã biết
+
+1. GNOME Shell thật và Windows native GUI **chưa** kiểm chứng trực tiếp.
+2. Một số script verify GUI phụ thuộc cửa sổ đủ lớn; trên VM bị WM thu nhỏ có thể fail do
+   toolbar auto-hide — là giới hạn môi trường, không phải hồi quy.
+3. `comp-image` cố ý trả `RamBudgetExceeded` thay vì tự downscale với định dạng nén khối lớn.
+4. Editor mới có 3 tool hoạt động; xem `docs/plans/technical-debt-and-remaining-work.md` (T7).

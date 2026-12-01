@@ -1,41 +1,247 @@
-# L2 Shared Components Reference (`crates/components/comp-*`)
+# L2 Shared Components — API Reference (`crates/components/comp-*`)
 
-> Tài liệu chuẩn hóa bộ thư viện dùng chung tầng **L2** của **Photon Framework** (`Image Viewer`, `Image Manager`, `Image Editor`).
-> Nguyên tắc cốt lõi: **tất cả widget GUI chạy trực tiếp trên `&egui::Context` / `&mut egui::Ui` (không bọc hay thay thế `egui`)**, không phụ thuộc `fw-*` hay domain app (`L3`), và luôn được ưu tiên dùng/mở rộng thay vì tạo crate mới.
+> Phiên bản `0.1.7-dev` · đối chiếu trực tiếp mã nguồn ngày 2026-12-01.
+>
+> **Nguyên tắc**: mọi widget nhận `&egui::Context` / `&mut egui::Ui` và trả về `egui::Response`
+> / `InnerResponse<R>` gốc — **không bọc lại `egui`**. L2 không phụ thuộc `fw-*` hay `crates/apps/*`.
+> Tính năng chỉ một app dùng (Filmstrip của Viewer, Toolbar của Viewer…) nằm ở app-local.
+
+Nội dung:
+
+1. [`comp-egui-kit`](#1-comp-egui-kit--ui-kit-dùng-chung) — theme, DPI, font, icon, widget, sidebar, dialog
+2. [`comp-egui-viewport`](#2-comp-egui-viewport--viewport-lod--reader) — fit transform, tile pool, reader layout
+3. [`comp-image`](#3-comp-image--decode-container-edit-color--cache)
+4. [`comp-dir-scan`](#4-comp-dir-scan--quét-thư-mục-browser-fs_ops)
+5. [`comp-open`](#5-comp-open--bảng-định-dạng-và-virtualentry)
 
 ---
 
-## 1. `comp-egui-kit` — UI Kit Dùng Chung (GNOME / KDE / Windows)
+## 1. `comp-egui-kit` — UI Kit dùng chung
 
-| Module | Thành phần chính | Trách nhiệm & Thiết kế |
+Phụ thuộc `egui` nhưng **không** kéo `eframe`/`winit`, nên dùng được từ headless (render off-screen
+hoặc test layout). `check_deps.py` xếp crate này vào nhóm cấm với `*-core`/`*-host`/`*-cli`.
+
+### 1.1 `theme`
+
+| Item | Vai trò |
+|---|---|
+| `ThemeMode` | `Dark` · `Light` · `System` |
+| `ThemeController::sync(ctx, mode, font_scale, family)` | áp palette + text style mỗi frame, **không tích luỹ** `Style.text_styles` |
+| `PaletteTokens` | `bg_app` · `bg_surface` · `bg_elevated` · `bg_canvas` · `border` · `border_strong` · `text_*` · `accent` |
+| `DesignTokens` | `SPACE_XS/SM/MD` · `RADIUS_*` · `CONTROL_HEIGHT` · `STATUSBAR_HEIGHT` |
+| `AntiAliasingMode` / `apply_anti_aliasing` | `Off` · `Smooth` · `HighQuality` → cấu hình tessellation |
+| `active_palette` | đọc palette đang áp dụng |
+
+### 1.2 `dpi`
+
+| Item | Vai trò |
+|---|---|
+| `DesktopEnvironment` | `Gnome` · `Kde` · `Windows` · `Unknown` |
+| `WindowBackend` | `Wayland` · `X11` · `Win32` · `Unknown` |
+| `DpiController::sync(ctx, ui_scale_pct, font_scale_pct)` → `ScaleState` | tính `effective_zoom_factor`, `os_text_scale`, `native_pixels_per_point` |
+| `resolve_scale_state` | hàm thuần để unit-test 4 bất biến DPI |
+
+Bất biến: `effective_zoom_factor == user_ui_scale`; trên X11/Windows `os_text_scale == 1.0`;
+**không** nhân `native_pixels_per_point`/`GDK_SCALE` vào `ctx.set_zoom_factor`.
+
+### 1.3 `fonts`
+
+| Item | Vai trò |
+|---|---|
+| `FontSourcePolicy` | `BuiltinNotoOnly` (mặc định) · `SystemUi` · `CustomFontFiles` |
+| `FontManager::sync_policy(ctx, desktop, &policy)` → `ActiveFont` | cài font vào `egui`, trả family đang dùng |
+| `FontChoice` | lựa chọn UI: `BuiltinNoto` · `SystemUi` · `CustomFont` |
+| `install_builtin_noto` | nhúng `NotoSans-Regular.ttf` — **0 lượt mở font hệ thống** |
+
+### 1.4 `icons`
+
+`Icon` enum + `paint_icon(ui, rect, icon, color, size)`; `set_use_svg_icons(ctx, bool)` để chuyển
+giữa **vector painter** thuần `egui` và **SVG (Lucide 24×24 qua `resvg`/`usvg`)**.
+
+Nhóm icon: điều hướng (`ArrowLeft/Right/Up/Down`, `ChevronDown`), tệp (`OpenFile`, `FolderOpen`,
+`Folder`, `Save`, `Rename`, `Copy`, `Paste`, `Trash`), xem (`ViewGrid`, `ViewList`, `ViewTable`,
+`ZoomIn`, `ZoomOut`, `Fit`, `ActualSize`, `RotateCcw/Cw`, `FlipH/V`), panel (`FloatPanel`,
+`DockPanel`, `Info`, `Inspector`, `Filmstrip`, `ColorPalette`), hành động (`Edit`, `Print`,
+`Resize`, `Export`, `Search`, `Eye`, `Star`, `Pin`, `Check`, `Settings`, `Fullscreen`).
+
+### 1.5 `widgets`
+
+Bố cục & điều khiển:
+
+| Widget | Dùng khi |
+|---|---|
+| `segmented_control` / `segmented_control_sized` | **2–3** tuỳ chọn ngang cấp, khối liền có `border_strong` + separator dọc |
+| `ComboBox` (egui gốc) | **≥ 4** mục hoặc có `Custom…` |
+| `setting_row` / `setting_toggle_row` + `toggle_switch` | Settings grid 2 cột, value/toggle thẳng **một mép phải chung** |
+| `setting_dimensions_row` | cụm nhập kích thước (W/H/Ratio) |
+| `setting_input_action_row` | input + nút action (`Browse…`) cùng hàng, `InputActionSizing::{Fluid, Compact}` |
+| `preset_color_dropdown` + `paint_alpha_checkerboard` | **một** dropdown màu duy nhất, `Custom…` mở `color_picker_dialog` → hiển thị `Custom #RRGGBB` |
+| `dual_list_organizer` / `dual_list_organizer_with_priority` | Quick Actions 2 cột: `Add >` / `< Remove` / `↑` `↓` / `Pin`; `OrganizerHeight::Fill` giãn theo chiều cao |
+| `labeled_scrubber` (`ScrubberSpec`) | số có nút `<` `>` hai bên, kéo để thay đổi |
+| `breadcrumbs_bar`, `filter_search_bar` | thanh đường dẫn & ô lọc |
+| `thumbnail_card`, `list_row`, `details_table_header`, `details_table_row` | 3 chế độ xem của Manager |
+| `empty_state` (`EmptyStateSpec`), `status_banner`, `section_heading`, `key_value_row`, `truncated_label` | khối thông tin & trạng thái rỗng |
+| `toolbar_icon_button`, `toolbar_separator_sized`, `edge_nav_button`, `sized_button` | toolbar cao thay đổi theo `ToolbarIconSize` |
+
+### 1.6 `size_binding` & `size_presets` *(mới trong `0.1.7-dev`)*
+
+| Item | Vai trò |
+|---|---|
+| `SizeBinding` (`new(w, h)`, `reset(w, h)`) | model Width / Height / Ratio của một ảnh |
+| `SizeLocks::new(w, h, ratio)` / `.toggle(field)` / `.free_field()` | ràng buộc **đúng 2 khóa** trong 3 trường; `free_field()` là trường được tính lại |
+| `SizeUnit` | `Px` · `Pt` · `In` · `Cm` · `Mm` (kèm `pixels_per_unit`, `to_pixels`, `from_pixels`, `decimals`) |
+| `SizeBindingNode` | một trường số + unit + trạng thái khóa |
+| `parse_ratio("16:9" / "1.5" / "3/2")` / `format_ratio` | đọc & in ratio |
+| `RATIO_PRESETS` | 9 tỷ lệ hay dùng (`1:1`, `4:3`, `3:2`, `16:9`, `9:16`, `2:3`, `3:4`, `21:9`, `Free`) |
+| `LORA_1024` / `LORA_768` | bucket kích thước chia hết cho 64, chọn tier theo **diện tích pixel** |
+| `lora_presets_for(w, h)` | trả danh sách preset gần nhất cho ảnh nguồn |
+
+Dùng ở Viewer Quick Edit (Resize) và Editor (New Document).
+
+### 1.7 `sidebar`
+
+| Item | Vai trò |
+|---|---|
+| `SidebarSide` | `Left` · `Right` |
+| `SidebarDockStyle` | `Card` (Viewer/Manager) · `CardTransparent` · `Seamless` (Editor) |
+| `PanelChrome` | `Card` · `Seamless` |
+| `sidebar_container` / `sidebar_container_side` | khung dock, nhận `top_inset`/`bot_inset` **một lần** |
+| `sidebar_panel` / `sidebar_panel_tabbed` | panel 1 tab / nhiều tab (`SidebarPanelTab`) |
+| `floating_panel` / `floating_panel_tabbed` (`FloatingPanelPlacement`) | panel nổi, kéo tiêu đề, resize đa cạnh & 2 góc dưới, khôi phục qua `SidebarDockState` |
+| `sidebar_splitter` / `sidebar_seamless_splitter` | splitter trong gutter (Card) hoặc hairline overlay (Seamless) |
+| `sidebar_spring` / `sidebar_spring_reserving` | hấp thụ khoảng dư **trong body**, trả `egui::Response` |
+| `SidebarDockState` | serde state để lưu `ui_state.json` |
+
+Bất biến kiểm bằng test rect:
+
+- `Card`: `upper.bottom() + SPACE_SM <= lower.top()`.
+- `Seamless`: `(upper.bottom() - lower.top()).abs() <= 0.5`, `divider_count == 1`, `content_inset >= SPACE_SM`.
+- Floating luôn `Card` ở cả 3 app.
+
+### 1.8 `dialogs`
+
+| Module | Item | Vai trò |
 |---|---|---|
-| **`theme`** | `ThemeMode`, `ThemeController`, `PaletteTokens`, `DesignTokens`, `AntiAliasingMode`, `apply_anti_aliasing`, `active_palette` | Đồng bộ Studio Dark/Light/System, bảng token màu & kích thước (`CONTROL_HEIGHT`, `TOOLBAR_HEIGHT`, `STATUSBAR_HEIGHT`, `RADIUS_*`), cấu hình khử răng cưa (`Off`/`Smooth`/`HighQuality`), chống tích lũy `text_styles`. |
-| **`dpi`** | `DesktopEnvironment`, `WindowBackend`, `DpiController`, `resolve_scale_state` | Chuẩn hóa scaling trên GNOME Wayland/X11, KDE Plasma và Windows; tuyệt đối chống double-scaling (`effective_zoom == user_ui_scale`, `os_text_scale == 1.0` trên X11/Win32). |
-| **`fonts`** | `FontManager`, `FontSourcePolicy`, `FontChoice`, `install_builtin_noto` | Mặc định `BuiltinNotoOnly` (`0 ms` quét OS font cache), chừa sẵn `CustomFontFiles` cho cấu hình người dùng. |
-| **`icons`** | `Icon`, `paint_icon`, `set_use_svg_icons`, `use_svg_icons` | Hỗ trợ đồng thời **Vector Painter** thuần `egui` và **SVG Icons (Lucide 24×24 via `resvg`/`usvg`)** sắc nét mọi DPI: điều hướng (`ArrowLeft`...), mở tệp & thư mục tách biệt rõ ràng (**`OpenFile`** trang tài liệu + **`FolderOpen`** bìa mở), floating/dock panel (**`FloatPanel`**, **`DockPanel`**), zoom, xoay, lật, làm mới, chế độ đọc, bảng màu, browser & file (`Pin`, `ViewGrid/List/Table`, `Search`, `Eye`, `Star`, `Folder`, `Rename`, `Paste`, `Viewer`, `Copy`, `Trash`...). |
-| **`widgets`** | `button`, **`sized_button`**, `icon_button`, **`toolbar_icon_button`**, `toolbar_separator_sized`, `edge_nav_button`, **`segmented_control`**, **`segmented_control_sized`**, **`toggle_switch`**, **`setting_row`**, **`setting_toggle_row`**, **`setting_dimensions_row`**, **`preset_color_dropdown`**, **`paint_alpha_checkerboard`**, **`dual_list_organizer` / `dual_list_organizer_with_priority`**, **`breadcrumbs_bar`**, **`filter_search_bar`**, **`thumbnail_card`**, **`list_row`**, **`details_table_header`**, **`details_table_row`**, **`labeled_scrubber` (`ScrubberSpec`)**, `status_banner`, **`key_value_row`**, **`truncated_label`**, `section_heading` | - **`segmented_control` / `segmented_control_sized`**: khối `[op1 \| op2 \| op3]` liền lạc có viền bao quanh (`border_strong`) và separator dọc; **luật thiết kế**: chỉ dùng cho `2–3` tuỳ chọn ngang cấp, ưu tiên `ComboBox` khi `>= 4` mục hoặc có `Custom…`.<br>- **`setting_row` / `setting_toggle_row` (`toggle_switch`) / `setting_dimensions_row`**: bộ hàng Grid 2 cột khóa chặt chiều rộng cột nhãn trái & điều khiển phải, căn thẳng tuyệt đối một mép phải chung.<br>- **`preset_color_dropdown` + `paint_alpha_checkerboard`**: một ô dropdown duy nhất (không vẽ swatch rời bên ngoài) hỗ trợ **Checkerboard** (batched `Mesh`) và chọn `Custom #RRGGBB` qua `color_picker_dialog`.<br>- **`dual_list_organizer` / `dual_list_organizer_with_priority`**: bộ tuỳ chỉnh Quick Actions hai cột kiểu Office (`All` \| `Add >`/`< Rem` \| `Active` \| `↑`/`↓`) kèm tùy chọn nút **`Pin`/`PinOff`** ưu tiên giữ hiển thị. Dùng `OrganizerHeight::Fill` để hai danh sách giãn theo chiều cao còn lại của vùng nội dung. |
-| **`sidebar`** | **`sidebar_container`**, **`sidebar_container_side`**, **`sidebar_panel`**, **`sidebar_panel_tabbed`**, **`floating_panel`**, **`floating_panel_tabbed`** (`FloatingPanelPlacement`), **`SidebarPanelTab`**, **`sidebar_splitter`**, **`sidebar_spring`**, **`sidebar_spring_reserving`**, **`SidebarDockState`** *(Serde)* | Dock sidebar trái/phải (`SidebarSide::{Left, Right}`) và **Floating Panel** dùng chung (`allow_floating` tuỳ chọn ở code): nút toggle **Float/Dock** nằm bên phải header ngay sau nút `↑`/`↓`; khi ở trạng thái **floating**, ẩn nút `↑`/`↓`, kéo tiêu đề để di chuyển trong vùng an toàn, hỗ trợ kéo resize **đa cạnh & hai góc dưới** (`Left`, `Right`, `Bottom`, `Bottom-Left`, `Bottom-Right`, vượt quá 50% khung nhìn) & khôi phục vị trí/kích thước qua `SidebarDockState`.<br>- **Panel nhiều tab trên title & Spring**: khai báo `spec.tabs` (`&[SidebarPanelTab { id, label }]`) để thay `title` tĩnh bằng dải tab (`sidebar_panel_tabbed` / `floating_panel_tabbed`); dùng `sidebar_spring` / `sidebar_spring_reserving` để hấp thụ phần dư chiều cao trong docked/floating body. |
-| **`dialogs::custom`** | **`menubar_row`**, **`modal_dialog`**, **`modal_dialog_with_footer`**, **`dialog_footer`** (`DialogFooterSpec`, `DialogFooterButton`, `DialogAction`, `DialogFooterOutcome`), **`settings_dialog`**, **`confirm_dialog`**, **`popover_window`**, **`popup_menu`**, **`popup_menu_with_options`** (`PopupMenuOptions`), **`popup_menu_with_rects`** (`PopupMenuEntry::Segmented`), **`PopupMenuOutcome`**, **`SettingsDialogResponse`**, **`compute_context_menu_pos`** | - **`dialog_footer` / `DialogFooterSpec` / `modal_dialog_with_footer`**: thanh nút chân trang cấu hình linh hoạt theo loại dialog; mặc định cho Settings & dialog cấu hình là **`Restore Default`** (trái) `-------` **`OK` \| `Cancel` \| `Apply`** (phải), kèm preset `ok_cancel`, `close_only`, `custom` (tuỳ chọn cho `confirm_dialog`, Rename/Create, Info).<br>- `menubar_row` & `popup_menu_with_options`: hỗ trợ `trigger_rect` (bật/tắt 2 nhịp), `trailing_check` (`Icon::Check` ở cuối hàng cho `Appearance & Settings` / popover toggle), `stay_open_ids` (không đóng khi bấm toggle) & `PopupMenuEntry::Segmented`; `SettingsDialogResponse` xuất `action`, `restore_default_clicked`, `ok_clicked`, `cancel_clicked`, `apply_clicked`, `tab_rects`, `footer_button_rects`.<br>- Modal **backdrop ở `Order::Middle`** (`move_to_top`) luôn nằm dưới Dialog `Order::Foreground`, chỉ resize góc dưới phải, không animate khi chuyển tab & thu `ScrollArea` giữ Titlebar/Footer. |
-| **`dialogs::color_picker`** | **`color_picker_dialog`**, **`ColorPickerOutcome`** | Bảng chọn màu HSV modal tầng `Order::Tooltip` trên nền Settings: vòng màu HSV (`Color Wheel`), thanh sáng (`Value`), nhập `#RRGGBB` / R-G-B, Studio swatches, nút hút màu màn hình **`Pick`** (`PendingDialog::pick_screen_color` via XDG Desktop Portal `Screenshot.PickColor`) & footer chuẩn `[OK] \| [Cancel]`. |
-| **`dialogs::system`** | `PendingDialog` (**`pick_screen_color`**), **`ClipboardService`**, **`open_with_system_app_picker`**, `copy_file_to_dir`, `move_file_to_dir`, `move_to_trash`, `delete_file_permanently` | - `PendingDialog`: `rfd` bất đồng bộ + screen eyedropper XDG Portal `PickColor` (`libdbus-1.so.3` lazy `dlopen`).<br>- `ClipboardService` (`arboard`), `open_with_system_app_picker`, `move_to_trash` (`gio`/FreeDesktop Trash 1.0). |
-| **`drop_target`** | `poll_file_drop`, `paint_drop_overlay` | Kéo-thả tệp/thư mục OS-level dùng chung. |
+| `dialogs::custom` | `menubar_row` | menu bar với `trigger_rect` (bấm 1 mở, bấm 2 đóng) |
+| | `modal_dialog` / `modal_dialog_with_footer` | backdrop `Order::Middle` dưới dialog `Order::Foreground`; resize chỉ qua góc dưới phải |
+| | `dialog_footer` (`DialogFooterSpec`) | preset `restore_ok_cancel_apply` → `Restore Default --- OK \| Cancel \| Apply`; cũng có `ok_cancel`, `close_only`, `custom` |
+| | `settings_dialog` → `SettingsDialogResponse` | trả `action`, `restore_default_clicked`, `ok_clicked`, `cancel_clicked`, `apply_clicked`, `tab_rects`, `footer_button_rects` |
+| | `confirm_dialog` | hộp xác nhận 1–2 nút |
+| | `popover_window` / `popup_menu` / `popup_menu_with_options` | popover với `trailing_check`, `stay_open_ids`, `PopupMenuEntry::Segmented` |
+| | `compute_context_menu_pos` | kẹp vị trí menu ngữ cảnh trong màn hình |
+| | **`clamp_dialog_rect`** | kẹp dialog trong work area — sửa lệch biên khi cửa sổ bị thu nhỏ dưới title bar |
+| `dialogs::color_picker` | `color_picker_dialog` → `ColorPickerOutcome` | HSV wheel + thanh Value + nhập `#RRGGBB`/R-G-B + swatch + nút **Pick** (XDG Portal `Screenshot.PickColor`) |
+| `dialogs::system` | `PendingDialog::pick_screen_color` | hút màu màn hình qua `libdbus-1.so.3` (lazy `dlopen`) |
+| | `ClipboardService` | text + RGBA image qua `arboard` |
+| | `open_with_system_app_picker`, `copy_file_to_dir`, `move_file_to_dir`, `move_to_trash`, `delete_file_permanently` | thao tác tệp qua `rfd` + `gio`/FreeDesktop Trash |
+
+### 1.9 `drop_target`
+
+`poll_file_drop(ctx)` → danh sách path được kéo thả; `paint_drop_overlay` vẽ viền gợi ý.
 
 ---
 
-## 2. `comp-egui-viewport` — Phép tính Viewport, Reader & LOD
+## 2. `comp-egui-viewport` — Viewport, LOD & Reader
 
-| Module | Thành phần chính | Trách nhiệm & Thiết kế |
-|---|---|---|
-| **Root** | `compute_viewport_transform_dpi`, **`compute_safe_fit_rect`**, **`compute_top_bottom_bar_overlap`**, `compute_edge_nav_overlap`, `compute_startup_window_fit`, `paint_transformed_texture_rect`, `rotation_deg_to_quarters`, `GenerationTextureCache`, `SemanticCollector`, `request_viewport_screenshot` | Fit vùng an toàn trừ bù top toolbar + bottom statusbar khi mở ảnh (`0`-clipping); báo va chạm biên trên/dưới để auto-hide overlay; vẽ `Mesh` xoay 90°/180°/270° & lật H/V ngay trên GPU không copy pixel. |
-| **`tiled`** | `TiledViewportPool`, `TiledPaintCtx` (gồm `defer_tile_uploads`, `rotation_quarters`, `flip_h`, `flip_v`) | Tái sử dụng tile VRAM `512×512` qua `glTexSubImage2D`, xoay/lật từng tile đồng nhất và trì hoãn upload khi đang kéo resize cửa sổ. |
-| **`thumb_pool`** | `ThumbnailTexturePool` | GPU LRU bounded texture pool dùng chung (giới hạn byte & `MAX_THUMB_UPLOADS_PER_FRAME = 4`) cho Browser Grid & Editor Asset Strip. |
-| **`reader`** | `ManhwaFitKind`, **`compute_dual_spreads`**, **`dual_spread_slots`**, **`step_dual_spread_index`**, **`compute_dual_page_rects`**, **`compute_manhwa_strip_layout`**, **`manhwa_index_at_y`** | Thuật toán chuẩn Manga dual spread (tách trang bìa, giữ ảnh ngang đơn trang, ghép đôi LTR/RTL) và cột dọc Manhwa liên tục theo aspect ratio. |
-| **`window_control`** | **`WindowCommandController`**, **`WindowCommandSpec`**, **`WindowResizeSpec`**, **`WindowResizeUnit`** (`PhysicalPx`/`LogicalPt`), **`WindowControlKind`** (`WakeUp`/`Restore`/`Unmaximize`/`Maximize`/`Minimize`), **`WindowCommandOutcome`**, **`WindowGeometrySnapshot`** | State machine đa-frame an toàn cho Wayland/X11/Windows: tự gỡ `Fullscreen`/`Maximized` trước khi gửi `InnerSize` trên frame sau (tránh bị `winit` Wayland bỏ qua khi chưa stateless), đổi đơn vị `px`/`pt` theo `pixels_per_point`, và chờ xác nhận `content_rect` hội tụ hoặc báo lỗi tường minh. |
+### 2.1 Root
+
+| Item | Vai trò |
+|---|---|
+| `compute_viewport_transform_dpi` | ma trận fit/zoom/pan theo DPI |
+| `compute_safe_fit_rect` | vùng an toàn trừ toolbar trên + statusbar dưới (0 clipping) |
+| `compute_top_bottom_bar_overlap` / `compute_edge_nav_overlap` | phát hiện va chạm để auto-hide overlay |
+| `compute_startup_window_fit` / `compute_startup_window_fit_for_screen` | tính cỡ cửa sổ khởi động, tôn trọng `min_width_pt`/`min_height_pt` |
+| `paint_transformed_texture_rect` | vẽ `Mesh` xoay 90/180/270° + lật H/V trên GPU, không copy pixel |
+| `rotation_deg_to_quarters` | chuẩn hoá góc xoay |
+| `GenerationTextureCache` | cache texture theo generation, tự huỷ khi generation đổi |
+| `request_viewport_screenshot` | yêu cầu chụp framebuffer |
+
+### 2.2 `tiled`
+
+`TiledViewportPool` + `TiledPaintCtx` (gồm `defer_tile_uploads`, `rotation_quarters`, `flip_h`, `flip_v`).
+Tile `512×512` + viền guard 1 px, upload qua `glTexSubImage2D` chỉ cho tile trong vùng nhìn,
+trì hoãn upload khi đang kéo resize.
+
+### 2.3 `thumb_pool`
+
+`ThumbnailTexturePool` — LRU bounded theo byte, tối đa `MAX_THUMB_UPLOADS_PER_FRAME = 4` upload/frame.
+Dùng chung cho Filmstrip, Manager Grid và Editor Asset Strip.
+
+### 2.4 `reader`
+
+| Item | Vai trò |
+|---|---|
+| `ManhwaFitKind` | `Auto` · `Width` · `Original` |
+| `compute_dual_spreads` / `dual_spread_slots` | ghép 2 trang, tách trang bìa, giữ ảnh ngang đơn trang |
+| `step_dual_spread_index` | tiến/lùi theo spread |
+| `compute_dual_page_rects` | rect từng trang trong spread (RTL/LTR) |
+| `compute_manhwa_strip_layout` / `manhwa_index_at_y` | cột dọc liên tục theo aspect ratio, map Y → chỉ số trang |
+
+### 2.5 `window_control`
+
+State machine đa-frame cho resize/wake-up an toàn trên Wayland:
+
+| Item | Vai trò |
+|---|---|
+| `WindowCommandController` | chạy state machine qua nhiều frame, trả `WindowCommandOutcome` |
+| `WindowCommandSpec` / `WindowResizeSpec` | mô tả lệnh & kích thước |
+| `WindowResizeUnit` | `PhysicalPx` · `LogicalPt` |
+| `WindowControlKind` | `WakeUp` · `Restore` · `Unmaximize` · `Maximize` · `Minimize` |
+| `WindowGeometrySnapshot` | ảnh chụp hình học để xác nhận hội tụ |
+| `compute_scroll_zoom_factor` | zoom theo scroll **FPS-invariant** (dùng cho Viewer + Editor) |
+
+Trình tự an toàn: gỡ `Fullscreen`/`Maximized` ở frame N → gửi `InnerSize` ở frame N+1 → chờ
+`content_rect` hội tụ hoặc báo lỗi tường minh.
 
 ---
 
-## 3. `comp-image`, `comp-dir-scan`, `comp-open` — Media, Lưu trữ & Định dạng
+## 3. `comp-image` — decode, container, edit, color & cache
 
-- **`comp-image`** *(0% GUI, 0% L1/L3)*: Decode đa định dạng + container **`.cbz`/`.zip`/`.pdf`** (`container.rs` qua `zip` & Poppler `pdfinfo`/`pdftoppm`), lazy `dlopen("libheif.so.1")` cho HEIC/HEIF/HIF, lazy `dlopen("libturbojpeg.so.0")` cho scaled JPEG streaming, **`OverviewAccumulator` Tier-3 `StreamedOverview`** ngoài PNG (TIFF, JPEG, QOI, BMP, TGA, PNM, Farbfeld, SVG/SVGZ, PNG 16-bit), **`probe_oriented_dimensions`**, **`transform_rgba8`**, **`ColorAdjustParams` / `ColorAdjustLut`**, mip pyramid + padded tile, thumbnail 4 bậc DPI và **`thumb_cache::ThumbnailDiskCache`** (atomic QOI `.phth` disk cache có kiểm chứng kích thước/mtime & cắt trần dung lượng).
-- **`comp-dir-scan`** *(0% GUI, 0% decoder)*: Quét thư mục `name-first` theo lô, **0 eager `stat()`**, phân loại `SSD/HDD/FUSE/Network`, cùng **`browser`** (định dạng kích thước/ngày, sort field/order, lọc substring/regex & visible range) và **`fs_ops`** (copy, move, rename, mkdir, duplicate, trash `gio`/FreeDesktop 1.0, delete).
-- **`comp-open`** *(0% GUI, 0% decoder)*: Bảng định dạng + container (**`cbz/zip/pdf`**, `48` XDG MIME), **`VirtualEntryRef`** (`photon-zip://`, `photon-pdf://`), magic-byte sniffer, giải mã `file://` URI, mở rộng thư mục.
+**0% GUI, 0% L1/L3.**
+
+| Nhóm | API chính |
+|---|---|
+| Decode | `decode_rgba8`, `decode_rgba8_with_options`, `decode_image_with_budget`, `probe_image`, `probe_oriented_dimensions`, `DecodeLimits` (`max_file_bytes`, `max_dimension`, `max_pixels`), `DecodeBudget` (3 tier) |
+| Transform | `transform_rgba8`, `apply_edits` (`EditTransform`), `crop_rgba8_normalized`, `resize_rgba8_buffer`, `resize_rgba8` với `EditResample::{Nearest, Bilinear, Bicubic, Gaussian, Lanczos}` |
+| Container | `enumerate_container_entries`, `read_zip_entry_bytes`, `probe_pdf_page_dimensions`, `render_pdf_page_rgba8` (Poppler `pdfinfo`/`pdftoppm`, không file tạm) |
+| OpenRaster | `ora::read_ora` / `write_ora` — round-trip layer/mask/clipping, `1×1` cho layer trống, `mergedimage.png` stream, `Thumbnails/thumbnail.png ≤ 256×256` |
+| PSD | `decode_psd_stack` / `decode_psd_stack_bytes` → `PsdStackData` / `PsdLayerData` (bọc `catch_unwind`) |
+| Color | `ColorAdjustParams` + `ColorAdjustLut::from_params(...).apply_rgba8_in_place(...)` |
+| Encode | `encode_png_rgba8`, `encode_png_rgba8_by_strips`, `encode_jpeg_rgb8`, `encode_image_rgba8`, `encode_image_rgba8_with_options`, `encode_rgba8_pdf` (`PdfPage`/`PdfPageLayout`) |
+| Streaming | `OverviewAccumulator` (Tier-3 `StreamedOverview` `O(width)`) cho PNG 8/16-bit, TIFF, JPEG, QOI, BMP, TGA, PNM, Farbfeld, SVG/SVGZ |
+| Codec lười | `dlopen("libheif.so.1")` cho HEIC/HEIF/HIF, `dlopen("libturbojpeg.so.0")` cho scaled JPEG |
+| Cache | `thumb_cache::ThumbnailDiskCache` — QOI `.phth`, ghi nguyên tử, kiểm size/mtime, cắt trần dung lượng |
+| Lỗi có cấu trúc | `RamBudgetExceeded`, `dimensions_exceeded`, `unsupported_format` |
+
+---
+
+## 4. `comp-dir-scan` — quét thư mục, browser, fs_ops
+
+**0% GUI, 0% decoder.**
+
+| Nhóm | API chính |
+|---|---|
+| Scan | quét `name-first` theo lô, **0 eager `stat()`**, `AtomicBool` huỷ hợp tác, giữ nguyên `PathBuf` (kể cả non-UTF8) |
+| Volume | phân loại `StorageMedium::{TmpfsOrRam, LocalSsd, RotationalHdd, SlowMountOrFuse, NetworkOrRemote, Unknown}` qua `probe_storage_profile(path)` → `VolumeProfile`; `prefers_fast_io()` chỉ true cho tmpfs/SSD |
+| `browser` | `BrowserScanEntry`, `BrowserSortField` (`Name/Modified/Size/Kind`), `SortOrder`, `ThumbSize`, `sort_browser_entries`, `compile_filter_regex`, `entry_name_matches_filter`, `scan_browser_dir`, `list_subdirectories`, `visible_linear_range` / `grid_visible_range` / `list_visible_range`, `format_bytes`, `format_modified_ms`, `entry_kind_label` |
+| `fs_ops` | `copy`, `move`, `rename`, `mkdir`, `duplicate`, `trash` (`gio`/FreeDesktop Trash 1.0), `delete_permanently` |
+| `format` | format kích thước/ngày theo locale |
+
+---
+
+## 5. `comp-open` — bảng định dạng và VirtualEntry
+
+**0% GUI, 0% decoder** (để `*-cli` dùng trực tiếp mà vẫn nhẹ).
+
+| Item | Vai trò |
+|---|---|
+| `SUPPORTED_IMAGE_SPECS` | nguồn sự thật duy nhất: `id`, `label`, `family` (`FormatFamily`), `extensions`, `mime_types` |
+| `SUPPORTED_CONTAINER_SPECS` / `ContainerFormatKind` | `Cbz` · `Zip` · `Pdf` |
+| `all_supported_extensions()` / `viewer_desktop_mime_string()` | sinh chuỗi cho dialog & `.desktop` `MimeType=` |
+| `VirtualEntryRef` | `photon-zip://<archive>!/<entry>` · `photon-pdf://<file>#page=<n>` |
+| `sniff_format_from_magic` / `sniff_container_from_magic` | magic-byte sniffer, gồm ISO-BMFF `ftyp` (HEIC/AVIF/JP2…) |
+| `resolve_open_inputs` / `resolve_open_paths` / `decode_uri_or_path` → `ResolvedOpenPlan` | biến đối số CLI / drag-drop / `file://` URI thành danh sách mục mở được |
+| `natural_cmp_ignore_ascii_case` | sắp xếp tự nhiên (`img2 < img10`) |
+
+Số liệu hiện tại: **21 nhóm định dạng**, **61 phần mở rộng**, **48 MIME**.
+Kiểm tra trực tiếp: `photon-image-viewerctl-dev formats`.

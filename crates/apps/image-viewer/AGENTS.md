@@ -46,7 +46,7 @@
 3. Đối chiếu trên bản `dev` (hoặc `--release` nếu được yêu cầu):
    - `python3 scripts/verify_e2e_and_bench.py` (Startup latency, Peak RSS, binary sizes, MCP tools, Replay 0 divergences)
    - `python3 scripts/verify_phase6_ux_reader_modes.py` (Floating Panels, Color & Light, Dual RTL/LTR, Manhwa Strip, Settings staged draft)
-   - `python3 scripts/verify_phase8_containers_and_streaming.py` (`.cbz`/`.zip`/`.pdf`, non-PNG Tier-3 streaming, `Appearance & Settings` popover, 24 ungrouped Quick Actions + Pin)
+   - `python3 scripts/verify_phase8_containers_and_streaming.py` (`.cbz`/`.zip`/`.pdf`, non-PNG Tier-3 streaming, `Appearance & Settings` popover, 32-viewer Quick Action ids = 24 leaf actions + 4 group headers + `Separator`/`Spring` + Pin)
    - (Khi sửa format/LOD/scanner/cache): `verify_phase4_open_and_formats.py`, `verify_phase5_glow_tiled_lod.py`, `bench_phase3_storage.py`
 
 **Thao tác tay**: mục kiểm chứng cần resize / gỡ maximize / đổi theme bằng tay trên WM → **dừng, nhờ người dùng** thực hiện rồi kiểm chứng lại; không tự dựng workaround (Xvfb, DBus/WM script, vá `config.json` người dùng). Ghi `[auto]` / `[manual]` cho từng mục; `[manual]` chưa chạy thì ghi "chưa kiểm chứng + lý do", không tuyên bố đạt.

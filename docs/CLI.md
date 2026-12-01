@@ -1,67 +1,104 @@
-# Đặc tả CLI, Per-App Config & MCP Contract (`CLI.md`)
+# Đặc tả CLI, Cấu hình & MCP — Photon Image Suite (`CLI.md`)
 
-> **Ghi chú giai đoạn**: Cú pháp dưới đây áp dụng cho cả Image Viewer (`photon-image-viewer*`), Image Manager (`photon-image-manager*`) và Image Editor (`photon-image-editor*`) ở phiên bản **`0.1.7-dev`**. Khi cài kênh Dev qua `just install-dev <viewer|manager|editor>`, các lệnh tương ứng mang hậu tố `-dev` và mặc định `profile = dev` với tệp cấu hình riêng từng app.
+> Phiên bản **`0.1.7-dev`** · Đối chiếu trực tiếp từ `--help` của binary (`main` @ `9603a72`, 2026-12-01).
+>
+> Ba app dùng chung cú pháp; thay `viewer` ↔ `manager` ↔ `editor` trong tên binary và lệnh.
+> Bản `-dev` (do `just install-dev` tạo) có hậu tố `-dev`, mặc định `profile = dev` và dùng config riêng.
+> Bảng đường dẫn dữ liệu: [`CONFIG.md`](CONFIG.md).
 
-## 1. Khởi chạy Instance (`GUI` & `Headless`)
-
-```bash
-# Mở 1 ảnh đơn (mặc định AutoFit cửa sổ theo màn hình + quét nền các ảnh anh em; hỗ trợ HEIC/WebP/AVIF/JXL/SVG/RAW & file:// URI)
-photon-image-viewer /path/to/photo.heic
-
-# Mở nhiều ảnh trong nhiều cửa sổ song song (chế độ MultiWindow mặc định, tự cấp slot default / win-2 / win-3...)
-photon-image-viewer /path/to/a.png &
-photon-image-viewer /path/to/b.webp &
-
-# Hoặc dùng chế độ tái sử dụng 1 cửa sổ qua IPC (< 4 ms) bằng cờ hoặc config.window.instance_mode = "single_window_reuse"
-photon-image-viewer --reuse-window /path/to/c.avif
-
-# Mở cả một thư mục ảnh trực tiếp (chấp nhận cả URI file://%20... hoặc đường dẫn thường)
-photon-image-viewer /path/to/photos_folder
-
-# Mở danh sách nhiều tệp tường minh với instance chỉ định riêng
-photon-image-viewer --profile sandbox --sandbox-dir /tmp/photon-sb --instance demo fixtures/a.png fixtures/b.jpg
-
-# Chạy bản Headless thuần (0% dependency GUI, chạy sạch khi gỡ DISPLAY / WAYLAND_DISPLAY)
-photon-image-viewer-headless --profile sandbox --sandbox-dir /tmp/photon-sb --instance headless fixtures/a.png
+```text
+photon-image-viewer        photon-image-viewerctl        photon-image-viewer-headless
+photon-image-manager       photon-image-managerctl       photon-image-manager-headless
+photon-image-editor        photon-image-editorctl        photon-image-editor-headless
 ```
 
-Tham số dùng chung:
-- `--profile <dev|prod|sandbox>` (hoặc `PHOTON_VIEWER_PROFILE` / `PHOTON_VIEWER_SANDBOX_DIR`)
-- `--sandbox-dir <PATH>`
-- `--instance <ID>` (nếu truyền tường minh sẽ gắn chặt slot; nếu bỏ trống trên GUI sẽ áp dụng `config.window.instance_mode`: `MultiWindow` / `SingleWindowReuse`)
-- `--new-window` / `--reuse-window` (ghi đè nhanh `config.window.instance_mode`)
-- `--config <PATH>` (hoặc `PHOTON_VIEWER_CONFIG`; mặc định nạp `~/.config/photon-image-viewer[-dev]/config.json`)
-- `--io-mode <auto|fast|conservative|manual>`
+| Binary | Vai trò | Phụ thuộc GUI? |
+|---|---|---|
+| `photon-image-<app>` | GUI (eframe + OpenGL) | Có |
+| `photon-image-<app>ctl` | CLI/JSON controller qua IPC + MCP server | **Không** |
+| `photon-image-<app>-headless` | Chạy một lần, không cần display | **Không** |
 
-## 2. Lệnh điều khiển `photon-image-viewerctl`
+---
 
-Mọi lệnh đều xuất JSON chuẩn ra `stdout`, trả mã thoát `0` khi thành công và `!= 0` khi có lỗi. Thêm `--pretty` để in đẹp JSON nhiều dòng.
+## 1. Tham số dùng chung cho cả 3 app
+
+### 1.1 Cờ toàn cục của `*ctl`
+
+| Cờ | Mặc định | Ý nghĩa |
+|---|---|---|
+| `--profile <prod\|dev\|sandbox>` | theo build | chọn profile |
+| `--sandbox-dir <PATH>` | — | gốc dữ liệu cách ly hoàn toàn |
+| `--instance <ID>` | `default` | instance đích (khớp cửa sổ đang chạy) |
+| `--timeout-ms <u64>` | `5000` | timeout IPC |
+| `--expected-revision <u64>` | — | chỉ áp dụng nếu instance đang ở revision này |
+| `--idempotency-key <KEY>` | — | chống gửi trùng khi retry |
+| `--pretty` | — | in JSON nhiều dòng |
+
+Mọi lệnh in **JSON chuẩn ra stdout**; exit code `0` = thành công, `!= 0` = lỗi.
+
+### 1.2 Cờ khởi chạy GUI / headless
+
+| Cờ | App | Ý nghĩa |
+|---|---|---|
+| `--profile`, `--sandbox-dir`, `--instance` | cả 3 | như trên |
+| `--config <PATH>` | cả 3 | tệp config thay thế (hoặc `PHOTON_<APP>_CONFIG`) |
+| `--new-window` | cả 3 app | mở cửa sổ mới thay vì chuyển tiếp |
+| `--reuse-window` | **chỉ Viewer** | chuyển tệp sang cửa sổ `default` đang chạy qua IPC |
+| `--io-mode <auto\|fast\|conservative\|manual>` | Viewer, Manager | chế độ I/O |
+| `--max-dimension <N>` | **Viewer GUI + headless** | giới hạn cạnh dài lớn nhất khi giải mã (bảo vệ RAM) |
+| `--reveal <PATH>` | Manager | mở thư mục cha và chọn sẵn tệp |
+| `--no-default-doc` | Editor | không tạo tài liệu trống lúc khởi động |
+| `--quiet-stderr` | cả 3 | tắt log chẩn đoán trên stderr |
+| `<path>` (đối số vị trí) | cả 3 | tệp/thư mục cần mở |
+
+Ví dụ:
 
 ```bash
-# 1. Quản lý cấu hình độc lập, định dạng hỗ trợ & lịch sử mở (chạy offline tức thì)
-photon-image-viewerctl --pretty config path
-photon-image-viewerctl --pretty config show
-photon-image-viewerctl --pretty config init
-photon-image-viewerctl --pretty config validate
-photon-image-viewerctl --pretty formats
-photon-image-viewerctl --pretty recent [--clear]
+photon-image-viewer photo.heic
+photon-image-viewer ~/Pictures &
+photon-image-viewer --reuse-window other.avif
+photon-image-viewer --max-dimension 8192 huge.png          # chặn giải mã quá lớn
+photon-image-viewer --profile sandbox --sandbox-dir /tmp/sb --instance demo a.png b.jpg
+photon-image-viewer-headless --profile sandbox --sandbox-dir /tmp/sb --instance hl a.png
+```
 
-# 2. Trạng thái, khả năng hỗ trợ & truy vấn chẩn đoán
+> **`--instance`**: với GUI Viewer, bỏ trống thì instance do `window.instance_mode` quyết định
+> (`multi_window` → tự cấp `win-2`, `win-3`, …; `single_window_reuse` → luôn `default`). Truyền
+> `--instance win-2` để ghim một instance cụ thể. Với `*ctl`, mặc định là `default` — phải trùng
+> instance của cửa sổ đang chạy thì lệnh mới tới được.
+> `--max-dimension` chỉ có ở **`photon-image-viewer`** và **`photon-image-viewer-headless`** (không có
+> ở `viewerctl` hay 2 app khác): giới hạn cạnh dài khi giải mã để bảo vệ RAM.
+
+---
+
+## 2. `photon-image-viewerctl`
+
+### 2.1 Truy vấn & trạng thái
+
+```bash
 photon-image-viewerctl status
 photon-image-viewerctl capabilities
-photon-image-viewerctl query state
-photon-image-viewerctl query normalized-state
-photon-image-viewerctl query io-diagnostics
-photon-image-viewerctl query filmstrip-status
-photon-image-viewerctl query viewport-diagnostics
-photon-image-viewerctl query config
-photon-image-viewerctl query supported-formats
+photon-image-viewerctl query [state|normalized-state|schema|io-diagnostics|filmstrip-status|
+                              viewport-diagnostics|plugins|config|supported-formats|edits|print-destinations]
+```
 
-# 3. Điều hướng ảnh, chế độ I/O & điều khiển Filmstrip (idempotent)
-photon-image-viewerctl open /path/to/photo.jpg
-photon-image-viewerctl select 2
+> `query` mặc định `state` khi bỏ trống. **Mọi** target của `query` đều đi qua IPC nên cần instance đang
+> chạy. Lệnh đọc **offline** (không cần socket): `formats`, `recent`, `config path`, `config show`,
+> `config validate`, `--version`. `plugin list` **cần** instance (discovery chạy trong core).
+
+### 2.2 Mở & điều hướng
+
+```bash
+photon-image-viewerctl open <PATH>...      # tệp, thư mục, file:// URI
+photon-image-viewerctl select <INDEX>      # chọn mục theo chỉ số trong playlist
 photon-image-viewerctl next
 photon-image-viewerctl previous
+photon-image-viewerctl focus               # khôi phục cửa sổ & đưa lên trước
+```
+
+### 2.3 Zoom, pan, xoay, lật
+
+```bash
 photon-image-viewerctl zoom 1.5
 photon-image-viewerctl pan --dx 24.0 --dy -12.0
 photon-image-viewerctl actual-size
@@ -71,154 +108,351 @@ photon-image-viewerctl rotate-right
 photon-image-viewerctl reset-rotation
 photon-image-viewerctl flip-horizontal
 photon-image-viewerctl flip-vertical
-photon-image-viewerctl view-mode <single|dual|vertical>
-photon-image-viewerctl reader-options [--rtl true|false] [--cover-separate true|false] [--gap 8] [--manhwa-fit auto|width|original]
-photon-image-viewerctl focus
-photon-image-viewerctl io-mode conservative
-photon-image-viewerctl filmstrip                        # Xem thống kê cache/viewport (trả unsupported trên Headless)
-photon-image-viewerctl filmstrip --visible true         # Hiện Filmstrip idempotent
-photon-image-viewerctl filmstrip --visible false        # Ẩn Filmstrip & giải phóng ngay GPU textures
-photon-image-viewerctl filmstrip --clear-cache          # Xoá RAM + GPU thumbnail cache
+```
 
-# 4. Gỡ lỗi, điều khiển cửa sổ (Resize / Wake-Up / Restore), Screenshot OpenGL & thao tác UI
-photon-image-viewerctl debug screenshot --min-generation 1 --wait-thumbnails --output shot.png
-photon-image-viewerctl debug ui-tree
+### 2.4 Chế độ đọc
+
+```bash
+photon-image-viewerctl view-mode single|dual|vertical
+photon-image-viewerctl reader-options [--rtl true|false] [--cover-separate true|false] \
+    [--gap 8] [--manhwa-fit auto|width|original]
+```
+
+### 2.5 I/O, Filmstrip, format
+
+```bash
+photon-image-viewerctl io-mode auto|fast|conservative|manual
+photon-image-viewerctl filmstrip                      # thống kê cache/viewport
+photon-image-viewerctl filmstrip --visible true       # hiện (idempotent)
+photon-image-viewerctl filmstrip --visible false      # ẩn & giải phóng VRAM thumbnail
+photon-image-viewerctl filmstrip --clear-cache        # xoá RAM + GPU thumbnail cache
+photon-image-viewerctl formats                        # bảng định dạng (offline, không cần instance)
+photon-image-viewerctl recent [--clear]               # danh sách mở gần đây (offline)
+```
+
+### 2.6 Quick Edit stack (không phá huỷ)
+
+```bash
+photon-image-viewerctl edit rotate 90|180|270
+photon-image-viewerctl edit flip horizontal|vertical
+photon-image-viewerctl edit crop 0.1,0.1,0.5,0.5       # x,y,w,h trong 0..1
+photon-image-viewerctl edit resize 1920x1080 [--resample nearest|bilinear|bicubic|gaussian|lanczos]
+photon-image-viewerctl edit undo
+photon-image-viewerctl edit redo
+photon-image-viewerctl edit reset
+photon-image-viewerctl edit apply --file request.json   # thay toàn bộ stack
+photon-image-viewerctl query edits                      # xem stack hiện tại
+```
+
+### 2.7 Export & Print
+
+```bash
+photon-image-viewerctl export --output out.png [--format png|jpeg|webp|tiff|bmp|tga|qoi|gif|ico|
+                          pnm|hdr|exr|farbfeld|pdf] [--quality 90] [quick-edit flags] [pdf flags]
+photon-image-viewerctl print [--printer <QUEUE>] [--pdf-path out.pdf] [quick-edit flags] [pdf flags]
+photon-image-viewerctl printers [--refresh]
+```
+
+**Quick-edit flags** (dùng cho `export`, `print`, và headless):
+
+| Cờ | Ý nghĩa |
+|---|---|
+| `--rotate <0\|90\|180\|270>` | xoay theo chiều kim đồng hồ |
+| `--flip-h` / `--flip-v` | lật ngang / dọc |
+| `--crop <x,y,w,h>` | crop theo toạ độ chuẩn hoá `0..1` |
+| `--resize <WxH>` | đổi kích thước tuyệt đối |
+| `--resample <kernel>` | nearest / bilinear / bicubic / gaussian / lanczos |
+| `--include-view-transform <true\|false>` | áp cả xoay/lật đang hiển thị (mặc định `true`) |
+
+**PDF flags**: `--paper a4|letter|fit-to-image`, `--pdf-fit contain|cover|stretch`, `--pdf-margin <pt>`.
+
+### 2.8 Region plugin (OCR / Translate)
+
+```bash
+photon-image-viewerctl plugin list [--refresh]
+photon-image-viewerctl region-ocr run <ocr|translate|ocr-translate> --rect 0.1,0.1,0.4,0.3 \
+    [--plugin <ID>] [--source-lang auto] [--target-lang vi] [--no-wait]
+photon-image-viewerctl region-ocr cancel [--job-id <ID>]
+```
+
+Contract: plugin **không bao giờ** nhận đường dẫn nguồn — Viewer crop ảnh (đã áp EXIF orientation)
+thành PNG snapshot + descriptor. Kết quả trả các block chuẩn hoá `0..1`, vẽ overlay, **không**
+ghi vào pixel. Journal chỉ lưu checksum `fnv1a64:<16 hex>` trên descriptor, không chứa pixel.
+
+Thư mục plugin: `$PHOTON_PLUGIN_DIRS` → `~/.local/share/photon[-dev]/plugins`.
+Khởi động **không** quét thư mục plugin, **không** đọc `plugin.json`, **không** spawn tiến trình.
+
+### 2.9 Debug & kiểm chứng tự động
+
+```bash
+photon-image-viewerctl debug screenshot [--output shot.png] [--min-revision N] [--min-generation N]
+                                       [--wait-thumbnails] [--timeout-ms N]
+photon-image-viewerctl debug ui-tree [--timeout-ms N]
 photon-image-viewerctl debug inspect
-photon-image-viewerctl debug action --target-id filmstrip-tile-2 --action click
-photon-image-viewerctl debug resize --width 1200 --height 775 --unit px
-photon-image-viewerctl debug wake-up
+photon-image-viewerctl debug action --target-id <SEMANTIC_ID> [--action click] [--timeout-ms N]
+photon-image-viewerctl debug resize --width 1200 --height 775 --unit px|pt \
+    [--unmaximize true|false] [--allow-below-min] [--timeout-ms N]
+photon-image-viewerctl debug wake-up [--token <XDG_ACTIVATION_TOKEN>]
 photon-image-viewerctl debug restore
 photon-image-viewerctl debug unmaximize
+```
 
-# 5. Region plugin OCR & Translate (lazy discovery, snapshot PNG + descriptor, journal chỉ ghi checksum)
-photon-image-viewerctl plugin list [--refresh]  # Liệt kê plugin đã phát hiện (stdout là 1 JSON duy nhất)
-photon-image-viewerctl region-ocr run <ocr|translate|ocr-translate> --rect 0.1,0.1,0.4,0.3 \
-    [--plugin <id>] [--source-lang auto] [--target-lang vi] [--no-wait]
-photon-image-viewerctl region-ocr cancel [--job-id <id>]
+### 2.10 Log, trace, journal, automation
 
-# One-shot headless (cùng pipeline lõi, cùng journal/checksum)
-photon-image-viewer-headless --profile sandbox --sandbox-dir /tmp/sb \
-    --region-operation ocr-translate --region-rect 0.1,0.1,0.4,0.3 \
-    --region-target-lang vi page.png
-
-# 6. Nhật ký, dấu vết khởi động, xuất/phát lại journal, automation, MCP & thoát sạch
-photon-image-viewerctl logs --last 50
+```bash
+photon-image-viewerctl logs [--last 50] [--request-id <ID>]
 photon-image-viewerctl trace startup
+photon-image-viewerctl trace request --id <ID>
 photon-image-viewerctl journal export --output session.jsonl
-photon-image-viewerctl journal replay --input session.jsonl
+photon-image-viewerctl journal replay --input session.jsonl [--stop-on-error]
 photon-image-viewerctl automation run scenarios/smoke.json
-photon-image-viewerctl mcp
+```
+
+> `logs` và `trace` chỉ có ở **Viewer** và **Manager**; **Editor không có** `logs`/`trace` (dùng
+> `journal export` + `diagnostics` thay thế).
+
+### 2.11 Cấu hình (offline) & thoát
+
+```bash
+photon-image-viewerctl config path
+photon-image-viewerctl config show [--file <PATH>]
+photon-image-viewerctl config init [--file <PATH>] [--force]
+photon-image-viewerctl config validate [--file <PATH>]
 photon-image-viewerctl quit
 ```
 
-## 3. Công cụ MCP (`stdio` JSON-RPC 2.0 — Protocol `2024-11-05`, 12 Tools)
+> `config show` in JSON một dòng. Muốn nhiều dòng đặt cờ **toàn cục** `--pretty` **trước** subcommand:
+> `photon-image-viewerctl --pretty config show` (không phải `config show --pretty`).
+> Bốn lệnh `config …` + `formats` + `recent` chạy được khi **không** có instance. `quit` thì cần instance
+> (gửi `Shutdown` qua IPC, chờ cửa sổ thoát êm).
 
-- `viewer_status`: Trả về readiness, instance metadata và revision hiện tại.
-- `viewer_capabilities`: Trả về `CapabilitySet` thực tế của instance.
-- `viewer_query`: Truy vấn `state`, `normalized_state`, `io_diagnostics`, `filmstrip_status`, `viewport_diagnostics`, `config`, `supported_formats` hoặc `schema`.
-- `viewer_dispatch`: Gửi lệnh nghiệp vụ có kiểu (`open`, `open_files`, `select_index`, `next`, `previous`, `set_zoom`, `zoom_by`, `pan_by`, `reset_view`, `set_io_mode`).
-- `viewer_filmstrip`: Xem `FilmstripDiagnostics` hoặc bật/tắt idempotent `visible: true|false` (trả `unsupported` khi nối vào instance headless).
-- `viewer_screenshot`: Chụp khung hình OpenGL thật (hỗ trợ `min_revision`, `min_generation`, `wait_thumbnails`).
-- `viewer_ui_tree`: Trả về cây ngữ nghĩa (`SemanticNode`) của các phần tử đang hiển thị trong viewport.
-- `viewer_resize_window`: Resize cửa sổ an toàn qua Wayland/X11 (`width`, `height`, `unit`: `px|pt`, `unmaximize`, `allow_below_min`).
-- `viewer_window_control`: Gửi `wake_up`, `restore`, `unmaximize`, `maximize`, `minimize` tới cửa sổ GUI.
-- `viewer_diagnostics`: Tổng hợp trạng thái runtime, IPC, readiness milestones và lỗi gần nhất.
-- `viewer_plugins`: Liệt kê plugin vùng đã phát hiện (lazy discovery; `refresh: true` đọc lại manifest).
-- `viewer_region_job`: Chạy/huỷ job OCR/Translate trên hình chữ nhật nguồn chuẩn hoá `0..1`
-  (`action`: `run|cancel`, `operation`: `ocr|translate|ocr_translate`, `rect`, `plugin_id`, `params`).
+### 2.12 Headless one-shot
 
-> **Region plugin contract**: Mỗi job nhận **PNG snapshot đã crop** + descriptor (không bao giờ nhận
-> đường dẫn nguồn thô). Kết quả trả `ocr_blocks`/`translations` chuẩn hoá `0..1` và được vẽ overlay,
-> **không bake vào pixel**. `RunRegionJob` trả `data = { journal, checksum }` với checksum FNV-1a 64
-> chỉ trên descriptor (`fnv1a64:<16 hex>`) — journal không bao giờ chứa pixel. `PluginList`,
-> `RunRegionJob`, `CancelRegionJob` không replayable; các lệnh state vùng thuần thì có.
-> Plugin dirs: `PHOTON_PLUGIN_DIRS` → `~/.local/share/photon[-dev]/plugins`; trùng `id` bị từ chối
-> (`duplicate_id`). Khởi động **không** quét thư mục plugin, **không** đọc `plugin.json`, **không** spawn tiến trình.
+```bash
+photon-image-viewer-headless <PATH>... [--export out.png] [--print] [quick-edit flags] [pdf flags]
+photon-image-viewer-headless <PATH> --region-operation ocr-translate --region-rect 0.1,0.1,0.4,0.3 \
+    [--region-plugin <ID>] [--region-source-lang auto] [--region-target-lang vi]
+```
+
+### 2.13 MCP server — 16 tool
+
+```bash
+photon-image-viewerctl mcp      # stdio JSON-RPC 2.0, protocol 2024-11-05
+```
+
+| Tool | Chức năng |
+|---|---|
+| `viewer_status` | readiness, metadata instance, revision |
+| `viewer_capabilities` | `CapabilitySet` thực tế |
+| `viewer_query` | `state`, `normalized_state`, `io_diagnostics`, `filmstrip_status`, `viewport_diagnostics`, `config`, `supported_formats`, `schema` |
+| `viewer_dispatch` | lệnh có kiểu (`open`, `open_files`, `select_index`, `next`, `previous`, `set_zoom`, `zoom_by`, `pan_by`, `reset_view`, `set_io_mode`…) |
+| `viewer_filmstrip` | đọc trạng thái / bật-tắt `visible` |
+| `viewer_screenshot` | chụp framebuffer OpenGL (`min_revision`, `min_generation`, `wait_thumbnails`) |
+| `viewer_ui_tree` | cây `SemanticNode` các phần tử đang hiển thị |
+| `viewer_resize_window` | resize an toàn qua Wayland/X11 (`width`, `height`, `unit`, `unmaximize`, `allow_below_min`) |
+| `viewer_window_control` | `wake_up` / `restore` / `unmaximize` / `maximize` / `minimize` |
+| `viewer_diagnostics` | runtime, IPC, readiness milestones, lỗi gần nhất |
+| `viewer_plugins` | liệt kê plugin vùng đã phát hiện (`refresh: true`) |
+| `viewer_region_job` | chạy/huỷ job OCR/Translate (`action`, `operation`, `rect`, `plugin_id`, `params`) |
+| `viewer_edit` | thao tác Quick Edit stack |
+| `viewer_export` | xuất ảnh/PDF (`data = { journal, checksum }`) |
+| `viewer_print` | in qua CUPS |
+| `viewer_printers` | danh sách máy in (`lpstat`) |
 
 ---
 
-## 4. CLI & MCP cho `photon-image-managerctl`
+## 3. `photon-image-managerctl`
+
+### 3.1 Truy vấn & cấu hình
 
 ```bash
-# Khởi chạy Manager GUI hoặc Headless
-photon-image-manager /path/to/library
-photon-image-manager-headless --profile sandbox --sandbox-dir /tmp/sb --instance hl /path/to/library
-
-# Điều hướng, hiển thị, sắp xếp & truy vấn Manager
 photon-image-managerctl status
-photon-image-managerctl query state
-photon-image-managerctl query thumb-diagnostics
-photon-image-managerctl open-folder /path/to/folder
-photon-image-managerctl select /path/to/image.png
-photon-image-managerctl view-mode grid | list | details
-photon-image-managerctl sort name|modified|size|kind --order asc|desc
+photon-image-managerctl capabilities
+photon-image-managerctl query [state|normalized-state|schema|config|thumb-diagnostics|supported-formats]
+photon-image-managerctl config path|show|init|validate
+photon-image-managerctl formats
+photon-image-managerctl recent [--clear]
+photon-image-managerctl logs [--last N] [--request-id ID]
+```
+
+### 3.2 Điều hướng
+
+```bash
+photon-image-managerctl open <PATH>
+photon-image-managerctl reveal <PATH>      # mở thư mục cha & chọn tệp
+photon-image-managerctl up
+photon-image-managerctl refresh
+photon-image-managerctl focus
+photon-image-managerctl select <PATH>...      # chọn mục theo đường dẫn
+```
+
+### 3.3 Hiển thị
+
+```bash
+photon-image-managerctl view-mode grid|list|details
+photon-image-managerctl sort name|modified|size|kind [--order asc|desc]
 photon-image-managerctl thumb-size xs|s|m|l|xl
-photon-image-managerctl debug ui-tree
-photon-image-managerctl debug action --target-id btn-settings --action click
-photon-image-managerctl debug resize --width 1200 --height 775 --unit px
-photon-image-managerctl debug wake-up
-photon-image-managerctl debug restore
+photon-image-managerctl hidden true|false
+photon-image-managerctl io-mode auto|fast|conservative|manual
+```
+
+### 3.4 Debug, journal, automation, MCP
+
+```bash
 photon-image-managerctl debug screenshot --output shot.png
-photon-image-managerctl mcp     # MCP 2024-11-05 tools: manager_status, manager_query, manager_dispatch, manager_screenshot, manager_ui_tree, manager_resize_window, manager_window_control, manager_diagnostics
+photon-image-managerctl debug ui-tree
+photon-image-managerctl debug inspect
+photon-image-managerctl debug action --target-id <ID> --action <ACTION>   # cả hai đều bắt buộc
+photon-image-managerctl debug resize --width 1200 --height 775 --unit px
+photon-image-managerctl debug wake-up | restore | unmaximize
+photon-image-managerctl journal export --output session.jsonl
+photon-image-managerctl journal replay --input session.jsonl [--stop-on-error]
+photon-image-managerctl automation run --scenario scenarios/manager.json
+photon-image-managerctl mcp
 photon-image-managerctl quit
 ```
 
+> Manager kết thúc bằng `quit` (gửi `Shutdown` qua IPC, cần instance đang chạy) — giống Viewer.
+
+### 3.5 MCP — 9 tool
+
+`manager_status`, `manager_query`, `manager_dispatch`, `manager_screenshot`, `manager_ui_tree`,
+`manager_resize_window`, `manager_window_control`, `manager_diagnostics`, `manager_config`.
+
 ---
 
-## 5. CLI & MCP cho `photon-image-editorctl`
+## 4. `photon-image-editorctl`
+
+### 4.1 Truy vấn & cấu hình
 
 ```bash
-# Khởi chạy Editor GUI hoặc Headless
-photon-image-editor /path/to/project.ora
-photon-image-editor-headless --profile sandbox --sandbox-dir /tmp/sb --instance hl /path/to/image.png
-
-# Quản lý cấu hình độc lập (~/.config/photon-image-editor[-dev]/config.json) & chẩn đoán
 photon-image-editorctl status
 photon-image-editorctl diagnostics
-photon-image-editorctl config path | show | init | validate
-photon-image-editorctl query state | normalized-state | schema | config | diagnostics | supported-formats
+photon-image-editorctl query state|normalized-state|schema|config|diagnostics|supported-formats
+photon-image-editorctl focus
+photon-image-editorctl config path|show|init|validate
+```
 
-# Tài liệu, mở/nhập/lưu/xuất an toàn
-photon-image-editorctl new-doc --title "Canvas" --width 1920 --height 1080
-photon-image-editorctl open /path/to/layered.psd
-photon-image-editorctl import-layer /path/to/overlay.png
-photon-image-editorctl save --path /path/to/project.ora
-photon-image-editorctl export /path/to/delivery.png --confirm-flatten --quality 92
-photon-image-editorctl close-doc 1
-photon-image-editorctl select-doc 2
+> `editor` `query` **bắt buộc** có target (không mặc định `state` như Viewer/Manager).
 
-# Thao tác Layer, Mask, Clipping & History
-photon-image-editorctl add-layer --name "Ink"
-photon-image-editorctl duplicate-layer 2
-photon-image-editorctl rename-layer 2 "Renamed"
-photon-image-editorctl reorder-layer 2 0
-photon-image-editorctl select-layers 1 2 --active 2
-photon-image-editorctl move-layer 2 24 -12 --gesture-id mv-1
-photon-image-editorctl set-opacity 2 0.75 --gesture-id op-1
-photon-image-editorctl set-blend-mode 2 multiply   # normal|multiply|screen|overlay|darken|lighten|difference
-photon-image-editorctl set-visibility 2 true
-photon-image-editorctl set-locked 2 false
-photon-image-editorctl set-alpha-lock 2 false
-photon-image-editorctl add-mask 2
-photon-image-editorctl set-mask-enabled 2 true
-photon-image-editorctl remove-mask 2
-photon-image-editorctl set-clipped 2 true
-photon-image-editorctl set-tool move               # move|hand|zoom
+### 4.2 Tài liệu
+
+```bash
+photon-image-editorctl new-doc [--title <T>] [--width 1920] [--height 1080]
+photon-image-editorctl open <PATH>            # .ora | .psd | ảnh thường
+photon-image-editorctl import-layer <PATH>
+photon-image-editorctl save [--path <PATH>]
+photon-image-editorctl export <PATH> [--confirm-flatten] [--quality 92]
+photon-image-editorctl close-doc <DOC_ID>
+photon-image-editorctl select-doc <DOC_ID>
+```
+
+`export` từ chối ghi định dạng phẳng (PNG/JPEG…) khi tài liệu còn nhiều layer trừ khi có
+`--confirm-flatten`; **luôn** chặn ghi đè lên tệp nguồn.
+
+### 4.3 Layer, mask, clipping, history
+
+```bash
+photon-image-editorctl add-layer [--name "Ink"]
+photon-image-editorctl delete-layer <ID>
+photon-image-editorctl duplicate-layer <ID>
+photon-image-editorctl rename-layer <ID> "Tên mới"
+photon-image-editorctl reorder-layer <ID> <NEW_INDEX>
+photon-image-editorctl select-layers <ID>... [--active <ID>]
+photon-image-editorctl set-visibility <ID> true|false
+photon-image-editorctl set-locked <ID> true|false
+photon-image-editorctl set-alpha-lock <ID> true|false
+photon-image-editorctl set-opacity <ID> 0.75 [--gesture-id op-1]
+photon-image-editorctl set-blend-mode <ID> normal|multiply|screen|overlay|darken|lighten|difference
+photon-image-editorctl move-layer <ID> <DX> <DY> [--gesture-id mv-1]
+photon-image-editorctl add-mask <ID>
+photon-image-editorctl remove-mask <ID>
+photon-image-editorctl set-mask-enabled <ID> true|false
+photon-image-editorctl set-clipped <ID> true|false
+photon-image-editorctl set-tool move|hand|zoom|select-rect|crop|brush|eraser|gradient|eyedropper|text|shape
 photon-image-editorctl undo
 photon-image-editorctl redo
-photon-image-editorctl jump-history 1
+photon-image-editorctl jump-history <INDEX>
+photon-image-editorctl toggle-rulers | toggle-guides | toggle-grid
+```
 
-# Debug UI, Automation, Journal Replay & MCP 2024-11-05
+`--gesture-id` gộp nhiều lệnh liên tiếp (kéo opacity, kéo layer) thành **một** bước undo.
+
+> Chỉ `move` / `hand` / `zoom` là tool đã hoạt động ở `0.1.7-dev`; các tool còn lại được protocol
+> chấp nhận nhưng GUI đang vô hiệu (xem `STATE.md`).
+
+### 4.4 Debug, journal, scenario, MCP
+
+```bash
 photon-image-editorctl debug ui-tree
 photon-image-editorctl debug ui-action --target editor-canvas-stage --action zoom_by:1.33
 photon-image-editorctl debug ui-action --target editor-canvas-stage --action pan:110,-65
-photon-image-editorctl debug resize --width 1200 --height 775 --unit px
-photon-image-editorctl debug wake-up
-photon-image-editorctl debug restore
 photon-image-editorctl debug screenshot --output shot.png
+photon-image-editorctl debug resize --width 1200 --height 775 --unit px
+photon-image-editorctl debug wake-up | restore | unmaximize
 photon-image-editorctl journal export --output session.jsonl
-photon-image-editorctl journal replay --input session.jsonl --stop-on-error
-photon-image-editorctl run-scenario scenarios/editor.json
-photon-image-editorctl mcp     # MCP 2024-11-05 tools: editor_status, editor_state, editor_diagnostics, editor_dispatch, editor_resize_window, editor_window_control
+photon-image-editorctl journal replay --input session.jsonl [--stop-on-error]
+photon-image-editorctl run-scenario <FILE>
 photon-image-editorctl shutdown
+photon-image-editorctl mcp
+```
+
+### 4.5 MCP — 7 tool
+
+`editor_status`, `editor_state`, `editor_diagnostics`, `editor_dispatch`, `editor_resize_window`,
+`editor_window_control`, `editor_config`.
+
+---
+
+## 5. Protocol & mã lỗi
+
+- **IPC**: Unix domain socket (`control.sock`) hoặc named pipe trên Windows (`\\.\pipe\<dir>-<inst>-<hash>`).
+  Payload: `Envelope<IpcRequest<C, Q>>`.
+- **MCP**: JSON-RPC 2.0 trên stdio, protocol `2024-11-05`.
+- **Journal**: JSONL, ghi `commands.jsonl`, replayable trừ lệnh bị đánh dấu.
+
+| Exit code | Ý nghĩa |
+|---|---|
+| `0` | thành công (`ok: true`) |
+| `1` | lỗi nghiệp vụ / IPC: `ok: false`, không kết nối được socket, instance không chạy, `invalid_identity` |
+| `2` | lỗi tham số CLI do `clap` (subcommand/cờ không hợp lệ) |
+| `≥ 128` | tiến trình bị signal (không phải `*ctl` tự trả) |
+
+> `*ctl` chỉ trả `ExitCode::SUCCESS`/`ExitCode::FAILURE` (`0`/`1`); `2` do `clap` sinh ra trước khi vào
+> `main`. **Không có** exit code riêng cho timeout IPC — hết `--timeout-ms` cũng là `1` (thông điệp
+> JSON cho biết lý do). Kiểm chứng: `--bogus` → `2`, `--instance "bad id"` → `1`, không có server → `1`.
+
+Khi lỗi, `stdout` vẫn là JSON có `ok: false` cùng trường `error`/`message` để script parse được.
+
+---
+
+## 6. Ví dụ tổng hợp
+
+```bash
+# 1. Đọc truyện CBZ, chế độ manga RTL, bật filmstrip
+photon-image-viewer comics/vol1.cbz &
+photon-image-viewerctl view-mode dual
+photon-image-viewerctl reader-options --rtl true --cover-separate true --gap 8
+photon-image-viewerctl filmstrip --visible true
+
+# 2. Batch export headless: xoay + crop + resize
+for f in inbox/*.png; do
+  photon-image-viewer-headless "$f" --rotate 90 --crop 0.1,0.1,0.5,0.5 --resize 1024x1024 \
+    --export "out/$(basename "$f")"
+done
+
+# 3. Xuất PDF A4 in thử
+photon-image-viewerctl export --output out.pdf --format pdf --paper a4 --pdf-fit contain --pdf-margin 18
+
+# 4. Chụp giao diện để báo lỗi
+photon-image-viewerctl debug resize --width 1920 --height 1080
+photon-image-viewerctl debug screenshot --output bug.png --wait-thumbnails
+photon-image-viewerctl journal export --output session.jsonl
+
+# 5. Scenario tự động
+photon-image-viewerctl automation run scenarios/smoke.json
+
+# 6. Từ Editor sang Viewer
+photon-image-editorctl export /tmp/flat.png --confirm-flatten
+photon-image-editorctl debug ui-action --target editor-canvas-stage --action pan:110,-65
 ```

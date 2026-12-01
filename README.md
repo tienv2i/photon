@@ -1,70 +1,572 @@
-# Photon Image Suite (`0.1.7-dev`)
+# Photon Image Suite
 
-**Bộ ứng dụng ảnh gốc hiệu năng cao viết bằng Rust (`egui`/`eframe Glow`), xây dựng trên kiến trúc Automation-First của [`tienv2i/photon-framework`](https://github.com/tienv2i/photon-framework).**
+Bộ **3 ứng dụng ảnh** viết bằng Rust (egui/eframe + OpenGL), chạy nhanh, hỗ trợ ảnh lớn và đọc truyện.
 
-Repository này chứa **3 ứng dụng độc lập (tầng L3)** cùng chia sẻ hạ tầng L1 (`fw-*`) và thư viện dùng chung L2 (`comp-*`) từ `photon-framework`:
+| Ứng dụng | Vai trò | Binary |
+|---|---|---|
+| **Photon Viewer** | Xem ảnh khởi động tức thì, đọc truyện (`.cbz` / `.zip` / `.pdf`), Quick Edit, OCR & Translate vùng chọn | `photon-image-viewer` |
+| **Photon Manager** | Duyệt & quản lý thư viện ảnh (`Grid · List · Details`), thao tác tệp qua XDG Trash | `photon-image-manager` |
+| **Photon Editor** | Biên tập lớp không phá huỷ (layer, mask, blend mode, undo/redo), đọc/ghi OpenRaster `.ora`, nhập `.psd` | `photon-image-editor` |
 
-- **Photon Viewer (`photon-image-viewer`)**: Trình xem ảnh khởi động tức thì (*Zero-Wait*), `VolumeIoGate` thích ứng `tmpfs`/`SSD`/`HDD`/`NTFS`, Filmstrip ảo hóa `O(visible)`, `512×512` `TiledViewportPool` + Tier-3 streaming (PNG/TIFF/JPEG/QOI/BMP/TGA/PNM/Farbfeld/SVG), đọc trực tiếp **`.cbz`/`.zip`/`.pdf`**, chế độ **Manga Dual Spread (RTL/LTR)** & **Manhwa Vertical Strip**, Color & Light phiên, Quick Actions **24 mục tách lẻ + Pin priority**.
-- **Photon Manager (`photon-image-manager`)** *(refactor từ `image-browser`)*: Trình quản lý thư viện ảnh `O(visible)` với 3 chế độ **`[Grid | List | Details]`**, bộ nhớ đệm thumbnail QOI `.phth`, dock & floating multi-edge **`Quick Access`**, **`Explorer`** (`/`), **`Preview`**, **`Info & Inspector`**, thao tác tệp XDG Trash/Copy/Move/Rename, mở ảnh trực tiếp sang Viewer.
-- **Photon Editor (`photon-image-editor`)**: Trình biên tập ảnh không phá hủy với **`256×256` sparse Copy-on-Write tiles** (`0 B` cho layer rỗng `16K×16K`), 7 chế độ hòa trộn W3C Straight-RGBA8, Mask & Clipping chains, `TilePixelDelta` + `gesture_id` Undo/Redo, `CompositorWorker` nền + GPU `512×512` `TiledViewportPool`, đọc/ghi **OpenRaster (`.ora`) round-trip**, nhập layer stack **`.psd`**, và Save/Export nguyên tử `.tmp`/`.bak` chống silent flatten.
+Mỗi app có **3 binary**:
 
-## Kiến trúc & Cách Kết nối với `photon-framework`
+- **GUI** — cửa sổ đồ hoạ.
+- **CLI** (`*ctl`) — điều khiển cửa sổ đang chạy qua IPC, hoặc quản lý `config.json` offline.
+- **Headless** — chạy một lần, không cần màn hình (script/CI/xử lý hàng loạt).
 
-```text
-Photon Image Suite (0.1.7-dev — 18 L3 crates)
-├── crates/apps/image-viewer/{protocol,core,host,headless,cli,gui}   -> photon-image-viewer[ctl|-headless]
-├── crates/apps/image-manager/{protocol,core,host,headless,cli,gui}  -> photon-image-manager[ctl|-headless]
-└── crates/apps/image-editor/{protocol,core,host,headless,cli,gui}   -> photon-image-editor[ctl|-headless]
-        │
-        ▼ Cargo Git dependency (`https://github.com/tienv2i/photon-framework.git`)
-photon-framework (L1 fw-* 8 crates + L2 comp-* 5 crates)
-```
+Phiên bản: **`0.1.7-dev`** · Giấy phép Apache-2.0.
 
-- **Local Co-Development**: Để thử nghiệm đồng thời thay đổi trong `../photon-framework`, bỏ comment block `[patch."https://github.com/tienv2i/photon-framework.git"]` trong [`.cargo/config.toml`](.cargo/config.toml).
-- **Nhánh Legacy**: Mã nguồn kiến trúc cũ (`iced`/`wgpu`) trước khi tách framework được bảo toàn tại nhánh `legacy` (`wip-legacy` cho trạng thái local trước tách).
+> Lập trình viên / AI agent: xem [README.dev.md](README.dev.md).
 
-## Lệnh Build, Chạy, Test, Tạo App & Cài đặt
+---
+
+## Mục lục
+
+1. [Cài đặt](#1-cài-đặt)
+2. [Photon Viewer](#2-photon-viewer)
+3. [Photon Manager](#3-photon-manager)
+4. [Photon Editor](#4-photon-editor)
+5. [Dùng `*ctl` cho người dùng](#5-dùng-ctl-cho-người-dùng)
+6. [Kết nối AI agent (MCP)](#6-kết-nối-ai-agent-mcp)
+7. [Cấu hình & dữ liệu](#7-cấu-hình--dữ-liệu)
+8. [Khắc phục sự cố](#8-khắc-phục-sự-cố)
+9. [Tài liệu khác](#9-tài-liệu-khác)
+
+---
+
+## 1. Cài đặt
+
+### 1.1 Yêu cầu hệ thống
+
+- **Linux** — đã kiểm chứng KDE Plasma Wayland và X11 (qua Xwayland). macOS chưa hỗ trợ;
+  Windows hiện chỉ có protocol/core/CLI (xem [docs/STATE.md](docs/STATE.md)).
+- **OpenGL 3.3+** (backend Glow).
+- **Build**: Rust ≥ 1.95 (edition 2024), `clang` + `lld`, `pkg-config`, `libgtk-3-dev`,
+  `libxkbcommon-dev`, `libwayland-dev`, `libgl1-mesa-dev`.
+- **Tuỳ chọn khi chạy**:
+
+| Thư viện / công cụ | Mở khoá tính năng |
+|---|---|
+| `libheif.so.1` | mở HEIC / HEIF / HIF (lazy load, 0 chi phí khi không dùng) |
+| `libturbojpeg.so.0` | giải mã JPEG rất lớn nhanh hơn |
+| Poppler (`pdfinfo`, `pdftoppm`) | mở `.pdf` |
+| CUPS (`lpstat`, `lp`) | danh sách máy in và lệnh **Print** |
+| ImageMagick (`magick`) | chỉ cần cho script kiểm chứng, không cần để chạy app |
+
+### 1.2 Build & cài
+
+Toàn bộ lệnh dùng wrapper `just` (hoặc gọi trực tiếp `python3 scripts/app.py …`).
 
 ```bash
-# 1. Xem danh sách ứng dụng, packages, binaries và đường dẫn config riêng
-just apps
+# Cài bản Prod vào ~/.local (không cần sudo)
+just install-user all
 
-# 2. Tạo app L3 6-crate mới (protocol/core/host/headless/cli/gui)
-just new-app <name>
+# Cài bản Prod vào /usr/local (cần sudo)
+just install all
 
-# 3. Build / Test / Run / Dev theo app (mặc định dev nhanh; thêm build-release khi phát hành)
-just build viewer --with-headless
-just test editor
-just run viewer -- /path/to/photo.png
-just dev manager
-
-# 4. Cài đặt Prod hoặc kênh Dev song song (-dev + .Dev.desktop) vào ~/.local
-just install-user viewer
-just install-dev viewer        # tạo photon-image-viewer-dev
-just install-dev manager       # tạo photon-image-manager-dev
-just install-dev editor        # tạo photon-image-editor-dev
-just relink-dev viewer
-
-# 5. Cổng kiểm tra kiến trúc, clippy, tests & E2E OpenGL verification
-just check
-python3 scripts/verify_e2e_and_bench.py
-python3 scripts/verify_phase6_ux_reader_modes.py
-python3 scripts/verify_phase7_manager.py
-python3 scripts/verify_phase8_containers_and_streaming.py
-python3 scripts/verify_phase9_editor.py
+# Đặt Photon Viewer làm ứng dụng mở ảnh mặc định
+just install viewer --set-default
 ```
 
-## Tài liệu Dự án
+**Bản Dev (khuyên dùng khi thử nghiệm)** chạy **song song** với bản Prod: icon riêng có nhãn
+“Dev”, config riêng, log riêng, socket riêng, không ghi đè bản đã cài.
 
-- [AGENTS.md](AGENTS.md) — Entry point cho mọi coding agent, ranh giới 6-crate L3 và 8 Luật Thiết kế UI.
-- [docs/HANDOFF.md](docs/HANDOFF.md) — Trạng thái bàn giao liên phiên, quyết định kiến trúc, backlog ưu tiên & hướng dẫn tiếp tục.
-- [opencode.json](opencode.json) — Cấu hình OpenCode tối giản cấp dự án (tái sử dụng `AGENTS.md`, `docs/HANDOFF.md` và `.agents/skills/`).
-- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Kiến trúc L3 Image Suite, Adaptive I/O, Filmstrip/Compositor pipeline & Build/Install-Dev.
-- [docs/CLI.md](docs/CLI.md) — Đặc tả CLI (`*ctl`), Per-App Config & MCP (`2024-11-05`) contract.
-- [docs/STATE.md](docs/STATE.md) — Trạng thái hiện tại (`Implemented / Verified / Deferred`).
-- [docs/TEST-REPORT.md](docs/TEST-REPORT.md) — Báo cáo kiểm thử hồi quy, `strace`, screenshots OpenGL & benchmarks.
-- [docs/WALKTHROUGH.md](docs/WALKTHROUGH.md) — Nhật ký triển khai qua từng giai đoạn.
+```bash
+just install-dev viewer                    # -> ~/.local/bin/photon-image-viewer-dev
+just install-dev all --with-headless       # cả 3 app, kèm binary CLI + headless
+just install-dev all --with-headless --full-icons   # thêm PNG icon + rebuild icon cache
+```
+
+Sau khi cài, các lệnh sau nằm trong `~/.local/bin` (hãy chắc thư mục này có trong `$PATH`):
+
+```text
+photon-image-viewer-dev       photon-image-viewerctl-dev       photon-image-viewer-headless-dev
+photon-image-manager-dev      photon-image-managerctl-dev      photon-image-manager-headless-dev
+photon-image-editor-dev       photon-image-editorctl-dev       photon-image-editor-headless-dev
+```
+
+Bản `-dev` là **wrapper shell** trỏ thẳng vào `target/debug/…`, nên mỗi lần `cargo build` là chạy
+được ngay, không cần cài lại. Muốn cài lại bản Release cho kênh dev: `just install-dev all --release`.
+
+### 1.3 Gỡ cài đặt
+
+```bash
+just uninstall-dev viewer     # gỡ bản Dev
+just uninstall-user all       # gỡ bản Prod ở ~/.local
+just uninstall all            # gỡ bản Prod ở /usr/local
+```
+
+Config và dữ liệu người dùng **không** bị xoá — xem [§7.4](#74-sao-lưu--đặt-lại).
+
+### 1.4 Đăng ký mở ảnh từ trình quản lý tệp
+
+Installer đã ghi `.desktop` kèm `MimeType` cho **44 MIME ảnh** và `%U` để nhận tệp.
+Danh sách này **cố ý loại** `.cbz`/`.zip`/`.pdf` để không chiếm quyền mở tệp nén/tài liệu của hệ thống
+(mở container trong Photon vẫn được, chỉ là không đăng ký làm handler mặc định).
+Nếu menu “Mở bằng…” chưa cập nhật:
+
+```bash
+gtk-update-icon-cache -f -t ~/.local/share/icons/hicolor
+update-desktop-database ~/.local/share/applications
+```
+
+---
+
+## 2. Photon Viewer
+
+### 2.1 Mở ảnh / thư mục / truyện
+
+```bash
+photon-image-viewer-dev photo.jpg
+photon-image-viewer-dev ~/Pictures                 # mở cả thư mục
+photon-image-viewer-dev ~/comics/vol1.cbz          # đọc truyện CBZ
+photon-image-viewer-dev document.pdf               # đọc PDF
+photon-image-viewer-dev --new-window a.png &       # mở cửa sổ mới
+photon-image-viewer-dev --reuse-window b.png       # chuyển tệp sang cửa sổ đang chạy
+photon-image-viewer-dev --instance win-2 c.png     # instance riêng, config/socket riêng
+```
+
+Kéo–thả tệp/thư mục vào cửa sổ cũng mở được.
+
+### 2.2 Định dạng hỗ trợ (21 nhóm · 61 đuôi · 48 MIME)
+
+| Nhóm | Định dạng |
+|---|---|
+| Phổ thông | PNG / APNG, JPEG, WebP, GIF, BMP |
+| Container hiện đại | HEIC / HEIF / HIF, AVIF, JPEG XL (JXL), JPEG 2000 (JP2/J2K/JPM/JFX) |
+| Vector & phân lớp | SVG / SVGZ, PSD (xem phẳng) |
+| HDR & kỹ thuật | TIFF, QOI, TGA, ICO / CUR / ICNS, PNM (PBM/PGM/PPM/PAM), OpenEXR, Radiance HDR, Farbfeld, DDS |
+| Camera RAW | DNG, CR2, CR3, NEF, ARW, RAF, ORF, RW2, PEF |
+| Tài liệu | `.cbz`, `.zip`, `.pdf` (cuộn theo trang) |
+
+Kiểm tra bảng định dạng bất cứ lúc nào (không cần mở app):
+
+```bash
+photon-image-viewerctl-dev formats
+```
+
+Định dạng mở được **trong thư mục** có thêm: `dib` (BMP), `pbm`/`pgm`/`ppm`/`pam` (PNM), `ff` (Farbfeld),
+`dds`, `jpf` (JPEG 2000), `svgz`, và 21 đuôi RAW máy ảnh. Danh sách đầy đủ luôn lấy từ `formats`.
+`.heic` cần `libheif.so.1`, `.pdf` cần Poppler; thiếu thư viện thì chỉ định dạng đó không mở được,
+các định dạng khác vẫn bình thường (codec nạp lười).
+
+### 2.3 Phím tắt
+
+**Điều hướng & xem**
+
+| Phím | Tác dụng |
+|---|---|
+| `←` / `→` | Ảnh / trang trước · sau |
+| `+` / `-` | Phóng to (×1.25) · thu nhỏ (×0.8) |
+| `1` | Kích thước thật 100 % |
+| `0` hoặc `R` | Fit to Window |
+| `H` / `V` | Lật ngang · lật dọc |
+| `[` hoặc `Ctrl+L` / `]` hoặc `Ctrl+R` | Xoay trái · phải 90° |
+| `Shift+R` | Bỏ xoay |
+| `F5` / `F11` | Làm mới · Toàn màn hình |
+| `Ctrl+O` / `Ctrl+Shift+O` | Mở tệp · mở thư mục |
+
+**Chế độ đọc truyện**
+
+| Phím | Tác dụng |
+|---|---|
+| `S` / `D` / `M` | `Single` · `Dual` (manga, ghép đôi trang) · `Vertical` (manhwa/webtoon) |
+
+> Tuỳ chọn đọc truyện (RTL, trang bìa riêng, khoảng cách trang, fit manhwa) mở qua menu
+> **View → Reader Options** hoặc nút Reader trên toolbar. Keymap hiện **không** gán phím tắt cho
+> hộp thoại này.
+
+**Panel & công cụ**
+
+| Phím | Tác dụng |
+|---|---|
+| `F` | Dải thumbnail (Filmstrip) |
+| `A` | Panel **Color & Light** |
+| `Q` | Panel **Quick Edit** (crop / xoay / resize / export) |
+| `T` | Panel **OCR & Translate** |
+| `I` / `N` | Panel **Info** · **Inspector** |
+| `E` | Mở ảnh hiện tại trong Photon Editor |
+| `Ctrl+Shift+E` | Hộp thoại **Export** |
+| `Ctrl+P` | Hộp thoại **Print** |
+| `Ctrl+,` | **Appearance & Settings** |
+
+**Tệp & thoát**
+
+| Phím | Tác dụng |
+|---|---|
+| `Ctrl+C` / `Ctrl+Shift+C` | Sao chép ảnh · sao chép đường dẫn |
+| `Delete` / `Shift+Delete` | Chuyển vào Thùng rác · xoá vĩnh viễn |
+| `Esc` | Đóng popover đang mở → huỷ vùng chọn OCR → thoát toàn màn hình → thoát app |
+| `Ctrl+Q` | Thoát |
+
+Menu ngữ cảnh chuột phải trên ảnh: `Open With…`, Clipboard, `Move To`, Trash, Delete, Export, Print.
+
+### 2.4 Đọc truyện: Manga & Manhwa
+
+- **Dual spread** — ghép 2 trang như sách; chọn đọc phải-sang-trái (RTL) hoặc trái-sang-phải (LTR);
+  trang bìa có thể hiển thị riêng; ảnh ngang được giữ ở dạng đơn trang.
+- **Vertical strip** — cuộn liền mạch cho webtoon/manhwa, chế độ fit `auto` / `width` / `original`.
+- Đọc trực tiếp trong `.cbz`, `.zip`, `.pdf` mà không cần giải nén hay xuất trang ra đĩa.
+
+### 2.5 Quick Edit & Export
+
+Panel **Quick Edit** (`Q`) áp thao tác không phá huỷ lên ảnh đang xem — **tệp gốc không bao giờ bị sửa**:
+
+- **Transform** — xoay trái/phải/180°, lật ngang/dọc, undo/redo (áp ngay bằng hàng nút icon).
+- **Crop** — nhập `X`/`Y`/kích thước, kéo handle trên canvas, hoặc chọn trong 9 preset tỷ lệ.
+- **Resize** — khoá 2 trong 3 giá trị Width / Height / Ratio (binder tự đổi trục khoá), preset
+  bucketing **LoRA 1024 / 768**, chọn kernel resample (nearest / bilinear / bicubic / gaussian / lanczos).
+
+Panel chỉ hoạt động ở chế độ **Single** và **không** áp dụng cho trang bên trong container
+(`.cbz`/`.zip`/`.pdf`) — nút bị vô hiệu kèm giải thích.
+
+**Export** (`Ctrl+Shift+E`) hỗ trợ: PNG, JPEG, WebP, TIFF, BMP, TGA, QOI, GIF, ICO, PNM, HDR, EXR,
+Farbfeld, PDF.
+
+> **PDF** tuỳ chọn giấy `A4` / `Letter` / `Fit to image`, chế độ fit `contain` / `cover` / `stretch`,
+> lề tính bằng point.
+
+**Print** (`Ctrl+P`) render ra PDF rồi gửi tới hàng đợi CUPS bằng `lp`. Danh sách máy in:
+
+```bash
+photon-image-viewerctl-dev printers --refresh
+```
+
+> **Color & Light hiện chỉ ảnh hưởng hiển thị**, không được ghi vào tệp xuất. Xem câu hỏi mở T2 trong
+> [docs/plans/technical-debt-and-remaining-work.md](docs/plans/technical-debt-and-remaining-work.md).
+
+### 2.6 OCR & Translate theo vùng chọn
+
+1. Mở panel bằng `T` hoặc menu **View → OCR & Translate**.
+2. Kéo một vùng trên ảnh.
+3. Chọn thao tác **OCR**, **Translate** hoặc **OCR + Translate** (mặc định ngôn ngữ đích `vi`,
+   nguồn `auto`).
+4. Kết quả hiện thành hộp overlay trên ảnh — **không sửa pixel**.
+
+Plugin **không** được quét lúc khởi động (0 scan, 0 spawn), chỉ phát hiện khi bạn mở panel hoặc gọi CLI.
+Thư mục plugin:
+
+```text
+$PHOTON_PLUGIN_DIRS  →  ~/.local/share/photon[-dev]/plugins
+```
+
+```bash
+photon-image-viewerctl-dev plugin list            # liệt kê plugin đã phát hiện
+photon-image-viewerctl-dev plugin list --refresh  # quét lại
+```
+
+### 2.7 Giao diện & tuỳ biến
+
+**Ctrl+,** → tab **Appearance**:
+
+| Thiết lập | Giá trị |
+|---|---|
+| Theme | Dark · Light · System |
+| Tỷ lệ giao diện / font | 75 – 200 % |
+| Nền viewport | mặc định theo theme · màu tuỳ chọn `#RRGGBB` |
+| Cỡ icon thanh công cụ | 4 preset 20 · 24 · 28 · 32 pt, hoặc số nguyên bất kỳ 20 – 256 pt |
+| Font | Noto Sans nhúng sẵn (mặc định) · file font tuỳ chọn |
+| Khác | Icon SVG, khử răng cưa, tăng tốc phần cứng |
+
+Tab **Quick Actions** dùng 2 danh sách kiểu Office (kéo-thả / `Add >` / `< Remove` / `↑` `↓` / `Pin`):
+chọn nút nào lên toolbar, thứ tự, và nút nào **ưu tiên giữ lại** khi cửa sổ hẹp. Có 32 mục khả dụng, gồm
+cả mục trang trí `Separator` và khoảng giãn co dãn `Spring`, cùng các nhóm nút `ZoomGroup`, `ActionGroup`,
+`NavGroup`, `ViewModeGroup` (thay cho từng nút lẻ nếu bạn muốn gọn).
+
+Tab **Window & Startup**: chế độ cửa sổ (`multi_window` hoặc `single_window_reuse` — kết hợp với
+`--reuse-window`/`--new-window`), kiểu khởi động (`auto_fit` / `remember_last_size` / `fixed_size`),
+`immediate` hoặc `decode_first`, kích thước tối thiểu và cỡ cố định.
+
+### 2.8 Mở ảnh từ ứng dụng khác
+
+- **Back to Photon Manager** — mở thư mục hiện tại trong Manager.
+- **Companion Apps** — cấu hình mở bằng Photon Editor hay ứng dụng hệ thống, hoặc một lệnh tuỳ chỉnh.
+- Mỗi app có phần Companion Applications riêng (Viewer ↔ Manager ↔ Editor).
+
+---
+
+## 3. Photon Manager
+
+```bash
+photon-image-manager-dev ~/Pictures
+photon-image-manager-dev                       # mở thư mục khởi động đã cấu hình
+photon-image-manager-dev --reveal ~/a/b.jpg    # mở thư mục cha và chọn sẵn tệp
+```
+
+- **3 chế độ xem** — `Grid` · `List` · `Details` (chuyển trên toolbar hoặc menu View).
+- **Cỡ thumbnail** — `xs` · `s` · `m` · `l` · `xl` (menu View / cấu hình `manager.default_thumb_size`).
+- **Explorer** — duyệt cây thư mục từ `/`.
+- **Quick Access** — các thư mục hay dùng (cấu hình được trong `config.json` → `manager.favorites`).
+- **Preview · Info & Inspector** — xem trước, kích thước, ngày, loại.
+- **Sắp xếp** — theo tên / ngày sửa / kích thước / loại, tăng hoặc giảm.
+- **Thao tác tệp** — Copy, Paste, Copy To, Move To, Rename, Duplicate, Move to Trash (`gio`/FreeDesktop
+  Trash), Delete Permanently. Xoá vĩnh viễn luôn yêu cầu xác nhận.
+- **Mở ảnh** — `Enter` mở trong Photon Viewer; menu ngữ cảnh có *Open in Photon Editor*.
+- **Filter** (`Ctrl+F`) — lọc theo tên/thư mục (chuỗi con, không phân biệt hoa thường theo cấu hình).
+
+Phím tắt (mở `Ctrl+,` hoặc menu **Help → Keyboard Shortcuts** để xem đúng danh sách này):
+
+| Phím | Tác dụng |
+|---|---|
+| `Ctrl+O` / `Ctrl+L` | Mở thư mục · sửa thanh đường dẫn |
+| `Ctrl+F` / `Ctrl+G` | Ô lọc (chuỗi con hoặc regex) · nhảy tới mục đang chọn |
+| `Ctrl+H` | Bật/tắt tệp ẩn |
+| `F5` / `F2` | Làm mới thư mục · đổi tên |
+| `Ctrl+Shift+N` | Tạo thư mục mới |
+| `Del` / `Shift+Del` | Chuyển vào Thùng rác · xoá vĩnh viễn |
+| `Ctrl+C` / `Ctrl+V` | Sao chép · dán tệp |
+| `Enter` | Mở thư mục / xem ảnh trong Photon Viewer |
+| `Backspace` / `Alt+Up` | Lên thư mục cha |
+| `F11` / `Ctrl+,` | Toàn màn hình · Settings |
+
+> **Batch & Plugins** (xử lý hàng loạt, ví dụ resize/đổi định dạng cả thư mục) **chưa có** trong
+> `0.1.7-dev`. Xem `docs/plans/technical-debt-and-remaining-work.md` mục T8.
+
+---
+
+## 4. Photon Editor
+
+```bash
+photon-image-editor-dev project.ora    # mở dự án OpenRaster
+photon-image-editor-dev photo.psd      # nhập layer stack từ PSD
+photon-image-editor-dev image.png      # mở ảnh làm tài liệu mới
+photon-image-editor-dev                # tài liệu trống mặc định
+```
+
+### 4.1 Khả năng hiện có
+
+- **Đa tài liệu** dạng tab.
+- **Canvas lớn** (tới 16 384 × 16 384) dùng tile thưa — layer trống tốn **0 byte**.
+- **Layer** — thêm, nhân bản, đổi tên, đổi thứ tự, ẩn/hiện, khoá, alpha-lock, move.
+- **Mask** — gắn/ngắt liên kết, bật/tắt, **clipping mask**.
+- **7 chế độ hoà trộn** — Normal, Multiply, Screen, Overlay, Darken, Lighten, Difference.
+- **Undo/Redo** theo từng bước kéo (thao tác liên tục được gộp thành **một** bước).
+- **Persistence** — đọc/ghi `.ora` khép kín layer + mask + clipping; nhập layer từ `.psd`.
+- **Export** — PNG/JPEG/WebP/… với cảnh báo khi làm phẳng (không silent flatten) và chặn ghi đè tệp nguồn.
+- **Clipboard** — Copy Layer (`Ctrl+C`), Copy Merged (`Ctrl+Shift+C`), Cut (`Ctrl+X`), Paste (`Ctrl+V`).
+  Sau khi dán có bảng **Paste Options**: Center · Origin (0, 0) · At Cursor · Move Tool · New Doc from Paste.
+
+### 4.2 Phím tắt
+
+| Nhóm | Phím | Tác dụng |
+|---|---|---|
+| Công cụ | `V` / `H` / `Z` | Move · Hand (pan) · Zoom |
+| Xem | `+` / `-` / `0` / `1` | Zoom in · out · Fit · 100 % |
+| | `F11` | Toàn màn hình |
+| Tệp | `Ctrl+N` / `Ctrl+O` | Tài liệu mới · Mở |
+| | `Ctrl+S` / `Ctrl+Shift+S` | Lưu · Lưu thành… |
+| | `Ctrl+Shift+E` | Export |
+| Sửa | `Ctrl+Z` / `Ctrl+Shift+Z` (hoặc `Ctrl+Y`) | Undo · Redo |
+| Layer | `Ctrl+Shift+N` / `Ctrl+J` | Layer mới · Nhân bản layer |
+| | `Ctrl+C` / `Ctrl+Shift+C` / `Ctrl+X` / `Ctrl+V` | Copy layer · Copy merged · Cut · Paste |
+| Màu | `X` / `D` | Đảo màu · Đặt lại màu mặc định |
+| Khung | `Ctrl+R` / `Ctrl+;` / `Ctrl+'` | Rulers · Guides · Pixel grid |
+| Khác | `Ctrl+,` / `Ctrl+Q` | Settings · Thoát |
+
+### 4.3 Giới hạn hiện tại
+
+Các công cụ **Marquee (SelectRect)**, **Crop**, **Brush**, **Eraser**, **Gradient**, **Eyedropper**,
+**Text**, **Shape** đã có nút trên toolbar nhưng **chưa hoạt động** (bị vô hiệu, tooltip
+“Post-Phase 9”). Chỉ `Move`, `Hand`, `Zoom` hoạt động trong `0.1.7-dev`. Lộ trình:
+`docs/plans/technical-debt-and-remaining-work.md` mục T7.
+
+---
+
+## 5. Dùng `*ctl` cho người dùng
+
+Bản CLI (`*ctl`) nói chuyện với cửa sổ đang chạy qua socket IPC và in **JSON** ra stdout. Dùng khi
+bạn muốn script hoá hoặc điều khiển app từ terminal.
+
+```bash
+# Viewer
+photon-image-viewer-dev ~/Pictures &
+photon-image-viewerctl-dev status
+photon-image-viewerctl-dev next
+photon-image-viewerctl-dev zoom 2.0
+photon-image-viewerctl-dev view-mode dual
+
+# Manager
+photon-image-managerctl-dev view-mode details
+photon-image-managerctl-dev sort modified --order desc
+
+# Editor
+photon-image-editorctl-dev new-doc --width 1920 --height 1080
+photon-image-editorctl-dev export out.png --confirm-flatten
+```
+
+### 5.1 Xử lý hàng loạt không cần màn hình
+
+`photon-image-viewer-headless` chạy một lần rồi thoát:
+
+```bash
+# Xoay + crop + resize + xuất PNG
+photon-image-viewer-headless-dev in.jpg \
+    --rotate 90 --crop 0.1,0.1,0.8,0.8 --resize 1920x1080 --export out.png
+
+# Xuất PDF khổ A4 có lề
+photon-image-viewer-headless-dev in.png --export page.pdf --paper a4 --pdf-fit contain --pdf-margin 18
+
+# Cả thư mục
+for f in inbox/*.png; do
+  photon-image-viewer-headless-dev "$f" --resize 1024x1024 \
+    --export "out/$(basename "${f%.png}").jpg"
+done
+```
+
+### 5.2 Chia sẻ phiên để báo lỗi
+
+Mỗi lệnh đều được ghi vào **journal** (JSONL), có thể xuất ra và chạy lại để tái hiện vấn đề:
+
+```bash
+photon-image-viewerctl-dev journal export --output session.jsonl
+photon-image-viewerctl-dev journal replay --input session.jsonl
+```
+
+Gửi kèm `session.jsonl` + ảnh chụp (`photon-image-viewerctl-dev debug screenshot --output bug.png`)
+và vài dòng log (`photon-image-viewerctl-dev logs --last 100`). Lệnh `logs` **chỉ có ở Viewer và
+Manager**; Editor dùng `journal export` + `diagnostics`.
+
+Danh sách lệnh đầy đủ: [`docs/CLI.md`](docs/CLI.md). `*ctl-dev --help` in trợ giúp của mọi lệnh.
+
+---
+
+## 6. Kết nối AI agent (MCP)
+
+Mỗi bản CLI có một **MCP server** (Model Context Protocol, JSON-RPC 2.0 qua stdio, protocol
+`2024-11-05`) để agent (Claude Desktop, IDE agent, OpenCode…) điều khiển app.
+
+```bash
+photon-image-viewerctl-dev mcp
+photon-image-managerctl-dev mcp
+photon-image-editorctl-dev mcp
+```
+
+Cấu hình MCP client (ví dụ trong `claude_desktop_config.json`):
+
+```json
+{
+  "mcpServers": {
+    "photon-viewer": { "command": "photon-image-viewerctl-dev", "args": ["mcp"] }
+  }
+}
+```
+
+| App | Số tool | Tool |
+|---|---:|---|
+| Viewer | 16 | `viewer_status`, `viewer_capabilities`, `viewer_query`, `viewer_dispatch`, `viewer_filmstrip`, `viewer_screenshot`, `viewer_ui_tree`, `viewer_resize_window`, `viewer_window_control`, `viewer_diagnostics`, `viewer_plugins`, `viewer_region_job`, `viewer_edit`, `viewer_export`, `viewer_print`, `viewer_printers` |
+| Manager | 9 | `manager_status`, `manager_query`, `manager_dispatch`, `manager_screenshot`, `manager_ui_tree`, `manager_resize_window`, `manager_window_control`, `manager_diagnostics`, `manager_config` |
+| Editor | 7 | `editor_status`, `editor_state`, `editor_diagnostics`, `editor_dispatch`, `editor_resize_window`, `editor_window_control`, `editor_config` |
+
+Mọi tool đều **map 1-1** sang một `IpcRequest` — không có đường thực thi thứ hai, nên agent hành
+động y như bạn thao tác tay và mọi thứ đều vào journal.
+`viewer_ui_tree` / `manager_ui_tree` trả cây `SemanticNode` để agent bấm đúng widget theo **semantic
+id** (ví dụ `btn-settings`) thay vì đoán toạ độ.
+
+---
+
+## 7. Cấu hình & dữ liệu
+
+### 7.1 Tách biệt Prod / Dev
+
+| Loại | Bản Prod | Bản Dev (`-dev`) |
+|---|---|---|
+| Config | `~/.config/photon-image-viewer/config.json` | `~/.config/photon-image-viewer-dev/config.json` |
+| Trạng thái UI | `~/.local/state/photon-image-viewer/instances/<id>/ui_state.json` | `…-dev/…` |
+| Log | `…/instances/<id>/logs/` | `…-dev/…` |
+| Journal | `…/instances/<id>/journal/commands.jsonl` | `…-dev/…` |
+| Ảnh chụp debug | `…/instances/<id>/screenshots/` | `…-dev/…` |
+| Mở gần đây | `~/.local/state/photon-image-viewer/recent.json` | `…-dev/…` |
+| Cache thumbnail | `~/.cache/photon-image-viewer/instances/<id>/` | `…-dev/…` |
+| Socket IPC | `$XDG_RUNTIME_DIR/photon-image-viewer/instances/<id>/control.sock` | `…-dev/…` |
+
+Tương tự cho `photon-image-manager` và `photon-image-editor`. Chi tiết từng khoá cấu hình:
+[`docs/CONFIG.md`](docs/CONFIG.md).
+
+### 7.2 Sửa cấu hình an toàn
+
+```bash
+photon-image-viewerctl-dev --pretty config path    # xem đường dẫn thật
+photon-image-viewerctl-dev --pretty config show    # xem config đã chuẩn hoá
+photon-image-viewerctl-dev config init             # tạo config mặc định sạch
+photon-image-viewerctl-dev config validate         # kiểm tra giá trị hợp lệ
+```
+
+Mọi giá trị nằm ngoài khoảng hợp lệ đều bị **clamp** khi đọc, không làm app crash. Nên dùng giao diện
+Settings hoặc `config init` thay vì sửa tay.
+
+### 7.3 Tham số chạy dùng chung
+
+| Tham số | Ý nghĩa |
+|---|---|
+| `--profile <prod\|dev\|sandbox>` | chọn profile (mặc định: `dev` với build debug, `prod` với release) |
+| `--sandbox-dir <PATH>` | gốc dữ liệu cách ly hoàn toàn (test/CI) |
+| `--instance <ID>` | instance riêng — chữ/số/`.`/`-`/`_`, tối đa 64 ký tự |
+| `--config <PATH>` | dùng `config.json` khác |
+| `--io-mode <auto\|fast\|conservative\|manual>` | chế độ I/O (Viewer, Manager) |
+| `--new-window` | mở cửa sổ mới (cả 3 app) |
+| `--reuse-window` | **chỉ Viewer** — chuyển tệp sang cửa sổ đang chạy |
+
+Biến môi trường: `PHOTON_VIEWER_PROFILE`, `PHOTON_MANAGER_PROFILE`, `PHOTON_EDITOR_PROFILE`,
+`PHOTON_<APP>_CONFIG`, `PHOTON_PLUGIN_DIRS`.
+
+### 7.4 Sao lưu & đặt lại
+
+```bash
+APP=photon-image-viewer
+tar -czf $APP-backup.tgz ~/.config/$APP ~/.local/state/$APP ~/.cache/$APP   # sao lưu
+tar -xzf $APP-backup.tgz -C ~                                               # khôi phục
+photon-image-viewerctl-dev config init --force                              # reset config
+rm -rf ~/.config/$APP-dev ~/.local/state/$APP-dev ~/.cache/$APP-dev         # reset toàn bộ
+```
+
+---
+
+## 8. Khắc phục sự cố
+
+| Hiện tượng | Cách xử lý |
+|---|---|
+| Không mở được HEIC / PDF | Cài `libheif` và Poppler; kiểm tra `photon-image-viewerctl-dev formats` |
+| Ảnh lỗi khi giải mã | `photon-image-viewerctl-dev --pretty query viewport-diagnostics` và xem log ở `…/logs/` |
+| Ảnh rất lớn báo `RamBudgetExceeded` | Tăng `decode.ram_budget_mib` trong Settings / config (đây là bảo vệ OOM, không phải lỗi) |
+| Không thấy máy in | Cài CUPS, kiểm tra `photon-image-viewerctl-dev printers --refresh` |
+| Icon / menu không cập nhật sau cài | `gtk-update-icon-cache -f -t ~/.local/share/icons/hicolor` |
+| Bản Dev và Prod “lẫn” nhau | Kiểm tra `PHOTON_*_PROFILE`; dùng `photon-image-viewerctl-dev --pretty config path` |
+| Hai bản cùng mở một ảnh nhưng khác cấu hình | Đúng thiết kế: profile tách config/state/cache |
+| Không thấy cửa sổ mới bật lên khi mở tệp từ trình quản lý tệp trên Wayland | Đang triển khai `xdg_activation_v1` (nợ T4) |
+| Tệp xuất không có hiệu ứng Color & Light | Hành vi hiện tại (chỉ preview) — nợ T2 |
+| Tool trong Editor bị xám | Chỉ `Move`, `Hand`, `Zoom` hoạt động ở `0.1.7-dev` — nợ T7 |
+
+Thu thập thông tin khi báo lỗi:
+
+```bash
+photon-image-viewerctl-dev status
+photon-image-viewerctl-dev --pretty query viewport-diagnostics
+photon-image-viewerctl-dev logs --last 100 > photon-log.txt
+photon-image-viewerctl-dev debug screenshot --output bug.png
+photon-image-viewerctl-dev journal export --output session.jsonl
+```
+
+> Bản `dev` **không** hiển thị kích thước cửa sổ ở title bar, trừ khi tự bật (chỉ có ở build debug
+> để gỡ lỗi AutoFit).
+
+---
+
+## 9. Tài liệu khác
+
+| Tệp | Dành cho | Nội dung |
+|---|---|---|
+| [README.dev.md](README.dev.md) | lập trình viên, AI agent | kiến trúc, lệnh wrapper, automation, quy trình kiểm chứng |
+| [docs/CLI.md](docs/CLI.md) | người dùng nâng cao | đặc tả đầy đủ CLI + MCP của 3 app |
+| [docs/CONFIG.md](docs/CONFIG.md) | người dùng nâng cao | mọi khoá cấu hình, đường dẫn, biến môi trường |
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | dev | kiến trúc 3 tầng L1/L2/L3 |
+| [docs/COMPONENTS.md](docs/COMPONENTS.md) | dev | API thư viện dùng chung L2 |
+| [docs/STATE.md](docs/STATE.md) | dev | tính năng nào đã làm / đã kiểm / hoãn |
+| [docs/TEST-REPORT.md](docs/TEST-REPORT.md) | dev | số liệu kiểm thử & benchmark |
+| [docs/plans/technical-debt-and-remaining-work.md](docs/plans/technical-debt-and-remaining-work.md) | dev | backlog nợ kỹ thuật T1–T14 |
+| [AGENTS.md](AGENTS.md) | AI agent | luật phát triển bắt buộc |
+
+---
 
 ## Giấy phép
 
-Phát hành theo [Apache License 2.0](LICENSE) — Copyright (c) 2026 `tienv2i`. Xem thêm [NOTICE](NOTICE).
+Phát hành theo [Apache License 2.0](LICENSE). Copyright © 2026 `tienv2i`. Xem [NOTICE](NOTICE).

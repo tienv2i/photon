@@ -1,6 +1,9 @@
 # Implementation Plan: Plugin Engine trên Photon Image Viewer (Phase 1)
 
-> **Trạng thái**: Kế hoạch, **chưa triển khai**.
+> **Trạng thái**: **Phase 1 đã triển khai** (A–D) — hợp đồng plugin trong `fw-protocol`, discovery/process
+> trong `fw-shell`, UI trong `comp-egui-kit`, tiêu thụ bởi `viewer-{protocol,core,host,headless,cli,gui}`.
+> Xem [`viewer-ocr-translate-plugin-plan.md`](viewer-ocr-translate-plugin-plan.md) (Phase 2) và
+> `docs/TEST-REPORT.md` §11 để có bằng chứng kiểm chứng.
 > **Phạm vi**: hạ tầng Plugin Engine tổng quát + hook `viewer.image_action` trên Viewer.
 > **Liên quan**: [`viewer-ocr-translate-plugin-plan.md`](viewer-ocr-translate-plugin-plan.md) — Phase 2
 > mở rộng hook `viewer.image_region_action.v1` cho OCR/Translate theo vùng chọn (Sidebar + Overlay).

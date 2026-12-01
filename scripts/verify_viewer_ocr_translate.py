@@ -370,7 +370,10 @@ def gui_checks(tmp: Path, results: dict) -> None:
         time.sleep(0.3)
         nodes = wait_node(sandbox, "ocr", "region_ocr")
         assert "btn-ocr-tool-ocr" in nodes and "viewer-sidebar" in nodes, sorted(nodes)[:40]
-        assert nodes["ws-panel-region"]["selected"] is True, "toggling panel keeps View menu open with live check"
+        assert "ws-panel-region" not in nodes, "choosing option auto-closes the options menu"
+        open_view_menu(sandbox, "ocr")
+        nodes_reopen = wait_node(sandbox, "ocr", "ws-panel-region")
+        assert nodes_reopen["ws-panel-region"]["selected"] is True, "reopening View menu reflects live check"
         assert ctl(sandbox, "ocr", ["debug", "action", "--target-id", "btn-appearance", "--action", "click"])[0] == 0
         time.sleep(0.15)
         rc, ack = ctl(sandbox, "ocr", ["debug", "action", "--target-id", "btn-ocr-tool-ocr", "--action", "click"])

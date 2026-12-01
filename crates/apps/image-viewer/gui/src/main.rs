@@ -61,7 +61,10 @@ use components::{
         apply_picked_custom_font_to_draft, apply_picked_plugin_install, render_settings_dialog,
     },
     status_bar::render_status_bar,
-    top_bar::{ToolbarMetrics, render_top_bar},
+    top_bar::{
+        ToolbarMetrics, ToolbarZoneLayout, compute_toolbar_zone, hud_pointer_near_anchor,
+        render_top_bar,
+    },
 };
 use egui::{Key, PointerButton};
 use fw_observe::{
@@ -88,9 +91,9 @@ use viewer_host::{
     resolve_gui_launch_decision,
 };
 use viewer_protocol::{
-    FilmstripDiagnostics, IoModeSetting, LoadStatus, ManhwaFitMode, StartupOpenMode,
-    StartupWindowFitMode, ViewerCommand, ViewerConfig, ViewerExportFormat, ViewerState,
-    ViewerViewMode, ViewportDiagnostics,
+    FilmstripDiagnostics, HudVisibility, IoModeSetting, LoadStatus, ManhwaFitMode, StartupOpenMode,
+    StartupWindowFitMode, ToolbarPlacement, ViewerCommand, ViewerConfig, ViewerExportFormat,
+    ViewerState, ViewerViewMode, ViewportDiagnostics,
 };
 
 const MAX_SCREENSHOT_ARTIFACT_BYTES: usize = 32 * 1024 * 1024;
@@ -370,6 +373,7 @@ struct ViewerEguiApp {
     last_effective_pixel_scale: f32,
     last_top_bar_visible: bool,
     last_bottom_bar_visible: bool,
+    hud_reveal_until: Option<Instant>,
     manhwa_headroom: ManhwaChromeHeadroom,
     is_fullscreen: bool,
     focus_seq: Arc<AtomicU64>,
@@ -1719,6 +1723,16 @@ impl eframe::App for ViewerEguiApp {
                     intents.push(ViewerUiIntent::DeletePermanentRequested);
                 } else if input.key_pressed(Key::Delete) && no_mods {
                     intents.push(ViewerUiIntent::MoveToTrashRequested);
+                } else if cmd && shift && !alt && input.key_pressed(Key::T) {
+                    if self.prefs.toolbar.placement == ToolbarPlacement::Hud {
+                        self.hud_reveal_until = Some(
+                            Instant::now()
+                                + Duration::from_millis(u64::from(
+                                    self.prefs.toolbar.hud_auto_hide_ms.clamp(300, 5000),
+                                )),
+                        );
+                        ctx.request_repaint();
+                    }
                 } else if cmd && shift && !alt && input.key_pressed(Key::O) {
                     intents.push(ViewerUiIntent::OpenFolderDialogRequested);
                 } else if cmd && !shift && !alt && input.key_pressed(Key::O) {
@@ -1830,7 +1844,11 @@ impl eframe::App for ViewerEguiApp {
                     self.prefs.show_filmstrip,
                     self.config.filmstrip.overlay,
                     self.prefs.tile_height_pt,
-                    ToolbarMetrics::from_icon_size(self.prefs.toolbar_icon_size).bar_height,
+                    if self.prefs.toolbar.placement == ToolbarPlacement::Hud {
+                        0.0
+                    } else {
+                        ToolbarMetrics::from_icon_size(self.prefs.toolbar_icon_size).bar_height
+                    },
                 );
                 let fit = compute_startup_window_fit(StartupWindowFitInput {
                     image_size_px: [info.width, info.height],
@@ -1907,13 +1925,7 @@ impl eframe::App for ViewerEguiApp {
 
         let any_dialog_open = ui_locked;
         let toolbar_metrics = ToolbarMetrics::from_icon_size(self.prefs.toolbar_icon_size);
-        let top_zone = egui::Rect::from_min_max(
-            screen_rect.left_top(),
-            egui::Pos2::new(
-                screen_rect.right(),
-                (screen_rect.top() + toolbar_metrics.bar_height).min(screen_rect.bottom()),
-            ),
-        );
+        let placement = self.prefs.toolbar.placement;
         let status_zone = egui::Rect::from_min_max(
             egui::Pos2::new(
                 screen_rect.left(),
@@ -1929,8 +1941,6 @@ impl eframe::App for ViewerEguiApp {
                     .flatten()
             })
         });
-        let top_hovered =
-            ptr_pos.is_some_and(|p| top_zone.expand2(egui::vec2(0.0, 4.0)).contains(p));
         let bottom_hovered =
             ptr_pos.is_some_and(|p| status_zone.expand2(egui::vec2(0.0, 4.0)).contains(p));
         let floating_hovered = ptr_pos.is_some_and(|p| {
@@ -1967,11 +1977,17 @@ impl eframe::App for ViewerEguiApp {
         let filmstrip_overlay = self.config.filmstrip.overlay;
 
         ui.add_enabled_ui(!ui_locked, |ui| {
-            // 1. Reserve bottom Status Bar gutter when Filmstrip is docked so neither the
-            //    docked Right Sidebar nor the docked Filmstrip extends under the Status Bar.
+            let bottom_chrome_base = DesignTokens::STATUSBAR_HEIGHT
+                + if placement == ToolbarPlacement::Bottom {
+                    toolbar_metrics.bar_height
+                } else {
+                    0.0
+                };
+            // 1. Reserve bottom Status Bar (+ Bottom toolbar) gutter when Filmstrip is docked so
+            //    neither the docked Right Sidebar nor the docked Filmstrip extends under them.
             if self.prefs.show_filmstrip && !filmstrip_overlay {
                 egui::Panel::bottom("viewer_status_gutter")
-                    .exact_size(DesignTokens::STATUSBAR_HEIGHT)
+                    .exact_size(bottom_chrome_base)
                     .frame(egui::Frame::NONE)
                     .show_separator_line(false)
                     .show(ui, |_| {});
@@ -2019,7 +2035,12 @@ impl eframe::App for ViewerEguiApp {
             let io_diag = self.io_gate.diagnostics();
             let top_bar_factor = ctx.animate_bool_with_time(
                 egui::Id::unique("viewer_sidebar_top_shift"),
-                self.last_top_bar_visible,
+                placement == ToolbarPlacement::Top && self.last_top_bar_visible,
+                0.12,
+            );
+            let bot_tb_factor = ctx.animate_bool_with_time(
+                egui::Id::unique("viewer_sidebar_bot_tb_shift"),
+                placement == ToolbarPlacement::Bottom && self.last_top_bar_visible,
                 0.12,
             );
             let bottom_bar_factor = if self.prefs.show_filmstrip {
@@ -2032,7 +2053,13 @@ impl eframe::App for ViewerEguiApp {
                 )
             };
             let top_inset = 8.0 + top_bar_factor * toolbar_metrics.bar_height;
-            let bot_inset = 8.0 + bottom_bar_factor * DesignTokens::STATUSBAR_HEIGHT;
+            let bot_inset = 8.0
+                + bottom_bar_factor * DesignTokens::STATUSBAR_HEIGHT
+                + if self.prefs.show_filmstrip && !filmstrip_overlay {
+                    0.0
+                } else {
+                    bot_tb_factor * toolbar_metrics.bar_height
+                };
 
             let docked_ids: Vec<&'static str> =
                 self.sidebar_dock.docked_visible_ids(&active_panel_ids);
@@ -2792,7 +2819,7 @@ impl eframe::App for ViewerEguiApp {
                     PopupMenuOptions {
                         trigger_rect: self.color_options_btn_rect,
                         trailing_check: true,
-                        stay_open_ids: &["color-opt-bw"],
+                        stay_open_ids: &[],
                     },
                 );
                 for (id, rect) in &opt_out.item_rects {
@@ -2841,10 +2868,13 @@ impl eframe::App for ViewerEguiApp {
             // Compute Filmstrip right-edge boundary AFTER both docked and floating sidebars have
             // claimed their geometry so Filmstrip never overlaps or steals space from sidebars.
             let strip_h = f32::from(self.prefs.tile_height_pt.clamp(64, 180));
-            let strip_bot_y =
-                (screen_rect.bottom() - DesignTokens::STATUSBAR_HEIGHT).max(screen_rect.top());
-            let strip_top_y =
-                (strip_bot_y - strip_h).max(screen_rect.top() + toolbar_metrics.bar_height);
+            let strip_top_reserve = if placement == ToolbarPlacement::Top {
+                toolbar_metrics.bar_height
+            } else {
+                0.0
+            };
+            let strip_bot_y = (screen_rect.bottom() - bottom_chrome_base).max(screen_rect.top());
+            let strip_top_y = (strip_bot_y - strip_h).max(screen_rect.top() + strip_top_reserve);
             let mut filmstrip_right_limit = screen_rect.right();
             if let Some(dock_r) = docked_sidebar_rect {
                 filmstrip_right_limit = filmstrip_right_limit.min(dock_r.left());
@@ -2882,20 +2912,69 @@ impl eframe::App for ViewerEguiApp {
 
             let overlay_filmstrip_rect =
                 (self.prefs.show_filmstrip && filmstrip_overlay).then(|| {
+                    let fs_bounds = if placement == ToolbarPlacement::Bottom {
+                        egui::Rect::from_min_max(
+                            screen_rect.min,
+                            egui::Pos2::new(
+                                screen_rect.right(),
+                                (screen_rect.bottom() - toolbar_metrics.bar_height)
+                                    .max(screen_rect.top()),
+                            ),
+                        )
+                    } else {
+                        screen_rect
+                    };
                     filmstrip_overlay_rect_with_top(
-                        screen_rect,
+                        fs_bounds,
                         self.prefs.tile_height_pt,
                         true,
                         Some(filmstrip_right_limit),
-                        toolbar_metrics.bar_height,
+                        strip_top_reserve,
                     )
                 });
+            let hud_info_chip = (placement == ToolbarPlacement::Hud
+                && self.prefs.toolbar.hud_show_info_chip)
+                .then(|| {
+                    let name = state
+                        .current_path
+                        .as_deref()
+                        .and_then(|p| Path::new(p).file_name().and_then(|n| n.to_str()))
+                        .unwrap_or("No image");
+                    format!("{name} · {:.0}%", state.zoom * 100.0)
+                });
+            let docked_fs_h = if self.prefs.show_filmstrip && !filmstrip_overlay {
+                strip_h
+            } else {
+                0.0
+            };
+            let tb_layout: ToolbarZoneLayout = compute_toolbar_zone(
+                screen_rect,
+                toolbar_metrics,
+                &self.prefs.toolbar,
+                &self.config.quick_actions,
+                docked_sidebar_rect.map(|r| r.left()),
+                overlay_filmstrip_rect.map(|r| r.top()),
+                docked_fs_h,
+                state.playlist.len() > 1,
+                hud_info_chip.as_deref(),
+            );
             let overlay_filmstrip_hovered =
                 overlay_filmstrip_rect.is_some_and(|r| ptr_pos.is_some_and(|p| r.contains(p)));
             let docked_sidebar_hovered =
                 docked_sidebar_rect.is_some_and(|r| ptr_pos.is_some_and(|p| r.contains(p)));
             let panel_hovered = docked_sidebar_hovered || floating_hovered;
-            let top_hovered = top_hovered && (self.last_top_bar_visible || !panel_hovered);
+            let top_hovered = ptr_pos
+                .is_some_and(|p| tb_layout.zone.expand2(egui::vec2(0.0, 4.0)).contains(p))
+                && (self.last_top_bar_visible || !panel_hovered);
+            let hud_near_anchor = placement == ToolbarPlacement::Hud
+                && !panel_hovered
+                && hud_pointer_near_anchor(
+                    ptr_pos,
+                    screen_rect,
+                    tb_layout.zone,
+                    self.prefs.toolbar.hud_anchor,
+                    toolbar_metrics.bar_height,
+                );
             let bottom_hovered = bottom_hovered && (self.last_bottom_bar_visible || !panel_hovered);
             let block_canvas_pointer = (self.last_top_bar_visible && top_hovered)
                 || (self.last_bottom_bar_visible && bottom_hovered)
@@ -2921,11 +3000,20 @@ impl eframe::App for ViewerEguiApp {
             let gl_max_tex = ctx.input(|i| i.max_texture_side).clamp(512, 65_536) as u32;
             self.gpu_max_texture_side_slot
                 .store(gl_max_tex, Ordering::Relaxed);
-            let fit_top_inset_pt = toolbar_metrics.bar_height + 2.0;
+            let fit_top_inset_pt = tb_layout.fit_top_inset_pt + 2.0;
             let fit_bottom_inset_pt = if self.prefs.show_filmstrip && !filmstrip_overlay {
                 2.0
             } else {
-                DesignTokens::STATUSBAR_HEIGHT + 2.0
+                tb_layout.bottom_chrome_base_pt + 2.0
+            };
+            let edge_nav_max_bottom_y = match (
+                overlay_filmstrip_rect.map(|r| r.top()),
+                tb_layout.edge_nav_max_bottom_y,
+            ) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
             };
             let canvas_bg = self
                 .prefs
@@ -2946,7 +3034,7 @@ impl eframe::App for ViewerEguiApp {
                     block_canvas_pointer,
                     fit_top_inset_pt,
                     fit_bottom_inset_pt,
-                    edge_nav_max_bottom_y: overlay_filmstrip_rect.map(|r| r.top()),
+                    edge_nav_max_bottom_y,
                     prev_effective_pixel_scale: self.last_effective_pixel_scale,
                     prev_rendered_generation: self.rendered_generation,
                     color_lut: active_color_lut.as_ref(),
@@ -3111,34 +3199,85 @@ impl eframe::App for ViewerEguiApp {
                 *guard = vp_diag;
             }
 
-            // 4. Auto-hiding overlay Toolbar (top) & Status Bar (bottom):
+            // 4. Auto-hiding Toolbar (Top / Bottom / Floating HUD) & Status Bar (bottom):
             //    - Manhwa (Vertical): scroll-direction-aware headroom (scroll down hides, scroll up reveals),
-            //      always pinned at top of strip, plus hover/popup/dialog overrides.
+            //      plus hover/popup/dialog overrides (HUD mode follows its own AutoHide/Always policy).
             //    - Single & Dual: visible when unobstructed, auto-hide when zoomed/panned image reaches edge.
             let (img_overlaps_top, img_overlaps_bot) =
                 stage_out.active_image_rect.map_or((false, false), |img_r| {
-                    compute_top_bottom_bar_overlap(img_r, top_zone, status_zone)
+                    let top_check = match placement {
+                        ToolbarPlacement::Bottom => status_zone.union(tb_layout.zone),
+                        _ => tb_layout.zone,
+                    };
+                    let bot_check = match placement {
+                        ToolbarPlacement::Bottom => status_zone.union(tb_layout.zone),
+                        _ => status_zone,
+                    };
+                    compute_top_bottom_bar_overlap(img_r, top_check, bot_check)
                 });
-            let bar_forced_open = top_hovered
-                || self.toolbar_overflow_open
+            let bar_popups_open = self.toolbar_overflow_open
                 || self.reader_options_open
                 || self.workspace_menu_open
                 || self.canvas_context_menu_open
                 || any_dialog_open;
+            let bar_forced_open = top_hovered || bar_popups_open;
+
+            let hud_visible = if placement == ToolbarPlacement::Hud {
+                match self.prefs.toolbar.hud_visibility {
+                    HudVisibility::Always => true,
+                    HudVisibility::AutoHide => {
+                        if hud_near_anchor {
+                            self.hud_reveal_until = None;
+                        }
+                        let now = Instant::now();
+                        let reveal_active = match self.hud_reveal_until {
+                            Some(dl) if now < dl => {
+                                if !hud_near_anchor {
+                                    ctx.request_repaint_after(dl.saturating_duration_since(now));
+                                }
+                                true
+                            }
+                            Some(_) => {
+                                self.hud_reveal_until = None;
+                                false
+                            }
+                            None => false,
+                        };
+                        hud_near_anchor || bar_popups_open || reveal_active
+                    }
+                }
+            } else {
+                self.hud_reveal_until = None;
+                false
+            };
+
             let (top_visible, bottom_visible) = if state.view_mode == ViewerViewMode::Vertical {
                 let manhwa_revealed = stage_out.manhwa_scroll.is_none_or(|metrics| {
                     self.manhwa_headroom.update(state.collection_epoch, metrics)
                 });
-                let top_vis = manhwa_revealed || bar_forced_open;
+                let top_vis = match placement {
+                    ToolbarPlacement::Hud => hud_visible,
+                    ToolbarPlacement::Top | ToolbarPlacement::Bottom => {
+                        manhwa_revealed || bar_forced_open
+                    }
+                };
                 let bot_vis = self.prefs.show_filmstrip
                     || manhwa_revealed
                     || bottom_hovered
+                    || (placement == ToolbarPlacement::Bottom && top_hovered)
                     || any_dialog_open;
                 (top_vis, bot_vis)
             } else {
                 self.manhwa_headroom.reset();
-                let top_vis = !img_overlaps_top || bar_forced_open;
-                let bot_vis = self.prefs.show_filmstrip || !img_overlaps_bot || bottom_hovered;
+                let top_vis = match placement {
+                    ToolbarPlacement::Hud => hud_visible,
+                    ToolbarPlacement::Top => !img_overlaps_top || bar_forced_open,
+                    ToolbarPlacement::Bottom => !img_overlaps_bot || bar_forced_open,
+                };
+                let bot_vis = self.prefs.show_filmstrip
+                    || !img_overlaps_bot
+                    || bottom_hovered
+                    || (placement == ToolbarPlacement::Bottom && (top_hovered || bar_popups_open));
                 (top_vis, bot_vis)
             };
             if top_visible != self.last_top_bar_visible
@@ -3180,8 +3319,9 @@ impl eframe::App for ViewerEguiApp {
                 any_dialog_open,
                 self.last_effective_pixel_scale,
                 toolbar_metrics,
-                top_zone,
+                tb_layout.zone,
                 top_visible,
+                hud_info_chip.as_deref(),
                 &mut self.toolbar_overflow_open,
                 &mut self.semantics,
                 &mut intents,
@@ -3304,7 +3444,7 @@ impl eframe::App for ViewerEguiApp {
                     PopupMenuOptions {
                         trigger_rect: self.reader_options_btn_rect,
                         trailing_check: true,
-                        stay_open_ids: &["ro-rtl", "ro-cover"],
+                        stay_open_ids: &[],
                     },
                 );
                 if let Some(clicked) = r_out.clicked_id {
@@ -3548,17 +3688,7 @@ impl eframe::App for ViewerEguiApp {
                     PopupMenuOptions {
                         trigger_rect: self.workspace_btn_rect,
                         trailing_check: true,
-                        stay_open_ids: &[
-                            "ws-theme-dark",
-                            "ws-theme-light",
-                            "ws-theme-system",
-                            "ws-panel-info",
-                            "ws-panel-inspector",
-                            "ws-panel-filmstrip",
-                            "ws-panel-color",
-                            "ws-panel-quick-edit",
-                            "ws-panel-region",
-                        ],
+                        stay_open_ids: &[],
                     },
                 );
                 for (id, rect) in &ws_out.item_rects {
@@ -4391,7 +4521,11 @@ fn main() -> ExitCode {
                     initial_prefs.show_filmstrip,
                     app_config.filmstrip.overlay,
                     initial_prefs.tile_height_pt,
-                    ToolbarMetrics::from_icon_size(initial_prefs.toolbar_icon_size).bar_height,
+                    if initial_prefs.toolbar.placement == ToolbarPlacement::Hud {
+                        0.0
+                    } else {
+                        ToolbarMetrics::from_icon_size(initial_prefs.toolbar_icon_size).bar_height
+                    },
                 );
                 let fit = compute_startup_window_fit(StartupWindowFitInput {
                     image_size_px,
@@ -4555,6 +4689,7 @@ fn main() -> ExitCode {
                 last_effective_pixel_scale: 1.0,
                 last_top_bar_visible: true,
                 last_bottom_bar_visible: true,
+                hud_reveal_until: None,
                 manhwa_headroom: ManhwaChromeHeadroom::default(),
                 is_fullscreen: false,
                 focus_seq,

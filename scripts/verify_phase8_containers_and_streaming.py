@@ -277,22 +277,28 @@ def main() -> None:
         shot_qoi = ARTIFACTS_DIR / "verified_phase8_nonpng_streaming.png"
         assert ctl(sb, "p8", ["debug", "screenshot", "--output", str(shot_qoi)])[0] == 0
 
-        # 6. Settings menu keeps toggles open with live checkmarks (Rule #7) and closes on 2nd trigger tap.
+        # 6. Options menu auto-closes after selecting a toggle and closes on 2nd trigger tap.
         assert ctl(sb, "p8", ["debug", "action", "--target-id", "btn-appearance", "--action", "click"])[0] == 0
         wait_node(sb, "p8", "ws-panel-info")
         shot_ws = ARTIFACTS_DIR / "verified_phase8_appearance_popover.png"
         assert ctl(sb, "p8", ["debug", "screenshot", "--output", str(shot_ws)])[0] == 0
         assert ctl(sb, "p8", ["debug", "action", "--target-id", "ws-panel-info", "--action", "click"])[0] == 0
         nodes_info = wait_node(sb, "p8", "info-panel")
-        assert nodes_info["ws-panel-info"]["selected"] is True, nodes_info
+        assert "ws-panel-info" not in nodes_info, "clicking menu option must auto-close options popover"
         assert "inspector-panel" not in nodes_info, nodes_info
 
+        assert ctl(sb, "p8", ["debug", "action", "--target-id", "btn-appearance", "--action", "click"])[0] == 0
+        nodes_reopen = wait_node(sb, "p8", "ws-panel-info")
+        assert nodes_reopen["ws-panel-info"]["selected"] is True, nodes_reopen
         assert ctl(sb, "p8", ["debug", "action", "--target-id", "ws-panel-inspector", "--action", "click"])[0] == 0
         nodes_inspector = wait_node(sb, "p8", "inspector-panel")
         assert "info-panel" in nodes_inspector
-        assert nodes_inspector["ws-panel-inspector"]["selected"] is True, nodes_inspector
+        assert "ws-panel-inspector" not in nodes_inspector
         assert "viewer-sidebar" in nodes_inspector, nodes_inspector
 
+        assert ctl(sb, "p8", ["debug", "action", "--target-id", "btn-appearance", "--action", "click"])[0] == 0
+        nodes_check = wait_node(sb, "p8", "ws-panel-inspector")
+        assert nodes_check["ws-panel-inspector"]["selected"] is True, nodes_check
         assert ctl(sb, "p8", ["debug", "action", "--target-id", "btn-appearance", "--action", "click"])[0] == 0
         time.sleep(0.15)
         _, tree_closed = ctl(sb, "p8", ["debug", "ui-tree"])

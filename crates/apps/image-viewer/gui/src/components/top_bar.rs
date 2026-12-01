@@ -7,10 +7,10 @@ use comp_egui_kit::{
     popup_menu_with_options, toolbar_icon_button, toolbar_separator_sized,
 };
 use comp_egui_viewport::{SemanticCollector, ViewportSemanticNode};
-use egui::{Frame, Id, Margin, Order, Pos2, Rect, Sense, Stroke, Ui, UiBuilder};
+use egui::{CornerRadius, Frame, Id, Margin, Order, Pos2, Rect, Sense, Stroke, Ui, UiBuilder};
 use viewer_protocol::{
-    ToolbarIconSize, ViewerCommand, ViewerQuickActionConfig, ViewerQuickActionId, ViewerState,
-    ViewerViewMode,
+    HudAnchor, ToolbarConfig, ToolbarIconSize, ToolbarPlacement, ViewerCommand,
+    ViewerQuickActionConfig, ViewerQuickActionId, ViewerState, ViewerViewMode,
 };
 
 use super::ViewerUiIntent;
@@ -781,6 +781,185 @@ fn render_toolbar_btn(
     resp
 }
 
+/// Computed placement & viewport inset geometry for the Viewer toolbar in a single frame.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ToolbarZoneLayout {
+    pub zone: Rect,
+    pub fit_top_inset_pt: f32,
+    pub fit_bottom_inset_pt: f32,
+    pub edge_nav_top_inset_pt: f32,
+    pub edge_nav_max_bottom_y: Option<f32>,
+    pub bottom_chrome_base_pt: f32,
+}
+
+fn hud_desired_width(
+    quick_cfg: &ViewerQuickActionConfig,
+    metrics: ToolbarMetrics,
+    max_w: f32,
+    info_chip_w: f32,
+) -> f32 {
+    let menu_side = menu_button_side(max_w, metrics.button_side);
+    let visible_settings_count = RIGHT_SETTINGS_GROUP
+        .iter()
+        .copied()
+        .filter(|a| is_quick_action_visible(*a, quick_cfg))
+        .count();
+    let settings_w = group_width(visible_settings_count, menu_side, metrics.gap);
+    let settings_gap = if settings_w > 0.0 || info_chip_w > 0.0 {
+        8.0
+    } else {
+        0.0
+    };
+    let chip_pad = if info_chip_w > 0.0 && settings_w > 0.0 {
+        info_chip_w + 6.0
+    } else {
+        info_chip_w
+    };
+    let slots = ordered_toolbar_slots(quick_cfg, &[]);
+    let strip_w = fixed_slot_width(
+        &slots,
+        None,
+        metrics.button_side,
+        metrics.gap,
+        metrics.sep_w,
+    );
+    let ideal_w = metrics.h_pad * 2.0 + strip_w + settings_gap + chip_pad + settings_w + 6.0;
+    ideal_w.clamp((menu_side + metrics.h_pad * 2.0 + 32.0).min(max_w), max_w)
+}
+
+/// Resolve the Viewer toolbar screen [`Rect`] plus canvas fit & edge-nav insets without overlapping
+/// docked sidebars, status bar, filmstrip, or edge-nav rails.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_toolbar_zone(
+    screen_rect: Rect,
+    metrics: ToolbarMetrics,
+    toolbar_cfg: &ToolbarConfig,
+    quick_cfg: &ViewerQuickActionConfig,
+    right_dock_left_x: Option<f32>,
+    overlay_filmstrip_top_y: Option<f32>,
+    docked_filmstrip_h_pt: f32,
+    edge_nav_visible: bool,
+    hud_info_chip: Option<&str>,
+) -> ToolbarZoneLayout {
+    let status_h = DesignTokens::STATUSBAR_HEIGHT;
+    let right_limit = right_dock_left_x
+        .map(|x| x.min(screen_rect.right()))
+        .unwrap_or(screen_rect.right());
+    let span_w = (right_limit - screen_rect.left()).max(80.0);
+
+    match toolbar_cfg.placement {
+        ToolbarPlacement::Top => {
+            let zone = Rect::from_min_max(
+                screen_rect.left_top(),
+                Pos2::new(screen_rect.right(), screen_rect.top() + metrics.bar_height),
+            );
+            ToolbarZoneLayout {
+                zone,
+                fit_top_inset_pt: metrics.bar_height,
+                fit_bottom_inset_pt: docked_filmstrip_h_pt + status_h,
+                edge_nav_top_inset_pt: metrics.bar_height,
+                edge_nav_max_bottom_y: None,
+                bottom_chrome_base_pt: status_h,
+            }
+        }
+        ToolbarPlacement::Bottom => {
+            let bottom_chrome = status_h + metrics.bar_height;
+            let bar_bottom = (screen_rect.bottom() - status_h).max(screen_rect.top() + 1.0);
+            let bar_top = (bar_bottom - metrics.bar_height).max(screen_rect.top());
+            let zone = Rect::from_min_max(
+                Pos2::new(screen_rect.left(), bar_top),
+                Pos2::new(screen_rect.right(), bar_bottom),
+            );
+            ToolbarZoneLayout {
+                zone,
+                fit_top_inset_pt: 0.0,
+                fit_bottom_inset_pt: docked_filmstrip_h_pt + bottom_chrome,
+                edge_nav_top_inset_pt: 0.0,
+                edge_nav_max_bottom_y: None,
+                bottom_chrome_base_pt: bottom_chrome,
+            }
+        }
+        ToolbarPlacement::Hud => {
+            let safe_margin = 12.0;
+            let top_reserve = if edge_nav_visible && toolbar_cfg.hud_anchor.is_top() {
+                32.0
+            } else {
+                safe_margin
+            };
+            let overlay_top_clearance = overlay_filmstrip_top_y
+                .map(|y| (screen_rect.bottom() - y + 8.0).max(0.0))
+                .unwrap_or(0.0);
+            let bottom_clearance = (status_h + docked_filmstrip_h_pt + safe_margin)
+                .max(overlay_top_clearance + safe_margin);
+            let avail_w = (span_w - safe_margin * 2.0).max(48.0);
+            let chip_w = if let Some(chip) = hud_info_chip {
+                (chip.chars().count() as f32 * 6.4 + 12.0).min(200.0)
+            } else {
+                0.0
+            };
+            let pill_w = hud_desired_width(quick_cfg, metrics, avail_w, chip_w);
+            let pill_h = metrics.bar_height;
+
+            let min_x = screen_rect.left() + safe_margin;
+            let max_x = (right_limit - safe_margin - pill_w).max(min_x);
+            let x = match toolbar_cfg.hud_anchor {
+                HudAnchor::TopLeft | HudAnchor::BottomLeft => min_x,
+                HudAnchor::TopCenter | HudAnchor::BottomCenter => {
+                    (screen_rect.left() + (span_w - pill_w) * 0.5).clamp(min_x, max_x)
+                }
+                HudAnchor::TopRight | HudAnchor::BottomRight => max_x,
+            };
+            let y = if toolbar_cfg.hud_anchor.is_top() {
+                (screen_rect.top() + top_reserve)
+                    .min((screen_rect.bottom() - bottom_clearance - pill_h).max(screen_rect.top()))
+            } else {
+                (screen_rect.bottom() - bottom_clearance - pill_h).max(screen_rect.top() + 8.0)
+            };
+            let zone = Rect::from_min_size(Pos2::new(x, y), egui::vec2(pill_w, pill_h));
+            ToolbarZoneLayout {
+                zone,
+                fit_top_inset_pt: 0.0,
+                fit_bottom_inset_pt: docked_filmstrip_h_pt + status_h,
+                edge_nav_top_inset_pt: 0.0,
+                edge_nav_max_bottom_y: if !toolbar_cfg.hud_anchor.is_top() {
+                    Some((zone.top() - 8.0).max(screen_rect.top() + 36.0))
+                } else {
+                    None
+                },
+                bottom_chrome_base_pt: status_h,
+            }
+        }
+    }
+}
+
+/// Whether the pointer sits near the anchored HUD zone (inside its padded band or flush edge),
+/// ensuring zero polling when the HUD is hidden (`HudVisibility::AutoHide`).
+pub fn hud_pointer_near_anchor(
+    ptr: Option<Pos2>,
+    screen_rect: Rect,
+    hud_zone: Rect,
+    anchor: HudAnchor,
+    bar_height: f32,
+) -> bool {
+    let Some(p) = ptr else {
+        return false;
+    };
+    if hud_zone.expand(18.0).contains(p) {
+        return true;
+    }
+    let edge_band = (bar_height + 16.0).max(48.0);
+    if anchor.is_top() {
+        p.y <= screen_rect.top() + edge_band
+            && p.x >= hud_zone.left() - 36.0
+            && p.x <= hud_zone.right() + 36.0
+    } else {
+        p.y >= hud_zone.top() - 18.0
+            && p.y <= (hud_zone.bottom() + 28.0).min(screen_rect.bottom())
+            && p.x >= hud_zone.left() - 36.0
+            && p.x <= hud_zone.right() + 36.0
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn render_top_bar(
     ui: &mut Ui,
@@ -796,6 +975,7 @@ pub fn render_top_bar(
     metrics: ToolbarMetrics,
     zone: Rect,
     visible: bool,
+    hud_info_chip: Option<&str>,
     overflow_open: &mut bool,
     semantics: &mut SemanticCollector,
     intents: &mut Vec<ViewerUiIntent>,
@@ -817,10 +997,19 @@ pub fn render_top_bar(
 
     let ctx = ui.ctx().clone();
     let pal = active_palette(&ctx);
-    let frame = Frame::NONE
-        .fill(pal.bg_surface.gamma_multiply(0.97))
-        .inner_margin(Margin::symmetric(metrics.h_pad as i8, metrics.v_pad as i8))
-        .stroke(Stroke::new(1.0, pal.border));
+    let is_hud = prefs.toolbar.placement == ToolbarPlacement::Hud;
+    let frame = if is_hud {
+        Frame::NONE
+            .fill(pal.bg_elevated.gamma_multiply(0.95))
+            .inner_margin(Margin::symmetric(metrics.h_pad as i8, metrics.v_pad as i8))
+            .corner_radius(CornerRadius::same(12))
+            .stroke(Stroke::new(1.0, pal.border_strong))
+    } else {
+        Frame::NONE
+            .fill(pal.bg_surface.gamma_multiply(0.97))
+            .inner_margin(Margin::symmetric(metrics.h_pad as i8, metrics.v_pad as i8))
+            .stroke(Stroke::new(1.0, pal.border))
+    };
 
     let mut overflow_anchor: Option<Pos2> = None;
     let mut overflow_trigger_rect: Option<Rect> = None;
@@ -840,8 +1029,20 @@ pub fn render_top_bar(
                 let row_rect = ui.available_rect_before_wrap();
                 let menu_side = menu_button_side(row_rect.width(), metrics.button_side);
 
-                hidden_actions =
-                    resolve_toolbar_overflow_count_with(row_rect.width(), quick_cfg, metrics);
+                let chip_label = hud_info_chip.filter(|s| !s.is_empty());
+                let chip_w = chip_label
+                    .map(|s| {
+                        let est = (s.chars().count() as f32 * 6.4 + 12.0).clamp(54.0, 172.0);
+                        est.min((row_rect.width() * 0.28).max(48.0))
+                    })
+                    .unwrap_or(0.0);
+                let chip_reserve = if chip_w > 0.0 { chip_w + 6.0 } else { 0.0 };
+
+                hidden_actions = resolve_toolbar_overflow_count_with(
+                    (row_rect.width() - chip_reserve).max(1.0),
+                    quick_cfg,
+                    metrics,
+                );
                 let is_visible = |act: ToolbarAction| {
                     is_quick_action_visible(act, quick_cfg) && !hidden_actions.contains(&act)
                 };
@@ -862,7 +1063,13 @@ pub fn render_top_bar(
                         .collect();
                     visible_settings.retain(|a| !hidden_actions.contains(a));
                     let settings_w = group_width(visible_settings.len(), menu_side, metrics.gap);
-                    let settings_gap = if settings_w > 0.0 { 8.0 } else { 0.0 };
+                    let tail_w = settings_w
+                        + if chip_w > 0.0 {
+                            chip_w + if settings_w > 0.0 { 6.0 } else { 0.0 }
+                        } else {
+                            0.0
+                        };
+                    let settings_gap = if tail_w > 0.0 { 8.0 } else { 0.0 };
 
                     let slots = ordered_toolbar_slots(quick_cfg, &hidden_actions);
                     let has_overflow = !hidden_actions.is_empty();
@@ -877,8 +1084,7 @@ pub fn render_top_bar(
                         .iter()
                         .filter(|slot| matches!(slot, ToolbarSlot::Spring))
                         .count();
-                    let available_w =
-                        (row_rect.width() - strip_w - settings_w - settings_gap).max(0.0);
+                    let available_w = (row_rect.width() - strip_w - tail_w - settings_gap).max(0.0);
                     let spring_w = if spring_count > 0 {
                         available_w / spring_count as f32
                     } else {
@@ -888,7 +1094,7 @@ pub fn render_top_bar(
                     let strip_rect = Rect::from_min_max(
                         row_rect.left_top(),
                         Pos2::new(
-                            (row_rect.right() - settings_w - settings_gap).max(row_rect.left()),
+                            (row_rect.right() - tail_w - settings_gap).max(row_rect.left()),
                             row_rect.bottom(),
                         ),
                     );
@@ -978,13 +1184,23 @@ pub fn render_top_bar(
                         });
                     });
 
-                    if !visible_settings.is_empty() {
-                        let settings_rect = Rect::from_min_max(
-                            Pos2::new(row_rect.right() - settings_w, row_rect.top()),
+                    if !visible_settings.is_empty() || chip_label.is_some() {
+                        let tail_rect = Rect::from_min_max(
+                            Pos2::new(row_rect.right() - tail_w, row_rect.top()),
                             row_rect.right_bottom(),
                         );
-                        ui.scope_builder(UiBuilder::new().max_rect(settings_rect), |ui| {
+                        ui.scope_builder(UiBuilder::new().max_rect(tail_rect), |ui| {
                             ui.horizontal_centered(|ui| {
+                                if let Some(text) = chip_label {
+                                    comp_egui_kit::truncated_label(
+                                        ui,
+                                        egui::RichText::new(text)
+                                            .size(DesignTokens::TEXT_CAPTION)
+                                            .color(pal.text_muted),
+                                        chip_w,
+                                    );
+                                    ui.add_space(6.0);
+                                }
                                 for act in &visible_settings {
                                     render_toolbar_btn(
                                         ui,
@@ -1058,14 +1274,7 @@ pub fn render_top_bar(
             PopupMenuOptions {
                 trigger_rect: overflow_trigger_rect,
                 trailing_check: true,
-                stay_open_ids: &[
-                    "btn-flip-h",
-                    "btn-flip-v",
-                    "btn-filmstrip",
-                    "btn-color-adjust",
-                    "btn-info",
-                    "btn-inspector",
-                ],
+                stay_open_ids: &[],
             },
         );
         if let Some(clicked_id) = ov_out.clicked_id
@@ -1245,5 +1454,60 @@ mod tests {
             resolve_toolbar_overflow_count_with(w, &cfg, compact).len()
                 <= resolve_toolbar_overflow_count_with(w, &cfg, xlarge).len()
         );
+    }
+
+    #[test]
+    fn hud_zone_never_collides_with_filmstrip_status_sidebar_or_edge_nav() {
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(1280.0, 800.0));
+        let quick = ViewerQuickActionConfig::default();
+        let filmstrip_top = Some(800.0 - DesignTokens::STATUSBAR_HEIGHT - 96.0);
+        let sidebar_left = Some(980.0);
+
+        for px in [20, 24, 28, 32] {
+            let metrics = ToolbarMetrics::from_icon_size(ToolbarIconSize::new(px));
+            for &placement in &ToolbarPlacement::ALL {
+                for &anchor in &HudAnchor::ALL {
+                    let tb = ToolbarConfig {
+                        placement,
+                        hud_anchor: anchor,
+                        hud_visibility: viewer_protocol::HudVisibility::Always,
+                        hud_auto_hide_ms: 900,
+                        hud_show_info_chip: true,
+                    };
+                    let layout = compute_toolbar_zone(
+                        screen,
+                        metrics,
+                        &tb,
+                        &quick,
+                        sidebar_left,
+                        filmstrip_top,
+                        0.0,
+                        true,
+                        Some("page.png · 100%"),
+                    );
+                    assert!(
+                        layout.zone.bottom() <= 800.0 - DesignTokens::STATUSBAR_HEIGHT + 0.1,
+                        "toolbar bottom overlaps status bar: {:?}",
+                        layout.zone
+                    );
+                    if placement == ToolbarPlacement::Hud {
+                        if let Some(ft) = filmstrip_top {
+                            assert!(
+                                layout.zone.bottom() <= ft + 0.1,
+                                "HUD overlaps overlay filmstrip: {:?}",
+                                layout.zone
+                            );
+                        }
+                        if let Some(sb) = sidebar_left {
+                            assert!(
+                                layout.zone.right() <= sb,
+                                "HUD overlaps sidebar: {:?}",
+                                layout.zone
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }

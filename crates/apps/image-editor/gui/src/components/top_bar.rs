@@ -1,6 +1,6 @@
 //! Editor MenuBar + Customizable Quick Actions (with Pin priority & responsive overflow)
-//! + Appearance & Settings Popover (UI Rule #7: 2-tap toggle, `trigger_rect`, `stay_open_ids`,
-//!   `trailing_check: true`).
+//! + Appearance & Settings Popover (UI Rule #7: 2-tap toggle, `trigger_rect`, `trailing_check: true`,
+//!   auto-close after selecting an option).
 
 use comp_egui_kit::{
     Icon, MenubarItemSpec, PopupMenuEntry, PopupMenuItem, PopupMenuOptions, SegmentOption,
@@ -587,17 +587,6 @@ fn render_appearance_popover(
         }),
     ];
 
-    let stay_open = [
-        "pop-theme-dark",
-        "pop-theme-light",
-        "pop-theme-system",
-        "toggle-layers",
-        "toggle-history",
-        "toggle-rulers",
-        "toggle-guides",
-        "toggle-grid",
-    ];
-
     let out = popup_menu_with_options(
         ctx,
         "editor_appearance_popover",
@@ -606,7 +595,7 @@ fn render_appearance_popover(
         &mut is_open,
         PopupMenuOptions {
             trigger_rect: Some(trigger_rect),
-            stay_open_ids: &stay_open,
+            stay_open_ids: &[],
             trailing_check: true,
         },
     );

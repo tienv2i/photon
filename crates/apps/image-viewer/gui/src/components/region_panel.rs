@@ -316,13 +316,7 @@ fn render_tool_strip(
             PopupMenuOptions {
                 trigger_rect: Some(tr),
                 trailing_check: true,
-                stay_open_ids: &[
-                    "ocr-opt-overlay",
-                    "ocr-opt-fit",
-                    "ocr-opt-live-auto",
-                    "ocr-opt-live-always",
-                    "ocr-opt-live-never",
-                ],
+                stay_open_ids: &[],
             },
         );
         if let Some(clicked_id) = menu_out.clicked_id {

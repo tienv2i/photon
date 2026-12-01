@@ -22,8 +22,9 @@ use fw_protocol::CompanionAppMode;
 use fw_shell::plugin::{ModelDownloadProgress, PluginSettingsHost};
 use viewer_protocol::plugin::VIEWER_HOST_CAPABILITIES;
 use viewer_protocol::{
-    IoModeSetting, StartupOpenMode, StartupWindowFitMode, ToolbarIconSize, ViewerConfig,
-    ViewerQuickActionId, ViewportBackground, WindowInstanceMode,
+    HudAnchor, HudVisibility, IoModeSetting, StartupOpenMode, StartupWindowFitMode,
+    ToolbarIconSize, ToolbarPlacement, ViewerConfig, ViewerQuickActionId, ViewportBackground,
+    WindowInstanceMode,
 };
 
 use crate::ui_prefs::ViewerUiPrefs;
@@ -197,8 +198,8 @@ struct ViewerSettingsDraft {
 
 fn normalized_viewer_cfg(prefs: &ViewerUiPrefs, cfg: &ViewerConfig) -> ViewerConfig {
     let mut out = cfg.clone();
+    prefs.apply_appearance_to(&mut out.appearance);
     out.filmstrip.tile_height_pt = prefs.tile_height_pt.clamp(64, 180);
-    out.appearance.toolbar_icon_size = prefs.toolbar_icon_size;
     out.sanitized()
 }
 
@@ -216,6 +217,8 @@ fn draft_differs_from_live(
         || draft.prefs.viewport_bg != live_prefs.viewport_bg
         || draft.prefs.viewport_custom_rgb != live_prefs.viewport_custom_rgb
         || draft.prefs.use_svg_icons != live_prefs.use_svg_icons
+        || draft.prefs.toolbar_icon_size != live_prefs.toolbar_icon_size
+        || draft.prefs.toolbar != live_prefs.toolbar
         || draft.prefs.hardware_acceleration != live_prefs.hardware_acceleration
         || draft.prefs.anti_aliasing != live_prefs.anti_aliasing;
     appearance_changed
@@ -237,6 +240,7 @@ fn commit_viewer_draft(
     prefs.viewport_custom_rgb = draft.prefs.viewport_custom_rgb;
     prefs.use_svg_icons = draft.prefs.use_svg_icons;
     prefs.toolbar_icon_size = draft.prefs.toolbar_icon_size;
+    prefs.toolbar = draft.prefs.toolbar.sanitized();
     prefs.hardware_acceleration = draft.prefs.hardware_acceleration;
     prefs.anti_aliasing = draft.prefs.anti_aliasing;
     prefs.tile_height_pt = draft.prefs.tile_height_pt.clamp(64, 180);
@@ -504,6 +508,177 @@ pub fn render_settings_dialog(
                             value: Some(format!("{} pt", prefs.toolbar_icon_size.points())),
                         });
                     }
+
+                    ui.add_space(6.0);
+                    section_heading(ui, "Toolbar & HUD");
+                    ui.add_space(4.0);
+
+                    let mut placement_rect = None;
+                    setting_row(ui, "Toolbar Placement", |ui, ctrl_w| {
+                        let opts = [
+                            SegmentOption {
+                                id: "tb-place-top",
+                                label: "Top",
+                                icon: None,
+                                tooltip: "Dock toolbar at top edge",
+                            },
+                            SegmentOption {
+                                id: "tb-place-bottom",
+                                label: "Bottom",
+                                icon: None,
+                                tooltip: "Dock toolbar above bottom status bar",
+                            },
+                            SegmentOption {
+                                id: "tb-place-hud",
+                                label: "HUD",
+                                icon: None,
+                                tooltip: "Floating translucent HUD toolbar pill",
+                            },
+                        ];
+                        let sel = ToolbarPlacement::ALL
+                            .iter()
+                            .position(|&p| p == prefs.toolbar.placement)
+                            .unwrap_or(0);
+                        let res = segmented_control_sized(
+                            ui,
+                            &opts,
+                            sel,
+                            ctrl_w,
+                            DesignTokens::CONTROL_HEIGHT,
+                        );
+                        placement_rect = Some(res.group_rect);
+                        if let Some(idx) = res.clicked_index
+                            && let Some(&next_p) = ToolbarPlacement::ALL.get(idx)
+                        {
+                            prefs.toolbar.placement = next_p;
+                        }
+                    });
+                    semantics.push(ViewportSemanticNode {
+                        id: "settings-toolbar-placement".to_owned(),
+                        role: "radiogroup".to_owned(),
+                        label: "Toolbar Placement".to_owned(),
+                        rect: placement_rect,
+                        enabled: true,
+                        selected: false,
+                        visible: placement_rect.is_some_and(|r| ui.is_rect_visible(r)),
+                        value: Some(prefs.toolbar.placement.label().to_owned()),
+                    });
+
+                    let hud_active = prefs.toolbar.placement == ToolbarPlacement::Hud;
+                    ui.add_enabled_ui(hud_active, |ui| {
+                        let mut anchor_rect = None;
+                        setting_row(ui, "HUD Anchor", |ui, ctrl_w| {
+                            let cb = ComboBox::from_id_salt("viewer_hud_anchor")
+                                .selected_text(prefs.toolbar.hud_anchor.label())
+                                .width(ctrl_w)
+                                .show_ui(ui, |ui| {
+                                    for &anc in &HudAnchor::ALL {
+                                        ui.selectable_value(
+                                            &mut prefs.toolbar.hud_anchor,
+                                            anc,
+                                            anc.label(),
+                                        );
+                                    }
+                                });
+                            anchor_rect = Some(cb.response.rect);
+                        });
+                        semantics.push(ViewportSemanticNode {
+                            id: "select-hud-anchor".to_owned(),
+                            role: "combobox".to_owned(),
+                            label: "HUD Anchor".to_owned(),
+                            rect: anchor_rect,
+                            enabled: hud_active,
+                            selected: false,
+                            visible: anchor_rect.is_some_and(|r| ui.is_rect_visible(r)),
+                            value: Some(prefs.toolbar.hud_anchor.label().to_owned()),
+                        });
+
+                        let mut vis_rect = None;
+                        setting_row(ui, "HUD Visibility", |ui, ctrl_w| {
+                            let vis_opts = [
+                                SegmentOption {
+                                    id: "hud-vis-autohide",
+                                    label: "Auto-hide",
+                                    icon: None,
+                                    tooltip: "Hide HUD after idle delay",
+                                },
+                                SegmentOption {
+                                    id: "hud-vis-always",
+                                    label: "Always",
+                                    icon: None,
+                                    tooltip: "Keep HUD floating pill visible",
+                                },
+                            ];
+                            let sel = HudVisibility::ALL
+                                .iter()
+                                .position(|&v| v == prefs.toolbar.hud_visibility)
+                                .unwrap_or(0);
+                            let res = segmented_control_sized(
+                                ui,
+                                &vis_opts,
+                                sel,
+                                ctrl_w,
+                                DesignTokens::CONTROL_HEIGHT,
+                            );
+                            vis_rect = Some(res.group_rect);
+                            if let Some(idx) = res.clicked_index
+                                && let Some(&next_v) = HudVisibility::ALL.get(idx)
+                            {
+                                prefs.toolbar.hud_visibility = next_v;
+                            }
+                        });
+                        semantics.push(ViewportSemanticNode {
+                            id: "settings-hud-visibility".to_owned(),
+                            role: "radiogroup".to_owned(),
+                            label: "HUD Visibility".to_owned(),
+                            rect: vis_rect,
+                            enabled: hud_active,
+                            selected: false,
+                            visible: vis_rect.is_some_and(|r| ui.is_rect_visible(r)),
+                            value: Some(prefs.toolbar.hud_visibility.label().to_owned()),
+                        });
+
+                        let mut delay_ms = f32::from(prefs.toolbar.hud_auto_hide_ms);
+                        let delay_r = labeled_scrubber(
+                            ui,
+                            &mut delay_ms,
+                            &ScrubberSpec {
+                                id_salt: "viewer_hud_hide_delay",
+                                label: "Auto-hide Delay",
+                                min: 300.0,
+                                max: 5000.0,
+                                default_value: 900.0,
+                                step: 50.0,
+                                decimals: 0,
+                                suffix: " ms",
+                            },
+                        );
+                        prefs.toolbar.hud_auto_hide_ms =
+                            delay_ms.round().clamp(300.0, 5000.0) as u16;
+                        semantics.record_response(
+                            "settings-hud-delay",
+                            "slider",
+                            "Auto-hide Delay",
+                            &delay_r,
+                            false,
+                            Some(format!("{} ms", prefs.toolbar.hud_auto_hide_ms)),
+                        );
+
+                        let chip_r = setting_toggle_row(
+                            ui,
+                            "HUD Info Chip",
+                            &mut prefs.toolbar.hud_show_info_chip,
+                            "Show filename & zoom pill inside HUD",
+                        );
+                        semantics.record_response(
+                            "toggle-hud-info-chip",
+                            "switch",
+                            "HUD Info Chip",
+                            &chip_r,
+                            prefs.toolbar.hud_show_info_chip,
+                            None,
+                        );
+                    });
                 }
                 1 => {
                     section_heading(ui, "Window & Startup");
@@ -1081,6 +1256,14 @@ mod tests {
             .find(|n| n.id == "settings-btn-apply")
             .unwrap();
         assert!(!apply_node.enabled, "Apply must start disabled when clean");
+        let dlg_rect = node_rect(&last_sem, "settings-dialog");
+        let last_tab_rect = node_rect(&last_sem, "settings-tab-4");
+        assert!(
+            last_tab_rect.right() <= dlg_rect.right() - 8.0,
+            "5th Settings tab ({:?}) must fit inside dialog ({:?}) without truncation",
+            last_tab_rect,
+            dlg_rect
+        );
 
         // Restore Default mutates draft ONLY, does NOT save or change live prefs yet
         let restore_pos = node_rect(&last_sem, "settings-btn-restore-default").center();
@@ -1235,5 +1418,49 @@ mod tests {
         );
         assert!(!res_ok.config_changed);
         assert!(!committed_prefs.show_settings_dialog);
+    }
+
+    #[test]
+    fn toolbar_hud_draft_differs_applies_and_restores_defaults() {
+        let mut live_prefs = ViewerUiPrefs::default();
+        let mut live_cfg = ViewerConfig::default();
+        let mut draft = ViewerSettingsDraft {
+            prefs: live_prefs.clone(),
+            config: live_cfg.clone(),
+        };
+        assert!(!draft_differs_from_live(&draft, &live_prefs, &live_cfg));
+
+        for mutate in [
+            Box::new(|d: &mut ViewerSettingsDraft| {
+                d.prefs.toolbar.placement = ToolbarPlacement::Hud;
+            }) as Box<dyn FnOnce(&mut ViewerSettingsDraft)>,
+            Box::new(|d: &mut ViewerSettingsDraft| {
+                d.prefs.toolbar.hud_anchor = HudAnchor::BottomCenter;
+            }),
+            Box::new(|d: &mut ViewerSettingsDraft| {
+                d.prefs.toolbar.hud_visibility = HudVisibility::Always;
+            }),
+            Box::new(|d: &mut ViewerSettingsDraft| {
+                d.prefs.toolbar.hud_auto_hide_ms = 1400;
+            }),
+            Box::new(|d: &mut ViewerSettingsDraft| {
+                d.prefs.toolbar.hud_show_info_chip = true;
+            }),
+        ] {
+            let mut d = draft.clone();
+            mutate(&mut d);
+            assert!(draft_differs_from_live(&d, &live_prefs, &live_cfg));
+        }
+
+        draft.prefs.toolbar = viewer_protocol::ToolbarConfig {
+            placement: ToolbarPlacement::Hud,
+            hud_anchor: HudAnchor::BottomLeft,
+            hud_visibility: HudVisibility::Always,
+            hud_auto_hide_ms: 1500,
+            hud_show_info_chip: true,
+        };
+        commit_viewer_draft(&mut live_prefs, &mut live_cfg, &draft);
+        assert_eq!(live_cfg.appearance.toolbar, draft.prefs.toolbar);
+        assert!(!draft_differs_from_live(&draft, &live_prefs, &live_cfg));
     }
 }

@@ -894,7 +894,7 @@ pub fn render_nav_and_filter_bar(
             PopupMenuOptions {
                 trigger_rect: Some(trig_rect),
                 trailing_check: true,
-                stay_open_ids: &["hdr-toggle-filter", "hdr-show-hidden"],
+                stay_open_ids: &[],
             },
         );
         if let Some(clicked_id) = ov_out.clicked_id {

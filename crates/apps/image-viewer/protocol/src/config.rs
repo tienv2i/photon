@@ -291,6 +291,129 @@ impl ViewportBackground {
     }
 }
 
+/// Placement mode for Viewer's unified quick toolbar.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolbarPlacement {
+    #[default]
+    Top,
+    Bottom,
+    Hud,
+}
+
+impl ToolbarPlacement {
+    pub const ALL: [Self; 3] = [Self::Top, Self::Bottom, Self::Hud];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Top => "Top",
+            Self::Bottom => "Bottom",
+            Self::Hud => "HUD",
+        }
+    }
+}
+
+/// Edge anchor when [`ToolbarPlacement::Hud`] is active.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum HudAnchor {
+    #[default]
+    TopCenter,
+    TopLeft,
+    TopRight,
+    BottomCenter,
+    BottomLeft,
+    BottomRight,
+}
+
+impl HudAnchor {
+    pub const ALL: [Self; 6] = [
+        Self::TopCenter,
+        Self::TopLeft,
+        Self::TopRight,
+        Self::BottomCenter,
+        Self::BottomLeft,
+        Self::BottomRight,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::TopCenter => "Top Center",
+            Self::TopLeft => "Top Left",
+            Self::TopRight => "Top Right",
+            Self::BottomCenter => "Bottom Center",
+            Self::BottomLeft => "Bottom Left",
+            Self::BottomRight => "Bottom Right",
+        }
+    }
+
+    pub const fn is_bottom(self) -> bool {
+        matches!(
+            self,
+            Self::BottomCenter | Self::BottomLeft | Self::BottomRight
+        )
+    }
+
+    pub const fn is_top(self) -> bool {
+        !self.is_bottom()
+    }
+}
+
+/// Auto-hide vs pinned visibility behavior when [`ToolbarPlacement::Hud`] is active.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum HudVisibility {
+    #[default]
+    AutoHide,
+    Always,
+}
+
+impl HudVisibility {
+    pub const ALL: [Self; 2] = [Self::AutoHide, Self::Always];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::AutoHide => "Auto-hide",
+            Self::Always => "Always",
+        }
+    }
+}
+
+fn default_hud_auto_hide_ms() -> u16 {
+    900
+}
+
+/// Toolbar placement & floating HUD options persisted under `appearance.toolbar`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct ToolbarConfig {
+    pub placement: ToolbarPlacement,
+    pub hud_anchor: HudAnchor,
+    pub hud_visibility: HudVisibility,
+    #[serde(default = "default_hud_auto_hide_ms")]
+    pub hud_auto_hide_ms: u16,
+    pub hud_show_info_chip: bool,
+}
+
+impl Default for ToolbarConfig {
+    fn default() -> Self {
+        Self {
+            placement: ToolbarPlacement::Top,
+            hud_anchor: HudAnchor::TopCenter,
+            hud_visibility: HudVisibility::AutoHide,
+            hud_auto_hide_ms: default_hud_auto_hide_ms(),
+            hud_show_info_chip: false,
+        }
+    }
+}
+
+impl ToolbarConfig {
+    pub fn sanitized(mut self) -> Self {
+        self.hud_auto_hide_ms = self.hud_auto_hide_ms.clamp(300, 5000);
+        self
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct AppearanceConfig {
     #[serde(default)]
@@ -313,6 +436,8 @@ pub struct AppearanceConfig {
     pub use_svg_icons: bool,
     #[serde(default)]
     pub toolbar_icon_size: ToolbarIconSize,
+    #[serde(default)]
+    pub toolbar: ToolbarConfig,
     #[serde(default = "default_true")]
     pub hardware_acceleration: bool,
     #[serde(default)]
@@ -332,6 +457,7 @@ impl Default for AppearanceConfig {
             viewport_custom_rgb: default_viewport_bg_rgb(),
             use_svg_icons: false,
             toolbar_icon_size: ToolbarIconSize::default(),
+            toolbar: ToolbarConfig::default(),
             hardware_acceleration: true,
             anti_aliasing: ConfigAntiAliasingMode::Smooth,
         }
@@ -1079,6 +1205,7 @@ impl ViewerConfig {
         self.filmstrip.tile_height_pt = self.filmstrip.tile_height_pt.clamp(64, 180);
         self.appearance.ui_scale_pct = self.appearance.ui_scale_pct.clamp(75, 200);
         self.appearance.font_scale_pct = self.appearance.font_scale_pct.clamp(75, 200);
+        self.appearance.toolbar = self.appearance.toolbar.sanitized();
         self.window.max_screen_pct = self.window.max_screen_pct.clamp(50, 96);
         self.window.min_width_pt = self.window.min_width_pt.clamp(380, 1920);
         self.window.min_height_pt = self.window.min_height_pt.clamp(300, 1440);
@@ -1461,6 +1588,25 @@ mod tests {
         );
         assert_eq!(AppearanceConfig::default().toolbar_icon_size.points(), 24);
         assert!(serde_json::from_str::<ToolbarIconSize>(r#""gigantic""#).is_err());
+
+        let legacy_cfg: ViewerConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy_cfg.appearance.toolbar, ToolbarConfig::default());
+
+        let dirty_hud = ToolbarConfig {
+            placement: ToolbarPlacement::Hud,
+            hud_anchor: HudAnchor::BottomCenter,
+            hud_visibility: HudVisibility::Always,
+            hud_auto_hide_ms: 50,
+            hud_show_info_chip: true,
+        }
+        .sanitized();
+        assert_eq!(dirty_hud.hud_auto_hide_ms, 300);
+        let over = ToolbarConfig {
+            hud_auto_hide_ms: 60_000,
+            ..dirty_hud
+        }
+        .sanitized();
+        assert_eq!(over.hud_auto_hide_ms, 5000);
     }
 
     #[test]

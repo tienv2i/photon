@@ -513,14 +513,7 @@ pub fn render_top_bar(
             PopupMenuOptions {
                 trigger_rect: Some(trig_rect),
                 trailing_check: true,
-                stay_open_ids: &[
-                    "m-view-filter",
-                    "m-view-hidden",
-                    "m-win-quick-access",
-                    "m-win-explorer",
-                    "m-win-preview",
-                    "m-win-info",
-                ],
+                stay_open_ids: &[],
             },
         );
         if let Some(clicked_id) = mb_out.clicked_id {
@@ -783,17 +776,7 @@ pub fn render_top_bar(
             PopupMenuOptions {
                 trigger_rect: Some(trig_rect),
                 trailing_check: true,
-                stay_open_ids: &[
-                    "ws-theme-dark",
-                    "ws-theme-light",
-                    "ws-theme-system",
-                    "ws-panel-qa",
-                    "ws-panel-explorer",
-                    "ws-panel-preview",
-                    "ws-panel-info",
-                    "ws-more-filter",
-                    "ws-more-thumbs",
-                ],
+                stay_open_ids: &[],
             },
         );
         for (id, rect) in &ws_out.item_rects {

@@ -15,7 +15,7 @@ use crate::widgets::{
     setting_dimensions_row, setting_input_action_row, setting_row, setting_toggle_row,
 };
 
-pub const DEFAULT_SETTINGS_WIDTH: f32 = 490.0;
+pub const DEFAULT_SETTINGS_WIDTH: f32 = 620.0;
 
 /// Common GUI presentation preferences shared across Viewer, Manager, and Editor.
 #[derive(Debug, Clone, PartialEq)]

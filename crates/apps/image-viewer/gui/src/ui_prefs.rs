@@ -11,7 +11,7 @@ use comp_egui_kit::{
 use viewer_host::{load_viewer_ui_state, save_viewer_config, save_viewer_ui_state};
 use viewer_protocol::{
     AppearanceConfig, ConfigAntiAliasingMode, ConfigFontChoice, ConfigThemeMode, RegionOcrConfig,
-    ToolbarIconSize, ViewerConfig, ViewerUiState, ViewportBackground,
+    ToolbarConfig, ToolbarIconSize, ViewerConfig, ViewerUiState, ViewportBackground,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -27,6 +27,8 @@ pub struct ViewerUiPrefs {
     pub use_svg_icons: bool,
     /// Toolbar button size in points (durable `appearance.toolbar_icon_size`).
     pub toolbar_icon_size: ToolbarIconSize,
+    /// Toolbar placement & HUD options (`appearance.toolbar`).
+    pub toolbar: ToolbarConfig,
     pub hardware_acceleration: bool,
     pub anti_aliasing: AntiAliasingMode,
     pub window_width: u32,
@@ -79,6 +81,7 @@ impl ViewerUiPrefs {
             viewport_custom_rgb: cfg.appearance.viewport_custom_rgb,
             use_svg_icons: cfg.appearance.use_svg_icons,
             toolbar_icon_size: cfg.appearance.toolbar_icon_size,
+            toolbar: cfg.appearance.toolbar.sanitized(),
             hardware_acceleration: cfg.appearance.hardware_acceleration,
             anti_aliasing: to_kit_aa(cfg.appearance.anti_aliasing),
             window_width: ui_state.window_width.clamp(380, 7680),
@@ -227,8 +230,10 @@ impl ViewerUiPrefs {
         }
     }
 
-    pub fn sync_into_config_and_save(&self, cfg: &mut ViewerConfig, config_path: &Path) {
-        cfg.appearance = AppearanceConfig {
+    /// Write all appearance + toolbar settings onto `cfg.appearance` in one shared place so
+    /// Settings normalization and config saves never drift.
+    pub fn apply_appearance_to(&self, appearance: &mut AppearanceConfig) {
+        *appearance = AppearanceConfig {
             theme_mode: from_kit_theme(self.theme_mode),
             ui_scale_pct: self.ui_scale_pct.clamp(UI_SCALE_PCT_MIN, UI_SCALE_PCT_MAX),
             font_scale_pct: self
@@ -241,9 +246,14 @@ impl ViewerUiPrefs {
             viewport_custom_rgb: self.viewport_custom_rgb,
             use_svg_icons: self.use_svg_icons,
             toolbar_icon_size: self.toolbar_icon_size,
+            toolbar: self.toolbar.sanitized(),
             hardware_acceleration: self.hardware_acceleration,
             anti_aliasing: from_kit_aa(self.anti_aliasing),
         };
+    }
+
+    pub fn sync_into_config_and_save(&self, cfg: &mut ViewerConfig, config_path: &Path) {
+        self.apply_appearance_to(&mut cfg.appearance);
         // OCR & Translate options live in `config.region`; only overlay toggles + languages are
         // staged in prefs so startup discovery stays untouched.
         cfg.region = self.region.clone().sanitized();

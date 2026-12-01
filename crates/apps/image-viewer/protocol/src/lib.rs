@@ -15,12 +15,12 @@ use serde::{Deserialize, Serialize};
 
 pub use config::{
     AppearanceConfig, CacheConfig, ConfigAntiAliasingMode, ConfigFontChoice, ConfigThemeMode,
-    DecodeConfig, FilmstripConfig, FilmstripDiagnostics, IoDiagnostics, IoModeSetting,
-    IoPolicyConfig, LegacyToolbarAlign, ManhwaFitMode, ReaderConfig, RegionOcrConfig,
-    StartupOpenMode, StartupWindowFitMode, ToolbarIconSize, TranslateLivePolicy,
-    VIEWER_CONFIG_VERSION, ViewerCompanionAppsConfig, ViewerConfig, ViewerQuickActionConfig,
-    ViewerQuickActionId, ViewerUiState, ViewerViewMode, ViewportBackground, ViewportDiagnostics,
-    WindowConfig, WindowInstanceMode,
+    DecodeConfig, FilmstripConfig, FilmstripDiagnostics, HudAnchor, HudVisibility, IoDiagnostics,
+    IoModeSetting, IoPolicyConfig, LegacyToolbarAlign, ManhwaFitMode, ReaderConfig,
+    RegionOcrConfig, StartupOpenMode, StartupWindowFitMode, ToolbarConfig, ToolbarIconSize,
+    ToolbarPlacement, TranslateLivePolicy, VIEWER_CONFIG_VERSION, ViewerCompanionAppsConfig,
+    ViewerConfig, ViewerQuickActionConfig, ViewerQuickActionId, ViewerUiState, ViewerViewMode,
+    ViewportBackground, ViewportDiagnostics, WindowConfig, WindowInstanceMode,
 };
 pub use edit::{
     ViewerAlphaMatte, ViewerColorAdjust, ViewerEditOp, ViewerEditRequest, ViewerEditState,

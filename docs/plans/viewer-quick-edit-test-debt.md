@@ -14,8 +14,8 @@
 |---|---|---|
 | L3 dependency gates | `python3 scripts/check_deps.py` | PASS (18 crates) |
 | L3 fmt / clippy / tests | `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` | PASS |
-| L2 unit tests | `cargo test -p comp-egui-kit -p comp-image` (in `photon-framework`) | PASS (60 + 17) |
-| L2 fmt / clippy | `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings` | PASS |
+| L2 unit tests | `cargo test -p comp-egui-kit -p comp-image` | PASS (60 + 17) |
+| L2 fmt / clippy | `cargo clippy --workspace --all-targets -- -D warnings` | PASS |
 | Dev install | `just install-dev viewer --with-headless` | PASS (`target/debug` linked to `~/.local/bin/photon-image-viewer-dev`) |
 | Headless export PNG | `photon-image-viewer-headless-dev <img> --export out.png` | PASS — `1280×960` |
 | Headless export PDF | `--rotate 90 --crop 0.1,0.1,0.5,0.5 --export out.pdf` | PASS — valid 1-page PDF, `MediaBox` present |

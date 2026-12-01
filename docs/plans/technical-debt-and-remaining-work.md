@@ -39,6 +39,13 @@
 | **T12** | Hạ tầng test: `magick`/poppler trong CI, script verify chống cửa sổ bị thu nhỏ | 🟢 Thấp | — | 1–2 ngày |
 | **T13** | Viết lại tài liệu: `README.md` + `README.dev.md` + `docs/` | 🟢 Thấp | — | ✅ xong 2026-12-01 |
 | **T14** | `cargo fmt --all -- --check` **đỏ ở `HEAD`** (13 file / 33 hunk) — thiếu `rustfmt.toml` + ghim toolchain; CI step *Format check* fail | 🔴 Cao (chặn CI) | — | 0.5 ngày (clippy đã sửa ✅; fmt còn nợ) |
+| **T15** | Sửa co giãn `comp-egui-kit::dialogs` + `SizeBinding` + chuẩn hoá `viewer/export_dialog.rs` | 🔴 Cao | — | 2–3 ngày |
+| **T16** | Truy xung đột phím tắt 3 app + `CropDraft`/`crop_xy_row` + Manhwa `Ctrl + Scroll` zoom | 🔴 Cao | T15 (`SizeBinding`) | 2 ngày |
+| **T17** | Sửa lỗi & tinh gọn UI OCR & Translate (`region_panel.rs` + floating clone + `plugin_ui.rs`) | 🔴 Cao | — | 1.5 ngày |
+| **T18** | Thêm `Apply`/`Reset` cho Light & Color (`color_panel.rs`) + `save_edited_in_place` (gộp với **T2**) | 🔴 Cao | T15 (`export_dialog`) | 1–1.5 ngày |
+| **T19** | Đồng bộ Settings 3 app (Editor GPU/MinSize, Manager `Pin`/`Spring`/`Fill`, `CustomFile` font, `"High Quality"`, `Print` action, `To Top`/`To Bottom`, gỡ `ws-more-print`) | 🟡 Vừa | T15 | 2–3 ngày |
+| **T20** | Promote dùng chung L2/L1 (`ThumbnailTexturePool`, `format_bytes`, `CommonUiPrefs`, `StagedSettingsDraft`, Quick Actions Overflow, `VolumeIoGate`, `ThumbKey` LRU, `fw-protocol`/`fw-storage`/`fw-cli`) | 🟡 Vừa | T15, T19 | 4–6 ngày |
+| **T21** | **Cập nhật lại toàn bộ Document & Spec** (`AGENTS.md`, `docs/{COMPONENTS,CLI,CONFIG,ARCHITECTURE,STATE,TEST-REPORT,WALKTHROUGH,HANDOFF}.md`) sau từng đợt | 🔴 Cao (bắt buộc) | Sau mỗi đợt | Liên tục |
 
 ---
 
@@ -251,17 +258,16 @@ công khai (config, CLI, MCP).
 Ngoài ra `docs/COMPONENTS.md` thiếu các L2 mới — nay đã có đủ: `size_binding`, `size_presets`,
 `plugin_ui`, `clamp_dialog_rect` (mục `window_focus` sẽ bổ sung khi T4 xong).
 
-**Kế hoạch liên quan trong `docs/plans/`**
+**Kế hoạch liên quan trong `docs/plans/`** (7 kế hoạch cũ đã xong được lưu trữ tại [`docs/archive/plans/`](../archive/plans))
 
 | Tệp | Trạng thái |
 |---|---|
-| `viewer-plugin-engine-plan.md` | Phase 1 ✅ đã triển khai |
-| `viewer-ocr-translate-plugin-plan.md` | Phase A–J + O ✅ · K/L/M/N còn nợ (T6) |
-| `viewer-quick-edit-test-debt.md` | Nợ test còn mở (T1) |
-| `viewer-toolbar-hud.md` | Phase 1 ✅ · Phase 2 còn nợ (T5) |
-| `wayland-xdg-activation-plan.md` | Chưa triển khai (T4) |
-| `post-phase-9-backlog.md` | Còn nợ `#3` supervisor (T9) |
-| `phase-9-*.md` | ✅ đã triển khai (9A–9E) |
+| [`architecture-settings-and-ux-polish-plan.md`](architecture-settings-and-ux-polish-plan.md) | Hợp nhất từ `photon_architecture_and_settings_plan.md` — mở (**T15–T21**) |
+| [`viewer-ocr-translate-plugin-plan.md`](viewer-ocr-translate-plugin-plan.md) | Phase A–J + O ✅ · K/L/M(còn lại)/N còn nợ (**T6**) |
+| [`viewer-quick-edit-test-debt.md`](viewer-quick-edit-test-debt.md) | Nợ test còn mở (**T1**) |
+| [`viewer-toolbar-hud.md`](viewer-toolbar-hud.md) | Phase 1 ✅ · Phase 2 còn nợ (**T5**) |
+| [`wayland-xdg-activation-plan.md`](wayland-xdg-activation-plan.md) | Chưa triển khai (**T4** — đã cập nhật theo monorepo) |
+| `docs/archive/plans/{photon-project-plan-v6,plan-phase-3,phase-9-*,viewer-plugin-engine-plan,post-phase-9-backlog}.md` | Đã hoàn tất / lưu trữ (`post-phase-9` mục #3 chuyển thành **T9**) |
 
 ---
 
@@ -301,37 +307,63 @@ số diff giữ nguyên 33.
 
 ---
 
-## 4. Đề xuất thứ tự thực hiện
+### T15–T20 — Kế hoạch Kiến trúc, Đồng bộ Settings/Dialog & 6 Nhóm Sửa lỗi UX
 
-```text
-Đợt 0 (chặn CI — 0.5 ngày, làm ngay)
-  T14 (ghim toolchain + format toàn repo + sửa clippy `DesignTokens` ở manager-gui)
+**Nguồn chi tiết**: [`architecture-settings-and-ux-polish-plan.md`](architecture-settings-and-ux-polish-plan.md).
 
-Đợt 1 (đóng nợ đang mở — 1 tuần)
-  T1 → T2 → T3  (Quick Edit/Export/Print, quyết Color & Light, dọn dead code)
-  T12 (siết hạ tầng test song song)
+- **T15**: Sửa co giãn `comp-egui-kit::dialogs` (`id_salt` tách `title`, `ui.set_width` giãn theo `available_width()`, `preferred_size` vs `clamp_dialog_rect`, `Key::Escape`, `dialog_rect`, `color_picker_dialog` clamp), sửa `SizeBinding` (`edit_buf`, lock mặc định), và chuẩn hoá `viewer/export_dialog.rs`.
+- **T16**: Truy xung đột phím tắt 3 app (`ctx.egui_wants_keyboard_input()` ở Viewer, `shortcuts_modal_open` ở Manager, đồng bộ bảng phím tắt, `!shift`/`!alt`, Editor `Plus || Equals`), sửa `CropDraft` (`SizeBinding` không recreate mỗi frame) + `crop_xy_row` (`add_enabled`), và sửa Manhwa `Ctrl + Scroll` zoom (`ScrollArea::both()`, khóa wheel khi giữ Ctrl, zoom-anchored scroll compensation, đồng bộ `[0.2, 6.0]`).
+- **T17**: Sửa lỗi & tinh gọn UI OCR & Translate (`viewer/main.rs` floating clone đánh rơi `region_draft`/`region_params`, nút `"Run"` chết, `preferred_plugin`, lặp `ocr_blocks`, `Queued` hint, bỏ Double Card Chrome, dùng `plugin_ui::param_control` + `segmented_control_sized` + `setting_toggle_row`, rút gọn copy).
+- **T18**: Thêm nút `Apply` & `Reset` cho `color_panel.rs` qua `save_edited_in_place` (`.bak` → ghi đè nguyên tử → reload ảnh) và nối `ViewerColorAdjust` thật khi Export/Print (gộp giải quyết **T2**).
+- **T19**: Đồng bộ Settings 3 app (Editor `GPU Acceleration` + `Min Window Size`, gỡ dead code `open_canvas_bg_picker`, Manager `Pin`/`Spring`/`OrganizerHeight::Fill`, Editor `Spring`/`OrganizerHeight::Fill`, `FontChoice::CustomFile` UI, nhãn `"High Quality"`), kiểm tra `To Top`/`To Bottom`, thêm Quick Action `Print`, gỡ trùng `"ws-more-print"`.
+- **T20**: Promote hạ tầng dùng chung xuống L2/L1 (`ThumbnailTexturePool` cho Viewer, `format_bytes`, `SemanticCollector::push_node`, `CommonUiPrefs`, `StagedSettingsDraft`, Quick Actions Overflow Engine, `PendingDialog` scrim, `VolumeIoGate`, `ThumbKey` RAM LRU + negative cache, `fw-protocol` `CommonAppearanceConfig`, `fw-storage` identity/config helpers, `fw-cli` flags/boilerplate).
 
-Đợt 2 (nền tảng chung — 1–2 tuần)
-  T4 (Wayland activation + gom window_focus lên L2)  →  T5 (Toolbar HUD Phase 2)
+### T21 — Cập nhật lại Document & Spec
 
-Đợt 3 (tính năng lớn — chọn một nhánh)
-  (A) T7a → T7b → T7c → T7d   (Editor tools: giá trị người dùng cao nhất)
-  (B) T6 K → L → M → N        (Viewer OCR/Translate hoàn chỉnh)
-  (C) T9 RFC → Bước B/C/D     (L1 supervisor, mở khoá T8 và worker cô lập)
-
-Đợt 4 (mở rộng nền tảng)
-  T10 → T11 (Windows/GNOME) , T8 (Manager Batch, sau T9)
-```
-
-**Khuyến nghị**: Đợt 1 phải xong trước mọi thứ khác vì đang có script/feature “treo” chưa được
-chứng minh. Sau đó chọn **(A) Editor tools** nếu ưu tiên trải nghiệm người dùng, **(C) L1 supervisor**
-nếu ưu tiên độ bền kiến trúc — vì (C) mở khoá Batch/Plugin workers và plugin isolation.
+Sau khi hoàn tất từng đợt, cập nhật đồng bộ: `AGENTS.md`, `crates/components/AGENTS.md`, `README.md`, `README.dev.md`, `docs/{ARCHITECTURE,CLI,CONFIG,COMPONENTS,STATE,TEST-REPORT,WALKTHROUGH,HANDOFF}.md`, và ledger trong `docs/plans/*`.
 
 ---
 
-## 5. Câu hỏi cần chốt với người dùng
+## 4. Kế hoạch chuẩn hợp nhất & Thứ tự thực hiện (Đã chốt 2026-12-01)
 
-1. T2: nướng màu khi export (A) hay chỉ preview kèm cảnh báo (B)?
-2. Đợt 3: đi **Editor tools**, **OCR/Translate**, hay **L1 supervisor** trước?
-3. Có mở rộng mục tiêu sang **Windows native** ngay (T10–T11) hay giữ Linux-first?
-4. Có tiếp tục chính sách “agent không tự test GUI” (mọi kiểm GUI do user) không?
+> Chi tiết kỹ thuật phần L1/L2 promotion & 6 yêu cầu sửa lỗi UX xem [`architecture-settings-and-ux-polish-plan.md`](architecture-settings-and-ux-polish-plan.md).
+> **Lưu ý bắt buộc (`T21`)**: sau mỗi đợt triển khai, cập nhật lại đồng bộ tài liệu và spec (`AGENTS.md`, `docs/{COMPONENTS,CLI,CONFIG,ARCHITECTURE,STATE,TEST-REPORT,WALKTHROUGH,HANDOFF}.md`).
+
+```text
+Đợt 0 (chuẩn hoá plan & thông CI — làm ngay)
+  - Lưu trữ 7 plan cũ vào docs/archive/plans/ + hợp nhất plan mới (T15–T21)
+  - T14 (ghim rust-toolchain.toml + CI + 1 commit style: format toàn repo)
+
+Đợt 1 (L2 nền + sửa toàn bộ lỗi UI/UX/Export/Shortcuts/Color — 1–1.5 tuần)
+  - T15 (L2 modal_dialog*, SizeBinding, color_picker_dialog + Viewer export_dialog.rs)
+  - T4  (Wayland xdg_activation_v1 + gom window_focus lên L2 cho cả 3 app)
+  - T19 (đồng bộ Settings 3 app + Quick Actions Spring/Pin/Fill + Print action + To Top/Bottom)
+  - T18 + T2 (Color & Light Apply/Reset + save_edited_in_place + nướng màu khi Export)
+  - T17 (OCR & Translate UI/state fixes + tinh gọn copy)
+  - T16 (phím tắt 3 app + CropDraft/crop_xy_row + Manhwa Ctrl+Scroll zoom)
+  - T3 (dọn dead code EditTool::Transform) → T1 (verify_viewer_*.py) → T12 (CI magick + guard)
+
+Đợt 2 (Viewer HUD & Promote L2/L1 dùng chung — 1 tuần)
+  - T5  (Viewer Toolbar HUD Phase 2: Bottom/HUD, 0 idle repaint, collision clamp)
+  - T20 (ThumbnailTexturePool Viewer, format_bytes, CommonUiPrefs, StagedSettingsDraft,
+         Overflow Engine, VolumeIoGate, ThumbKey LRU, fw-protocol/fw-storage/fw-cli)
+
+Đợt 3 (tính năng & kiến trúc lớn)
+  - T7  (Editor Post-9E Tools: T7a Marquee/Crop → T7b Brush/Eraser → T7c Gradient/Eyedropper → T7d Text/Shape)
+  - T6  (Viewer OCR/Translate Phase K → L → M → N)
+  - T9  (L1 Supervisor RFC → Bước B/C/D) → T8 (Manager Batch & Plugins)
+
+Đợt 4 (mở rộng nền tảng & chốt tài liệu/spec)
+  - T10 (Windows IPC not(unix)) → T11 (GNOME Shell thật + Windows native)
+  - T21 (chốt tài liệu/spec, archive_walkthrough.py, bump_version.py)
+```
+
+---
+
+## 5. Quyết định đã chốt với người dùng (2026-12-01)
+
+1. **Plan cũ**: chuyển 7 tệp đã hoàn thành sang `docs/archive/plans/`; nhập plan mới thành `T15–T21`.
+2. **T14 & Quy tắc UI 10–13**: triển khai ngay ở Đợt 0 (tách commit `style:`), bổ sung Quy tắc 10–13 vào `AGENTS.md`.
+3. **T2 + T18**: **nướng màu** `Color & Light` qua `Apply` (`save_edited_in_place` + `.bak`) và `Export`/`Print`.
+4. **Đồng bộ Settings**: bật đủ `GPU Acceleration` + `Min Window Size` cho Editor, `Pin`/`Spring`/`Fill` cho Manager/Editor, `FontChoice::CustomFile` UI cho cả 3 app.
+5. **Kiểm chứng GUI**: cho phép agent chạy các script `verify_*.py` tự động trong phiên này; mọi bước cần cập nhật lại document & spec (`T21`).

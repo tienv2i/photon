@@ -15,6 +15,7 @@
    - **Theme & Token đồng nhất**: Mọi nút, toolbar, panel, popover/modal lấy màu từ `PaletteTokens` và kích thước từ `DesignTokens` (không hardcode màu lệch tone hay làm biến dạng độ tương phản Dark/Light).
    - **Anti-Double-Scaling**: Bảo toàn 4 bất biến DPI cho GNOME Wayland/X11, KDE Plasma và Windows. Không cộng dồn `Style.text_styles` giữa các frame.
    - **Zero Font-Cache Startup**: Giữ mặc định `FontSourcePolicy::BuiltinNotoOnly` (nhúng duy nhất `NotoSans-Regular.ttf`, `0 ms` quét font hệ thống); giữ `CustomFontFiles` và optional feature `system-fonts` sẵn sàng.
+   - **Luật UI 10–13 cho Dialog & Settings Shell (`AGENTS.md` §4)**: `modal_dialog*` và `settings_dialog` phải tách `id_salt` ổn định khỏi `title`, hỗ trợ `Key::Escape` theo thứ tự layering, trả `dialog_rect: Option<Rect>` thật từ `area_rect(win_id)`, giãn nội dung theo `available_width()` khi kéo rộng, giữ `preferred_size` riêng khỏi `clamp_dialog_rect`, đồng bộ `.with_enabled(can_confirm)` với `ui-tree`, và bọc `color_picker_dialog` bằng `clamp_dialog_rect`.
 
 3. **Data & Media Components (`comp-image`, `comp-dir-scan`, `comp-open`)**:
    - **`comp-image`**: Luôn kiểm tra `DecodeLimits` (`max_file_bytes`, `max_dimension`, `max_pixels`) trước khi cấp phát đệm pixel; xử lý chuẩn EXIF Orientation (`1..=8`); cô lập codec nặng như `HEIC/HEIF/HIF` qua lazy `dlopen("libheif.so.1")` (`0.00 ms` chi phí khi không mở `.heic`).

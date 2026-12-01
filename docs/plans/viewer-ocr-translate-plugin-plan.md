@@ -1,13 +1,13 @@
 # Plan — Viewer OCR & Translate Region Plugin
 
-> **Trạng thái**: **Đã triển khai A–J** (framework A–D tại `photon-framework#87af633`/`#8b03e39`/`#2a9a67a`; Viewer E–J trên nhánh `feat/viewer-plugin-engine`). **K/L/N còn tiếp** — ghi ngày `2026-11-30`.
+> **Trạng thái**: **Đã triển khai A–J + O** (O4 bump để lại cho bước phát hành). **K/L/M(phần còn lại)/N còn tiếp** — hợp nhất vào backlog `T6` của [`technical-debt-and-remaining-work.md`](technical-debt-and-remaining-work.md). UI/state cleanup hiện thời theo [`architecture-settings-and-ux-polish-plan.md`](architecture-settings-and-ux-polish-plan.md) Yêu cầu 5.
 >
-> **Bằng chứng hiện có**: `just check` PASS, `scripts/verify_viewer_ocr_translate.py` PASS, `verify_phase5_glow_tiled_lod.py` PASS, `docs/TEST-REPORT.md` §11 (dòng Plugin Engine). Các mục cần WM/GPU thật đánh dấu `[manual]`.
-> **Phạm vi**: `photon-framework` (hợp đồng trong `fw-protocol`, discovery/process trong `fw-shell`, UI trong `comp-egui-kit`) và `crates/apps/image-viewer/*`.
+> **Bằng chứng hiện có**: `just check` (dep/clippy/test) PASS, `scripts/verify_viewer_ocr_translate.py` PASS, `verify_phase5_glow_tiled_lod.py` PASS, `docs/TEST-REPORT.md` §11.
+> **Phạm vi**: `crates/framework/{fw-protocol,fw-shell}`, `crates/components/comp-egui-kit`, và `crates/apps/image-viewer/*` (monorepo in-repo).
 > **Liên quan**:
-> - [`viewer-plugin-engine-plan.md`](viewer-plugin-engine-plan.md) — Phase 1 Plugin Engine tổng quát.
+> - [`../archive/plans/viewer-plugin-engine-plan.md`](../archive/plans/viewer-plugin-engine-plan.md) — Phase 1 Plugin Engine tổng quát (đã xong, lưu trữ).
 > - [`viewer-toolbar-hud.md`](viewer-toolbar-hud.md) — HUD toolbar, **không phụ thuộc** plan này.
-> - [`post-phase-9-backlog.md`](post-phase-9-backlog.md) — backlog L1 process supervisor.
+> - [`technical-debt-and-remaining-work.md`](technical-debt-and-remaining-work.md) — backlog tổng hợp (`T6`, `T9`, `T17`).
 
 ---
 
@@ -130,7 +130,7 @@ Viewer Canvas
 
 | Tầng | Module / file | Trách nhiệm |
 |---|---|---|
-| L1 | `photon-framework/crates/framework/{fw-protocol,fw-shell}` | manifest/contract trong `fw-protocol::plugin`, discovery/process runner trong `fw-shell::plugin` |
+| L1 | `crates/framework/{fw-protocol,fw-shell}` | manifest/contract trong `fw-protocol::plugin`, discovery/process runner trong `fw-shell::plugin` |
 | L2 | `comp-egui-kit::plugin_ui` | form tham số, catalog row, progress row, result card |
 | L3 protocol | `viewer-protocol/src/{lib,config}.rs` | command/state/config region OCR |
 | L3 core | `viewer-core/src/region_*.rs` | snapshot store, job coordinator, capability adapter |

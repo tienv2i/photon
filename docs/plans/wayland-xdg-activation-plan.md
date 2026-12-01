@@ -11,19 +11,19 @@ Wayland chặn các ứng dụng tự gọi `focus_window()` / `set_minimized(fa
 1. **Bên gọi (Source — đang focus)**: Gọi `xdg_activation_v1.get_activation_token()`, gắn `set_surface(source_wl_surface)` (và `set_app_id` nếu có), gọi `commit()`, chờ sự kiện `xdg_activation_token_v1.done(token)`.
 2. **Bên nhận (Target)**: Nhận `token` qua biến môi trường `XDG_ACTIVATION_TOKEN` (khi spawn mới hoặc chuyển tiếp qua IPC `open-or-forward` / `ActivateWindow`), rồi gọi `xdg_activation_v1.activate(token, target_wl_surface)`.
 
-### 1.2 Hiện trạng trong `photon` & `photon-framework`
+### 1.2 Hiện trạng trong `photon` (Monorepo L1 + L2 + L3)
 - **Đã có phía nhận (`activate`) ở Viewer & Manager (nhưng bị trùng lặp)**:
   - `crates/apps/image-viewer/gui/src/window_focus.rs` và `crates/apps/image-manager/gui/src/window_focus.rs` chứa code gần như giống hệt nhau (`WindowFocusHelper`, `WaylandActivator`, `PendingActivationTokenSlot`).
 - **Thiếu phía nhận (`activate`) ở Editor**:
   - `image-editor/protocol`, `host`, `core` đã hỗ trợ `EditorCommand::ActivateWindow { activation_token }`, nhưng `crates/apps/image-editor/gui/src/main.rs` trong `focus_hook` hiện đang bỏ qua `_token` và chưa dùng `WindowFocusHelper`.
 - **Thiếu phía xin cấp token (`get_activation_token`) ở cả 3 app**:
-  - `comp_egui_kit::launch_companion_app` (`photon-framework/crates/components/comp-egui-kit/src/dialogs/system.rs`) chưa nhận/truyền `XDG_ACTIVATION_TOKEN` vào `Command::env(...)`, và chưa app nào xin token từ `wl_surface` đang focus trước khi gọi companion app (`Manager -> Viewer/Editor`, `Viewer -> BackToManager/Editor`, `Editor -> Viewer/Manager`).
+  - `comp_egui_kit::launch_companion_app` (`crates/components/comp-egui-kit/src/dialogs/system.rs`) chưa nhận/truyền `XDG_ACTIVATION_TOKEN` vào `Command::env(...)`, và chưa app nào xin token từ `wl_surface` đang focus trước khi gọi companion app (`Manager -> Viewer/Editor`, `Viewer -> BackToManager/Editor`, `Editor -> Viewer/Manager`).
 
 ### 1.3 Phân bổ trách nhiệm L1 / L2 / L3 (Tối ưu & Đúng ranh giới)
 | Tầng | Crate | Trách nhiệm | Lý do |
 |---|---|---|---|
 | **L1** | `fw-automation`, `fw-shell` | Không chứa code Wayland/GUI; giữ `activation_token: Option<String>` thuần metadata | Tuân thủ `0%` GUI ở L1 (`check_deps.py`) |
-| **L2** | `comp-egui-kit` (`photon-framework`) | Sở hữu `WindowFocusHelper`, `WaylandActivation` (cả **mint token** & **activate token**), và truyền `XDG_ACTIVATION_TOKEN` trong `launch_companion_app` | Loại bỏ trùng lặp Viewer/Manager, dùng chung cho Editor; chỉ dùng `raw-window-handle` + `wayland-client` trên `cfg(unix)`, **không kéo `eframe`/`winit`** vào `comp-egui-kit` |
+| **L2** | `comp-egui-kit` | Sở hữu `WindowFocusHelper`, `WaylandActivation` (cả **mint token** & **activate token**), và truyền `XDG_ACTIVATION_TOKEN` trong `launch_companion_app` | Loại bỏ trùng lặp Viewer/Manager, dùng chung cho Editor; chỉ dùng `raw-window-handle` + `wayland-client` trên `cfg(unix)`, **không kéo `eframe`/`winit`** vào `comp-egui-kit` |
 | **L3** | `image-{viewer,manager,editor}/gui` | Gọi `focus_helper.request_activation_token(...)` khi cửa sổ đang focus trước lúc gọi companion app; dùng `WindowFocusHelper` khi nhận `ActivateWindow` | Giữ L3 mỏng, chỉ nối `frame.winit_window()` với L2 |
 
 ---
@@ -48,10 +48,10 @@ Wayland chặn các ứng dụng tự gọi `focus_window()` / `set_minimized(fa
 
 ## 3. Kế hoạch Thay đổi Chi tiết
 
-### Bước 1: `photon-framework` (L2 — `comp-egui-kit`)
+### Bước 1: L2 (`crates/components/comp-egui-kit`)
 
-1. **`photon-framework/Cargo.toml` & `crates/components/comp-egui-kit/Cargo.toml`**:
-   - Thêm workspace deps (nếu chưa có): `raw-window-handle`, `wayland-client = "0.31"`, `wayland-protocols = { version = "0.32", default-features = false, features = ["client", "staging"] }`.
+1. **`Cargo.toml` & `crates/components/comp-egui-kit/Cargo.toml`**:
+   - Kiểm tra/bổ sung workspace deps: `raw-window-handle`, `wayland-client`, `wayland-protocols` (`client`, `staging`).
    - Trong `comp-egui-kit/Cargo.toml`:
      - `[dependencies]`: `raw-window-handle = { workspace = true }`
      - `[target.'cfg(all(unix, not(any(target_os = "macos", target_os = "android", target_os = "ios", target_os = "redox"))))'.dependencies]`: `wayland-client`, `wayland-protocols`.
@@ -88,14 +88,14 @@ Wayland chặn các ứng dụng tự gọi `focus_window()` / `set_minimized(fa
    - Trong `BuiltInSibling` và `Custom` (và `SystemDefault` qua env của `Command` nếu phù hợp): nếu `activation_token` khác rỗng, gắn `cmd.env("XDG_ACTIVATION_TOKEN", token)`.
    - Viết unit test cho helper gắn env (hoặc cấu hình command).
 
-4. **Kiểm chứng `photon-framework`**:
-   - Chạy `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`.
+4. **Kiểm chứng L2**:
+   - Chạy `cargo test -p comp-egui-kit` và `python3 scripts/check_deps.py`.
 
 ---
 
-### Bước 2: `photon` (L3 — `image-viewer`, `image-manager`, `image-editor`)
+### Bước 2: L3 (`image-viewer`, `image-manager`, `image-editor`)
 
-> Bật tạm `[patch."https://github.com/tienv2i/photon-framework.git"]` trong `.cargo/config.toml` khi phát triển song song.
+> Làm thẳng trên cùng workspace monorepo (không bật `[patch]` hay push cross-repo).
 
 1. **Dọn trùng lặp ở `image-viewer/gui` & `image-manager/gui`**:
    - Xoá `crates/apps/image-viewer/gui/src/window_focus.rs` và `crates/apps/image-manager/gui/src/window_focus.rs`.
@@ -117,15 +117,14 @@ Wayland chặn các ứng dụng tự gọi `focus_window()` / `set_minimized(fa
 
 ---
 
-### Bước 3: Đồng bộ Git Cross-Repo & Kiểm chứng Cuối
+### Bước 3: Kiểm chứng Cuối & Cập nhật Tài liệu
 
-1. Commit & push `photon-framework` lên `origin/main`.
-2. Tắt `[patch]` trong `/home/huynhat/Projects/photon/.cargo/config.toml`, chạy `cargo update -p comp-egui-kit` để khóa `Cargo.lock` theo commit mới nhất của `photon-framework`.
-3. Chạy đầy đủ cổng kiểm chứng ở `photon`:
+1. Chạy đầy đủ cổng kiểm chứng:
    - `just check`
    - `just build viewer --with-headless && just build manager --with-headless && just build editor --with-headless`
    - Chạy script verify liên quan (`verify_e2e_and_bench.py`, `verify_phase6_ux_reader_modes.py`, `verify_phase7_manager.py`, `verify_phase9_editor.py`).
-4. **Kiểm chứng thủ công trên KDE Plasma Wayland**:
+2. Cập nhật `docs/COMPONENTS.md` (mục `window_focus` & `launch_companion_app_with_activation`), `docs/STATE.md`, `docs/TEST-REPORT.md`.
+3. **Kiểm chứng thủ công / thực tế trên KDE Plasma Wayland**:
    - Mở sẵn `photon-image-viewer` và `photon-image-editor` (để bị che bởi `photon-image-manager`).
    - Từ `photon-image-manager` đang focus, mở ảnh sang Viewer (và sang Editor) -> xác nhận cửa sổ đích **nổi lên và nhận focus trực tiếp** trên Wayland.
    - Từ Viewer đang focus, bấm **Back to Manager** -> xác nhận `photon-image-manager` nổi lên và nhận focus.

@@ -9,13 +9,15 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use comp_image::{
-    ColorAdjustLut, ColorAdjustParams, EditResample, EditTransform, PdfPage, PdfPageLayout,
-    apply_edits, encode_image_rgba8, encode_rgba8_pdf,
+    ColorAdjustLut, ColorAdjustParams, EditResample, EditTransform, EncodeImageOptions, PdfPage,
+    PdfPageLayout, PngCompression, PngFilter, TiffCompression, apply_edits,
+    encode_image_rgba8_with_options, encode_rgba8_pdf,
 };
 use viewer_protocol::{
     ViewerColorAdjust, ViewerEditOp, ViewerEditRequest, ViewerEditState, ViewerExportFormat,
-    ViewerExportJournalEntry, ViewerExportRequest, ViewerExportResult, ViewerPdfFit,
-    ViewerPdfLayout, ViewerPrintDestination, ViewerPrintRequest, ViewerResample,
+    ViewerExportJournalEntry, ViewerExportOptions, ViewerExportRequest, ViewerExportResult,
+    ViewerPdfFit, ViewerPdfLayout, ViewerPngCompression, ViewerPngFilter, ViewerPrintDestination,
+    ViewerPrintRequest, ViewerResample, ViewerTiffCompression,
 };
 
 /// Hard ceiling for a single exported image (`512 MiB` of RGBA8).
@@ -254,6 +256,37 @@ pub fn pdf_layout_of(layout: &ViewerPdfLayout) -> PdfPageLayout {
     }
 }
 
+fn codec_options_of(quality: u8, options: &ViewerExportOptions) -> EncodeImageOptions {
+    let options = options.sanitized();
+    EncodeImageOptions {
+        jpeg_quality: quality.clamp(10, 100),
+        alpha_matte: options.alpha_matte.rgb(),
+        png_compression: match options.png_compression {
+            ViewerPngCompression::Default => PngCompression::Default,
+            ViewerPngCompression::Fast => PngCompression::Fast,
+            ViewerPngCompression::Best => PngCompression::Best,
+            ViewerPngCompression::Uncompressed => PngCompression::Uncompressed,
+        },
+        png_filter: match options.png_filter {
+            ViewerPngFilter::Adaptive => PngFilter::Adaptive,
+            ViewerPngFilter::Paeth => PngFilter::Paeth,
+            ViewerPngFilter::Sub => PngFilter::Sub,
+            ViewerPngFilter::Up => PngFilter::Up,
+            ViewerPngFilter::Avg => PngFilter::Avg,
+            ViewerPngFilter::NoFilter => PngFilter::NoFilter,
+        },
+        tiff_compression: match options.tiff_compression {
+            ViewerTiffCompression::Uncompressed => TiffCompression::Uncompressed,
+            ViewerTiffCompression::Lzw => TiffCompression::Lzw,
+            ViewerTiffCompression::Deflate => TiffCompression::Deflate,
+            ViewerTiffCompression::Packbits => TiffCompression::Packbits,
+        },
+        include_alpha: options.include_alpha,
+        pnm_ascii: options.pnm_ascii,
+        ico_max_size: options.ico_max_size,
+    }
+}
+
 /// Encode already-rendered pixels into the requested container format.
 pub fn encode_export(
     width: u32,
@@ -261,6 +294,7 @@ pub fn encode_export(
     rgba8: &[u8],
     format: ViewerExportFormat,
     quality: u8,
+    options: &ViewerExportOptions,
     layout: &ViewerPdfLayout,
 ) -> Result<Vec<u8>, String> {
     if format.is_pdf() {
@@ -275,7 +309,9 @@ pub fn encode_export(
             Some("Photon Viewer export"),
         );
     }
-    encode_image_rgba8(rgba8, width, height, format.extension(), quality).map_err(|e| e.to_string())
+    let codec_opts = codec_options_of(quality, options);
+    encode_image_rgba8_with_options(rgba8, width, height, format.extension(), &codec_opts)
+        .map_err(|e| e.to_string())
 }
 
 /// Write `bytes` to `path` atomically (`<path>.tmp` + rename) and return the byte count.
@@ -323,6 +359,7 @@ pub fn export_image(
         &rgba8,
         format,
         request.quality,
+        &request.options,
         &request.layout,
     )?;
     let written = write_export_file(&path, &bytes)?;
@@ -343,6 +380,43 @@ pub fn export_image(
         checksum: ViewerExportResult::checksum_for(format, width, height, &edit_ops),
         edit_ops,
     })
+}
+
+/// Backup `path` to `<path>.bak` (only when `.bak` does not already exist so the true original is
+/// preserved across multiple saves) and overwrite `path` atomically with the edited pixels.
+pub fn save_edited_in_place(
+    source: &EditSource,
+    path: &Path,
+    ops: &[ViewerEditOp],
+) -> Result<(u32, u32), String> {
+    let format = ViewerExportFormat::try_from_raster_path(path).ok_or_else(|| {
+        "in-place save is only supported for raster export formats".to_owned()
+    })?;
+    let request = ViewerEditRequest {
+        ops: ops.to_vec(),
+        include_view_transform: true,
+        include_color_adjust: false,
+        color: None,
+    };
+    let (width, height, rgba8) = render_edited(source, &request, None)?;
+    let bytes = encode_export(
+        width,
+        height,
+        &rgba8,
+        format,
+        94,
+        &ViewerExportOptions::default(),
+        &ViewerPdfLayout::default(),
+    )?;
+
+    let mut bak_os = path.as_os_str().to_os_string();
+    bak_os.push(".bak");
+    let bak_path = PathBuf::from(bak_os);
+    if !bak_path.exists() {
+        std::fs::copy(path, &bak_path).map_err(|e| format!("failed to backup original: {e}"))?;
+    }
+    write_export_file(path, &bytes)?;
+    Ok((width, height))
 }
 
 /// Export several playlist items into a single multi-page PDF.
@@ -696,6 +770,7 @@ mod tests {
                 path: png_path.to_string_lossy().into_owned(),
                 format: ViewerExportFormat::Png,
                 quality: 90,
+                options: ViewerExportOptions::default(),
                 layout: ViewerPdfLayout::default(),
                 edits: ViewerEditRequest::default(),
             },
@@ -715,6 +790,7 @@ mod tests {
                 path: pdf_path.to_string_lossy().into_owned(),
                 format: ViewerExportFormat::Png, // extension wins
                 quality: 90,
+                options: ViewerExportOptions::default(),
                 layout: ViewerPdfLayout::default(),
                 edits: ViewerEditRequest::default(),
             },
@@ -730,6 +806,7 @@ mod tests {
                 path: tmp.join("out.jpg").to_string_lossy().into_owned(),
                 format: ViewerExportFormat::Jpeg,
                 quality: 90,
+                options: ViewerExportOptions::default(),
                 layout: ViewerPdfLayout::default(),
                 edits: ViewerEditRequest::default(),
             },
@@ -805,6 +882,7 @@ mod tests {
                     path: "   ".to_owned(),
                     format: ViewerExportFormat::Png,
                     quality: 90,
+                    options: ViewerExportOptions::default(),
                     layout: ViewerPdfLayout::default(),
                     edits: ViewerEditRequest::default(),
                 },

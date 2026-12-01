@@ -1839,14 +1839,14 @@ impl AppCore for ViewerCore {
             }
             ViewerCommand::ApplyEdits { request } => {
                 let sanitized = request.sanitized();
-                if sanitized.ops.is_empty() && self.state.edit.stack.is_empty() {
+                if sanitized.ops.is_empty() {
                     return CommandResponse::failed(
                         envelope.id,
                         self.state.revision,
                         ProtocolError::new(ERR_INVALID_REQUEST, "edit stack is empty"),
                     );
                 }
-                self.state.edit.stack = sanitized.ops;
+                self.state.edit.stack.extend(sanitized.ops);
                 self.state.edit.redo.clear();
                 self.refresh_edit_state();
                 let mut resp = CommandResponse::completed(envelope.id, self.state.revision);
@@ -1889,6 +1889,74 @@ impl AppCore for ViewerCore {
                     CommandResponse::accepted(envelope.id, self.state.revision, "edits-reset");
                 resp.data = Some(serde_json::json!({ "edit": self.state.edit }));
                 resp
+            }
+            ViewerCommand::SaveEditedInPlace => {
+                let Some(source) = self.edit_source() else {
+                    return CommandResponse::failed(
+                        envelope.id,
+                        self.state.revision,
+                        ProtocolError::new(ERR_NOT_READY, "image content is not ready"),
+                    );
+                };
+                let Some(path_str) = self.state.current_path.clone() else {
+                    return CommandResponse::failed(
+                        envelope.id,
+                        self.state.revision,
+                        ProtocolError::new(ERR_NOT_READY, "no active file"),
+                    );
+                };
+                let path = PathBuf::from(&path_str);
+                if VirtualEntryRef::is_virtual(&path) {
+                    return CommandResponse::failed(
+                        envelope.id,
+                        self.state.revision,
+                        ProtocolError::new(
+                            ERR_INVALID_REQUEST,
+                            "cannot overwrite archive/PDF entry in place",
+                        ),
+                    );
+                }
+                if self.state.edit.stack.is_empty()
+                    && self.state.rotation_deg == 0
+                    && !self.state.flip_h
+                    && !self.state.flip_v
+                {
+                    return CommandResponse::failed(
+                        envelope.id,
+                        self.state.revision,
+                        ProtocolError::new(ERR_INVALID_REQUEST, "no pending edits to save"),
+                    );
+                }
+                match edit::save_edited_in_place(&source, &path, &self.state.edit.stack) {
+                    Ok((w, h)) => {
+                        self.state.edit.stack.clear();
+                        self.state.edit.redo.clear();
+                        self.state.rotation_deg = 0;
+                        self.state.flip_h = false;
+                        self.state.flip_v = false;
+                        self.refresh_edit_state();
+                        if let Some(idx) = self.state.current_index
+                            && let Some(entry) = self.entries.get(idx).cloned()
+                        {
+                            self.schedule_decode(&entry);
+                        }
+                        let mut resp =
+                            CommandResponse::completed(envelope.id, self.state.revision);
+                        resp.message = Some(format!("saved:{path_str} ({w}x{h})"));
+                        resp.data = Some(serde_json::json!({
+                            "path": path_str,
+                            "width": w,
+                            "height": h,
+                            "edit": self.state.edit,
+                        }));
+                        resp
+                    }
+                    Err(message) => CommandResponse::failed(
+                        envelope.id,
+                        self.state.revision,
+                        ProtocolError::new("io_error", message),
+                    ),
+                }
             }
             ViewerCommand::ExportImage { request } => {
                 let Some(source) = self.edit_source() else {
@@ -2898,7 +2966,9 @@ mod tests {
 
     #[test]
     fn export_requests_always_include_the_committed_stack() {
-        use viewer_protocol::{ViewerEditOp, ViewerExportFormat, ViewerPdfLayout, ViewerResample};
+        use viewer_protocol::{
+            ViewerEditOp, ViewerExportFormat, ViewerExportOptions, ViewerPdfLayout, ViewerResample,
+        };
 
         let mut handle = ViewerCore::new(DecodeLimits::default(), SharedFrameStore::new(), None);
         handle.state.edit.stack = vec![
@@ -2911,6 +2981,7 @@ mod tests {
             path: "/tmp/out.png".to_owned(),
             format: ViewerExportFormat::Png,
             quality: 90,
+            options: ViewerExportOptions::default(),
             layout: ViewerPdfLayout::default(),
             edits: ViewerEditRequest {
                 ops: vec![ViewerEditOp::Crop {
@@ -2944,6 +3015,7 @@ mod tests {
             path: "/tmp/out.png".to_owned(),
             format: ViewerExportFormat::Png,
             quality: 90,
+            options: ViewerExportOptions::default(),
             layout: ViewerPdfLayout::default(),
             edits: ViewerEditRequest::default(),
         };
@@ -2980,6 +3052,7 @@ mod tests {
             path: "/tmp/out.png".to_owned(),
             format: ViewerExportFormat::Png,
             quality: 90,
+            options: ViewerExportOptions::default(),
             layout: ViewerPdfLayout::default(),
             edits: ViewerEditRequest::default(),
         });

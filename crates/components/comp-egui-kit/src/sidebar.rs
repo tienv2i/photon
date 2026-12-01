@@ -485,7 +485,7 @@ pub fn sidebar_container(
         top_inset_pt,
         bottom_inset_pt,
         default_width_pt,
-        235.0..=400.0,
+        268.0..=420.0,
         add_panels,
     )
 }
@@ -1594,7 +1594,7 @@ fn render_panel_card(
                     ],
                     Stroke::new(1.0, pal.border),
                 );
-                let mut scroll = ScrollArea::both()
+                let mut scroll = ScrollArea::vertical()
                     .id_salt(("photon_panel_body", spec.id, *active_tab))
                     .auto_shrink([false, min_body_h.is_none()]);
                 if let Some(min_bh) = min_body_h {

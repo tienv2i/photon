@@ -988,10 +988,18 @@ pub struct PopupMenuItem<'a> {
     pub active: bool,
 }
 
-/// Entry in a [`popup_menu`] list (clickable command item, horizontal divider, or inline segmented control).
+/// Entry in a [`popup_menu`] list (clickable command item, nested submenu, horizontal divider,
+/// or inline segmented control).
 #[derive(Debug, Clone, Copy)]
 pub enum PopupMenuEntry<'a> {
     Item(PopupMenuItem<'a>),
+    Submenu {
+        id: &'a str,
+        label: &'a str,
+        icon: Option<Icon>,
+        enabled: bool,
+        items: &'a [PopupMenuEntry<'a>],
+    },
     Segmented {
         items: &'a [SegmentOption<'a>],
         selected: usize,
@@ -1101,11 +1109,117 @@ pub fn popup_menu_with_options(
         return PopupMenuOutcome::default();
     }
 
+    let submenu_id_key = egui::Id::unique(("photon_popup_submenu_id", id_salt));
+    let submenu_rect_key = egui::Id::unique(("photon_popup_submenu_rect", id_salt));
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         *open = false;
+        ctx.data_mut(|d| {
+            d.remove::<String>(submenu_id_key);
+            d.remove::<Rect>(submenu_rect_key);
+        });
         return PopupMenuOutcome::default();
     }
 
+    let prev_sub_id: Option<String> = ctx.data(|d| d.get_temp(submenu_id_key));
+    let prev_sub_rect: Option<Rect> = ctx.data(|d| d.get_temp(submenu_rect_key));
+    let ptr_pos = ctx.input(|i| i.pointer.hover_pos().or(i.pointer.interact_pos()));
+    let ptr_in_prev_sub = prev_sub_rect.is_some_and(|sr| ptr_pos.is_some_and(|p| sr.contains(p)));
+
+    let (mut outcome, menu_rect, active_sub) = render_popup_menu_panel(
+        ctx,
+        id_salt,
+        anchor_pos,
+        entries,
+        options,
+        prev_sub_id.as_deref(),
+        ptr_in_prev_sub,
+        None,
+    );
+
+    let mut sub_rect_now: Option<Rect> = None;
+    if let Some((sub_id, row_rect, sub_items)) = active_sub {
+        ctx.data_mut(|d| d.insert_temp(submenu_id_key, sub_id.clone()));
+        let sub_salt = format!("{id_salt}__sub__{sub_id}");
+        let sub_anchor = Pos2::new(row_rect.right() - 2.0, row_rect.top() - 4.0);
+        let (sub_out, sub_rect, _) = render_popup_menu_panel(
+            ctx,
+            &sub_salt,
+            sub_anchor,
+            sub_items,
+            PopupMenuOptions {
+                trigger_rect: Some(row_rect),
+                trailing_check: options.trailing_check,
+                stay_open_ids: options.stay_open_ids,
+            },
+            None,
+            false,
+            Some(row_rect),
+        );
+        sub_rect_now = Some(sub_rect);
+        ctx.data_mut(|d| d.insert_temp(submenu_rect_key, sub_rect));
+        outcome.item_rects.extend(sub_out.item_rects);
+        if sub_out.clicked_id.is_some() {
+            outcome.clicked_id = sub_out.clicked_id;
+        }
+    } else {
+        ctx.data_mut(|d| {
+            d.remove::<String>(submenu_id_key);
+            d.remove::<Rect>(submenu_rect_key);
+        });
+    }
+
+    if let Some(cid) = outcome.clicked_id.as_deref() {
+        if !options.stay_open_ids.contains(&cid) {
+            *open = false;
+            ctx.data_mut(|d| {
+                d.remove::<String>(submenu_id_key);
+                d.remove::<Rect>(submenu_rect_key);
+            });
+        }
+        return outcome;
+    }
+
+    let should_close = ctx.input(|i| {
+        if i.pointer.secondary_clicked() {
+            return false;
+        }
+        let pressed =
+            i.pointer.primary_pressed() || i.pointer.button_pressed(egui::PointerButton::Middle);
+        if !pressed {
+            return false;
+        }
+        i.pointer.interact_pos().is_some_and(|p| {
+            !menu_rect.contains(p)
+                && !sub_rect_now.is_some_and(|sr| sr.contains(p))
+                && !options.trigger_rect.is_some_and(|tr| tr.contains(p))
+        })
+    });
+    if should_close {
+        *open = false;
+        ctx.data_mut(|d| {
+            d.remove::<String>(submenu_id_key);
+            d.remove::<Rect>(submenu_rect_key);
+        });
+    }
+
+    outcome
+}
+
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
+fn render_popup_menu_panel<'a>(
+    ctx: &Context,
+    id_salt: &str,
+    anchor_pos: Pos2,
+    entries: &'a [PopupMenuEntry<'a>],
+    options: PopupMenuOptions<'_>,
+    prev_sub_id: Option<&str>,
+    ptr_in_prev_sub: bool,
+    parent_row_rect: Option<Rect>,
+) -> (
+    PopupMenuOutcome,
+    Rect,
+    Option<(String, Rect, &'a [PopupMenuEntry<'a>])>,
+) {
     let pal = active_palette(ctx);
     let viewport = ctx.content_rect();
     let margin_pt = 6.0;
@@ -1143,6 +1257,16 @@ pub fn popup_menu_with_options(
                         sw = sw.max(gs.size().x);
                     }
                 }
+                PopupMenuEntry::Submenu { label, .. } => {
+                    h += row_h;
+                    let gl = fonts.layout_no_wrap(
+                        (*label).to_owned(),
+                        font_id.clone(),
+                        pal.text_primary,
+                    );
+                    lw = lw.max(gl.size().x + 14.0);
+                    sw = sw.max(12.0);
+                }
                 PopupMenuEntry::Separator => {
                     h += sep_h;
                 }
@@ -1165,7 +1289,6 @@ pub fn popup_menu_with_options(
     let base_row_w =
         (10.0 + 18.0 + max_label_w + 18.0 + max_shortcut_w + check_col_w + 10.0).max(200.0);
     let max_menu_w = (viewport.width() - 2.0 * margin_pt).max(140.0);
-    // Reserve scrollbar padding if vertical scrolling might be needed.
     let est_scroll_pad = if natural_rows_h + body_pad_y > preliminary_max_scroll_h {
         scroll_bar_w + 14.0
     } else {
@@ -1181,7 +1304,17 @@ pub fn popup_menu_with_options(
         viewport,
         margin_pt,
     );
-    if let Some(tr) = options.trigger_rect {
+    if let Some(parent_row) = parent_row_rect {
+        let right_x = parent_row.right() - 2.0;
+        let left_x = parent_row.left() - outer_menu_w + 2.0;
+        menu_pos.x = if right_x + outer_menu_w <= viewport.right() - margin_pt {
+            right_x
+        } else if left_x >= viewport.left() + margin_pt {
+            left_x
+        } else {
+            menu_pos.x
+        };
+    } else if let Some(tr) = options.trigger_rect {
         let min_y = viewport.top() + margin_pt;
         let max_y = (viewport.bottom() - margin_pt - 60.0).max(min_y);
         let below_y = anchor_pos.y.clamp(min_y, max_y);
@@ -1210,9 +1343,14 @@ pub fn popup_menu_with_options(
 
     let mut clicked_id: Option<String> = None;
     let mut item_rects: Vec<(String, Rect)> = Vec::new();
+    let mut next_sub: Option<(String, Rect, &'a [PopupMenuEntry<'a>])> = None;
+    let mut hovered_other_row = false;
+
     let render_menu_body = |ui: &mut Ui,
                             clicked_id: &mut Option<String>,
-                            item_rects: &mut Vec<(String, Rect)>| {
+                            item_rects: &mut Vec<(String, Rect)>,
+                            next_sub: &mut Option<(String, Rect, &'a [PopupMenuEntry<'a>])>,
+                            hovered_other_row: &mut bool| {
         Frame::NONE
             .inner_margin(Margin {
                 left: 2,
@@ -1237,6 +1375,64 @@ pub fn popup_menu_with_options(
                                 Stroke::new(1.0, pal.border),
                             );
                         }
+                        PopupMenuEntry::Submenu {
+                            id,
+                            label,
+                            icon,
+                            enabled,
+                            items,
+                        } => {
+                            let sense = if *enabled {
+                                Sense::click()
+                            } else {
+                                Sense::hover()
+                            };
+                            let (row_rect, resp) =
+                                ui.allocate_exact_size(Vec2::new(row_w, row_h), sense);
+                            item_rects.push(((*id).to_owned(), row_rect));
+                            let is_open_sub = prev_sub_id == Some(*id);
+                            let hovered = *enabled && (resp.hovered() || resp.clicked());
+                            if hovered || (is_open_sub && ptr_in_prev_sub) {
+                                *next_sub = Some(((*id).to_owned(), row_rect, *items));
+                            }
+                            if hovered || (is_open_sub && next_sub.is_some()) {
+                                ui.painter().rect_filled(
+                                    row_rect,
+                                    CornerRadius::same(DesignTokens::RADIUS_SM),
+                                    pal.bg_hover,
+                                );
+                            }
+                            let fg = if !*enabled {
+                                pal.text_muted.gamma_multiply(0.55)
+                            } else if hovered || is_open_sub {
+                                pal.text_primary
+                            } else {
+                                pal.text_secondary
+                            };
+                            let mut x = row_rect.left() + 8.0;
+                            if let Some(ic) = icon {
+                                let ic_rect = Rect::from_min_size(
+                                    Pos2::new(x, row_rect.center().y - 7.0),
+                                    Vec2::splat(14.0),
+                                );
+                                paint_icon(ui.painter(), ic_rect, *ic, fg);
+                            }
+                            x += 20.0;
+                            ui.painter().text(
+                                Pos2::new(x, row_rect.center().y),
+                                Align2::LEFT_CENTER,
+                                *label,
+                                font_id.clone(),
+                                fg,
+                            );
+                            ui.painter().text(
+                                Pos2::new(row_rect.right() - 10.0, row_rect.center().y),
+                                Align2::RIGHT_CENTER,
+                                "›",
+                                font_id.clone(),
+                                fg,
+                            );
+                        }
                         PopupMenuEntry::Item(it) => {
                             let sense = if it.enabled {
                                 Sense::click()
@@ -1247,6 +1443,9 @@ pub fn popup_menu_with_options(
                                 ui.allocate_exact_size(Vec2::new(row_w, row_h), sense);
                             item_rects.push((it.id.to_owned(), row_rect));
                             let hovered = it.enabled && resp.hovered();
+                            if resp.hovered() {
+                                *hovered_other_row = true;
+                            }
                             if hovered {
                                 ui.painter().rect_filled(
                                     row_rect,
@@ -1364,46 +1563,55 @@ pub fn popup_menu_with_options(
                         .min_scrolled_height(if needs_scroll { max_scroll_h } else { 0.0 })
                         .auto_shrink([!needs_scroll, !needs_scroll])
                         .show(ui, |ui| {
-                            render_menu_body(ui, &mut clicked_id, &mut item_rects);
+                            render_menu_body(
+                                ui,
+                                &mut clicked_id,
+                                &mut item_rects,
+                                &mut next_sub,
+                                &mut hovered_other_row,
+                            );
                         });
                 } else {
-                    render_menu_body(ui, &mut clicked_id, &mut item_rects);
+                    render_menu_body(
+                        ui,
+                        &mut clicked_id,
+                        &mut item_rects,
+                        &mut next_sub,
+                        &mut hovered_other_row,
+                    );
                 }
             });
         });
 
-    if let Some(cid) = clicked_id.as_deref() {
-        if !options.stay_open_ids.contains(&cid) {
-            *open = false;
+    if next_sub.is_none()
+        && !hovered_other_row
+        && let Some(pid) = prev_sub_id
+    {
+        // Keep open submenu alive while moving pointer from trigger row into submenu.
+        for entry in entries {
+            if let PopupMenuEntry::Submenu {
+                id,
+                enabled: true,
+                items,
+                ..
+            } = entry
+                && *id == pid
+                && let Some((_, rect)) = item_rects.iter().find(|(rid, _)| rid == id)
+            {
+                next_sub = Some(((*id).to_owned(), *rect, *items));
+                break;
+            }
         }
-        return PopupMenuOutcome {
+    }
+
+    (
+        PopupMenuOutcome {
             clicked_id,
             item_rects,
-        };
-    }
-
-    let menu_rect = area_resp.response.rect;
-    let should_close = ctx.input(|i| {
-        if i.pointer.secondary_clicked() {
-            return false;
-        }
-        let pressed =
-            i.pointer.primary_pressed() || i.pointer.button_pressed(egui::PointerButton::Middle);
-        if !pressed {
-            return false;
-        }
-        i.pointer.interact_pos().is_some_and(|p| {
-            !menu_rect.contains(p) && !options.trigger_rect.is_some_and(|tr| tr.contains(p))
-        })
-    });
-    if should_close {
-        *open = false;
-    }
-
-    PopupMenuOutcome {
-        clicked_id: None,
-        item_rects,
-    }
+        },
+        area_resp.response.rect,
+        next_sub,
+    )
 }
 
 /// Specification for a top-level menu bar trigger (`File`, `Edit`, `View`, `Window`, `Help`).

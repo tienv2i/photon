@@ -1266,14 +1266,153 @@ pub fn encode_png_rgba8_by_strips(
     Ok(out)
 }
 
+/// PNG DEFLATE compression preset for [`EncodeImageOptions`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PngCompression {
+    #[default]
+    Default,
+    Fast,
+    Best,
+    Uncompressed,
+}
+
+/// PNG scanline filter preset for [`EncodeImageOptions`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PngFilter {
+    #[default]
+    Adaptive,
+    Paeth,
+    Sub,
+    Up,
+    Avg,
+    NoFilter,
+}
+
+/// TIFF compression preset for [`EncodeImageOptions`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TiffCompression {
+    #[default]
+    Uncompressed,
+    Lzw,
+    Deflate,
+    Packbits,
+}
+
+/// Format-specific encoding options for [`encode_image_rgba8_with_options`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EncodeImageOptions {
+    /// Quality (`10..=100`) used for lossy JPEG encoding.
+    pub jpeg_quality: u8,
+    /// RGB matte color used when flattening transparent pixels into non-alpha formats.
+    pub alpha_matte: [u8; 3],
+    /// PNG compression level.
+    pub png_compression: PngCompression,
+    /// PNG scanline filter.
+    pub png_filter: PngFilter,
+    /// TIFF compression algorithm.
+    pub tiff_compression: TiffCompression,
+    /// Preserve the alpha channel when the target format supports both RGB and RGBA
+    /// (`png`, `webp`, `tiff`, `bmp`, `tga`, `qoi`, `pnm`, `exr`).
+    pub include_alpha: bool,
+    /// Write ASCII PPM (`P3`) instead of binary (`P6`/`P7`) for `pnm`/`ppm`.
+    pub pnm_ascii: bool,
+    /// Maximum edge size (`16..=256`) when writing `.ico` icons.
+    pub ico_max_size: u16,
+}
+
+impl Default for EncodeImageOptions {
+    fn default() -> Self {
+        Self {
+            jpeg_quality: 90,
+            alpha_matte: [255, 255, 255],
+            png_compression: PngCompression::Default,
+            png_filter: PngFilter::Adaptive,
+            tiff_compression: TiffCompression::Uncompressed,
+            include_alpha: true,
+            pnm_ascii: false,
+            ico_max_size: 256,
+        }
+    }
+}
+
+fn flatten_rgba8_to_rgb8(rgba: &[u8], matte: [u8; 3]) -> Vec<u8> {
+    let mut rgb = Vec::with_capacity((rgba.len() / 4) * 3);
+    for px in rgba.as_chunks::<4>().0 {
+        let a = u32::from(px[3]);
+        let inv = 255 - a;
+        rgb.push(((u32::from(px[0]) * a + u32::from(matte[0]) * inv) / 255) as u8);
+        rgb.push(((u32::from(px[1]) * a + u32::from(matte[1]) * inv) / 255) as u8);
+        rgb.push(((u32::from(px[2]) * a + u32::from(matte[2]) * inv) / 255) as u8);
+    }
+    rgb
+}
+
+fn srgb_u8_to_linear_f32(v: u8) -> f32 {
+    let s = f32::from(v) / 255.0;
+    if s <= 0.04045 {
+        s / 12.92
+    } else {
+        ((s + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn encode_tiff_with_options(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    options: &EncodeImageOptions,
+) -> Result<Vec<u8>, ImageCodecError> {
+    use tiff::encoder::colortype::{RGB8, RGBA8};
+    use tiff::encoder::{Compression, DeflateLevel, TiffEncoder as RawTiffEncoder};
+
+    let compression = match options.tiff_compression {
+        TiffCompression::Uncompressed => Compression::Uncompressed,
+        TiffCompression::Lzw => Compression::Lzw,
+        TiffCompression::Deflate => Compression::Deflate(DeflateLevel::default()),
+        TiffCompression::Packbits => Compression::Packbits,
+    };
+    let mut out = Cursor::new(Vec::new());
+    let mut enc = RawTiffEncoder::new(&mut out)
+        .map_err(|e| ImageCodecError::EncodeFailed(e.to_string()))?
+        .with_compression(compression);
+    let write_res = if options.include_alpha {
+        enc.write_image::<RGBA8>(width, height, rgba)
+    } else {
+        let rgb = flatten_rgba8_to_rgb8(rgba, options.alpha_matte);
+        enc.write_image::<RGB8>(width, height, &rgb)
+    };
+    write_res.map_err(|e| ImageCodecError::EncodeFailed(e.to_string()))?;
+    Ok(out.into_inner())
+}
+
 /// Encode straight RGBA8 pixels to common raster export formats (`png`, `jpg`/`jpeg`/`jpe`/`jfif`,
-/// `webp`, `tif`/`tiff`, `bmp`, `tga`, `qoi`, `ico`, `gif`).
+/// `webp`, `tif`/`tiff`, `bmp`, `tga`, `qoi`, `ico`, `gif`, `ppm`/`pnm`/`pam`, `hdr`, `exr`, `ff`).
 pub fn encode_image_rgba8(
     rgba: &[u8],
     width: u32,
     height: u32,
     ext_or_format: &str,
     jpeg_quality: u8,
+) -> Result<Vec<u8>, ImageCodecError> {
+    encode_image_rgba8_with_options(
+        rgba,
+        width,
+        height,
+        ext_or_format,
+        &EncodeImageOptions {
+            jpeg_quality,
+            ..EncodeImageOptions::default()
+        },
+    )
+}
+
+/// Encode straight RGBA8 pixels to common raster export formats with format-specific options.
+pub fn encode_image_rgba8_with_options(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    ext_or_format: &str,
+    options: &EncodeImageOptions,
 ) -> Result<Vec<u8>, ImageCodecError> {
     if width == 0 || height == 0 {
         return Err(ImageCodecError::EncodeFailed(
@@ -1297,49 +1436,83 @@ pub fn encode_image_rgba8(
         .to_ascii_lowercase();
     let mut out = Vec::new();
     match fmt.as_str() {
-        "png" => return encode_png_rgba8(width, height, rgba),
-        "jpg" | "jpeg" | "jpe" | "jfif" => {
-            let mut rgb = Vec::with_capacity((width as usize) * (height as usize) * 3);
-            for px in rgba.as_chunks::<4>().0 {
-                let a = u32::from(px[3]);
-                let inv = 255 - a;
-                rgb.push(((u32::from(px[0]) * a + 255 * inv) / 255) as u8);
-                rgb.push(((u32::from(px[1]) * a + 255 * inv) / 255) as u8);
-                rgb.push(((u32::from(px[2]) * a + 255 * inv) / 255) as u8);
+        "png" => {
+            use image::codecs::png::{CompressionType, FilterType};
+            let compression = match options.png_compression {
+                PngCompression::Default => CompressionType::Default,
+                PngCompression::Fast => CompressionType::Fast,
+                PngCompression::Best => CompressionType::Best,
+                PngCompression::Uncompressed => CompressionType::Uncompressed,
+            };
+            let filter = match options.png_filter {
+                PngFilter::Adaptive => FilterType::Adaptive,
+                PngFilter::Paeth => FilterType::Paeth,
+                PngFilter::Sub => FilterType::Sub,
+                PngFilter::Up => FilterType::Up,
+                PngFilter::Avg => FilterType::Avg,
+                PngFilter::NoFilter => FilterType::NoFilter,
+            };
+            let enc = PngEncoder::new_with_quality(&mut out, compression, filter);
+            if options.include_alpha {
+                enc.write_image(rgba, width, height, ColorType::Rgba8.into())
+            } else {
+                let rgb = flatten_rgba8_to_rgb8(rgba, options.alpha_matte);
+                enc.write_image(&rgb, width, height, ColorType::Rgb8.into())
             }
-            return encode_jpeg_rgb8(width, height, &rgb, jpeg_quality.clamp(10, 100));
+            .map_err(|e| ImageCodecError::EncodeFailed(e.to_string()))?;
+        }
+        "jpg" | "jpeg" | "jpe" | "jfif" => {
+            let rgb = flatten_rgba8_to_rgb8(rgba, options.alpha_matte);
+            return encode_jpeg_rgb8(width, height, &rgb, options.jpeg_quality.clamp(10, 100));
         }
         "webp" => {
-            image::codecs::webp::WebPEncoder::new_lossless(&mut out)
-                .write_image(rgba, width, height, ColorType::Rgba8.into())
-                .map_err(|e| ImageCodecError::EncodeFailed(e.to_string()))?;
+            let enc = image::codecs::webp::WebPEncoder::new_lossless(&mut out);
+            if options.include_alpha {
+                enc.write_image(rgba, width, height, ColorType::Rgba8.into())
+            } else {
+                let rgb = flatten_rgba8_to_rgb8(rgba, options.alpha_matte);
+                enc.write_image(&rgb, width, height, ColorType::Rgb8.into())
+            }
+            .map_err(|e| ImageCodecError::EncodeFailed(e.to_string()))?;
         }
-        "tif" | "tiff" => {
-            image::codecs::tiff::TiffEncoder::new(Cursor::new(&mut out))
-                .write_image(rgba, width, height, ColorType::Rgba8.into())
-                .map_err(|e| ImageCodecError::EncodeFailed(e.to_string()))?;
-        }
+        "tif" | "tiff" => return encode_tiff_with_options(rgba, width, height, options),
         "bmp" => {
-            image::codecs::bmp::BmpEncoder::new(&mut out)
-                .write_image(rgba, width, height, ColorType::Rgba8.into())
-                .map_err(|e| ImageCodecError::EncodeFailed(e.to_string()))?;
+            let enc = image::codecs::bmp::BmpEncoder::new(&mut out);
+            if options.include_alpha {
+                enc.write_image(rgba, width, height, ColorType::Rgba8.into())
+            } else {
+                let rgb = flatten_rgba8_to_rgb8(rgba, options.alpha_matte);
+                enc.write_image(&rgb, width, height, ColorType::Rgb8.into())
+            }
+            .map_err(|e| ImageCodecError::EncodeFailed(e.to_string()))?;
         }
         "tga" => {
-            image::codecs::tga::TgaEncoder::new(&mut out)
-                .write_image(rgba, width, height, ColorType::Rgba8.into())
-                .map_err(|e| ImageCodecError::EncodeFailed(e.to_string()))?;
+            let enc = image::codecs::tga::TgaEncoder::new(&mut out);
+            if options.include_alpha {
+                enc.write_image(rgba, width, height, ColorType::Rgba8.into())
+            } else {
+                let rgb = flatten_rgba8_to_rgb8(rgba, options.alpha_matte);
+                enc.write_image(&rgb, width, height, ColorType::Rgb8.into())
+            }
+            .map_err(|e| ImageCodecError::EncodeFailed(e.to_string()))?;
         }
         "qoi" => {
-            image::codecs::qoi::QoiEncoder::new(&mut out)
-                .write_image(rgba, width, height, ColorType::Rgba8.into())
-                .map_err(|e| ImageCodecError::EncodeFailed(e.to_string()))?;
+            let enc = image::codecs::qoi::QoiEncoder::new(&mut out);
+            if options.include_alpha {
+                enc.write_image(rgba, width, height, ColorType::Rgba8.into())
+            } else {
+                let rgb = flatten_rgba8_to_rgb8(rgba, options.alpha_matte);
+                enc.write_image(&rgb, width, height, ColorType::Rgb8.into())
+            }
+            .map_err(|e| ImageCodecError::EncodeFailed(e.to_string()))?;
         }
         "ico" => {
             let img = RgbaImage::from_raw(width, height, rgba.to_vec())
                 .ok_or_else(|| ImageCodecError::EncodeFailed("ICO RGBA mismatch".to_owned()))?;
-            let prepared = if width > 256 || height > 256 {
+            let max_edge = u32::from(options.ico_max_size.clamp(16, 256));
+            let prepared = if width > max_edge || height > max_edge {
                 image::DynamicImage::ImageRgba8(img)
-                    .thumbnail(256, 256)
+                    .thumbnail(max_edge, max_edge)
                     .to_rgba8()
             } else {
                 img
@@ -1354,6 +1527,81 @@ pub fn encode_image_rgba8(
                 .ok_or_else(|| ImageCodecError::EncodeFailed("GIF RGBA mismatch".to_owned()))?;
             image::DynamicImage::ImageRgba8(img)
                 .write_to(&mut Cursor::new(&mut out), ImageFormat::Gif)
+                .map_err(|e| ImageCodecError::EncodeFailed(e.to_string()))?;
+        }
+        "ppm" | "pnm" | "pam" => {
+            use image::codecs::pnm::{PnmEncoder, PnmSubtype, SampleEncoding};
+            if fmt == "pam" || (fmt == "pnm" && options.include_alpha && !options.pnm_ascii) {
+                PnmEncoder::new(&mut out)
+                    .with_subtype(PnmSubtype::ArbitraryMap)
+                    .write_image(rgba, width, height, ColorType::Rgba8.into())
+                    .map_err(|e| ImageCodecError::EncodeFailed(e.to_string()))?;
+            } else {
+                let encoding = if options.pnm_ascii {
+                    SampleEncoding::Ascii
+                } else {
+                    SampleEncoding::Binary
+                };
+                let rgb = flatten_rgba8_to_rgb8(rgba, options.alpha_matte);
+                PnmEncoder::new(&mut out)
+                    .with_subtype(PnmSubtype::Pixmap(encoding))
+                    .write_image(&rgb, width, height, ColorType::Rgb8.into())
+                    .map_err(|e| ImageCodecError::EncodeFailed(e.to_string()))?;
+            }
+        }
+        "hdr" => {
+            let rgb = flatten_rgba8_to_rgb8(rgba, options.alpha_matte);
+            let pixels: Vec<image::Rgb<f32>> = rgb
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .map(|c| {
+                    image::Rgb([
+                        srgb_u8_to_linear_f32(c[0]),
+                        srgb_u8_to_linear_f32(c[1]),
+                        srgb_u8_to_linear_f32(c[2]),
+                    ])
+                })
+                .collect();
+            image::codecs::hdr::HdrEncoder::new(&mut out)
+                .encode(&pixels, width as usize, height as usize)
+                .map_err(|e| ImageCodecError::EncodeFailed(e.to_string()))?;
+        }
+        "exr" => {
+            let mut cursor = Cursor::new(&mut out);
+            let enc = image::codecs::openexr::OpenExrEncoder::new(&mut cursor);
+            if options.include_alpha {
+                let mut f32_bytes = Vec::with_capacity(rgba.len() * 4);
+                for px in rgba.as_chunks::<4>().0 {
+                    for &c in &px[..3] {
+                        f32_bytes.extend_from_slice(&srgb_u8_to_linear_f32(c).to_ne_bytes());
+                    }
+                    let a = f32::from(px[3]) / 255.0;
+                    f32_bytes.extend_from_slice(&a.to_ne_bytes());
+                }
+                enc.write_image(
+                    &f32_bytes,
+                    width,
+                    height,
+                    image::ExtendedColorType::Rgba32F,
+                )
+            } else {
+                let rgb = flatten_rgba8_to_rgb8(rgba, options.alpha_matte);
+                let mut f32_bytes = Vec::with_capacity(rgb.len() * 4);
+                for &c in &rgb {
+                    f32_bytes.extend_from_slice(&srgb_u8_to_linear_f32(c).to_ne_bytes());
+                }
+                enc.write_image(&f32_bytes, width, height, image::ExtendedColorType::Rgb32F)
+            }
+            .map_err(|e| ImageCodecError::EncodeFailed(e.to_string()))?;
+        }
+        "ff" => {
+            let mut rgba16 = Vec::with_capacity(rgba.len() * 2);
+            for &c in rgba {
+                rgba16.extend_from_slice(&(u16::from(c) * 257).to_ne_bytes());
+            }
+            image::codecs::farbfeld::FarbfeldEncoder::new(&mut out)
+                .write_image(&rgba16, width, height, ColorType::Rgba16.into())
                 .map_err(|e| ImageCodecError::EncodeFailed(e.to_string()))?;
         }
         _ => return Err(ImageCodecError::UnsupportedFormat(fmt)),
@@ -1474,6 +1722,10 @@ mod tests {
             ("qoi", ImageFormat::Qoi),
             ("ico", ImageFormat::Ico),
             ("gif", ImageFormat::Gif),
+            ("ppm", ImageFormat::Pnm),
+            ("hdr", ImageFormat::Hdr),
+            ("exr", ImageFormat::OpenExr),
+            ("ff", ImageFormat::Farbfeld),
         ] {
             let encoded = encode_image_rgba8(&rgba, w, h, ext, 90)
                 .unwrap_or_else(|e| panic!("encode {ext} failed: {e}"));
@@ -1531,7 +1783,88 @@ mod tests {
             "unsupported_format"
         );
 
-        // 5. Strip PNG encoder + dimension prober
+        // 5. Format-specific options: PNG compression, TIFF compression, JPEG matte, ICO size, PNM ASCII
+        let png_fast = encode_image_rgba8_with_options(
+            &rgba,
+            w,
+            h,
+            "png",
+            &EncodeImageOptions {
+                png_compression: PngCompression::Fast,
+                png_filter: PngFilter::NoFilter,
+                ..EncodeImageOptions::default()
+            },
+        )
+        .unwrap();
+        let png_best = encode_image_rgba8_with_options(
+            &rgba,
+            w,
+            h,
+            "png",
+            &EncodeImageOptions {
+                png_compression: PngCompression::Best,
+                png_filter: PngFilter::Paeth,
+                include_alpha: false,
+                ..EncodeImageOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(png_best.len() <= png_fast.len());
+
+        for comp in [
+            TiffCompression::Uncompressed,
+            TiffCompression::Lzw,
+            TiffCompression::Deflate,
+            TiffCompression::Packbits,
+        ] {
+            let tiff_bytes = encode_image_rgba8_with_options(
+                &rgba,
+                w,
+                h,
+                "tiff",
+                &EncodeImageOptions {
+                    tiff_compression: comp,
+                    ..EncodeImageOptions::default()
+                },
+            )
+            .unwrap();
+            let tiff_dec = ImageReader::with_format(Cursor::new(&tiff_bytes), ImageFormat::Tiff)
+                .decode()
+                .unwrap();
+            assert_eq!(tiff_dec.width(), w);
+            assert_eq!(tiff_dec.height(), h);
+        }
+
+        let ico_small = encode_image_rgba8_with_options(
+            &large_rgba,
+            300,
+            200,
+            "ico",
+            &EncodeImageOptions {
+                ico_max_size: 48,
+                ..EncodeImageOptions::default()
+            },
+        )
+        .unwrap();
+        let ico_small_dec = ImageReader::with_format(Cursor::new(&ico_small), ImageFormat::Ico)
+            .decode()
+            .unwrap();
+        assert_eq!(ico_small_dec.width(), 48);
+
+        let ppm_ascii = encode_image_rgba8_with_options(
+            &rgba,
+            w,
+            h,
+            "ppm",
+            &EncodeImageOptions {
+                pnm_ascii: true,
+                ..EncodeImageOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(ppm_ascii.starts_with(b"P3"));
+
+        // 6. Strip PNG encoder + dimension prober
         let strip_png = encode_png_rgba8_by_strips(32, 20, 7, |y0, rows, buf| {
             for r in 0..rows {
                 let y = y0 + r;

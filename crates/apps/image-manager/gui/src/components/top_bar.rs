@@ -688,6 +688,64 @@ pub fn render_top_bar(
                 active,
             })
         };
+        let ws_more_tools = [
+            PopupMenuEntry::Item(PopupMenuItem {
+                id: "ws-more-open-folder",
+                label: "Open Folder…",
+                shortcut: "Ctrl+O",
+                icon: Some(Icon::FolderOpen),
+                enabled: true,
+                danger: false,
+                active: false,
+            }),
+            PopupMenuEntry::Item(PopupMenuItem {
+                id: "ws-more-new-folder",
+                label: "New Folder…",
+                shortcut: "Ctrl+Shift+N",
+                icon: Some(Icon::Folder),
+                enabled: true,
+                danger: false,
+                active: false,
+            }),
+            PopupMenuEntry::Separator,
+            PopupMenuEntry::Item(PopupMenuItem {
+                id: "ws-more-filter",
+                label: "Filter Bar",
+                shortcut: "Ctrl+F",
+                icon: Some(Icon::Search),
+                enabled: true,
+                danger: false,
+                active: false,
+            }),
+            PopupMenuEntry::Item(PopupMenuItem {
+                id: "ws-more-thumbs",
+                label: "Thumbnails",
+                shortcut: "",
+                icon: Some(Icon::ImageFile),
+                enabled: true,
+                danger: false,
+                active: prefs.show_thumbnails,
+            }),
+            PopupMenuEntry::Separator,
+            PopupMenuEntry::Item(PopupMenuItem {
+                id: "ws-more-fullscreen",
+                label: "Toggle Fullscreen",
+                shortcut: "F11",
+                icon: Some(Icon::Fullscreen),
+                enabled: true,
+                danger: false,
+                active: false,
+            }),
+            PopupMenuEntry::Item(PopupMenuItem {
+                id: "ws-more-shortcuts",
+                label: "Keyboard Shortcuts…",
+                shortcut: "?",
+                icon: Some(Icon::Info),
+                enabled: true,
+                danger: false,
+                active: false,
+            }),
+        ];
         let entries = [
             PopupMenuEntry::Segmented {
                 items: &theme_segs,
@@ -700,6 +758,13 @@ pub fn render_top_bar(
             ws_item(3),
             PopupMenuEntry::Separator,
             ws_item(4),
+            PopupMenuEntry::Submenu {
+                id: "ws-more-tools",
+                label: "More Tools",
+                icon: Some(Icon::Settings),
+                enabled: true,
+                items: &ws_more_tools,
+            },
             PopupMenuEntry::Separator,
             ws_item(5),
         ];
@@ -763,6 +828,12 @@ pub fn render_top_bar(
                 "ws-panel-preview" => intents.push(ManagerUiIntent::TogglePreviewPanel),
                 "ws-panel-info" => intents.push(ManagerUiIntent::ToggleInfoPanel),
                 "ws-reset-layout" => intents.push(ManagerUiIntent::ResetLayoutRequested),
+                "ws-more-open-folder" => intents.push(ManagerUiIntent::OpenFolderDialogRequested),
+                "ws-more-new-folder" => intents.push(ManagerUiIntent::StartNewFolderRequested),
+                "ws-more-filter" => intents.push(ManagerUiIntent::ToggleFilterBar),
+                "ws-more-thumbs" => intents.push(ManagerUiIntent::ToggleThumbnails),
+                "ws-more-fullscreen" => intents.push(ManagerUiIntent::ToggleFullscreen),
+                "ws-more-shortcuts" => intents.push(ManagerUiIntent::OpenShortcuts),
                 "ws-open-settings" => intents.push(ManagerUiIntent::OpenSettings),
                 _ => {}
             }

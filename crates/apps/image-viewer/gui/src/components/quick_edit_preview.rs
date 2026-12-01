@@ -213,18 +213,39 @@ pub struct PreviewJob {
     pub color_lut: Option<ColorAdjustLut>,
 }
 
-/// Apply the view transform + edit stack and downscale to [`PREVIEW_MAX_EDGE`].
+/// Apply the view transform + edit stack and downscale both huge inputs and outputs to [`PREVIEW_MAX_EDGE`].
 pub fn render_preview(job: &PreviewJob) -> Result<PreviewSlot, String> {
     if job.width == 0 || job.height == 0 {
         return Err("source size is empty".to_owned());
     }
-    let source = EditSource::new(job.width, job.height, job.rgba8.clone()).with_view_transform(
+    let ([sw, sh], src_rgba8) = clamp_preview(job.width, job.height, &job.rgba8)?;
+    let source = EditSource::new(sw, sh, src_rgba8).with_view_transform(
         job.rotation_deg,
         job.flip_h,
         job.flip_v,
     );
+    let preview_ops: Vec<ViewerEditOp> = job
+        .ops
+        .iter()
+        .cloned()
+        .map(|op| match op {
+            ViewerEditOp::Resize {
+                width,
+                height,
+                resample,
+            } if width.max(height) > PREVIEW_MAX_EDGE => {
+                let scale = PREVIEW_MAX_EDGE as f32 / width.max(height) as f32;
+                ViewerEditOp::Resize {
+                    width: ((width as f32 * scale).round() as u32).max(1),
+                    height: ((height as f32 * scale).round() as u32).max(1),
+                    resample,
+                }
+            }
+            other => other,
+        })
+        .collect();
     let request = ViewerEditRequest {
-        ops: job.ops.clone(),
+        ops: preview_ops,
         include_view_transform: true,
         include_color_adjust: true,
         color: None,

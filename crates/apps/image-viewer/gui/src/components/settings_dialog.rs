@@ -517,9 +517,9 @@ pub fn render_settings_dialog(
                             },
                             SegmentOption {
                                 id: "fit-last",
-                                label: "Last Size",
+                                label: "Last State",
                                 icon: None,
-                                tooltip: "Restore last closed window dimensions",
+                                tooltip: "Restore last window size and maximized state",
                             },
                             SegmentOption {
                                 id: "fit-fixed",
@@ -835,6 +835,7 @@ pub fn render_settings_dialog(
     if dlg_resp.restore_default_clicked {
         let keep_w = draft.prefs.window_width;
         let keep_h = draft.prefs.window_height;
+        let keep_max = draft.prefs.window_maximized;
         let keep_info = draft.prefs.show_info;
         let keep_inspector = draft.prefs.show_inspector;
         let keep_filmstrip = draft.prefs.show_filmstrip;
@@ -843,6 +844,7 @@ pub fn render_settings_dialog(
         draft.prefs = ViewerUiPrefs {
             window_width: keep_w,
             window_height: keep_h,
+            window_maximized: keep_max,
             show_info: keep_info,
             show_inspector: keep_inspector,
             show_filmstrip: keep_filmstrip,

@@ -31,6 +31,7 @@ pub struct ViewerUiPrefs {
     pub anti_aliasing: AntiAliasingMode,
     pub window_width: u32,
     pub window_height: u32,
+    pub window_maximized: bool,
     pub show_info: bool,
     pub show_inspector: bool,
     pub show_filmstrip: bool,
@@ -82,6 +83,7 @@ impl ViewerUiPrefs {
             anti_aliasing: to_kit_aa(cfg.appearance.anti_aliasing),
             window_width: ui_state.window_width.clamp(380, 7680),
             window_height: ui_state.window_height.clamp(300, 4320),
+            window_maximized: ui_state.window_maximized,
             show_info: cfg.window.remember_ui_state && ui_state.show_info,
             show_inspector: if cfg.window.remember_ui_state {
                 ui_state.show_inspector
@@ -159,6 +161,7 @@ impl ViewerUiPrefs {
             ViewerUiState {
                 window_width: self.window_width,
                 window_height: self.window_height,
+                window_maximized: self.window_maximized,
                 show_info: self.show_info,
                 show_inspector: self.show_inspector,
                 show_filmstrip: self.show_filmstrip,
@@ -177,6 +180,7 @@ impl ViewerUiPrefs {
             ViewerUiState {
                 window_width: self.window_width,
                 window_height: self.window_height,
+                window_maximized: self.window_maximized,
                 show_info: false,
                 show_inspector: false,
                 show_filmstrip: false,

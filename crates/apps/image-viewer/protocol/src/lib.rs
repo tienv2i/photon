@@ -23,10 +23,11 @@ pub use config::{
     WindowConfig, WindowInstanceMode,
 };
 pub use edit::{
-    ViewerColorAdjust, ViewerEditOp, ViewerEditRequest, ViewerEditState, ViewerExportFormat,
-    ViewerExportJournalEntry, ViewerExportRequest, ViewerExportResult, ViewerPdfFit,
-    ViewerPdfLayout, ViewerPdfPaper, ViewerPrintDestination, ViewerPrintRequest, ViewerResample,
-    view_transform_ops,
+    ViewerAlphaMatte, ViewerColorAdjust, ViewerEditOp, ViewerEditRequest, ViewerEditState,
+    ViewerExportFormat, ViewerExportJournalEntry, ViewerExportOptions, ViewerExportRequest,
+    ViewerExportResult, ViewerPdfFit, ViewerPdfLayout, ViewerPdfPaper, ViewerPngCompression,
+    ViewerPngFilter, ViewerPrintDestination, ViewerPrintRequest, ViewerResample,
+    ViewerTiffCompression, view_transform_ops,
 };
 pub use plugin::{
     MAX_SNAPSHOT_BYTES, MAX_SNAPSHOT_EDGE, MIN_REGION_EDGE_PT, PREVIEW_DEBOUNCE_MS,
@@ -337,6 +338,8 @@ pub enum ViewerCommand {
     RedoEdit,
     /// Clear the Quick Edit stack and the redo tail.
     ResetEdits,
+    /// Backup the original file (`.bak` if absent), overwrite atomically with the edit stack, and reload.
+    SaveEditedInPlace,
     /// Write the current image (edits + view transform baked) to `path`.
     ExportImage {
         request: ViewerExportRequest,
@@ -391,6 +394,7 @@ impl ProtocolCommand for ViewerCommand {
             Self::UndoEdit => "undo_edit",
             Self::RedoEdit => "redo_edit",
             Self::ResetEdits => "reset_edits",
+            Self::SaveEditedInPlace => "save_edited_in_place",
             Self::ExportImage { .. } => "export_image",
             Self::PrintImage { .. } => "print_image",
             Self::PrintDestinations { .. } => "print_destinations",

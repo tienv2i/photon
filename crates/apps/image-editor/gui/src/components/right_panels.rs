@@ -89,7 +89,7 @@ pub fn render_right_panels(
             top_inset_pt,
             bottom_inset_pt,
             default_width,
-            220.0..=560.0,
+            268.0..=560.0,
             |ui| {
                 // Seamless dock container does not wrap in an outer ScrollArea, so `available_height()`
                 // is the exact viewport budget for the dock.

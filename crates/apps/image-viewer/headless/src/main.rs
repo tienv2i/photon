@@ -15,9 +15,9 @@ use viewer_host::{
     run_print_headless, run_region_job_headless,
 };
 use viewer_protocol::{
-    IoModeSetting, ViewerEditOp, ViewerEditRequest, ViewerExportFormat, ViewerExportRequest,
-    ViewerPdfFit, ViewerPdfLayout, ViewerPdfPaper, ViewerPrintRequest, ViewerRegionOperation,
-    ViewerResample,
+    IoModeSetting, ViewerEditOp, ViewerEditRequest, ViewerExportFormat, ViewerExportOptions,
+    ViewerExportRequest, ViewerPdfFit, ViewerPdfLayout, ViewerPdfPaper, ViewerPrintRequest,
+    ViewerRegionOperation, ViewerResample,
 };
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -66,6 +66,12 @@ enum CliExportFormat {
     Bmp,
     Tga,
     Qoi,
+    Gif,
+    Ico,
+    Pnm,
+    Hdr,
+    Exr,
+    Farbfeld,
     Pdf,
 }
 
@@ -79,6 +85,12 @@ impl From<CliExportFormat> for ViewerExportFormat {
             CliExportFormat::Bmp => Self::Bmp,
             CliExportFormat::Tga => Self::Tga,
             CliExportFormat::Qoi => Self::Qoi,
+            CliExportFormat::Gif => Self::Gif,
+            CliExportFormat::Ico => Self::Ico,
+            CliExportFormat::Pnm => Self::Pnm,
+            CliExportFormat::Hdr => Self::Hdr,
+            CliExportFormat::Exr => Self::Exr,
+            CliExportFormat::Farbfeld => Self::Farbfeld,
             CliExportFormat::Pdf => Self::Pdf,
         }
     }
@@ -489,6 +501,7 @@ fn main() -> ExitCode {
             path: export_path.to_string_lossy().into_owned(),
             format,
             quality: cli.export_quality,
+            options: ViewerExportOptions::default(),
             layout,
             edits,
         };

@@ -466,65 +466,77 @@ fn unit_row(
     let mut text_buf = text.clone();
 
     ui.horizontal(|ui| {
-        let row_w = ui.available_width().max(200.0);
+        let row_w = ui.available_width().max(170.0);
         ui.set_min_width(row_w);
+        ui.set_max_width(row_w);
         ui.spacing_mut().item_spacing.x = 6.0;
         row_label(ui, field.label(), locked);
 
-        // Value.
-        let edit_w = (row_w - 64.0 - 6.0 - 52.0 - 6.0 - 26.0 - 6.0).max(60.0);
-        let resp = ui.add_sized(
-            Vec2::new(edit_w, DesignTokens::CONTROL_HEIGHT),
-            egui::TextEdit::singleline(&mut text_buf)
-                .align(egui::Align2::RIGHT_CENTER)
-                .interactive(!locked),
-        );
-        nodes.push(SizeBindingNode {
-            id: format!("size-{id_lc}-value"),
-            role: "textbox",
-            label: field.label().to_owned(),
-            rect: resp.rect,
-            enabled: !locked,
-            selected: false,
-            value: format!("{text} {}", unit.label()),
-        });
-        if resp.changed()
-            && !locked
-            && let Ok(parsed) = text_buf.trim().parse::<f32>()
-            && (parsed - shown).abs() > f32::EPSILON
-        {
-            binding.set_field(field, parsed);
-            changed = true;
-        }
+        let ctrl_w = (row_w - 52.0 - 6.0).max(110.0);
+        ui.allocate_ui_with_layout(
+            Vec2::new(ctrl_w, DesignTokens::CONTROL_HEIGHT),
+            egui::Layout::right_to_left(egui::Align::Center),
+            |ui| {
+                ui.set_min_size(Vec2::new(ctrl_w, DesignTokens::CONTROL_HEIGHT));
+                ui.set_max_size(Vec2::new(ctrl_w, DesignTokens::CONTROL_HEIGHT));
+                ui.spacing_mut().item_spacing.x = 6.0;
 
-        // Unit.
-        let combo = egui::ComboBox::from_id_salt(format!("size-{id_lc}-unit"))
-            .selected_text(unit.label())
-            .width(52.0)
-            .show_ui(ui, |ui| {
-                for u in SizeUnit::ALL {
-                    let resp = ui.selectable_label(unit == u, u.label());
-                    if resp.clicked() {
-                        if field == SizeField::Width {
-                            binding.width_unit = u;
-                        } else {
-                            binding.height_unit = u;
+                // Lock (far right).
+                changed |= lock_button(ui, binding, field, &format!("size-{id_lc}-lock"), nodes);
+
+                // Unit (to the left of Lock).
+                let combo = egui::ComboBox::from_id_salt(format!("size-{id_lc}-unit"))
+                    .selected_text(unit.label())
+                    .width(46.0)
+                    .show_ui(ui, |ui| {
+                        for u in SizeUnit::ALL {
+                            let resp = ui.selectable_label(unit == u, u.label());
+                            if resp.clicked() {
+                                if field == SizeField::Width {
+                                    binding.width_unit = u;
+                                } else {
+                                    binding.height_unit = u;
+                                }
+                            }
                         }
-                    }
-                }
-            });
-        nodes.push(SizeBindingNode {
-            id: format!("size-{id_lc}-unit"),
-            role: "combobox",
-            label: format!("{} unit", field.label()),
-            rect: combo.response.rect,
-            enabled: true,
-            selected: false,
-            value: unit.label().to_owned(),
-        });
+                    });
+                nodes.push(SizeBindingNode {
+                    id: format!("size-{id_lc}-unit"),
+                    role: "combobox",
+                    label: format!("{} unit", field.label()),
+                    rect: combo.response.rect,
+                    enabled: true,
+                    selected: false,
+                    value: unit.label().to_owned(),
+                });
 
-        // Lock.
-        changed |= lock_button(ui, binding, field, &format!("size-{id_lc}-lock"), nodes);
+                // Value (fills remaining width without overflowing).
+                let edit_w = ui.available_width().max(36.0);
+                let resp = ui.add_sized(
+                    Vec2::new(edit_w, DesignTokens::CONTROL_HEIGHT),
+                    egui::TextEdit::singleline(&mut text_buf)
+                        .align(egui::Align2::RIGHT_CENTER)
+                        .interactive(!locked),
+                );
+                nodes.push(SizeBindingNode {
+                    id: format!("size-{id_lc}-value"),
+                    role: "textbox",
+                    label: field.label().to_owned(),
+                    rect: resp.rect,
+                    enabled: !locked,
+                    selected: false,
+                    value: format!("{text} {}", unit.label()),
+                });
+                if resp.changed()
+                    && !locked
+                    && let Ok(parsed) = text_buf.trim().parse::<f32>()
+                    && (parsed - shown).abs() > f32::EPSILON
+                {
+                    binding.set_field(field, parsed);
+                    changed = true;
+                }
+            },
+        );
     });
 
     changed
@@ -543,40 +555,52 @@ fn ratio_row(ui: &mut Ui, binding: &mut SizeBinding, nodes: &mut Vec<SizeBinding
     };
 
     ui.horizontal(|ui| {
-        let row_w = ui.available_width().max(200.0);
+        let row_w = ui.available_width().max(170.0);
         ui.set_min_width(row_w);
+        ui.set_max_width(row_w);
         ui.spacing_mut().item_spacing.x = 6.0;
         row_label(ui, "Ratio", locked);
 
-        let ctrl_w = (row_w - 64.0 - 6.0 - 52.0 - 6.0 - 26.0 - 6.0).max(60.0);
-        let resp = ui.add_sized(
-            Vec2::new(ctrl_w + 52.0 + 6.0, DesignTokens::CONTROL_HEIGHT),
-            egui::TextEdit::singleline(&mut text)
-                .text_color(text_color)
-                .interactive(!locked)
-                .hint_text("16:9, 1/2, 0.2"),
-        );
-        nodes.push(SizeBindingNode {
-            id: "size-ratio-value".to_owned(),
-            role: "textbox",
-            label: "Ratio".to_owned(),
-            rect: resp.rect,
-            enabled: !locked,
-            selected: false,
-            value: binding.ratio_text.clone(),
-        });
-        if resp.changed() && !locked {
-            binding.ratio_text = text;
-            match parse_ratio(&binding.ratio_text) {
-                Some(ratio) => {
-                    binding.set_field(SizeField::Ratio, ratio);
-                    changed = true;
-                }
-                None => binding.ratio_invalid = !binding.ratio_text.trim().is_empty(),
-            }
-        }
+        let ctrl_w = (row_w - 52.0 - 6.0).max(110.0);
+        ui.allocate_ui_with_layout(
+            Vec2::new(ctrl_w, DesignTokens::CONTROL_HEIGHT),
+            egui::Layout::right_to_left(egui::Align::Center),
+            |ui| {
+                ui.set_min_size(Vec2::new(ctrl_w, DesignTokens::CONTROL_HEIGHT));
+                ui.set_max_size(Vec2::new(ctrl_w, DesignTokens::CONTROL_HEIGHT));
+                ui.spacing_mut().item_spacing.x = 6.0;
 
-        changed |= lock_button(ui, binding, SizeField::Ratio, "size-ratio-lock", nodes);
+                changed |= lock_button(ui, binding, SizeField::Ratio, "size-ratio-lock", nodes);
+
+                let edit_w = ui.available_width().max(48.0);
+                let resp = ui.add_sized(
+                    Vec2::new(edit_w, DesignTokens::CONTROL_HEIGHT),
+                    egui::TextEdit::singleline(&mut text)
+                        .text_color(text_color)
+                        .interactive(!locked)
+                        .hint_text("16:9, 1/2, 0.2"),
+                );
+                nodes.push(SizeBindingNode {
+                    id: "size-ratio-value".to_owned(),
+                    role: "textbox",
+                    label: "Ratio".to_owned(),
+                    rect: resp.rect,
+                    enabled: !locked,
+                    selected: false,
+                    value: binding.ratio_text.clone(),
+                });
+                if resp.changed() && !locked {
+                    binding.ratio_text = text;
+                    match parse_ratio(&binding.ratio_text) {
+                        Some(ratio) => {
+                            binding.set_field(SizeField::Ratio, ratio);
+                            changed = true;
+                        }
+                        None => binding.ratio_invalid = !binding.ratio_text.trim().is_empty(),
+                    }
+                }
+            },
+        );
     });
     changed
 }
@@ -584,7 +608,7 @@ fn ratio_row(ui: &mut Ui, binding: &mut SizeBinding, nodes: &mut Vec<SizeBinding
 fn row_label(ui: &mut Ui, text: &str, locked: bool) {
     let pal = active_palette(ui.ctx());
     ui.add_sized(
-        Vec2::new(64.0, DesignTokens::CONTROL_HEIGHT),
+        Vec2::new(52.0, DesignTokens::CONTROL_HEIGHT),
         egui::Label::new(
             RichText::new(text)
                 .color(if locked {

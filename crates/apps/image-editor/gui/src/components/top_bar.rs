@@ -449,6 +449,69 @@ fn render_appearance_popover(
         ThemeMode::System => 2,
     };
 
+    let has_doc = state.active_document().is_some();
+    let has_source_path = state
+        .active_document()
+        .and_then(|d| d.path.as_ref().or(d.save_path.as_ref()))
+        .is_some();
+    let more_tools = [
+        PopupMenuEntry::Item(PopupMenuItem {
+            id: "more-import-layer",
+            label: "Import as Layer…",
+            shortcut: "",
+            icon: Some(Icon::Layers),
+            enabled: has_doc,
+            active: false,
+            danger: false,
+        }),
+        PopupMenuEntry::Item(PopupMenuItem {
+            id: "more-new-from-clip",
+            label: "New Doc from Clipboard",
+            shortcut: "",
+            icon: Some(Icon::Copy),
+            enabled: true,
+            active: false,
+            danger: false,
+        }),
+        PopupMenuEntry::Item(PopupMenuItem {
+            id: "more-export",
+            label: "Export…",
+            shortcut: "Ctrl+Shift+E",
+            icon: Some(Icon::Export),
+            enabled: has_doc,
+            active: false,
+            danger: false,
+        }),
+        PopupMenuEntry::Separator,
+        PopupMenuEntry::Item(PopupMenuItem {
+            id: "more-open-viewer",
+            label: "Open in Viewer",
+            shortcut: "",
+            icon: Some(Icon::Viewer),
+            enabled: has_source_path,
+            active: false,
+            danger: false,
+        }),
+        PopupMenuEntry::Item(PopupMenuItem {
+            id: "more-reveal-manager",
+            label: "Reveal in Manager",
+            shortcut: "",
+            icon: Some(Icon::FolderOpen),
+            enabled: has_source_path,
+            active: false,
+            danger: false,
+        }),
+        PopupMenuEntry::Item(PopupMenuItem {
+            id: "more-fullscreen",
+            label: "Toggle Fullscreen",
+            shortcut: "F11",
+            icon: Some(Icon::Fullscreen),
+            enabled: true,
+            active: false,
+            danger: false,
+        }),
+    ];
+
     let entries = [
         PopupMenuEntry::Segmented {
             items: &theme_segs,
@@ -511,6 +574,14 @@ fn render_appearance_popover(
             active: false,
             danger: false,
         }),
+        PopupMenuEntry::Submenu {
+            id: "more-tools",
+            label: "More Tools",
+            icon: Some(Icon::Settings),
+            enabled: true,
+            items: &more_tools,
+        },
+        PopupMenuEntry::Separator,
         PopupMenuEntry::Item(PopupMenuItem {
             id: "open-settings",
             label: "Settings…",
@@ -578,6 +649,12 @@ fn render_appearance_popover(
             "toggle-guides" => intents.push(EditorUiIntent::Command(EditorCommand::ToggleGuides)),
             "toggle-grid" => intents.push(EditorUiIntent::Command(EditorCommand::ToggleGrid)),
             "reset-layout" => intents.push(EditorUiIntent::ResetPanelLayout),
+            "more-import-layer" => intents.push(EditorUiIntent::ImportLayerDialog),
+            "more-new-from-clip" => intents.push(EditorUiIntent::NewDocumentFromClipboardRequested),
+            "more-export" => intents.push(EditorUiIntent::ExportDialog),
+            "more-open-viewer" => intents.push(EditorUiIntent::OpenInViewerRequested),
+            "more-reveal-manager" => intents.push(EditorUiIntent::RevealInManagerRequested),
+            "more-fullscreen" => intents.push(EditorUiIntent::ToggleFullscreen),
             "open-settings" => intents.push(EditorUiIntent::OpenSettingsDialog),
             _ => {}
         }

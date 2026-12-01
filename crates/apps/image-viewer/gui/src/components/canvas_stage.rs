@@ -132,6 +132,8 @@ pub struct CanvasStageCtx<'a> {
     pub aa_filter: egui::TextureFilter,
     /// Committed Quick Edit preview (non-destructive Apply/Undo/Redo).
     pub quick_edit_preview: &'a mut QuickEditPreviewCache,
+    /// `true` when Quick Edit's Crop tab is active (left-drag draws crop; Space/Middle-drag pans).
+    pub crop_mode_active: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -151,6 +153,10 @@ pub struct CanvasStageOutcome {
     pub page_transform: Option<RegionMapper>,
     /// Marquee drag in progress (canvas points), already resolved against pan priority.
     pub region_drag: Option<(Pos2, Pos2)>,
+    /// Quick Edit crop drag in progress (`(origin, current, just_started)`), resolved against pan priority.
+    pub crop_drag: Option<(Pos2, Pos2, bool)>,
+    /// Pointer position hovering over the canvas in Crop mode (for handle cursor feedback).
+    pub crop_hover_pos: Option<Pos2>,
     /// Current vertical scroll metrics when rendering in Manhwa strip mode.
     pub manhwa_scroll: Option<ManhwaScrollMetrics>,
 }
@@ -184,6 +190,7 @@ pub fn render_canvas_stage(
         viewport_checkerboard,
         aa_filter,
         quick_edit_preview,
+        crop_mode_active,
     } = stage;
     let ctx = ui.ctx().clone();
     let pal = active_palette(&ctx);
@@ -218,6 +225,8 @@ pub fn render_canvas_stage(
     let mut active_image_rect: Option<Rect> = None;
     let mut page_transform: Option<RegionMapper> = None;
     let mut region_drag: Option<(Pos2, Pos2)> = None;
+    let mut crop_drag: Option<(Pos2, Pos2, bool)> = None;
+    let mut crop_hover_pos: Option<Pos2> = None;
     let mut manhwa_scroll: Option<ManhwaScrollMetrics> = None;
 
     egui::CentralPanel::default()
@@ -494,14 +503,18 @@ pub fn render_canvas_stage(
             let fit_rect =
                 compute_safe_fit_rect(canvas_rect, fit_top_inset_pt, fit_bottom_inset_pt);
 
-            // Pointer priority: middle/space pan wins over the region marquee; with the tool
-            // inactive the legacy pan drag is byte-for-byte unchanged.
+            // Pointer priority: middle/space pan wins over Crop & Region marquee; with neither
+            // active, legacy left-drag pan is preserved.
             let mut drag_origin: Option<Pos2> = None;
-            let tool_capturing = state.region_tool.is_capturing();
-            let (space_down, middle_down) = ctx.input(|i| {
+            let crop_capturing = crop_mode_active
+                && state.view_mode == ViewerViewMode::Single
+                && !state.region_tool.is_capturing();
+            let tool_capturing = state.region_tool.is_capturing() || crop_capturing;
+            let (space_down, middle_down, ptr_delta) = ctx.input(|i| {
                 (
                     i.key_down(egui::Key::Space),
                     i.pointer.middle_down(),
+                    i.pointer.delta(),
                 )
             });
             let pointer_mode = super::region_tool::resolve_pointer(
@@ -514,19 +527,54 @@ pub fn render_canvas_stage(
             {
                 drag_origin = resp.interact_pointer_pos();
             }
-            if !block_canvas_pointer
-                && resp.dragged()
-                && pointer_mode != super::region_tool::CanvasPointer::Select
-            {
-                let delta = resp.drag_delta();
-                if delta.length_sq() > 0.0 {
+            if !block_canvas_pointer && pointer_mode != super::region_tool::CanvasPointer::Select {
+                let pan_delta = if resp.dragged() {
+                    resp.drag_delta()
+                } else if middle_down && (resp.hovered() || resp.dragged_by(egui::PointerButton::Middle)) {
+                    ptr_delta
+                } else {
+                    Vec2::ZERO
+                };
+                if pan_delta.length_sq() > 0.0 {
+                    if tool_capturing {
+                        ctx.set_cursor_icon(CursorIcon::Grabbing);
+                    }
                     intents.push(ViewerUiIntent::Domain(ViewerCommand::PanBy {
-                        dx: delta.x,
-                        dy: delta.y,
+                        dx: pan_delta.x,
+                        dy: pan_delta.y,
                     }));
                 }
             }
+            let crop_origin_id = egui::Id::unique("qe_crop_drag_origin");
             if !block_canvas_pointer
+                && crop_capturing
+                && pointer_mode == super::region_tool::CanvasPointer::Select
+            {
+                if resp.hovered() {
+                    crop_hover_pos = ctx.input(|i| i.pointer.hover_pos());
+                }
+                let mut just_started = false;
+                if resp.drag_started_by(egui::PointerButton::Primary)
+                    && let Some(pos) = resp.interact_pointer_pos()
+                {
+                    ctx.data_mut(|d| d.insert_temp(crop_origin_id, pos));
+                    just_started = true;
+                }
+                if resp.dragged_by(egui::PointerButton::Primary)
+                    && let Some(current) = resp.interact_pointer_pos()
+                {
+                    let origin = ctx
+                        .data(|d| d.get_temp::<Pos2>(crop_origin_id))
+                        .unwrap_or(current);
+                    crop_drag = Some((origin, current, just_started));
+                } else {
+                    ctx.data_mut(|d| d.remove::<Pos2>(crop_origin_id));
+                }
+            } else {
+                ctx.data_mut(|d| d.remove::<Pos2>(crop_origin_id));
+            }
+            if !block_canvas_pointer
+                && state.region_tool.is_capturing()
                 && pointer_mode == super::region_tool::CanvasPointer::Select
                 && let Some(current) = resp.interact_pointer_pos()
             {
@@ -546,7 +594,8 @@ pub fn render_canvas_stage(
                         intents.push(ViewerUiIntent::RegionSelectionUnsupported);
                     }
                 }
-            } else if pointer_mode == super::region_tool::CanvasPointer::Select
+            } else if state.region_tool.is_capturing()
+                && pointer_mode == super::region_tool::CanvasPointer::Select
                 && resp.clicked()
             {
                 intents.push(ViewerUiIntent::RegionSelectionTooSmall);
@@ -1237,6 +1286,8 @@ pub fn render_canvas_stage(
         diagnostics,
         page_transform,
         region_drag,
+        crop_drag,
+        crop_hover_pos,
         manhwa_scroll,
     }
 }

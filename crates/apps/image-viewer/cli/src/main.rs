@@ -32,9 +32,9 @@ use serde_json::{Value, json};
 use viewer_protocol::{
     IoModeSetting, ManhwaFitMode, RegionJobRequest, VIEWER_APP_ID_BASE, VIEWER_APP_SLUG,
     VIEWER_DISPLAY_NAME, VIEWER_ENV_PREFIX, ViewerCommand, ViewerConfig, ViewerEditOp,
-    ViewerEditRequest, ViewerEvent, ViewerExportFormat, ViewerExportRequest, ViewerPdfFit,
-    ViewerPdfLayout, ViewerPdfPaper, ViewerPrintRequest, ViewerQuery, ViewerRegionOperation,
-    ViewerResample, ViewerViewMode,
+    ViewerEditRequest, ViewerEvent, ViewerExportFormat, ViewerExportOptions, ViewerExportRequest,
+    ViewerPdfFit, ViewerPdfLayout, ViewerPdfPaper, ViewerPrintRequest, ViewerQuery,
+    ViewerRegionOperation, ViewerResample, ViewerViewMode,
 };
 
 const VIEWER_LOG_PREFIX: &str = "viewer.jsonl";
@@ -149,6 +149,12 @@ enum CliExportFormat {
     Bmp,
     Tga,
     Qoi,
+    Gif,
+    Ico,
+    Pnm,
+    Hdr,
+    Exr,
+    Farbfeld,
     Pdf,
 }
 
@@ -162,6 +168,12 @@ impl From<CliExportFormat> for ViewerExportFormat {
             CliExportFormat::Bmp => Self::Bmp,
             CliExportFormat::Tga => Self::Tga,
             CliExportFormat::Qoi => Self::Qoi,
+            CliExportFormat::Gif => Self::Gif,
+            CliExportFormat::Ico => Self::Ico,
+            CliExportFormat::Pnm => Self::Pnm,
+            CliExportFormat::Hdr => Self::Hdr,
+            CliExportFormat::Exr => Self::Exr,
+            CliExportFormat::Farbfeld => Self::Farbfeld,
             CliExportFormat::Pdf => Self::Pdf,
         }
     }
@@ -1775,6 +1787,7 @@ async fn run(
                         path: output.to_string_lossy().into_owned(),
                         format,
                         quality: *quality,
+                        options: ViewerExportOptions::default(),
                         layout: pdf.resolve(),
                         edits,
                     },
@@ -2358,6 +2371,12 @@ async fn run_mcp_bridge(socket: PathBuf, timeout_ms: u64) -> Result<(), String> 
                         Some("bmp") => ViewerExportFormat::Bmp,
                         Some("tga") => ViewerExportFormat::Tga,
                         Some("qoi") => ViewerExportFormat::Qoi,
+                        Some("gif") => ViewerExportFormat::Gif,
+                        Some("ico") => ViewerExportFormat::Ico,
+                        Some("ppm" | "pnm" | "pam") => ViewerExportFormat::Pnm,
+                        Some("hdr") => ViewerExportFormat::Hdr,
+                        Some("exr") => ViewerExportFormat::Exr,
+                        Some("ff" | "farbfeld") => ViewerExportFormat::Farbfeld,
                         Some("pdf") => ViewerExportFormat::Pdf,
                         _ => ViewerExportFormat::from_path(&path),
                     };
@@ -2381,6 +2400,7 @@ async fn run_mcp_bridge(socket: PathBuf, timeout_ms: u64) -> Result<(), String> 
                             .and_then(Value::as_u64)
                             .unwrap_or(90)
                             .clamp(10, 100) as u8,
+                        options: ViewerExportOptions::default(),
                         layout: pdf_layout_from_mcp(&args),
                         edits,
                     };

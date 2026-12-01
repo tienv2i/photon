@@ -48,7 +48,11 @@ use components::{
         render_filmstrip_panel,
     },
     inspector_panel::{InspectorPanelCtx, render_info_body, render_inspector_body},
-    quick_edit_panel::{QuickEditDraft, QuickEditPanelCtx, render_quick_edit_panel},
+    quick_edit_panel::{
+        CropDragMode, QuickEditDraft, QuickEditPanelCtx, QuickEditTab, apply_crop_canvas_drag,
+        hit_test_crop_handle, paint_crop_overlay, render_quick_edit_panel,
+    },
+    region_mapper::SourceRegion,
     region_overlay::{layout_overlay, paint_overlay},
     region_panel::{RegionDraft, RegionPanelCtx, render_region_panel, render_region_panel_tracked},
     region_tool::RegionSelection,
@@ -356,6 +360,8 @@ struct ViewerEguiApp {
     rendered_generation: u64,
     last_pending_more_tiles: bool,
     last_window_size: [u32; 2],
+    last_normal_window_size_pt: [u32; 2],
+    last_window_maximized: bool,
     last_content_size_pt: Option<[f32; 2]>,
     last_resize_at: Option<Instant>,
     last_ppp: f32,
@@ -384,6 +390,7 @@ struct ViewerEguiApp {
     show_quick_edit_panel: bool,
     /// Staged (unapplied) Quick Edit draft; `Apply` turns it into `ApplyEdits`.
     quick_edit_draft: QuickEditDraft,
+    crop_drag_session: Option<(CropDragMode, egui::Rect)>,
     /// Export / Print modal draft.
     export_draft: ExportDialogDraft,
     /// `true` while the Export / Print modal is showing.
@@ -706,10 +713,16 @@ impl ViewerEguiApp {
                 }
                 ViewerUiIntent::ToggleColorPanel => {
                     self.show_color_panel = !self.show_color_panel;
+                    self.sidebar_dock.set_floating("color_adjust", false);
+                    if self.show_color_panel {
+                        self.sidebar_dock.set_collapsed("color_adjust", false);
+                    }
                 }
                 ViewerUiIntent::ToggleQuickEditPanel => {
                     self.show_quick_edit_panel = !self.show_quick_edit_panel;
+                    self.sidebar_dock.set_floating("quick_edit", false);
                     if self.show_quick_edit_panel {
+                        self.sidebar_dock.set_collapsed("quick_edit", false);
                         self.show_color_panel = false;
                     }
                 }
@@ -738,7 +751,9 @@ impl ViewerEguiApp {
                 }
                 ViewerUiIntent::ToggleRegionPanel => {
                     self.show_region_panel = !self.show_region_panel;
+                    self.sidebar_dock.set_floating("region_ocr", false);
                     if self.show_region_panel {
+                        self.sidebar_dock.set_collapsed("region_ocr", false);
                         // Lazy: discovering plugins is the first thing that touches disk.
                         self.submit_command(ViewerCommand::PluginList { refresh: false });
                     } else {
@@ -749,9 +764,19 @@ impl ViewerEguiApp {
                 ViewerUiIntent::ToggleAppearance => {
                     self.prefs.show_settings_dialog = !self.prefs.show_settings_dialog;
                 }
-                ViewerUiIntent::ToggleInfo => self.prefs.show_info = !self.prefs.show_info,
+                ViewerUiIntent::ToggleInfo => {
+                    self.prefs.show_info = !self.prefs.show_info;
+                    self.sidebar_dock.set_floating("info", false);
+                    if self.prefs.show_info {
+                        self.sidebar_dock.set_collapsed("info", false);
+                    }
+                }
                 ViewerUiIntent::ToggleInspector => {
                     self.prefs.show_inspector = !self.prefs.show_inspector;
+                    self.sidebar_dock.set_floating("inspector", false);
+                    if self.prefs.show_inspector {
+                        self.sidebar_dock.set_collapsed("inspector", false);
+                    }
                 }
                 ViewerUiIntent::SetThemeMode(mode) => {
                     self.prefs.theme_mode = mode;
@@ -1696,16 +1721,25 @@ impl eframe::App for ViewerEguiApp {
             }
         }
 
-        // Smart `AutoFit` startup window sizing fallback (mostly already settled at Frame 0
-        // via pre-window dimension probing + cached monitor hints).
+        // Smart `AutoFit` startup window sizing: always verify against the compositor's real
+        // `monitor_size` and `pixels_per_point` once mapped (critical on Wayland where Frame 0
+        // lacks monitor hints and `InnerSize` takes several frames to configure).
         if !self.startup_fit_done
             && self.frame_id >= 1
             && self.config.window.startup_fit == StartupWindowFitMode::AutoFit
             && state.load_status == LoadStatus::Ready
             && let Some(info) = &state.image_info
         {
-            if reported_mon.is_none() && self.startup_fit_attempts == 0 {
-                self.startup_fit_attempts = 1;
+            let (is_max, is_fs) = ctx.input(|i| {
+                (
+                    i.viewport().maximized == Some(true),
+                    i.viewport().fullscreen == Some(true),
+                )
+            });
+            if is_max || is_fs {
+                self.startup_fit_done = true;
+            } else if reported_mon.is_none() && self.startup_fit_attempts < 6 {
+                self.startup_fit_attempts += 1;
                 ctx.request_repaint();
             } else {
                 let fallback_mon =
@@ -1739,7 +1773,9 @@ impl eframe::App for ViewerEguiApp {
                 let cur_size = ctx.content_rect().size();
                 let diff_w = (cur_size.x - fit.target_window_pt[0]).abs();
                 let diff_h = (cur_size.y - fit.target_window_pt[1]).abs();
-                if (diff_w <= 2.0 && diff_h <= 2.0) || self.startup_fit_attempts >= 4 {
+                if (diff_w <= 2.0 && diff_h <= 2.0 && reported_mon.is_some())
+                    || self.startup_fit_attempts >= 16
+                {
                     self.startup_fit_done = true;
                 } else {
                     self.startup_fit_attempts += 1;
@@ -1772,6 +1808,19 @@ impl eframe::App for ViewerEguiApp {
             (screen_rect.width() * ppp).round().max(1.0) as u32,
             (screen_rect.height() * ppp).round().max(1.0) as u32,
         ];
+        let (is_max_now, is_fs_now) = ctx.input(|i| {
+            (
+                i.viewport().maximized == Some(true),
+                i.viewport().fullscreen == Some(true),
+            )
+        });
+        self.last_window_maximized = is_max_now;
+        if !is_max_now && !is_fs_now {
+            self.last_normal_window_size_pt = [
+                screen_rect.width().round().clamp(380.0, 7680.0) as u32,
+                screen_rect.height().round().clamp(300.0, 4320.0) as u32,
+            ];
+        }
         self.last_ppp = ppp;
         self.sync_debug_title(&ctx);
 
@@ -1933,7 +1982,7 @@ impl eframe::App for ViewerEguiApp {
                     top_inset,
                     bot_inset,
                     VIEWER_DEFAULT_SIDEBAR_WIDTH_PT,
-                    235.0..=400.0,
+                    268.0..=420.0,
                     |ui| {
                         let mut panel_rects: Vec<(&'static str, egui::Rect)> =
                             Vec::with_capacity(docked_ids.len());
@@ -2101,6 +2150,7 @@ impl eframe::App for ViewerEguiApp {
                                                     .last_error()
                                                     .map(str::to_owned),
                                                 single_image_mode: quick_edit_supported(&state),
+                                                can_save_in_place: quick_edit_can_save_in_place(&state),
                                             },
                                             &mut region_intents,
                                             &mut self.semantics,
@@ -2328,7 +2378,7 @@ impl eframe::App for ViewerEguiApp {
                             .max(screen_rect.top() + top_inset + 120.0),
                     ),
                 );
-                let def_w = 276.0_f32.min(constrain_rect.width().max(240.0));
+                let def_w = VIEWER_DEFAULT_SIDEBAR_WIDTH_PT.min(constrain_rect.width().max(268.0));
                 let stack_gap = 8.0;
                 let slot_h = ((constrain_rect.height()
                     - stack_gap * (floating_ids.len().saturating_sub(1) as f32))
@@ -2350,7 +2400,7 @@ impl eframe::App for ViewerEguiApp {
                     let placement = FloatingPanelPlacement {
                         default_pos,
                         default_width: def_w,
-                        min_width: 240.0,
+                        min_width: 268.0,
                         max_height: if collapsed {
                             constrain_rect.height().max(180.0)
                         } else {
@@ -2479,6 +2529,7 @@ impl eframe::App for ViewerEguiApp {
                                             .last_error()
                                             .map(str::to_owned),
                                         single_image_mode: quick_edit_supported(&state),
+                                        can_save_in_place: quick_edit_can_save_in_place(&state),
                                     },
                                     &mut region_intents,
                                     &mut self.semantics,
@@ -2813,6 +2864,8 @@ impl eframe::App for ViewerEguiApp {
                     viewport_checkerboard: self.prefs.viewport_bg.is_checkerboard(),
                     aa_filter: self.prefs.anti_aliasing.texture_filter(),
                     quick_edit_preview: &mut self.quick_edit_preview,
+                    crop_mode_active: self.show_quick_edit_panel
+                        && self.quick_edit_draft.active_tab == QuickEditTab::Crop,
                 },
                 &mut self.semantics,
                 &mut intents,
@@ -2854,6 +2907,68 @@ impl eframe::App for ViewerEguiApp {
                 || !region_layout.translations.is_empty()
             {
                 paint_overlay(ui.painter(), &region_layout, ctx.pixels_per_point());
+            }
+            if self.show_quick_edit_panel
+                && self.quick_edit_draft.crop.enabled
+                && let Some(mapper) = stage_out.page_transform.as_ref()
+                && let Some(image_rect) = stage_out.active_image_rect
+            {
+                let cur_crop_rect = mapper.source_rect_to_canvas(SourceRegion {
+                    x: self.quick_edit_draft.crop.x,
+                    y: self.quick_edit_draft.crop.y,
+                    width: self.quick_edit_draft.crop.width,
+                    height: self.quick_edit_draft.crop.height,
+                });
+                if let Some((origin, current, just_started)) = stage_out.crop_drag {
+                    if just_started || self.crop_drag_session.is_none() {
+                        let mode = hit_test_crop_handle(
+                            cur_crop_rect,
+                            origin,
+                            self.quick_edit_draft.crop.is_modified(),
+                        );
+                        self.crop_drag_session = Some((mode, cur_crop_rect));
+                    }
+                    if let Some((mode, start_rect)) = self.crop_drag_session {
+                        ctx.set_cursor_icon(mode.cursor_icon(true));
+                        if let Some(new_rect) =
+                            apply_crop_canvas_drag(mode, start_rect, image_rect, origin, current)
+                        {
+                            let src_reg = mapper.canvas_rect_to_source(new_rect.min, new_rect.max);
+                            if src_reg.width >= 0.01 && src_reg.height >= 0.01 {
+                                self.quick_edit_draft.crop.x = src_reg.x;
+                                self.quick_edit_draft.crop.y = src_reg.y;
+                                self.quick_edit_draft.crop.width = src_reg.width;
+                                self.quick_edit_draft.crop.height = src_reg.height;
+                            }
+                        }
+                    }
+                } else {
+                    self.crop_drag_session = None;
+                    if let Some(hpos) = stage_out.crop_hover_pos {
+                        let mode = hit_test_crop_handle(
+                            cur_crop_rect,
+                            hpos,
+                            self.quick_edit_draft.crop.is_modified(),
+                        );
+                        ctx.set_cursor_icon(mode.cursor_icon(false));
+                    }
+                }
+                let crop_rect = mapper.source_rect_to_canvas(SourceRegion {
+                    x: self.quick_edit_draft.crop.x,
+                    y: self.quick_edit_draft.crop.y,
+                    width: self.quick_edit_draft.crop.width,
+                    height: self.quick_edit_draft.crop.height,
+                });
+                paint_crop_overlay(
+                    ui.painter(),
+                    image_rect,
+                    crop_rect,
+                    edit_source_size(&state),
+                    &self.quick_edit_draft.crop,
+                    comp_egui_kit::active_palette(&ctx).accent,
+                );
+            } else {
+                self.crop_drag_session = None;
             }
             // Click an OCR box on the canvas to focus its result line in the sidebar.
             if !state
@@ -3243,6 +3358,58 @@ impl eframe::App for ViewerEguiApp {
                         active,
                     })
                 };
+                let ws_more_tools = [
+                    PopupMenuEntry::Item(PopupMenuItem {
+                        id: "ws-more-edit",
+                        label: "Open in Image Editor",
+                        shortcut: "E",
+                        icon: Some(Icon::Edit),
+                        enabled: state.current_path.is_some(),
+                        danger: false,
+                        active: false,
+                    }),
+                    PopupMenuEntry::Item(PopupMenuItem {
+                        id: "ws-more-open-with",
+                        label: "Open With…",
+                        shortcut: "",
+                        icon: Some(Icon::ExternalOpen),
+                        enabled: state.current_path.is_some(),
+                        danger: false,
+                        active: false,
+                    }),
+                    PopupMenuEntry::Item(PopupMenuItem {
+                        id: "ws-more-print",
+                        label: "Print…",
+                        shortcut: "Ctrl+P",
+                        icon: Some(Icon::Print),
+                        enabled: state.current_path.is_some(),
+                        danger: false,
+                        active: false,
+                    }),
+                    PopupMenuEntry::Separator,
+                    PopupMenuEntry::Item(PopupMenuItem {
+                        id: "ws-more-fullscreen",
+                        label: "Toggle Fullscreen",
+                        shortcut: "F11",
+                        icon: Some(if is_fullscreen_now {
+                            Icon::FullscreenExit
+                        } else {
+                            Icon::Fullscreen
+                        }),
+                        enabled: true,
+                        danger: false,
+                        active: is_fullscreen_now,
+                    }),
+                    PopupMenuEntry::Item(PopupMenuItem {
+                        id: "ws-more-back-manager",
+                        label: "Back to Manager",
+                        shortcut: "",
+                        icon: Some(Icon::Folder),
+                        enabled: true,
+                        danger: false,
+                        active: false,
+                    }),
+                ];
                 let ws_entries = [
                     PopupMenuEntry::Segmented {
                         items: &theme_segs,
@@ -3261,6 +3428,13 @@ impl eframe::App for ViewerEguiApp {
                     PopupMenuEntry::Separator,
                     ws_item(6),
                     ws_item(7),
+                    PopupMenuEntry::Submenu {
+                        id: "ws-more-tools",
+                        label: "More Tools",
+                        icon: Some(Icon::Settings),
+                        enabled: true,
+                        items: &ws_more_tools,
+                    },
                     PopupMenuEntry::Separator,
                     ws_item(8),
                 ];
@@ -3326,6 +3500,15 @@ impl eframe::App for ViewerEguiApp {
                         "ws-export" => intents.push(ViewerUiIntent::OpenExportDialog),
                         "ws-panel-filmstrip" => intents.push(ViewerUiIntent::ToggleFilmstrip),
                         "ws-reset-layout" => intents.push(ViewerUiIntent::ResetLayoutRequested),
+                        "ws-more-edit" => intents.push(ViewerUiIntent::EditImageRequested),
+                        "ws-more-open-with" => {
+                            intents.push(ViewerUiIntent::OpenWithDialogRequested)
+                        }
+                        "ws-more-print" => intents.push(ViewerUiIntent::OpenPrintDialog),
+                        "ws-more-fullscreen" => intents.push(ViewerUiIntent::ToggleFullscreen),
+                        "ws-more-back-manager" => {
+                            intents.push(ViewerUiIntent::BackToManagerRequested)
+                        }
                         "ws-open-settings" => intents.push(ViewerUiIntent::ToggleAppearance),
                         _ => {}
                     }
@@ -3372,6 +3555,69 @@ impl eframe::App for ViewerEguiApp {
                     danger: false,
                     active: false,
                 }),
+                PopupMenuEntry::Submenu {
+                    id: "ctx-more-tools",
+                    label: "More Tools",
+                    icon: Some(Icon::Settings),
+                    enabled: true,
+                    items: &[
+                        PopupMenuEntry::Item(PopupMenuItem {
+                            id: "ctx-more-quick-edit",
+                            label: "Quick Edit",
+                            shortcut: "Q",
+                            icon: Some(Icon::Edit),
+                            enabled: has_path,
+                            danger: false,
+                            active: self.show_quick_edit_panel,
+                        }),
+                        PopupMenuEntry::Item(PopupMenuItem {
+                            id: "ctx-more-color",
+                            label: "Color & Light",
+                            shortcut: "A",
+                            icon: Some(Icon::ColorTune),
+                            enabled: true,
+                            danger: false,
+                            active: self.show_color_panel,
+                        }),
+                        PopupMenuEntry::Item(PopupMenuItem {
+                            id: "ctx-more-ocr",
+                            label: "OCR & Translate",
+                            shortcut: "T",
+                            icon: Some(Icon::SelectRect),
+                            enabled: true,
+                            danger: false,
+                            active: self.show_region_panel,
+                        }),
+                        PopupMenuEntry::Separator,
+                        PopupMenuEntry::Item(PopupMenuItem {
+                            id: "ctx-more-export",
+                            label: "Export / Print…",
+                            shortcut: "Ctrl+Shift+E",
+                            icon: Some(Icon::Print),
+                            enabled: has_path,
+                            danger: false,
+                            active: false,
+                        }),
+                        PopupMenuEntry::Item(PopupMenuItem {
+                            id: "ctx-more-print",
+                            label: "Print…",
+                            shortcut: "Ctrl+P",
+                            icon: Some(Icon::Print),
+                            enabled: has_path,
+                            danger: false,
+                            active: false,
+                        }),
+                        PopupMenuEntry::Item(PopupMenuItem {
+                            id: "ctx-more-open-folder",
+                            label: "Open Folder…",
+                            shortcut: "Ctrl+Shift+O",
+                            icon: Some(Icon::FolderOpen),
+                            enabled: true,
+                            danger: false,
+                            active: false,
+                        }),
+                    ],
+                },
                 PopupMenuEntry::Separator,
                 PopupMenuEntry::Item(PopupMenuItem {
                     id: "ctx-copy-image",
@@ -3441,6 +3687,14 @@ impl eframe::App for ViewerEguiApp {
                     "ctx-open" => intents.push(ViewerUiIntent::OpenDialogRequested),
                     "ctx-edit" => intents.push(ViewerUiIntent::EditImageRequested),
                     "ctx-open-with" => intents.push(ViewerUiIntent::OpenWithDialogRequested),
+                    "ctx-more-quick-edit" => intents.push(ViewerUiIntent::ToggleQuickEditPanel),
+                    "ctx-more-color" => intents.push(ViewerUiIntent::ToggleColorPanel),
+                    "ctx-more-ocr" => intents.push(ViewerUiIntent::ToggleRegionPanel),
+                    "ctx-more-export" => intents.push(ViewerUiIntent::OpenExportDialog),
+                    "ctx-more-print" => intents.push(ViewerUiIntent::OpenPrintDialog),
+                    "ctx-more-open-folder" => {
+                        intents.push(ViewerUiIntent::OpenFolderDialogRequested)
+                    }
                     "ctx-copy-image" => intents.push(ViewerUiIntent::CopyImageContentRequested),
                     "ctx-copy-path" => intents.push(ViewerUiIntent::CopyPathRequested),
                     "ctx-copy-to" => intents.push(ViewerUiIntent::CopyToRequested),
@@ -3721,13 +3975,19 @@ impl eframe::App for ViewerEguiApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        self.prefs.window_width = self.last_window_size[0].clamp(380, 7680);
-        self.prefs.window_height = self.last_window_size[1].clamp(300, 4320);
-        self.prefs.show_color_panel = self.show_color_panel;
-        self.prefs.sidebar_order = self.sidebar_dock.order_snapshot();
-        self.prefs.sidebar_collapsed = self.sidebar_dock.collapsed_snapshot();
-        self.prefs.sidebar_floating = Some(self.sidebar_dock.floating_snapshot());
-        self.prefs.sidebar_floating_rects = self.sidebar_dock.floating_rects_snapshot();
+        self.prefs.window_width = self.last_normal_window_size_pt[0].clamp(380, 7680);
+        self.prefs.window_height = self.last_normal_window_size_pt[1].clamp(300, 4320);
+        self.prefs.window_maximized = self.last_window_maximized;
+        // Sidebar panels are session-only and always reopen docked (never saved across restarts).
+        self.prefs.show_info = false;
+        self.prefs.show_inspector = false;
+        self.prefs.show_color_panel = false;
+        self.prefs.show_region_panel = false;
+        self.prefs.show_quick_edit_panel = false;
+        self.prefs.sidebar_order.clear();
+        self.prefs.sidebar_collapsed.clear();
+        self.prefs.sidebar_floating = None;
+        self.prefs.sidebar_floating_rects.clear();
         self.prefs.save_ui_state(
             &self.paths.ui_state_file(),
             self.config.window.remember_ui_state,
@@ -3910,10 +4170,10 @@ fn main() -> ExitCode {
     let app_config_path = host.config_file_path.clone();
     let app_config = host.config.clone();
     let app_limits = host.limits;
-    let first_frame_prepared =
+    let _first_frame_prepared =
         decode_before_show && app_state_rx.borrow().load_status == LoadStatus::Ready;
 
-    let initial_prefs = ViewerUiPrefs::load(&app_paths.ui_state_file(), &app_config);
+    let mut initial_prefs = ViewerUiPrefs::load(&app_paths.ui_state_file(), &app_config);
     let ram_budget_bytes = usize::from(app_config.cache.thumbnail_ram_mib) * 1024 * 1024;
     let gpu_budget_bytes = usize::from(app_config.cache.thumbnail_gpu_mib) * 1024 * 1024;
     let gpu_tile_budget_bytes = usize::from(app_config.cache.gpu_tile_budget_mib) * 1024 * 1024;
@@ -3933,16 +4193,13 @@ fn main() -> ExitCode {
     let dpi_ctl = DpiController::detect_host();
     let rt_handle = rt.handle().clone();
 
-    let init_show_color_panel = initial_prefs.show_color_panel;
+    initial_prefs.show_info = false;
+    initial_prefs.show_inspector = false;
+    initial_prefs.show_color_panel = false;
+    initial_prefs.show_region_panel = false;
+    initial_prefs.show_quick_edit_panel = false;
+    let init_show_color_panel = false;
     let mut init_sidebar_dock = SidebarDockState::new(VIEWER_SIDEBAR_PANELS);
-    init_sidebar_dock.restore_session(
-        &initial_prefs.sidebar_order,
-        &initial_prefs.sidebar_collapsed,
-    );
-    init_sidebar_dock.restore_floating_session(
-        initial_prefs.sidebar_floating.as_deref(),
-        &initial_prefs.sidebar_floating_rects,
-    );
 
     let [min_w, min_h] = viewer_min_window_pt(&app_config);
     let (init_w, init_h) = match app_config.window.startup_fit {
@@ -4013,13 +4270,18 @@ fn main() -> ExitCode {
             app_config.window.fixed_height_pt as f32,
         ),
     };
+    let init_maximized = app_config.window.startup_fit == StartupWindowFitMode::RememberLastSize
+        && initial_prefs.window_maximized;
+    let init_startup_fit_done = app_config.window.startup_fit != StartupWindowFitMode::AutoFit;
+    let init_normal_size_pt = [initial_prefs.window_width, initial_prefs.window_height];
     let base_title = format!("{} [{}]", host.identity.display_name, resolved_instance);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(base_title.clone())
             .with_app_id(host.identity.app_id.clone())
             .with_min_inner_size([min_w, min_h])
-            .with_inner_size([init_w.max(min_w), init_h.max(min_h)]),
+            .with_inner_size([init_w.max(min_w), init_h.max(min_h)])
+            .with_maximized(init_maximized),
         multisampling: if app_config.appearance.anti_aliasing
             == viewer_protocol::ConfigAntiAliasingMode::HighQuality
         {
@@ -4137,6 +4399,8 @@ fn main() -> ExitCode {
                 rendered_generation: 0,
                 last_pending_more_tiles: false,
                 last_window_size: [init_w as u32, init_h as u32],
+                last_normal_window_size_pt: init_normal_size_pt,
+                last_window_maximized: init_maximized,
                 last_content_size_pt: None,
                 last_resize_at: None,
                 last_ppp: 1.0,
@@ -4151,8 +4415,8 @@ fn main() -> ExitCode {
                 focus_helper: window_focus::WindowFocusHelper::new(),
                 last_monitor_saved: false,
                 startup_fit_attempts: 0,
-                // Decode First already sized the window from the decoded image.
-                startup_fit_done: first_frame_prepared,
+                // Always verify AutoFit once mapped so Wayland's real monitor_size & PPP apply.
+                startup_fit_done: init_startup_fit_done,
                 close_sent: false,
                 show_region_panel: false,
                 region_draft: None,
@@ -4160,6 +4424,7 @@ fn main() -> ExitCode {
                 last_region_rect: None,
                 show_quick_edit_panel: false,
                 quick_edit_draft: QuickEditDraft::default(),
+                crop_drag_session: None,
                 export_draft: ExportDialogDraft::default(),
                 export_dialog_open: false,
                 export_path_dialog: PendingDialog::new(),
@@ -4253,12 +4518,26 @@ const VIEWER_SIDEBAR_PANELS: &[&str] = &[
     "region_ocr",
     "quick_edit",
 ];
-const VIEWER_DEFAULT_SIDEBAR_WIDTH_PT: f32 = 276.0;
+const VIEWER_DEFAULT_SIDEBAR_WIDTH_PT: f32 = 296.0;
 
-/// Source size of the active frame for Quick Edit size prediction (`None` until ready).
+/// Working image size for Quick Edit (`preview_size` after `edit.stack`, or original `image_info`
+/// when no edits are stacked yet).
 fn edit_source_size(state: &ViewerState) -> Option<[u32; 2]> {
     match state.load_status {
-        LoadStatus::Ready => state.image_info.as_ref().map(|i| [i.width, i.height]),
+        LoadStatus::Ready => {
+            if !state.edit.stack.is_empty()
+                && let Some(sz) = state.edit.preview_size
+            {
+                return Some(sz);
+            }
+            state.image_info.as_ref().map(|i| {
+                if state.rotation_deg.rem_euclid(180) == 90 {
+                    [i.height, i.width]
+                } else {
+                    [i.width, i.height]
+                }
+            })
+        }
         _ => None,
     }
 }
@@ -4270,6 +4549,14 @@ fn quick_edit_supported(state: &ViewerState) -> bool {
             .current_path
             .as_deref()
             .is_some_and(|p| !VirtualEntryRef::is_virtual(std::path::Path::new(p)))
+}
+
+fn quick_edit_can_save_in_place(state: &ViewerState) -> bool {
+    quick_edit_supported(state)
+        && state.current_path.as_deref().is_some_and(|p| {
+            viewer_protocol::ViewerExportFormat::try_from_raster_path(std::path::Path::new(p))
+                .is_some()
+        })
 }
 
 /// `true` when the CUPS client binaries the Print path shells out to are on `PATH`.

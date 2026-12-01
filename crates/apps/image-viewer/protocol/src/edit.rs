@@ -323,12 +323,18 @@ pub enum ViewerExportFormat {
     Bmp,
     Tga,
     Qoi,
+    Gif,
+    Ico,
+    Pnm,
+    Hdr,
+    Exr,
+    Farbfeld,
     /// One image per PDF page via the built-in L2 writer.
     Pdf,
 }
 
 impl ViewerExportFormat {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 14] = [
         Self::Png,
         Self::Jpeg,
         Self::Webp,
@@ -336,6 +342,12 @@ impl ViewerExportFormat {
         Self::Bmp,
         Self::Tga,
         Self::Qoi,
+        Self::Gif,
+        Self::Ico,
+        Self::Pnm,
+        Self::Hdr,
+        Self::Exr,
+        Self::Farbfeld,
         Self::Pdf,
     ];
 
@@ -349,6 +361,12 @@ impl ViewerExportFormat {
             Self::Bmp => "bmp",
             Self::Tga => "tga",
             Self::Qoi => "qoi",
+            Self::Gif => "gif",
+            Self::Ico => "ico",
+            Self::Pnm => "ppm",
+            Self::Hdr => "hdr",
+            Self::Exr => "exr",
+            Self::Farbfeld => "ff",
             Self::Pdf => "pdf",
         }
     }
@@ -362,6 +380,12 @@ impl ViewerExportFormat {
             Self::Bmp => "BMP",
             Self::Tga => "TGA",
             Self::Qoi => "QOI",
+            Self::Gif => "GIF",
+            Self::Ico => "ICO",
+            Self::Pnm => "PPM / PNM",
+            Self::Hdr => "HDR",
+            Self::Exr => "OpenEXR",
+            Self::Farbfeld => "Farbfeld",
             Self::Pdf => "PDF",
         }
     }
@@ -375,12 +399,58 @@ impl ViewerExportFormat {
             Self::Bmp => "image/bmp",
             Self::Tga => "image/x-tga",
             Self::Qoi => "image/qoi",
+            Self::Gif => "image/gif",
+            Self::Ico => "image/x-icon",
+            Self::Pnm => "image/x-portable-pixmap",
+            Self::Hdr => "image/vnd.radiance",
+            Self::Exr => "image/x-exr",
+            Self::Farbfeld => "image/x-farbfeld",
             Self::Pdf => "application/pdf",
         }
     }
 
     pub const fn is_pdf(self) -> bool {
         matches!(self, Self::Pdf)
+    }
+
+    /// Whether the format supports toggling between RGBA and flattened RGB output.
+    pub const fn supports_optional_alpha(self) -> bool {
+        matches!(
+            self,
+            Self::Png
+                | Self::Webp
+                | Self::Tiff
+                | Self::Bmp
+                | Self::Tga
+                | Self::Qoi
+                | Self::Pnm
+                | Self::Exr
+        )
+    }
+
+    /// Infer the format from a path extension, returning `None` for non-writable formats (e.g. RAW/HEIC/SVG/PDF).
+    pub fn try_from_raster_path(path: &Path) -> Option<Self> {
+        match path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("png") => Some(Self::Png),
+            Some("jpg" | "jpeg" | "jpe" | "jfif") => Some(Self::Jpeg),
+            Some("webp") => Some(Self::Webp),
+            Some("tif" | "tiff") => Some(Self::Tiff),
+            Some("bmp") => Some(Self::Bmp),
+            Some("tga") => Some(Self::Tga),
+            Some("qoi") => Some(Self::Qoi),
+            Some("gif") => Some(Self::Gif),
+            Some("ico") => Some(Self::Ico),
+            Some("ppm" | "pnm" | "pam") => Some(Self::Pnm),
+            Some("hdr") => Some(Self::Hdr),
+            Some("exr") => Some(Self::Exr),
+            Some("ff") => Some(Self::Farbfeld),
+            _ => None,
+        }
     }
 
     /// Infer the format from a path extension, defaulting to PNG.
@@ -391,14 +461,8 @@ impl ViewerExportFormat {
             .map(str::to_ascii_lowercase)
             .as_deref()
         {
-            Some("jpg" | "jpeg" | "jpe" | "jfif") => Self::Jpeg,
-            Some("webp") => Self::Webp,
-            Some("tif" | "tiff") => Self::Tiff,
-            Some("bmp") => Self::Bmp,
-            Some("tga") => Self::Tga,
-            Some("qoi") => Self::Qoi,
             Some("pdf") => Self::Pdf,
-            _ => Self::Png,
+            _ => Self::try_from_raster_path(path).unwrap_or(Self::Png),
         }
     }
 }
@@ -500,6 +564,175 @@ impl ViewerPdfLayout {
     }
 }
 
+/// PNG compression preset for [`ViewerExportOptions`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ViewerPngCompression {
+    #[default]
+    Default,
+    Fast,
+    Best,
+    Uncompressed,
+}
+
+impl ViewerPngCompression {
+    pub const ALL: [Self; 4] = [Self::Default, Self::Fast, Self::Best, Self::Uncompressed];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Default => "Default",
+            Self::Fast => "Fast",
+            Self::Best => "Best (Smallest)",
+            Self::Uncompressed => "Uncompressed",
+        }
+    }
+}
+
+/// PNG scanline filter preset for [`ViewerExportOptions`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ViewerPngFilter {
+    #[default]
+    Adaptive,
+    Paeth,
+    Sub,
+    Up,
+    Avg,
+    NoFilter,
+}
+
+impl ViewerPngFilter {
+    pub const ALL: [Self; 6] = [
+        Self::Adaptive,
+        Self::Paeth,
+        Self::Sub,
+        Self::Up,
+        Self::Avg,
+        Self::NoFilter,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Adaptive => "Adaptive",
+            Self::Paeth => "Paeth",
+            Self::Sub => "Sub",
+            Self::Up => "Up",
+            Self::Avg => "Average",
+            Self::NoFilter => "None",
+        }
+    }
+}
+
+/// TIFF compression algorithm for [`ViewerExportOptions`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ViewerTiffCompression {
+    #[default]
+    Uncompressed,
+    Lzw,
+    Deflate,
+    Packbits,
+}
+
+impl ViewerTiffCompression {
+    pub const ALL: [Self; 4] = [
+        Self::Uncompressed,
+        Self::Lzw,
+        Self::Deflate,
+        Self::Packbits,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Uncompressed => "Uncompressed",
+            Self::Lzw => "LZW",
+            Self::Deflate => "Deflate (ZIP)",
+            Self::Packbits => "PackBits",
+        }
+    }
+}
+
+/// Background color used when flattening transparent pixels into non-alpha formats.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ViewerAlphaMatte {
+    #[default]
+    White,
+    Black,
+    Gray,
+}
+
+impl ViewerAlphaMatte {
+    pub const ALL: [Self; 3] = [Self::White, Self::Black, Self::Gray];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::White => "White",
+            Self::Black => "Black",
+            Self::Gray => "Neutral Gray",
+        }
+    }
+
+    pub const fn rgb(self) -> [u8; 3] {
+        match self {
+            Self::White => [255, 255, 255],
+            Self::Black => [0, 0, 0],
+            Self::Gray => [128, 128, 128],
+        }
+    }
+}
+
+/// Format-specific raster encoding options for [`ViewerExportRequest`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ViewerExportOptions {
+    #[serde(default)]
+    pub png_compression: ViewerPngCompression,
+    #[serde(default)]
+    pub png_filter: ViewerPngFilter,
+    #[serde(default)]
+    pub tiff_compression: ViewerTiffCompression,
+    #[serde(default = "default_true")]
+    pub include_alpha: bool,
+    #[serde(default)]
+    pub alpha_matte: ViewerAlphaMatte,
+    #[serde(default)]
+    pub pnm_ascii: bool,
+    #[serde(default = "default_ico_max_size")]
+    pub ico_max_size: u16,
+}
+
+fn default_ico_max_size() -> u16 {
+    256
+}
+
+impl Default for ViewerExportOptions {
+    fn default() -> Self {
+        Self {
+            png_compression: ViewerPngCompression::Default,
+            png_filter: ViewerPngFilter::Adaptive,
+            tiff_compression: ViewerTiffCompression::Uncompressed,
+            include_alpha: true,
+            alpha_matte: ViewerAlphaMatte::White,
+            pnm_ascii: false,
+            ico_max_size: default_ico_max_size(),
+        }
+    }
+}
+
+impl ViewerExportOptions {
+    pub fn sanitized(&self) -> Self {
+        Self {
+            png_compression: self.png_compression,
+            png_filter: self.png_filter,
+            tiff_compression: self.tiff_compression,
+            include_alpha: self.include_alpha,
+            alpha_matte: self.alpha_matte,
+            pnm_ascii: self.pnm_ascii,
+            ico_max_size: self.ico_max_size.clamp(16, 256),
+        }
+    }
+}
+
 /// Request body for [`crate::ViewerCommand::ExportImage`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ViewerExportRequest {
@@ -507,9 +740,11 @@ pub struct ViewerExportRequest {
     pub path: String,
     #[serde(default)]
     pub format: ViewerExportFormat,
-    /// JPEG / WebP quality (`10..=100`).
+    /// JPEG quality (`10..=100`).
     #[serde(default = "default_jpeg_quality")]
     pub quality: u8,
+    #[serde(default)]
+    pub options: ViewerExportOptions,
     #[serde(default)]
     pub layout: ViewerPdfLayout,
     #[serde(default)]
@@ -526,6 +761,7 @@ impl ViewerExportRequest {
             path: self.path.clone(),
             format: self.format,
             quality: self.quality.clamp(10, 100),
+            options: self.options.sanitized(),
             layout: self.layout.sanitized(),
             edits: self.edits.sanitized(),
         }
@@ -835,6 +1071,7 @@ mod tests {
             path: "/tmp/out.pdf".to_owned(),
             format: ViewerExportFormat::Png,
             quality: 250,
+            options: ViewerExportOptions::default(),
             layout: ViewerPdfLayout::default(),
             edits: ViewerEditRequest::default(),
         }
@@ -854,6 +1091,13 @@ mod tests {
             ("a.bmp", ViewerExportFormat::Bmp),
             ("a.tga", ViewerExportFormat::Tga),
             ("a.qoi", ViewerExportFormat::Qoi),
+            ("a.gif", ViewerExportFormat::Gif),
+            ("a.ico", ViewerExportFormat::Ico),
+            ("a.ppm", ViewerExportFormat::Pnm),
+            ("a.pnm", ViewerExportFormat::Pnm),
+            ("a.hdr", ViewerExportFormat::Hdr),
+            ("a.exr", ViewerExportFormat::Exr),
+            ("a.ff", ViewerExportFormat::Farbfeld),
             ("a.pdf", ViewerExportFormat::Pdf),
             ("noext", ViewerExportFormat::Png),
         ] {

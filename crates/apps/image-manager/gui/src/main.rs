@@ -1747,6 +1747,62 @@ impl eframe::App for ManagerEguiApp {
                 danger: false,
                 active: false,
             }));
+            let ctx_more_tools = [
+                PopupMenuEntry::Item(PopupMenuItem {
+                    id: "ctx-more-open-folder",
+                    label: "Open Folder…",
+                    shortcut: "Ctrl+O",
+                    icon: Some(Icon::FolderOpen),
+                    enabled: true,
+                    danger: false,
+                    active: false,
+                }),
+                PopupMenuEntry::Item(PopupMenuItem {
+                    id: "ctx-more-new-folder",
+                    label: "New Folder…",
+                    shortcut: "Ctrl+Shift+N",
+                    icon: Some(Icon::Folder),
+                    enabled: true,
+                    danger: false,
+                    active: false,
+                }),
+                PopupMenuEntry::Separator,
+                PopupMenuEntry::Item(PopupMenuItem {
+                    id: "ctx-more-filter",
+                    label: "Filter Bar",
+                    shortcut: "Ctrl+F",
+                    icon: Some(Icon::Search),
+                    enabled: true,
+                    danger: false,
+                    active: false,
+                }),
+                PopupMenuEntry::Item(PopupMenuItem {
+                    id: "ctx-more-thumbs",
+                    label: "Thumbnails",
+                    shortcut: "",
+                    icon: Some(Icon::ImageFile),
+                    enabled: true,
+                    danger: false,
+                    active: self.prefs.show_thumbnails,
+                }),
+                PopupMenuEntry::Separator,
+                PopupMenuEntry::Item(PopupMenuItem {
+                    id: "ctx-more-select-all",
+                    label: "Select All",
+                    shortcut: "Ctrl+A",
+                    icon: Some(Icon::Check),
+                    enabled: true,
+                    danger: false,
+                    active: false,
+                }),
+            ];
+            menu_items.push(PopupMenuEntry::Submenu {
+                id: "ctx-more-tools",
+                label: "More Tools",
+                icon: Some(Icon::Settings),
+                enabled: true,
+                items: &ctx_more_tools,
+            });
             menu_items.push(PopupMenuEntry::Separator);
             menu_items.push(PopupMenuEntry::Item(PopupMenuItem {
                 id: "ctx-rename",
@@ -1843,6 +1899,15 @@ impl eframe::App for ManagerEguiApp {
                     "ctx-reveal" => {
                         intents.push(ManagerUiIntent::RevealInFolderRequested(target_path));
                     }
+                    "ctx-more-open-folder" => {
+                        intents.push(ManagerUiIntent::OpenFolderDialogRequested);
+                    }
+                    "ctx-more-new-folder" => {
+                        intents.push(ManagerUiIntent::StartNewFolderRequested);
+                    }
+                    "ctx-more-filter" => intents.push(ManagerUiIntent::ToggleFilterBar),
+                    "ctx-more-thumbs" => intents.push(ManagerUiIntent::ToggleThumbnails),
+                    "ctx-more-select-all" => intents.push(ManagerUiIntent::SelectAllRequested),
                     "ctx-rename" => {
                         intents.push(ManagerUiIntent::StartRenameRequested(target_path));
                     }

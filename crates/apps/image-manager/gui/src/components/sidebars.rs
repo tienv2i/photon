@@ -73,7 +73,7 @@ pub fn render_left_sidebar(
             top_inset_pt,
             bottom_inset_pt,
             default_width,
-            180.0..=520.0,
+            220.0..=520.0,
             |ui| {
                 let mut dock = std::mem::take(&mut prefs.left_dock);
                 let ordered = dock.docked_visible_ids(&active);
@@ -461,7 +461,7 @@ pub fn render_right_sidebar(
             top_inset_pt,
             bottom_inset_pt,
             default_width,
-            210.0..=560.0,
+            268.0..=560.0,
             |ui| {
                 let mut dock = std::mem::take(&mut prefs.right_dock);
                 let ordered = dock.docked_visible_ids(&active);

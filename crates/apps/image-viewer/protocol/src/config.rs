@@ -1179,6 +1179,8 @@ pub struct ViewerUiState {
     #[serde(default = "default_window_h")]
     pub window_height: u32,
     #[serde(default)]
+    pub window_maximized: bool,
+    #[serde(default)]
     pub show_info: bool,
     #[serde(default)]
     pub show_inspector: bool,
@@ -1214,6 +1216,7 @@ impl Default for ViewerUiState {
         Self {
             window_width: default_window_w(),
             window_height: default_window_h(),
+            window_maximized: false,
             show_info: false,
             show_inspector: false,
             show_filmstrip: false,

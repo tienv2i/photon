@@ -14,9 +14,7 @@
 //! and only Export / Print / Save As ever produce a new file.
 
 use comp_egui_kit::size_binding::SizeBindingNode;
-use comp_egui_kit::size_presets::{
-    RATIO_PRESETS, fit_ratio_to_grid, lora_presets_for, lora_tier_for,
-};
+use comp_egui_kit::size_presets::{RATIO_PRESETS, fit_ratio_to_grid, lora_presets_for};
 use comp_egui_kit::{
     ButtonVariant, DesignTokens, Icon, SegmentOption, SizeBinding, SizeUnit, active_palette,
     button, icon_button, section_heading, segmented_control_sized, width_height_ratio,
@@ -151,9 +149,18 @@ impl ResizeDraft {
     }
 }
 
+/// Active tool tab below Transform (`Crop` vs `Resize` — mutually exclusive, symmetric).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum QuickEditTab {
+    #[default]
+    Crop,
+    Resize,
+}
+
 /// Panel-local staged state. Never persisted; `Apply` converts each tool to [`ViewerEditOp`]s.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct QuickEditDraft {
+    pub active_tab: QuickEditTab,
     pub crop: CropDraft,
     pub resize: ResizeDraft,
     /// `ViewerEditState::revision` this panel last observed, so an external stack change
@@ -166,13 +173,16 @@ pub struct QuickEditDraft {
 impl QuickEditDraft {
     /// Drop every staged value (committed stack untouched).
     pub fn clear(&mut self) {
-        self.crop = CropDraft::default();
+        self.crop = CropDraft {
+            enabled: self.active_tab == QuickEditTab::Crop,
+            ..CropDraft::default()
+        };
         self.resize = ResizeDraft::default();
         self.seeded_size = None;
     }
 
     pub fn is_modified(&self) -> bool {
-        self.crop.is_modified() || self.crop.enabled || self.resize_seeded_modified()
+        self.crop.is_modified() || self.resize_seeded_modified()
     }
 
     fn resize_seeded_modified(&self) -> bool {
@@ -245,6 +255,8 @@ pub struct QuickEditPanelCtx<'a> {
     pub preview_error: Option<String>,
     /// `false` for containers / dual / vertical modes: Quick Edit is single-image only.
     pub single_image_mode: bool,
+    /// `true` when the active file is a writable raster format on disk (can backup + overwrite).
+    pub can_save_in_place: bool,
 }
 
 /// Render the Quick Edit body.
@@ -278,7 +290,7 @@ pub fn render_quick_edit_panel(
     // ---------- Transform: icon row, applies on click ----------
     section_heading(ui, "Transform");
     ui.add_space(2.0);
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
         let mut icon = |semantics: &mut SemanticCollector,
                         id: &str,
@@ -375,58 +387,93 @@ pub fn render_quick_edit_panel(
         }
     });
 
-    // ---------- Crop ----------
+    // ---------- Tool Tabs: Crop | Resize (Option A, symmetric & mutually exclusive) ----------
     tool_separator(ui);
-    section_heading(ui, "Crop");
-    ui.add_space(2.0);
-
     let source = ctx.source_size;
-    let mut crop_changed = false;
-    ui.horizontal(|ui| {
-        let resp = ui.checkbox(&mut draft.crop.enabled, "Enable crop");
-        crop_changed |= resp.changed();
-        semantics.record_response(
-            "chk-qe-crop",
-            "checkbox",
-            "Enable crop",
-            &resp,
-            draft.crop.enabled,
-            None,
-        );
-        if let Some(src) = source {
-            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                let [w, h] = draft.crop.pixels(src);
-                ui.label(
-                    RichText::new(format!("{w} × {h} px"))
-                        .small()
-                        .color(pal.text_muted),
-                );
-            });
+    let tab_w = ui.available_width().max(170.0);
+    let tabs = [
+        SegmentOption {
+            id: "qe-tab-crop",
+            label: "Crop",
+            icon: None,
+            tooltip: "Crop region and aspect ratio",
+        },
+        SegmentOption {
+            id: "qe-tab-resize",
+            label: "Resize",
+            icon: None,
+            tooltip: "Resize dimensions and LoRA bucket presets",
+        },
+    ];
+    let selected_tab = match draft.active_tab {
+        QuickEditTab::Crop => 0,
+        QuickEditTab::Resize => 1,
+    };
+    let tab_out = segmented_control_sized(ui, &tabs, selected_tab, tab_w, DesignTokens::CONTROL_HEIGHT);
+    semantics.record_response(
+        "seg-qe-tool-tab",
+        "segmented",
+        "Quick Edit Tool",
+        &tab_out.response,
+        false,
+        Some(match draft.active_tab {
+            QuickEditTab::Crop => "Crop".to_owned(),
+            QuickEditTab::Resize => "Resize".to_owned(),
+        }),
+    );
+    if let Some(idx) = tab_out.clicked_index {
+        let next = if idx == 0 {
+            QuickEditTab::Crop
+        } else {
+            QuickEditTab::Resize
+        };
+        if next != draft.active_tab {
+            draft.active_tab = next;
+            if next == QuickEditTab::Crop {
+                draft.crop = CropDraft {
+                    enabled: true,
+                    ..CropDraft::default()
+                };
+            } else {
+                draft.crop.enabled = false;
+            }
         }
-    });
+    } else {
+        draft.crop.enabled = draft.active_tab == QuickEditTab::Crop;
+    }
+    ui.add_space(4.0);
 
-    if draft.crop.enabled {
-        // X / Y offsets are normalized, so scrubbers keep working when the image changes.
-        let mut x = draft.crop.x;
-        let mut y = draft.crop.y;
-        crop_changed |= offset_scrubber(ui, &mut x, "X offset", "qe-crop-x", source, 0);
-        crop_changed |= offset_scrubber(ui, &mut y, "Y offset", "qe-crop-y", source, 1);
-        draft.crop.x = x;
-        draft.crop.y = y;
+    if draft.active_tab == QuickEditTab::Crop {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Crop Box").small().color(pal.text_secondary));
+            if let Some(src) = source {
+                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                    let [w, h] = draft.crop.pixels(src);
+                    ui.label(
+                        RichText::new(format!("{w} × {h} px"))
+                            .small()
+                            .color(pal.text_muted),
+                    );
+                });
+            }
+        });
 
-        // Shared width / height / ratio binder, expressed in source pixels.
+        crop_xy_row(ui, &mut draft.crop, source, semantics);
+
         let mut binding = crop_binding(&draft.crop, source);
         let mut nodes: Vec<SizeBindingNode> = Vec::new();
-        if width_height_ratio(ui, &mut binding, &mut nodes) {
-            if let Some(src) = source {
-                let [w, h] = binding.pixel_size();
-                draft.crop.set_pixels(w, h, src);
-            }
-            crop_changed = true;
+        if ui
+            .push_id("qe-crop-size", |ui| {
+                width_height_ratio(ui, &mut binding, &mut nodes)
+            })
+            .inner
+            && let Some(src) = source
+        {
+            let [w, h] = binding.pixel_size();
+            draft.crop.set_pixels(w, h, src);
         }
         publish_nodes(semantics, nodes, "qe-crop");
 
-        // Ratio presets: dropdown of aspect ratios (snapped to the LoRA 64 grid) + Free.
         ui.add_space(2.0);
         let (selected_crop_label, selected_crop_text) = if !draft.crop.is_modified() {
             ("Free", "Free".to_owned())
@@ -451,10 +498,9 @@ pub fn render_quick_edit_panel(
                     let is_free = selected_crop_label == "Free";
                     if ui.selectable_label(is_free, "Free").clicked() {
                         draft.crop = CropDraft {
-                            enabled: draft.crop.enabled,
+                            enabled: true,
                             ..CropDraft::default()
                         };
-                        crop_changed = true;
                     }
                     for (label, ratio) in RATIO_PRESETS {
                         let text = if let Some(src) = source {
@@ -471,7 +517,6 @@ pub fn render_quick_edit_panel(
                             draft.crop.set_pixels(w, h, src);
                             draft.crop.x = ((src[0] - w) as f32 / src[0] as f32 * 0.5).max(0.0);
                             draft.crop.y = ((src[1] - h) as f32 / src[1] as f32 * 0.5).max(0.0);
-                            crop_changed = true;
                         }
                     }
                 });
@@ -484,110 +529,85 @@ pub fn render_quick_edit_panel(
                 Some(selected_crop_label.to_owned()),
             );
         });
-    }
 
-    let crop_ops = draft.ops_for(EditTool::Crop, source);
-    ui.horizontal(|ui| {
-        let apply = button(
-            ui,
-            "Apply Crop",
-            Some(Icon::Check),
-            ButtonVariant::Primary,
-            ready && !crop_ops.is_empty(),
-        );
-        semantics.record_response(
-            "btn-qe-apply-crop",
-            "button",
-            "Apply Crop",
-            &apply,
-            false,
-            Some(format!("ops={}", crop_ops.len())),
-        );
-        if apply.clicked() {
-            intents.push(ViewerUiIntent::Domain(
-                viewer_protocol::ViewerCommand::ApplyEdits {
-                    request: viewer_protocol::ViewerEditRequest {
-                        ops: crop_ops.clone(),
-                        include_view_transform: true,
-                        include_color_adjust: true,
-                        color: None,
+        let crop_ops = draft.ops_for(EditTool::Crop, source);
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            let apply = button(
+                ui,
+                "Apply Crop",
+                Some(Icon::Check),
+                ButtonVariant::Primary,
+                ready && !crop_ops.is_empty(),
+            );
+            semantics.record_response(
+                "btn-qe-apply-crop",
+                "button",
+                "Apply Crop",
+                &apply,
+                false,
+                Some(format!("ops={}", crop_ops.len())),
+            );
+            if apply.clicked() {
+                intents.push(ViewerUiIntent::Domain(
+                    viewer_protocol::ViewerCommand::ApplyEdits {
+                        request: viewer_protocol::ViewerEditRequest {
+                            ops: crop_ops.clone(),
+                            include_view_transform: true,
+                            include_color_adjust: true,
+                            color: None,
+                        },
                     },
-                },
-            ));
-            draft.crop = CropDraft::default();
-        }
-        let clear = button(
-            ui,
-            "Cancel",
-            None,
-            ButtonVariant::Secondary,
-            draft.crop.enabled || crop_changed,
-        );
-        semantics.record_response(
-            "btn-qe-cancel-crop",
-            "button",
-            "Cancel Crop",
-            &clear,
-            false,
-            None,
-        );
-        if clear.clicked() {
-            draft.crop = CropDraft::default();
-        }
-    });
-
-    // ---------- Resize ----------
-    tool_separator(ui);
-    section_heading(ui, "Resize");
-    ui.add_space(2.0);
+                ));
+                draft.crop = CropDraft {
+                    enabled: true,
+                    ..CropDraft::default()
+                };
+            }
+            let clear = button(
+                ui,
+                "Reset Crop",
+                None,
+                ButtonVariant::Secondary,
+                draft.crop.is_modified(),
+            );
+            semantics.record_response(
+                "btn-qe-cancel-crop",
+                "button",
+                "Reset Crop",
+                &clear,
+                false,
+                None,
+            );
+            if clear.clicked() {
+                draft.crop = CropDraft {
+                    enabled: true,
+                    ..CropDraft::default()
+                };
+            }
+        });
+    } else {
 
     // The binder edits `draft.resize.binding` directly, so a half-typed value survives the frame.
     let mut nodes: Vec<SizeBindingNode> = Vec::new();
-    let binding_changed = width_height_ratio(ui, &mut draft.resize.binding, &mut nodes);
+    let binding_changed = ui
+        .push_id("qe-resize-size", |ui| {
+            width_height_ratio(ui, &mut draft.resize.binding, &mut nodes)
+        })
+        .inner;
     publish_nodes(semantics, nodes, "qe-resize");
 
-    // LoRA buckets: a tier switch plus the nine aspect buckets of that tier.
+    // All aspect presets (1024 & 768 tiers) merged into one Preset dropdown.
     ui.add_space(2.0);
-    let default_tier = source.map(lora_tier_for).unwrap_or(1024);
-    if draft.resize.tier != 768 && draft.resize.tier != 1024 {
-        draft.resize.tier = default_tier;
-    }
-    quick_edit_row(ui, "LoRA", |ui, ctrl_w| {
-        let tiers = [1024u32, 768];
-        let options: Vec<SegmentOption> = tiers
+    let mut resize_presets = lora_presets_for(1024, source);
+    for p in lora_presets_for(768, source) {
+        if !resize_presets
             .iter()
-            .map(|tier| SegmentOption {
-                id: match tier {
-                    1024 => "lora-1024",
-                    _ => "lora-768",
-                },
-                label: match tier {
-                    1024 => "1024",
-                    _ => "768",
-                },
-                icon: None,
-                tooltip: "",
-            })
-            .collect();
-        let selected = tiers
-            .iter()
-            .position(|t| *t == draft.resize.tier)
-            .unwrap_or(0);
-        let out = segmented_control_sized(ui, &options, selected, ctrl_w, DesignTokens::CONTROL_HEIGHT);
-        semantics.record_response(
-            "seg-qe-lora-tier",
-            "segmented",
-            "LoRA bucket tier",
-            &out.response,
-            false,
-            Some(draft.resize.tier.to_string()),
-        );
-        if let Some(idx) = out.clicked_index {
-            draft.resize.tier = tiers[idx];
+            .any(|q| q.width == p.width && q.height == p.height)
+        {
+            resize_presets.push(p);
         }
-    });
-    ui.add_space(2.0);
-    let resize_presets = lora_presets_for(draft.resize.tier, source);
+    }
     let cur_resize_px = draft.resize.binding.pixel_size();
     let selected_resize_text = resize_presets
         .iter()
@@ -628,31 +648,29 @@ pub fn render_quick_edit_panel(
             (ViewerResample::Bicubic, "Bicubic"),
             (ViewerResample::Lanczos, "Lanczos"),
         ];
-        let options: Vec<SegmentOption> = filters
-            .iter()
-            .map(|(_, label)| SegmentOption {
-                id: label.to_lowercase().leak(),
-                label,
-                icon: None,
-                tooltip: "",
-            })
-            .collect();
-        let selected = filters
-            .iter()
-            .position(|(r, _)| *r == draft.resize.resample)
-            .unwrap_or(2);
-        let out = segmented_control_sized(ui, &options, selected, ctrl_w, DesignTokens::CONTROL_HEIGHT);
+        let cur_label = draft.resize.resample.label();
+        let combo = egui::ComboBox::from_id_salt("qe-resize-filter")
+            .width(ctrl_w)
+            .truncate()
+            .selected_text(cur_label)
+            .show_ui(ui, |ui| {
+                for (mode, label) in filters {
+                    if ui
+                        .selectable_label(draft.resize.resample == mode, label)
+                        .clicked()
+                    {
+                        draft.resize.resample = mode;
+                    }
+                }
+            });
         semantics.record_response(
-            "seg-qe-resample",
-            "segmented",
+            "combo-qe-resample",
+            "combobox",
             "Resample filter",
-            &out.response,
+            &combo.response,
             false,
-            Some(draft.resize.resample.label().to_owned()),
+            Some(cur_label.to_owned()),
         );
-        if let Some(idx) = out.clicked_index {
-            draft.resize.resample = filters[idx].0;
-        }
     });
 
     let resize_ops = draft.ops_for(EditTool::Resize, source);
@@ -701,18 +719,69 @@ pub fn render_quick_edit_panel(
         }
     });
 
-    // ---------- Footer: history + preview state ----------
-    let dirty_stack = ctx.edit.is_dirty();
-    if dirty_stack || ctx.preview_rendering || ctx.preview_error.is_some() {
-        tool_separator(ui);
+    // ---------- Footer: Save / Reset buttons first, then History below ----------
     }
+    let dirty_stack = ctx.edit.is_dirty();
+    tool_separator(ui);
+    ui.horizontal(|ui| {
+        let save_btn = button(
+            ui,
+            "Save Changes",
+            Some(Icon::Check),
+            ButtonVariant::Primary,
+            ready && dirty_stack && ctx.can_save_in_place,
+        )
+        .on_hover_text(if ctx.can_save_in_place {
+            "Backup original (.bak), overwrite file, and reload"
+        } else {
+            "In-place save is only supported for PNG/JPEG/WebP/TIFF/BMP/TGA/QOI files"
+        });
+        semantics.record_response(
+            "btn-qe-save-in-place",
+            "button",
+            "Save Changes",
+            &save_btn,
+            false,
+            None,
+        );
+        if save_btn.clicked() {
+            intents.push(ViewerUiIntent::Domain(
+                viewer_protocol::ViewerCommand::SaveEditedInPlace,
+            ));
+        }
+
+        let reset_btn = button(
+            ui,
+            "Reset",
+            None,
+            ButtonVariant::Secondary,
+            ready && dirty_stack,
+        );
+        semantics.record_response(
+            "btn-qe-reset-all",
+            "button",
+            "Reset Edits",
+            &reset_btn,
+            false,
+            None,
+        );
+        if reset_btn.clicked() {
+            intents.push(ViewerUiIntent::Domain(
+                viewer_protocol::ViewerCommand::ResetEdits,
+            ));
+            draft.clear();
+        }
+    });
+
     if let Some(err) = &ctx.preview_error {
+        ui.add_space(4.0);
         ui.label(
             RichText::new(format!("Preview failed: {err}"))
                 .small()
                 .color(pal.text_muted),
         );
     } else if ctx.preview_rendering {
+        ui.add_space(4.0);
         ui.label(
             RichText::new("Rendering preview…")
                 .small()
@@ -721,15 +790,17 @@ pub fn render_quick_edit_panel(
     } else if let Some([pw, ph]) = ctx.preview_size
         && dirty_stack
     {
+        ui.add_space(4.0);
         ui.label(
-            RichText::new(format!("Canvas preview {pw} × {ph} px"))
+            RichText::new(format!("Preview {pw} × {ph} px (unsaved)"))
                 .small()
                 .color(pal.text_muted),
         );
     }
     if dirty_stack {
+        ui.add_space(4.0);
         ui.label(
-            RichText::new(format!("Applied ({} step(s))", ctx.edit.stack.len()))
+            RichText::new(format!("History ({} step(s))", ctx.edit.stack.len()))
                 .small()
                 .color(pal.text_secondary),
         );
@@ -739,12 +810,6 @@ pub fn render_quick_edit_panel(
                     .small()
                     .color(pal.text_muted),
             );
-        }
-        if button(ui, "Reset All", None, ButtonVariant::Secondary, true).clicked() {
-            intents.push(ViewerUiIntent::Domain(
-                viewer_protocol::ViewerCommand::ResetEdits,
-            ));
-            draft.clear();
         }
     }
     if let Some(result) = ctx.edit.last_export.as_ref()
@@ -777,15 +842,16 @@ fn crop_binding(crop: &CropDraft, source: Option<[u32; 2]>) -> SizeBinding {
 }
 
 /// One normalized offset scrubber (`X` / `Y`), labelled in pixels of the source.
-/// Two-column row matching `comp_egui_kit::size_binding` (`64 pt` label + `6 pt` gap + `ctrl_w`).
+/// Two-column row matching `comp_egui_kit::size_binding` (`52 pt` label + `6 pt` gap + `ctrl_w`).
 fn quick_edit_row(ui: &mut Ui, label: &str, add_control: impl FnOnce(&mut Ui, f32)) {
     let pal = active_palette(ui.ctx());
-    let row_w = ui.available_width().max(200.0);
-    let label_w = 64.0_f32;
+    let row_w = ui.available_width().max(170.0);
+    let label_w = 52.0_f32;
     let gap = 6.0_f32;
-    let ctrl_w = (row_w - label_w - gap).max(110.0);
+    let ctrl_w = (row_w - label_w - gap).max(100.0);
     ui.horizontal(|ui| {
         ui.set_min_width(row_w);
+        ui.set_max_width(row_w);
         ui.spacing_mut().item_spacing.x = gap;
         ui.add_sized(
             Vec2::new(label_w, DesignTokens::CONTROL_HEIGHT),
@@ -803,41 +869,334 @@ fn quick_edit_row(ui: &mut Ui, label: &str, add_control: impl FnOnce(&mut Ui, f3
     });
 }
 
-fn offset_scrubber(
+/// Coordinate `(X, Y)` row in source pixels, clamped so `x + width <= source_w` and
+/// `y + height <= source_h`.
+fn crop_xy_row(
     ui: &mut Ui,
-    value: &mut f32,
-    label: &str,
-    id: &str,
+    crop: &mut CropDraft,
     source: Option<[u32; 2]>,
-    axis: usize,
+    semantics: &mut SemanticCollector,
 ) -> bool {
     let pal = active_palette(ui.ctx());
-    let max_px = source.map(|s| s[axis].max(1)).unwrap_or(1);
-    let mut px = (*value * max_px as f32).round();
+    let [sw, sh] = source.map(|s| [s[0].max(1), s[1].max(1)]).unwrap_or([1, 1]);
+    let [cw, ch] = crop.pixels([sw, sh]);
+    let max_x = sw.saturating_sub(cw) as f32;
+    let max_y = sh.saturating_sub(ch) as f32;
+    let mut x_px = (crop.x * sw as f32).round().clamp(0.0, max_x);
+    let mut y_px = (crop.y * sh as f32).round().clamp(0.0, max_y);
     let mut changed = false;
-    ui.horizontal(|ui| {
-        ui.add_sized(
-            Vec2::new(52.0, 22.0),
-            egui::Label::new(RichText::new(label).small().color(pal.text_secondary)),
-        );
-        let drag = ui.add(
-            egui::DragValue::new(&mut px)
+
+    quick_edit_row(ui, "X / Y", |ui, ctrl_w| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        let field_w = ((ctrl_w - 36.0) * 0.5).clamp(40.0, 74.0);
+        let rx = ui.add_sized(
+            Vec2::new(field_w, DesignTokens::CONTROL_HEIGHT),
+            egui::DragValue::new(&mut x_px)
                 .speed(1.0)
-                .range(0.0..=max_px as f32)
+                .range(0.0..=max_x)
                 .max_decimals(0),
         );
-        if drag.changed() {
-            *value = (px / max_px as f32).clamp(0.0, 1.0);
+        if rx.changed() {
+            crop.x = (x_px / sw as f32).clamp(0.0, (1.0 - crop.width).max(0.0));
             changed = true;
         }
-        ui.label(
-            RichText::new(format!("{:.0}%", *value * 100.0))
-                .small()
-                .color(pal.text_muted),
+        ui.label(RichText::new("/").small().color(pal.text_muted));
+        let ry = ui.add_sized(
+            Vec2::new(field_w, DesignTokens::CONTROL_HEIGHT),
+            egui::DragValue::new(&mut y_px)
+                .speed(1.0)
+                .range(0.0..=max_y)
+                .max_decimals(0),
+        );
+        if ry.changed() {
+            crop.y = (y_px / sh as f32).clamp(0.0, (1.0 - crop.height).max(0.0));
+            changed = true;
+        }
+        ui.label(RichText::new("px").small().color(pal.text_muted));
+
+        semantics.record_response(
+            "num-qe-crop-x",
+            "spinbutton",
+            "Crop X",
+            &rx,
+            false,
+            Some(format!("{:.0}", x_px)),
+        );
+        semantics.record_response(
+            "num-qe-crop-y",
+            "spinbutton",
+            "Crop Y",
+            &ry,
+            false,
+            Some(format!("{:.0}", y_px)),
         );
     });
-    let _ = id;
     changed
+}
+
+/// Interactive drag mode for the on-canvas crop frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CropDragMode {
+    Move,
+    ResizeLeft,
+    ResizeRight,
+    ResizeTop,
+    ResizeBottom,
+    ResizeTopLeft,
+    ResizeTopRight,
+    ResizeBottomLeft,
+    ResizeBottomRight,
+    DrawNew,
+}
+
+impl CropDragMode {
+    pub fn cursor_icon(self, dragging: bool) -> egui::CursorIcon {
+        match self {
+            Self::Move => {
+                if dragging {
+                    egui::CursorIcon::Grabbing
+                } else {
+                    egui::CursorIcon::Grab
+                }
+            }
+            Self::ResizeLeft | Self::ResizeRight => egui::CursorIcon::ResizeHorizontal,
+            Self::ResizeTop | Self::ResizeBottom => egui::CursorIcon::ResizeVertical,
+            Self::ResizeTopLeft | Self::ResizeBottomRight => egui::CursorIcon::ResizeNwSe,
+            Self::ResizeTopRight | Self::ResizeBottomLeft => egui::CursorIcon::ResizeNeSw,
+            Self::DrawNew => egui::CursorIcon::Crosshair,
+        }
+    }
+}
+
+/// Hit-test a pointer position against the crop frame's corners, edges, and interior.
+pub fn hit_test_crop_handle(
+    crop_rect: egui::Rect,
+    pos: egui::Pos2,
+    can_move_interior: bool,
+) -> CropDragMode {
+    let tol = 10.0_f32;
+    let expanded = crop_rect.expand(tol);
+    if !expanded.contains(pos) {
+        return CropDragMode::DrawNew;
+    }
+    let near_l = (pos.x - crop_rect.left()).abs() <= tol;
+    let near_r = (pos.x - crop_rect.right()).abs() <= tol;
+    let near_t = (pos.y - crop_rect.top()).abs() <= tol;
+    let near_b = (pos.y - crop_rect.bottom()).abs() <= tol;
+
+    match (near_l, near_r, near_t, near_b) {
+        (true, false, true, false) => CropDragMode::ResizeTopLeft,
+        (false, true, true, false) => CropDragMode::ResizeTopRight,
+        (true, false, false, true) => CropDragMode::ResizeBottomLeft,
+        (false, true, false, true) => CropDragMode::ResizeBottomRight,
+        (true, false, _, _) => CropDragMode::ResizeLeft,
+        (false, true, _, _) => CropDragMode::ResizeRight,
+        (_, _, true, false) => CropDragMode::ResizeTop,
+        (_, _, false, true) => CropDragMode::ResizeBottom,
+        _ if can_move_interior && crop_rect.contains(pos) => CropDragMode::Move,
+        _ => CropDragMode::DrawNew,
+    }
+}
+
+/// Compute the updated canvas crop rectangle for a drag gesture, clamped to `image_rect`.
+pub fn apply_crop_canvas_drag(
+    mode: CropDragMode,
+    start_rect: egui::Rect,
+    image_rect: egui::Rect,
+    origin: egui::Pos2,
+    current: egui::Pos2,
+) -> Option<egui::Rect> {
+    let min_edge = 12.0_f32.min(image_rect.width()).min(image_rect.height());
+    let dx = current.x - origin.x;
+    let dy = current.y - origin.y;
+
+    let mut l = start_rect.left();
+    let mut r = start_rect.right();
+    let mut t = start_rect.top();
+    let mut b = start_rect.bottom();
+
+    match mode {
+        CropDragMode::DrawNew => {
+            if (current - origin).length() < 4.0 {
+                return None;
+            }
+            let drawn = egui::Rect::from_two_pos(origin, current).intersect(image_rect);
+            if drawn.width() < 4.0 || drawn.height() < 4.0 {
+                return None;
+            }
+            return Some(drawn);
+        }
+        CropDragMode::Move => {
+            let clamped_dx = dx.clamp(image_rect.left() - l, image_rect.right() - r);
+            let clamped_dy = dy.clamp(image_rect.top() - t, image_rect.bottom() - b);
+            l += clamped_dx;
+            r += clamped_dx;
+            t += clamped_dy;
+            b += clamped_dy;
+        }
+        CropDragMode::ResizeLeft => {
+            l = (l + dx).clamp(image_rect.left(), r - min_edge);
+        }
+        CropDragMode::ResizeRight => {
+            r = (r + dx).clamp(l + min_edge, image_rect.right());
+        }
+        CropDragMode::ResizeTop => {
+            t = (t + dy).clamp(image_rect.top(), b - min_edge);
+        }
+        CropDragMode::ResizeBottom => {
+            b = (b + dy).clamp(t + min_edge, image_rect.bottom());
+        }
+        CropDragMode::ResizeTopLeft => {
+            l = (l + dx).clamp(image_rect.left(), r - min_edge);
+            t = (t + dy).clamp(image_rect.top(), b - min_edge);
+        }
+        CropDragMode::ResizeTopRight => {
+            r = (r + dx).clamp(l + min_edge, image_rect.right());
+            t = (t + dy).clamp(image_rect.top(), b - min_edge);
+        }
+        CropDragMode::ResizeBottomLeft => {
+            l = (l + dx).clamp(image_rect.left(), r - min_edge);
+            b = (b + dy).clamp(t + min_edge, image_rect.bottom());
+        }
+        CropDragMode::ResizeBottomRight => {
+            r = (r + dx).clamp(l + min_edge, image_rect.right());
+            b = (b + dy).clamp(t + min_edge, image_rect.bottom());
+        }
+    }
+
+    Some(egui::Rect::from_min_max(
+        egui::Pos2::new(l, t),
+        egui::Pos2::new(r, b),
+    ))
+}
+
+/// Paint the interactive-style visual crop frame overlay (dimmed exterior + border + thirds grid +
+/// corner handles) over the active single-page image rect.
+pub fn paint_crop_overlay(
+    painter: &egui::Painter,
+    image_rect: egui::Rect,
+    crop_rect: egui::Rect,
+    source_size: Option<[u32; 2]>,
+    crop: &CropDraft,
+    accent: egui::Color32,
+) {
+    let clipped_crop = crop_rect.intersect(image_rect);
+    if !clipped_crop.is_positive() {
+        return;
+    }
+    let p = painter.with_clip_rect(image_rect);
+    let scrim = egui::Color32::from_black_alpha(125);
+    // Top, bottom, left, right scrims around the active crop box.
+    if clipped_crop.top() > image_rect.top() {
+        p.rect_filled(
+            egui::Rect::from_min_max(
+                image_rect.left_top(),
+                egui::Pos2::new(image_rect.right(), clipped_crop.top()),
+            ),
+            0.0,
+            scrim,
+        );
+    }
+    if clipped_crop.bottom() < image_rect.bottom() {
+        p.rect_filled(
+            egui::Rect::from_min_max(
+                egui::Pos2::new(image_rect.left(), clipped_crop.bottom()),
+                image_rect.right_bottom(),
+            ),
+            0.0,
+            scrim,
+        );
+    }
+    if clipped_crop.left() > image_rect.left() {
+        p.rect_filled(
+            egui::Rect::from_min_max(
+                egui::Pos2::new(image_rect.left(), clipped_crop.top()),
+                egui::Pos2::new(clipped_crop.left(), clipped_crop.bottom()),
+            ),
+            0.0,
+            scrim,
+        );
+    }
+    if clipped_crop.right() < image_rect.right() {
+        p.rect_filled(
+            egui::Rect::from_min_max(
+                egui::Pos2::new(clipped_crop.right(), clipped_crop.top()),
+                egui::Pos2::new(image_rect.right(), clipped_crop.bottom()),
+            ),
+            0.0,
+            scrim,
+        );
+    }
+
+    // Rule-of-thirds guides.
+    if clipped_crop.width() > 36.0 && clipped_crop.height() > 36.0 {
+        let guide_stroke = egui::Stroke::new(1.0, egui::Color32::from_white_alpha(64));
+        for k in [1.0_f32 / 3.0, 2.0_f32 / 3.0] {
+            let gx = clipped_crop.left() + clipped_crop.width() * k;
+            let gy = clipped_crop.top() + clipped_crop.height() * k;
+            p.line_segment(
+                [
+                    egui::Pos2::new(gx, clipped_crop.top()),
+                    egui::Pos2::new(gx, clipped_crop.bottom()),
+                ],
+                guide_stroke,
+            );
+            p.line_segment(
+                [
+                    egui::Pos2::new(clipped_crop.left(), gy),
+                    egui::Pos2::new(clipped_crop.right(), gy),
+                ],
+                guide_stroke,
+            );
+        }
+    }
+
+    // Outer frame + subtle dark halo for contrast on bright images.
+    p.rect_stroke(
+        clipped_crop,
+        0.0,
+        egui::Stroke::new(2.5, egui::Color32::from_black_alpha(120)),
+        egui::StrokeKind::Inside,
+    );
+    p.rect_stroke(
+        clipped_crop,
+        0.0,
+        egui::Stroke::new(1.5, accent),
+        egui::StrokeKind::Inside,
+    );
+
+    // Corner handles.
+    let corner_len = (clipped_crop.width().min(clipped_crop.height()) * 0.18).clamp(6.0, 14.0);
+    let corner_stroke = egui::Stroke::new(2.5, egui::Color32::WHITE);
+    let l = clipped_crop.left();
+    let r = clipped_crop.right();
+    let t = clipped_crop.top();
+    let b = clipped_crop.bottom();
+    for (pt, dx, dy) in [
+        (egui::Pos2::new(l, t), 1.0_f32, 1.0_f32),
+        (egui::Pos2::new(r, t), -1.0_f32, 1.0_f32),
+        (egui::Pos2::new(l, b), 1.0_f32, -1.0_f32),
+        (egui::Pos2::new(r, b), -1.0_f32, -1.0_f32),
+    ] {
+        p.line_segment([pt, egui::Pos2::new(pt.x + dx * corner_len, pt.y)], corner_stroke);
+        p.line_segment([pt, egui::Pos2::new(pt.x, pt.y + dy * corner_len)], corner_stroke);
+    }
+
+    if let Some(src) = source_size {
+        let [w, h] = crop.pixels(src);
+        let label = format!("{w} × {h}");
+        let pos = egui::Pos2::new(clipped_crop.left() + 6.0, clipped_crop.top() + 6.0);
+        if clipped_crop.width() > 72.0 && clipped_crop.height() > 28.0 {
+            let galley = p.layout_no_wrap(
+                label,
+                egui::FontId::proportional(11.0),
+                egui::Color32::WHITE,
+            );
+            let badge_rect = egui::Rect::from_min_size(pos, galley.size() + egui::vec2(8.0, 4.0));
+            p.rect_filled(badge_rect, 3.0, egui::Color32::from_black_alpha(165));
+            p.galley(pos + egui::vec2(4.0, 2.0), galley, egui::Color32::WHITE);
+        }
+    }
 }
 
 /// Mirror the widget's plain nodes into the app's semantic tree, prefixed per tool.
@@ -949,5 +1308,125 @@ mod tests {
         d.crop.enabled = false;
         d.seed_source(Some([1024, 768]));
         assert_eq!(d.crop, CropDraft::default());
+    }
+
+    #[test]
+    fn quick_edit_panel_never_overflows_horizontally_in_sidebar_scroll_area() {
+        let ctx = egui::Context::default();
+        comp_egui_kit::fonts::install_builtin_noto(&ctx);
+        for tab in [QuickEditTab::Crop, QuickEditTab::Resize] {
+            let mut draft = QuickEditDraft {
+                active_tab: tab,
+                ..Default::default()
+            };
+            draft.seed_source(Some([1920, 1080]));
+            draft.crop.enabled = tab == QuickEditTab::Crop;
+            let edit_state = ViewerEditState::default();
+            let panel_ctx = QuickEditPanelCtx {
+                edit: &edit_state,
+                source_size: Some([1920, 1080]),
+                preview_rendering: false,
+                preview_size: None,
+                preview_error: None,
+                single_image_mode: true,
+                can_save_in_place: true,
+            };
+            let mut sem = SemanticCollector::new();
+            let mut intents = Vec::new();
+            let mut content_w = 0.0_f32;
+            let mut inner_w = 0.0_f32;
+            for _ in 0..3 {
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            Vec2::new(268.0, 420.0),
+                        )),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        let scroll_out = egui::ScrollArea::both()
+                            .id_salt(("qe_overflow_test", tab as u8))
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                egui::Frame::NONE
+                                    .inner_margin(egui::Margin::symmetric(8, 8))
+                                    .show(ui, |ui| {
+                                        render_quick_edit_panel(
+                                            ui,
+                                            &mut draft,
+                                            &panel_ctx,
+                                            &mut intents,
+                                            &mut sem,
+                                        );
+                                    });
+                            });
+                        content_w = scroll_out.content_size.x;
+                        inner_w = scroll_out.inner_rect.width();
+                    },
+                );
+                out.textures_delta.clear();
+            }
+            assert!(
+                content_w <= inner_w + 1.0,
+                "Quick Edit ({tab:?}) overflowed horizontally: content_w={content_w}, inner_w={inner_w}"
+            );
+        }
+    }
+
+    #[test]
+    fn crop_handle_hit_test_and_move_resize_clamp_inside_image() {
+        let img = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(400.0, 300.0));
+        let crop = egui::Rect::from_min_max(
+            egui::Pos2::new(100.0, 80.0),
+            egui::Pos2::new(260.0, 200.0),
+        );
+        assert_eq!(
+            hit_test_crop_handle(crop, egui::Pos2::new(102.0, 82.0), true),
+            CropDragMode::ResizeTopLeft
+        );
+        assert_eq!(
+            hit_test_crop_handle(crop, egui::Pos2::new(260.0, 140.0), true),
+            CropDragMode::ResizeRight
+        );
+        assert_eq!(
+            hit_test_crop_handle(crop, egui::Pos2::new(180.0, 140.0), true),
+            CropDragMode::Move
+        );
+        assert_eq!(
+            hit_test_crop_handle(crop, egui::Pos2::new(180.0, 140.0), false),
+            CropDragMode::DrawNew
+        );
+        assert_eq!(
+            hit_test_crop_handle(crop, egui::Pos2::new(20.0, 20.0), true),
+            CropDragMode::DrawNew
+        );
+
+        // Move clamps at image edges without changing dimensions.
+        let moved = apply_crop_canvas_drag(
+            CropDragMode::Move,
+            crop,
+            img,
+            egui::Pos2::new(180.0, 140.0),
+            egui::Pos2::new(500.0, 500.0),
+        )
+        .unwrap();
+        assert_eq!(moved.width(), crop.width());
+        assert_eq!(moved.height(), crop.height());
+        assert_eq!(moved.right(), img.right());
+        assert_eq!(moved.bottom(), img.bottom());
+
+        // Resize bottom-right clamps to image bounds and respects min size.
+        let resized = apply_crop_canvas_drag(
+            CropDragMode::ResizeBottomRight,
+            crop,
+            img,
+            egui::Pos2::new(260.0, 200.0),
+            egui::Pos2::new(0.0, 0.0),
+        )
+        .unwrap();
+        assert_eq!(resized.left(), crop.left());
+        assert_eq!(resized.top(), crop.top());
+        assert!(resized.width() >= 12.0 && resized.height() >= 12.0);
     }
 }

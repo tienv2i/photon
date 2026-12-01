@@ -15,8 +15,9 @@ use comp_egui_kit::{
 use comp_egui_viewport::{SemanticCollector, ViewportSemanticNode};
 use egui::{Context, Ui};
 use viewer_protocol::{
-    ViewerCommand, ViewerEditRequest, ViewerExportFormat, ViewerExportRequest, ViewerPdfFit,
-    ViewerPdfLayout, ViewerPdfPaper, ViewerPrintDestination, ViewerPrintRequest, ViewerState,
+    ViewerAlphaMatte, ViewerCommand, ViewerEditRequest, ViewerExportFormat, ViewerExportOptions,
+    ViewerExportRequest, ViewerPdfFit, ViewerPdfLayout, ViewerPdfPaper, ViewerPngCompression,
+    ViewerPngFilter, ViewerPrintDestination, ViewerPrintRequest, ViewerState, ViewerTiffCompression,
 };
 
 use super::quick_edit_panel::QuickEditDraft;
@@ -45,6 +46,7 @@ pub struct ExportDialogDraft {
     pub output: String,
     pub format: ViewerExportFormat,
     pub quality: u8,
+    pub options: ViewerExportOptions,
     pub paper: ViewerPdfPaper,
     pub fit: ViewerPdfFit,
     pub margin_pt: f32,
@@ -67,6 +69,7 @@ impl Default for ExportDialogDraft {
             output: String::new(),
             format: ViewerExportFormat::Png,
             quality: 90,
+            options: ViewerExportOptions::default(),
             paper: ViewerPdfPaper::A4,
             fit: ViewerPdfFit::Contain,
             margin_pt: 18.0,
@@ -143,6 +146,7 @@ impl ExportDialogDraft {
                         path: self.output.trim().to_owned(),
                         format: self.format,
                         quality: self.quality,
+                        options: self.options.sanitized(),
                         layout,
                         edits,
                     },
@@ -481,29 +485,7 @@ fn render_body(
                 effects.browse_requested = true;
             }
 
-            if matches!(
-                draft.format,
-                ViewerExportFormat::Jpeg | ViewerExportFormat::Webp
-            ) {
-                let mut q = f32::from(draft.quality);
-                let resp = comp_egui_kit::labeled_scrubber(
-                    ui,
-                    &mut q,
-                    &comp_egui_kit::ScrubberSpec {
-                        id_salt: "export-quality",
-                        label: "Quality",
-                        min: 10.0,
-                        max: 100.0,
-                        default_value: 90.0,
-                        step: 1.0,
-                        decimals: 0,
-                        suffix: "%",
-                    },
-                );
-                if resp.changed() {
-                    draft.quality = q.round().clamp(10.0, 100.0) as u8;
-                }
-            }
+            render_format_options(ui, draft);
         }
         ExportMode::Print => {
             if !cups_available {
@@ -604,6 +586,246 @@ fn render_body(
         }
     }
 
+    if draft.mode == ExportMode::Print || draft.format.is_pdf() {
+        render_pdf_page_options(ui, draft);
+    }
+
+    ui.add_space(6.0);
+    ui.separator();
+    ui.add_space(4.0);
+    ui.label(
+        egui::RichText::new("Content")
+            .small()
+            .color(pal.text_secondary),
+    );
+    let mut vw = draft.include_view_transform;
+    if ui
+        .checkbox(&mut vw, "Include current rotation & flip")
+        .changed()
+    {
+        draft.include_view_transform = vw;
+    }
+    let mut ca = draft.include_color_adjust;
+    if ui
+        .checkbox(&mut ca, "Include Color & Light adjustments")
+        .changed()
+    {
+        draft.include_color_adjust = ca;
+    }
+
+    if !state.edit.stack.is_empty() {
+        ui.add_space(4.0);
+        ui.label(
+            egui::RichText::new(format!(
+                "{} applied Quick Edit step(s) will be baked in",
+                state.edit.stack.len()
+            ))
+            .small()
+            .color(pal.text_muted),
+        );
+    }
+
+    if let Some(result) = state.edit.last_export.as_ref() {
+        ui.add_space(4.0);
+        ui.label(
+            egui::RichText::new(format!(
+                "Last: {} · {} × {} · {} B",
+                result.path, result.width, result.height, result.bytes
+            ))
+            .small()
+            .color(pal.text_muted),
+        );
+    }
+
+    effects
+}
+
+fn alpha_matte_row(ui: &mut Ui, draft: &mut ExportDialogDraft) {
+    setting_row(ui, "Background", |ui, ctrl_w| {
+        let mattes = ViewerAlphaMatte::ALL;
+        let mut sel = mattes
+            .iter()
+            .position(|m| *m == draft.options.alpha_matte)
+            .unwrap_or(0);
+        egui::ComboBox::from_id_salt("export-alpha-matte-combo")
+            .selected_text(mattes[sel].label())
+            .width(ctrl_w.min(180.0))
+            .show_ui(ui, |ui| {
+                for (idx, matte) in mattes.iter().enumerate() {
+                    ui.selectable_value(&mut sel, idx, matte.label());
+                }
+            });
+        draft.options.alpha_matte = mattes[sel];
+    });
+}
+
+fn render_format_options(ui: &mut Ui, draft: &mut ExportDialogDraft) {
+    let pal = active_palette(ui.ctx());
+    if draft.format.is_pdf() {
+        return;
+    }
+    ui.add_space(6.0);
+    ui.separator();
+    ui.add_space(4.0);
+    ui.label(
+        egui::RichText::new(format!("{} options", draft.format.label()))
+            .small()
+            .color(pal.text_secondary),
+    );
+    match draft.format {
+        ViewerExportFormat::Png => {
+            setting_row(ui, "Compression", |ui, ctrl_w| {
+                let levels = ViewerPngCompression::ALL;
+                let mut sel = levels
+                    .iter()
+                    .position(|c| *c == draft.options.png_compression)
+                    .unwrap_or(0);
+                egui::ComboBox::from_id_salt("export-png-compression-combo")
+                    .selected_text(levels[sel].label())
+                    .width(ctrl_w.min(180.0))
+                    .show_ui(ui, |ui| {
+                        for (idx, level) in levels.iter().enumerate() {
+                            ui.selectable_value(&mut sel, idx, level.label());
+                        }
+                    });
+                draft.options.png_compression = levels[sel];
+            });
+            setting_row(ui, "Filter", |ui, ctrl_w| {
+                let filters = ViewerPngFilter::ALL;
+                let mut sel = filters
+                    .iter()
+                    .position(|f| *f == draft.options.png_filter)
+                    .unwrap_or(0);
+                egui::ComboBox::from_id_salt("export-png-filter-combo")
+                    .selected_text(filters[sel].label())
+                    .width(ctrl_w.min(180.0))
+                    .show_ui(ui, |ui| {
+                        for (idx, filter) in filters.iter().enumerate() {
+                            ui.selectable_value(&mut sel, idx, filter.label());
+                        }
+                    });
+                draft.options.png_filter = filters[sel];
+            });
+        }
+        ViewerExportFormat::Jpeg => {
+            let mut q = f32::from(draft.quality);
+            let resp = comp_egui_kit::labeled_scrubber(
+                ui,
+                &mut q,
+                &comp_egui_kit::ScrubberSpec {
+                    id_salt: "export-quality",
+                    label: "Quality",
+                    min: 10.0,
+                    max: 100.0,
+                    default_value: 90.0,
+                    step: 1.0,
+                    decimals: 0,
+                    suffix: "%",
+                },
+            );
+            if resp.changed() {
+                draft.quality = q.round().clamp(10.0, 100.0) as u8;
+            }
+            alpha_matte_row(ui, draft);
+        }
+        ViewerExportFormat::Webp => {
+            ui.label(
+                egui::RichText::new("Lossless VP8L encoding")
+                    .small()
+                    .color(pal.text_muted),
+            );
+        }
+        ViewerExportFormat::Tiff => {
+            setting_row(ui, "Compression", |ui, ctrl_w| {
+                let algos = ViewerTiffCompression::ALL;
+                let mut sel = algos
+                    .iter()
+                    .position(|c| *c == draft.options.tiff_compression)
+                    .unwrap_or(0);
+                egui::ComboBox::from_id_salt("export-tiff-compression-combo")
+                    .selected_text(algos[sel].label())
+                    .width(ctrl_w.min(180.0))
+                    .show_ui(ui, |ui| {
+                        for (idx, algo) in algos.iter().enumerate() {
+                            ui.selectable_value(&mut sel, idx, algo.label());
+                        }
+                    });
+                draft.options.tiff_compression = algos[sel];
+            });
+        }
+        ViewerExportFormat::Ico => {
+            setting_row(ui, "Max Size", |ui, ctrl_w| {
+                const SIZES: [u16; 6] = [16, 32, 48, 64, 128, 256];
+                let mut sel = SIZES
+                    .iter()
+                    .position(|s| *s == draft.options.ico_max_size)
+                    .unwrap_or(5);
+                egui::ComboBox::from_id_salt("export-ico-size-combo")
+                    .selected_text(format!("{} px", SIZES[sel]))
+                    .width(ctrl_w.min(180.0))
+                    .show_ui(ui, |ui| {
+                        for (idx, size) in SIZES.iter().enumerate() {
+                            ui.selectable_value(&mut sel, idx, format!("{size} px"));
+                        }
+                    });
+                draft.options.ico_max_size = SIZES[sel];
+            });
+        }
+        ViewerExportFormat::Pnm => {
+            let mut ascii = draft.options.pnm_ascii;
+            if ui
+                .checkbox(&mut ascii, "ASCII text PPM (P3)")
+                .on_hover_text("Writes plain-text P3 PPM instead of binary P6/PAM")
+                .changed()
+            {
+                draft.options.pnm_ascii = ascii;
+                if ascii {
+                    draft.options.include_alpha = false;
+                }
+            }
+        }
+        ViewerExportFormat::Hdr => {
+            alpha_matte_row(ui, draft);
+        }
+        ViewerExportFormat::Gif => {
+            ui.label(
+                egui::RichText::new("256-color palette with 1-bit transparency")
+                    .small()
+                    .color(pal.text_muted),
+            );
+        }
+        ViewerExportFormat::Farbfeld => {
+            ui.label(
+                egui::RichText::new("Lossless 16-bit RGBA")
+                    .small()
+                    .color(pal.text_muted),
+            );
+        }
+        ViewerExportFormat::Bmp
+        | ViewerExportFormat::Tga
+        | ViewerExportFormat::Qoi
+        | ViewerExportFormat::Exr
+        | ViewerExportFormat::Pdf => {}
+    }
+
+    if draft.format.supports_optional_alpha()
+        && !(draft.format == ViewerExportFormat::Pnm && draft.options.pnm_ascii)
+    {
+        let mut include_alpha = draft.options.include_alpha;
+        if ui
+            .checkbox(&mut include_alpha, "Preserve alpha channel")
+            .changed()
+        {
+            draft.options.include_alpha = include_alpha;
+        }
+        if !draft.options.include_alpha {
+            alpha_matte_row(ui, draft);
+        }
+    }
+}
+
+fn render_pdf_page_options(ui: &mut Ui, draft: &mut ExportDialogDraft) {
+    let pal = active_palette(ui.ctx());
     ui.add_space(6.0);
     ui.separator();
     ui.add_space(4.0);
@@ -657,55 +879,6 @@ fn render_body(
     if resp.changed() {
         draft.margin_pt = margin;
     }
-
-    ui.add_space(6.0);
-    ui.separator();
-    ui.add_space(4.0);
-    ui.label(
-        egui::RichText::new("Content")
-            .small()
-            .color(pal.text_secondary),
-    );
-    let mut vw = draft.include_view_transform;
-    if ui
-        .checkbox(&mut vw, "Include current rotation & flip")
-        .changed()
-    {
-        draft.include_view_transform = vw;
-    }
-    let mut ca = draft.include_color_adjust;
-    if ui
-        .checkbox(&mut ca, "Include Color & Light adjustments")
-        .changed()
-    {
-        draft.include_color_adjust = ca;
-    }
-
-    if !state.edit.stack.is_empty() {
-        ui.add_space(4.0);
-        ui.label(
-            egui::RichText::new(format!(
-                "{} applied Quick Edit step(s) will be baked in",
-                state.edit.stack.len()
-            ))
-            .small()
-            .color(pal.text_muted),
-        );
-    }
-
-    if let Some(result) = state.edit.last_export.as_ref() {
-        ui.add_space(4.0);
-        ui.label(
-            egui::RichText::new(format!(
-                "Last: {} · {} × {} · {} B",
-                result.path, result.width, result.height, result.bytes
-            ))
-            .small()
-            .color(pal.text_muted),
-        );
-    }
-
-    effects
 }
 
 #[cfg(test)]

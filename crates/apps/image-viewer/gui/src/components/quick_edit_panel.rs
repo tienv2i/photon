@@ -16,8 +16,8 @@
 use comp_egui_kit::size_binding::SizeBindingNode;
 use comp_egui_kit::size_presets::{RATIO_PRESETS, fit_ratio_to_grid, lora_presets_for};
 use comp_egui_kit::{
-    ButtonVariant, DesignTokens, Icon, SegmentOption, SizeBinding, SizeUnit, active_palette,
-    button, icon_button, section_heading, segmented_control_sized, width_height_ratio,
+    ButtonVariant, DesignTokens, Icon, SegmentOption, SizeBinding, active_palette, button,
+    icon_button, section_heading, segmented_control_sized, width_height_ratio,
 };
 use comp_egui_viewport::{SemanticCollector, ViewportSemanticNode};
 use egui::{Align, RichText, Ui, Vec2};
@@ -25,34 +25,11 @@ use viewer_protocol::{ViewerEditOp, ViewerEditState, ViewerResample};
 
 use super::ViewerUiIntent;
 
-/// Which tool section a `ViewerUiIntent` came from, so anchors stay attached to their tool.
+/// Which staged tool section a `ViewerUiIntent` came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EditTool {
-    #[allow(dead_code)]
-    Transform,
     Crop,
     Resize,
-}
-
-#[allow(dead_code)] // retained for callers that classify committed stack entries
-impl EditTool {
-    pub fn of_op(op: &ViewerEditOp) -> Self {
-        match op {
-            ViewerEditOp::Rotate { .. }
-            | ViewerEditOp::FlipHorizontal
-            | ViewerEditOp::FlipVertical => Self::Transform,
-            ViewerEditOp::Crop { .. } => Self::Crop,
-            ViewerEditOp::Resize { .. } => Self::Resize,
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Transform => "Transform",
-            Self::Crop => "Crop",
-            Self::Resize => "Resize",
-        }
-    }
 }
 
 /// Staged crop values, kept separate from resize so the two tools never interfere.
@@ -67,6 +44,8 @@ pub struct CropDraft {
     pub width: f32,
     /// Normalized height (`0..=1`), derived from the binder.
     pub height: f32,
+    /// Persistent Width / Height / Ratio binder (retains units, locks, and in-progress edits).
+    pub binding: SizeBinding,
 }
 
 impl Default for CropDraft {
@@ -77,6 +56,7 @@ impl Default for CropDraft {
             y: 0.0,
             width: 1.0,
             height: 1.0,
+            binding: SizeBinding::new(1, 1),
         }
     }
 }
@@ -101,6 +81,22 @@ impl CropDraft {
         self.height = self.height.clamp(0.01, 1.0);
         self.x = self.x.clamp(0.0, (1.0 - self.width).max(0.0));
         self.y = self.y.clamp(0.0, (1.0 - self.height).max(0.0));
+    }
+
+    /// Re-seed `binding` from the current crop rect in source pixels without losing units/locks.
+    pub fn sync_binding(&mut self, source: Option<[u32; 2]>) {
+        let [w, h] = source.map(|s| self.pixels(s)).unwrap_or([1, 1]);
+        self.binding.reset(w, h);
+    }
+
+    /// Reset crop rect to full image while preserving binder locks/units.
+    fn reset_rect(&mut self, enabled: bool, source: Option<[u32; 2]>) {
+        self.enabled = enabled;
+        self.x = 0.0;
+        self.y = 0.0;
+        self.width = 1.0;
+        self.height = 1.0;
+        self.sync_binding(source);
     }
 
     /// Project pixel dimensions onto normalized fractions of the source.
@@ -202,7 +198,9 @@ impl QuickEditDraft {
         self.seeded_size = Some(source);
         self.resize.binding.reset(source[0], source[1]);
         if !self.crop.enabled {
-            self.crop = CropDraft::default();
+            self.crop.reset_rect(false, Some(source));
+        } else {
+            self.crop.sync_binding(Some(source));
         }
     }
 
@@ -222,7 +220,6 @@ impl QuickEditDraft {
     /// Ops for one tool (`None` when that tool has nothing staged).
     pub fn ops_for(&self, tool: EditTool, source: Option<[u32; 2]>) -> Vec<ViewerEditOp> {
         match tool {
-            EditTool::Transform => Vec::new(), // applied immediately, never staged
             EditTool::Crop => self.crop.op().into_iter().collect(),
             EditTool::Resize => source
                 .and_then(|src| self.resize.op(src))
@@ -431,10 +428,7 @@ pub fn render_quick_edit_panel(
         if next != draft.active_tab {
             draft.active_tab = next;
             if next == QuickEditTab::Crop {
-                draft.crop = CropDraft {
-                    enabled: true,
-                    ..CropDraft::default()
-                };
+                draft.crop.reset_rect(true, source);
             } else {
                 draft.crop.enabled = false;
             }
@@ -461,16 +455,15 @@ pub fn render_quick_edit_panel(
 
         crop_xy_row(ui, &mut draft.crop, source, semantics);
 
-        let mut binding = crop_binding(&draft.crop, source);
         let mut nodes: Vec<SizeBindingNode> = Vec::new();
         if ui
             .push_id("qe-crop-size", |ui| {
-                width_height_ratio(ui, &mut binding, &mut nodes)
+                width_height_ratio(ui, &mut draft.crop.binding, &mut nodes)
             })
             .inner
             && let Some(src) = source
         {
-            let [w, h] = binding.pixel_size();
+            let [w, h] = draft.crop.binding.pixel_size();
             draft.crop.set_pixels(w, h, src);
         }
         publish_nodes(semantics, nodes, "qe-crop");
@@ -498,10 +491,7 @@ pub fn render_quick_edit_panel(
                 .show_ui(ui, |ui| {
                     let is_free = selected_crop_label == "Free";
                     if ui.selectable_label(is_free, "Free").clicked() {
-                        draft.crop = CropDraft {
-                            enabled: true,
-                            ..CropDraft::default()
-                        };
+                        draft.crop.reset_rect(true, source);
                     }
                     for (label, ratio) in RATIO_PRESETS {
                         let text = if let Some(src) = source {
@@ -518,6 +508,7 @@ pub fn render_quick_edit_panel(
                             draft.crop.set_pixels(w, h, src);
                             draft.crop.x = ((src[0] - w) as f32 / src[0] as f32 * 0.5).max(0.0);
                             draft.crop.y = ((src[1] - h) as f32 / src[1] as f32 * 0.5).max(0.0);
+                            draft.crop.sync_binding(Some(src));
                         }
                     }
                 });
@@ -560,10 +551,7 @@ pub fn render_quick_edit_panel(
                         },
                     },
                 ));
-                draft.crop = CropDraft {
-                    enabled: true,
-                    ..CropDraft::default()
-                };
+                draft.crop.reset_rect(true, source);
             }
             let clear = button(
                 ui,
@@ -581,10 +569,7 @@ pub fn render_quick_edit_panel(
                 None,
             );
             if clear.clicked() {
-                draft.crop = CropDraft {
-                    enabled: true,
-                    ..CropDraft::default()
-                };
+                draft.crop.reset_rect(true, source);
             }
         });
     } else {
@@ -832,15 +817,6 @@ fn tool_separator(ui: &mut Ui) {
     ui.add_space(2.0);
 }
 
-/// Build a binder view over the normalized crop rect.
-fn crop_binding(crop: &CropDraft, source: Option<[u32; 2]>) -> SizeBinding {
-    let [w, h] = source.map(|s| crop.pixels(s)).unwrap_or([1, 1]);
-    let mut binding = SizeBinding::new(w, h);
-    binding.width_unit = SizeUnit::Px;
-    binding.height_unit = SizeUnit::Px;
-    binding
-}
-
 /// One normalized offset scrubber (`X` / `Y`), labelled in pixels of the source.
 /// Two-column row matching `comp_egui_kit::size_binding` (`52 pt` label + `6 pt` gap + `ctrl_w`).
 fn quick_edit_row(ui: &mut Ui, label: &str, add_control: impl FnOnce(&mut Ui, f32)) {
@@ -889,25 +865,33 @@ fn crop_xy_row(
     quick_edit_row(ui, "X / Y", |ui, ctrl_w| {
         ui.spacing_mut().item_spacing.x = 4.0;
         let field_w = ((ctrl_w - 36.0) * 0.5).clamp(40.0, 74.0);
-        let rx = ui.add_sized(
-            Vec2::new(field_w, DesignTokens::CONTROL_HEIGHT),
-            egui::DragValue::new(&mut x_px)
-                .speed(1.0)
-                .range(0.0..=max_x)
-                .max_decimals(0),
-        );
+        let rx = ui
+            .add_enabled_ui(max_x > 0.0, |ui| {
+                ui.add_sized(
+                    Vec2::new(field_w, DesignTokens::CONTROL_HEIGHT),
+                    egui::DragValue::new(&mut x_px)
+                        .speed(1.0)
+                        .range(0.0..=max_x)
+                        .max_decimals(0),
+                )
+            })
+            .inner;
         if rx.changed() {
             crop.x = (x_px / sw as f32).clamp(0.0, (1.0 - crop.width).max(0.0));
             changed = true;
         }
         ui.label(RichText::new("/").small().color(pal.text_muted));
-        let ry = ui.add_sized(
-            Vec2::new(field_w, DesignTokens::CONTROL_HEIGHT),
-            egui::DragValue::new(&mut y_px)
-                .speed(1.0)
-                .range(0.0..=max_y)
-                .max_decimals(0),
-        );
+        let ry = ui
+            .add_enabled_ui(max_y > 0.0, |ui| {
+                ui.add_sized(
+                    Vec2::new(field_w, DesignTokens::CONTROL_HEIGHT),
+                    egui::DragValue::new(&mut y_px)
+                        .speed(1.0)
+                        .range(0.0..=max_y)
+                        .max_decimals(0),
+                )
+            })
+            .inner;
         if ry.changed() {
             crop.y = (y_px / sh as f32).clamp(0.0, (1.0 - crop.height).max(0.0));
             changed = true;
@@ -1256,9 +1240,6 @@ mod tests {
                 ..
             }
         ));
-
-        // Transform never stages anything.
-        assert!(d.ops_for(EditTool::Transform, Some([400, 200])).is_empty());
     }
 
     #[test]
@@ -1290,6 +1271,7 @@ mod tests {
             y: 0.9,
             width: 0.5,
             height: 0.5,
+            ..Default::default()
         };
         crop.clamp();
         assert_eq!(crop.x, 0.5);
@@ -1313,7 +1295,9 @@ mod tests {
         assert_eq!(d.seeded_size, Some([800, 600]));
         d.crop.enabled = false;
         d.seed_source(Some([1024, 768]));
-        assert_eq!(d.crop, CropDraft::default());
+        assert!(!d.crop.enabled);
+        assert!(!d.crop.is_modified());
+        assert_eq!(d.crop.binding.pixel_size(), [1024, 768]);
     }
 
     #[test]

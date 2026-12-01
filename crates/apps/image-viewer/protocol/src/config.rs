@@ -563,12 +563,14 @@ pub enum ViewerQuickActionId {
     Edit,
     /// Toggles the in-place Quick Edit sidebar (rotate / crop / flip / resize).
     QuickEdit,
+    /// Opens the unified Export / Print dialog in Print mode.
+    Print,
     #[serde(alias = "back_to_browser")]
     BackToManager,
 }
 
 impl ViewerQuickActionId {
-    pub const ALL: [Self; 32] = [
+    pub const ALL: [Self; 33] = [
         Self::Separator,
         Self::Spring,
         Self::OpenFile,
@@ -600,6 +602,7 @@ impl ViewerQuickActionId {
         Self::Inspector,
         Self::Edit,
         Self::QuickEdit,
+        Self::Print,
         Self::BackToManager,
     ];
 
@@ -613,22 +616,22 @@ impl ViewerQuickActionId {
             Self::ZoomGroup => "Zoom Group (In / Out / 1:1 / Fit)",
             Self::ZoomIn => "Zoom In (+)",
             Self::ZoomOut => "Zoom Out (-)",
-            Self::ActualSize => "Actual Size (1:1 / Ctrl+0)",
-            Self::FitWindow => "Fit Window (0)",
+            Self::ActualSize => "Actual Size (1)",
+            Self::FitWindow => "Fit Window (0 / R)",
             Self::ActionGroup => "Action Group (Flip & Rotate)",
             Self::FlipH => "Flip Horizontal (H)",
-            Self::FlipV => "Flip Vertical (Shift+H)",
+            Self::FlipV => "Flip Vertical (V)",
             Self::NavGroup => "Back / Fullscreen / Next",
             Self::Prev => "Previous Image (Left)",
             Self::Fullscreen => "Fullscreen (F11)",
             Self::Next => "Next Image (Right)",
-            Self::RotateLeft => "Rotate Left (L)",
-            Self::RotateRight => "Rotate Right (R)",
+            Self::RotateLeft => "Rotate Left ([ / Ctrl+L)",
+            Self::RotateRight => "Rotate Right (] / Ctrl+R)",
             Self::ResetRotate => "Reset Transform (Shift+R)",
             Self::ViewModeGroup => "View Mode Group (Single / Manhwa / Dual / Options)",
-            Self::ViewSingle => "Single Page (1)",
-            Self::ViewDual => "Dual Spread (2)",
-            Self::ViewManhwa => "Manhwa Strip (3)",
+            Self::ViewSingle => "Single Page (S)",
+            Self::ViewDual => "Dual Spread (D)",
+            Self::ViewManhwa => "Manhwa Strip (M)",
             Self::ReaderOptions => "Reader Options",
             Self::Filmstrip => "Filmstrip Toggle (F)",
             Self::ColorAdjust => "Color & Light (A)",
@@ -636,6 +639,7 @@ impl ViewerQuickActionId {
             Self::Inspector => "Inspector (N)",
             Self::Edit => "Edit Image (E)",
             Self::QuickEdit => "Quick Edit (Q)",
+            Self::Print => "Print (Ctrl+P)",
             Self::BackToManager => "Back to Manager",
         }
     }
@@ -675,6 +679,7 @@ impl ViewerQuickActionId {
             Self::Inspector => "Inspector",
             Self::Edit => "Edit Image",
             Self::QuickEdit => "Quick Edit",
+            Self::Print => "Print",
             Self::BackToManager => "Back to Manager",
         }
     }

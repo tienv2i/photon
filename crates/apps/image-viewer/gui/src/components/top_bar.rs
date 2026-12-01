@@ -89,14 +89,16 @@ pub enum ToolbarAction {
     Inspector,
     QuickEdit,
     Edit,
+    Print,
     BackToManager,
     Settings,
 }
 
 // Progressive 1-by-1 demotion priority order (unpinned actions collapse first in this order,
 // followed by prioritized (`pinned`) actions if extreme narrow widths require further hiding).
-const DEMOTION_ORDER: [ToolbarAction; 26] = [
+const DEMOTION_ORDER: [ToolbarAction; 27] = [
     ToolbarAction::ReaderOptions,
+    ToolbarAction::Print,
     ToolbarAction::Inspector,
     ToolbarAction::Info,
     ToolbarAction::Refresh,
@@ -153,6 +155,7 @@ const fn action_to_quick_id(act: ToolbarAction) -> Option<ViewerQuickActionId> {
         ToolbarAction::Inspector => Some(ViewerQuickActionId::Inspector),
         ToolbarAction::Edit => Some(ViewerQuickActionId::Edit),
         ToolbarAction::QuickEdit => Some(ViewerQuickActionId::QuickEdit),
+        ToolbarAction::Print => Some(ViewerQuickActionId::Print),
         ToolbarAction::BackToManager => Some(ViewerQuickActionId::BackToManager),
         ToolbarAction::Settings => None,
     }
@@ -232,6 +235,7 @@ const fn quick_id_to_actions(id: ViewerQuickActionId) -> &'static [ToolbarAction
         ViewerQuickActionId::Inspector => &[ToolbarAction::Inspector],
         ViewerQuickActionId::Edit => &[ToolbarAction::Edit],
         ViewerQuickActionId::QuickEdit => &[ToolbarAction::QuickEdit],
+        ViewerQuickActionId::Print => &[ToolbarAction::Print],
         ViewerQuickActionId::BackToManager => &[ToolbarAction::BackToManager],
     }
 }
@@ -683,6 +687,15 @@ fn describe_action(
             enabled: !dialog_open && state.current_path.is_some(),
             value: None,
         },
+        ToolbarAction::Print => ActionMeta {
+            semantic_id: "btn-print",
+            label: "Print Image",
+            shortcut: "Ctrl+P",
+            icon: Icon::Print,
+            active: false,
+            enabled: !dialog_open && state.current_path.is_some(),
+            value: None,
+        },
         ToolbarAction::BackToManager => ActionMeta {
             semantic_id: "btn-back-manager",
             label: "Back to Photon Manager",
@@ -776,6 +789,7 @@ fn emit_intent(
         ToolbarAction::Inspector => intents.push(ViewerUiIntent::ToggleInspector),
         ToolbarAction::QuickEdit => intents.push(ViewerUiIntent::ToggleQuickEditPanel),
         ToolbarAction::Edit => intents.push(ViewerUiIntent::EditImageRequested),
+        ToolbarAction::Print => intents.push(ViewerUiIntent::OpenPrintDialog),
         ToolbarAction::BackToManager => intents.push(ViewerUiIntent::BackToManagerRequested),
         ToolbarAction::Settings => intents.push(ViewerUiIntent::WorkspaceMenuClicked {
             anchor: anchor_pos,

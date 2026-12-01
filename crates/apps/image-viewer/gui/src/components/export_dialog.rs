@@ -8,16 +8,19 @@
 use std::path::PathBuf;
 
 use comp_egui_kit::{
-    ButtonVariant, DialogAction, DialogFooterButton, DialogFooterSpec, FileFilterSpec,
-    InputActionSizing, SegmentOption, active_palette, modal_dialog_with_footer, segmented_control,
-    setting_input_action_row, setting_row,
+    ButtonVariant, DesignTokens, DialogAction, DialogFooterButton, DialogFooterSpec,
+    FileFilterSpec, InlineNoticeTone, InputActionSizing, ModalDialogOptions, SegmentOption,
+    active_palette, format_bytes, inline_notice_banner, modal_dialog_with_footer_opts,
+    section_heading, segmented_control_sized, setting_input_action_row, setting_row,
+    setting_toggle_row, truncated_label,
 };
 use comp_egui_viewport::{SemanticCollector, ViewportSemanticNode};
+use comp_image::ColorAdjustParams;
 use egui::{Context, Ui};
 use viewer_protocol::{
-    ViewerAlphaMatte, ViewerCommand, ViewerEditRequest, ViewerExportFormat, ViewerExportOptions,
-    ViewerExportRequest, ViewerPdfFit, ViewerPdfLayout, ViewerPdfPaper, ViewerPngCompression,
-    ViewerPngFilter, ViewerPrintDestination, ViewerPrintRequest, ViewerState,
+    ViewerAlphaMatte, ViewerColorAdjust, ViewerCommand, ViewerEditRequest, ViewerExportFormat,
+    ViewerExportOptions, ViewerExportRequest, ViewerPdfFit, ViewerPdfLayout, ViewerPdfPaper,
+    ViewerPngCompression, ViewerPngFilter, ViewerPrintDestination, ViewerPrintRequest, ViewerState,
     ViewerTiffCompression,
 };
 
@@ -55,11 +58,15 @@ pub struct ExportDialogDraft {
     pub printer: Option<String>,
     /// Keep the generated PDF next to the image instead of a scratch file.
     pub keep_pdf: bool,
+    /// Dedicated output path for `Print → Also save generated PDF` (isolated from `output`).
+    pub print_pdf_path: String,
+    /// `true` once the user typed/picked `print_pdf_path`.
+    pub print_pdf_edited: bool,
     /// Bake the viewer's display rotation/flip into the output.
     pub include_view_transform: bool,
     /// Bake the Color & Light session adjustments.
     pub include_color_adjust: bool,
-    /// `true` once the user picked a destination manually, so we stop auto-filling.
+    /// `true` once the user picked an Export destination manually, so we stop auto-filling.
     pub output_edited: bool,
 }
 
@@ -76,11 +83,27 @@ impl Default for ExportDialogDraft {
             margin_pt: 18.0,
             printer: None,
             keep_pdf: false,
+            print_pdf_path: String::new(),
+            print_pdf_edited: false,
             include_view_transform: true,
             include_color_adjust: true,
             output_edited: false,
         }
     }
+}
+
+pub fn to_color_dto(params: Option<&ColorAdjustParams>) -> Option<ViewerColorAdjust> {
+    let p = params.filter(|p| !p.is_identity())?;
+    Some(ViewerColorAdjust {
+        exposure: p.exposure,
+        brightness: p.brightness,
+        contrast: p.contrast,
+        highlights: p.highlights,
+        shadows: p.shadows,
+        saturation: p.saturation,
+        warmth: p.warmth,
+        tint: p.tint,
+    })
 }
 
 impl ExportDialogDraft {
@@ -99,10 +122,13 @@ impl ExportDialogDraft {
         }
     }
 
-    /// Recompute `output` after a format change while the user has not typed a path.
+    /// Recompute `output` / `print_pdf_path` after opening or changing format when unedited.
     pub fn refresh_suggested_path(&mut self, state: &ViewerState) {
         if !self.output_edited {
             self.output = Self::suggested_output(state, self.format);
+        }
+        if !self.print_pdf_edited {
+            self.print_pdf_path = Self::suggested_output(state, ViewerExportFormat::Pdf);
         }
     }
 
@@ -115,16 +141,24 @@ impl ExportDialogDraft {
         .sanitized()
     }
 
-    /// Staged Quick Edit ops to add on top of the committed stack.
-    ///
-    /// `viewer-core` merges the committed stack itself (`effective_export_request`), so sending
-    /// only the staged draft can never duplicate or drop an applied step.
-    pub fn edit_request(&self, state: &ViewerState, staged: &QuickEditDraft) -> ViewerEditRequest {
+    /// Staged Quick Edit ops + optional Color & Light adjustments to add on top of the committed
+    /// stack.
+    pub fn edit_request(
+        &self,
+        state: &ViewerState,
+        staged: &QuickEditDraft,
+        color: Option<&ColorAdjustParams>,
+    ) -> ViewerEditRequest {
+        let color_dto = if self.include_color_adjust {
+            to_color_dto(color)
+        } else {
+            None
+        };
         ViewerEditRequest {
             ops: crate::components::quick_edit_panel::staged_ops(staged, source_size(state)),
             include_view_transform: self.include_view_transform,
             include_color_adjust: self.include_color_adjust,
-            color: None,
+            color: color_dto,
         }
         .sanitized()
     }
@@ -134,8 +168,9 @@ impl ExportDialogDraft {
         &self,
         state: &ViewerState,
         staged: &QuickEditDraft,
+        color: Option<&ColorAdjustParams>,
     ) -> Option<ViewerCommand> {
-        let edits = self.edit_request(state, staged);
+        let edits = self.edit_request(state, staged, color);
         let layout = self.layout();
         match self.mode {
             ExportMode::Export => {
@@ -157,7 +192,7 @@ impl ExportDialogDraft {
                 request: ViewerPrintRequest {
                     printer: self.printer.clone(),
                     pdf_path: self.keep_pdf.then(|| {
-                        default_print_pdf_path(&self.output, state.current_path.as_deref())
+                        default_print_pdf_path(&self.print_pdf_path, state.current_path.as_deref())
                     }),
                     layout,
                     edits,
@@ -223,6 +258,8 @@ pub struct ExportDialogCtx<'a> {
     pub state: &'a ViewerState,
     /// Staged (unapplied) Quick Edit draft, exported in addition to the committed stack.
     pub staged: &'a QuickEditDraft,
+    /// Active Color & Light session adjustments (baked when `include_color_adjust` is enabled).
+    pub color: Option<&'a ColorAdjustParams>,
     /// Discovered CUPS queues (`None` until `PrintDestinations` resolves).
     pub destinations: Option<&'a [ViewerPrintDestination]>,
     pub cups_available: bool,
@@ -239,6 +276,7 @@ pub fn render_export_dialog(
         draft,
         state,
         staged,
+        color,
         destinations,
         cups_available,
     } = dialog;
@@ -251,6 +289,7 @@ pub fn render_export_dialog(
         ExportMode::Export => "Export",
         ExportMode::Print => "Print",
     };
+    let pre_can_confirm = out_body_can_confirm(draft, destinations, cups_available);
     let footer = DialogFooterSpec {
         left_buttons: vec![DialogFooterButton::new(
             DialogAction::RestoreDefault,
@@ -258,23 +297,35 @@ pub fn render_export_dialog(
             ButtonVariant::Secondary,
         )],
         right_buttons: vec![
-            DialogFooterButton::new(DialogAction::Ok, ok_label, ButtonVariant::Primary),
+            DialogFooterButton::new(DialogAction::Ok, ok_label, ButtonVariant::Primary)
+                .with_enabled(pre_can_confirm),
             DialogFooterButton::new(DialogAction::Cancel, "Cancel", ButtonVariant::Secondary),
         ],
     };
     let mut draft_out = draft.clone();
     let mut body = BodyOutcome::default();
-    let outcome = modal_dialog_with_footer(ctx, title, 520.0, open, &footer, |ui| {
-        body = render_body(
-            ui,
-            &mut draft_out,
-            state,
-            destinations,
-            cups_available,
-            semantics,
-            &pal,
-        );
-    })?;
+    let outcome = modal_dialog_with_footer_opts(
+        ctx,
+        title,
+        520.0,
+        open,
+        &footer,
+        ModalDialogOptions {
+            id_salt: Some("viewer_export_print_modal"),
+            fixed_height: Some(500.0),
+        },
+        |ui| {
+            body = render_body(
+                ui,
+                &mut draft_out,
+                state,
+                destinations,
+                cups_available,
+                semantics,
+                &pal,
+            );
+        },
+    )?;
 
     // Keep the caller's draft in sync with any edits made this frame.
     let body_ok = out_body_can_confirm(&draft_out, destinations, cups_available);
@@ -303,7 +354,7 @@ pub fn render_export_dialog(
         id: "export-dialog".to_owned(),
         role: "dialog".to_owned(),
         label: title.to_owned(),
-        rect: Some(ctx.content_rect()),
+        rect: Some(outcome.dialog_rect.unwrap_or_else(|| ctx.content_rect())),
         enabled: true,
         selected: false,
         visible: true,
@@ -332,7 +383,7 @@ pub fn render_export_dialog(
             draft.refresh_suggested_path(state);
         }
         Some(DialogAction::Ok) if body_ok => {
-            out.command = draft.build_command(state, staged);
+            out.command = draft.build_command(state, staged, color);
         }
         Some(DialogAction::Cancel) => {
             // Cancel closes the modal without emitting a command.
@@ -357,7 +408,7 @@ fn out_body_can_confirm(
 ) -> bool {
     match draft.mode {
         ExportMode::Export => !draft.output.trim().is_empty(),
-        ExportMode::Print => cups_available && destinations.is_some(),
+        ExportMode::Print => cups_available && destinations.is_some_and(|d| !d.is_empty()),
     }
 }
 
@@ -390,9 +441,10 @@ fn render_body(
         ExportMode::Export => 0,
         ExportMode::Print => 1,
     };
+    let seg_w = ui.available_width().max(220.0);
     let out = ui
         .push_id("export-mode", |ui| {
-            segmented_control(ui, &tabs, selected, 26.0)
+            segmented_control_sized(ui, &tabs, selected, seg_w, DesignTokens::CONTROL_HEIGHT)
         })
         .inner;
     semantics.record_response(
@@ -409,13 +461,20 @@ fn render_body(
             .to_owned(),
         ),
     );
-    if let Some(idx) = out.clicked_index {
-        if idx == 1 && !cups_available {
-            draft.mode = ExportMode::Export;
-            draft.format = ViewerExportFormat::Pdf;
-            draft.refresh_suggested_path(state);
-            return effects;
+    for (idx, opt) in tabs.iter().enumerate() {
+        if let Some(&r) = out.item_rects.get(idx) {
+            semantics.push_node(
+                opt.id,
+                "radio",
+                opt.label,
+                Some(r),
+                true,
+                idx == selected,
+                None,
+            );
         }
+    }
+    if let Some(idx) = out.clicked_index {
         let mode = if idx == 1 {
             ExportMode::Print
         } else {
@@ -423,10 +482,6 @@ fn render_body(
         };
         if mode != draft.mode {
             draft.mode = mode;
-            if mode == ExportMode::Print && draft.format != ViewerExportFormat::Pdf {
-                // Printing always renders a PDF page.
-                draft.format = ViewerExportFormat::Pdf;
-            }
             draft.refresh_suggested_path(state);
         }
     }
@@ -440,7 +495,7 @@ fn render_body(
                 let mut sel = formats.iter().position(|f| *f == draft.format).unwrap_or(0);
                 egui::ComboBox::from_id_salt("export-format-combo")
                     .selected_text(labels[sel])
-                    .width(ctrl_w.min(180.0))
+                    .width(ctrl_w)
                     .show_ui(ui, |ui| {
                         for (idx, label) in labels.iter().enumerate() {
                             ui.selectable_value(&mut sel, idx, *label);
@@ -490,79 +545,78 @@ fn render_body(
         }
         ExportMode::Print => {
             if !cups_available {
-                ui.label(
-                    egui::RichText::new(
-                        "CUPS client tools (lp/lpstat) were not found. Save as PDF from Export File instead.",
-                    )
-                    .small()
-                    .color(pal.text_muted),
+                inline_notice_banner(
+                    ui,
+                    "CUPS client tools (lp/lpstat) were not found. Use Export File → PDF to save a PDF.",
+                    InlineNoticeTone::Warning,
                 );
-                return effects;
-            }
-            setting_row(ui, "Printer", |ui, ctrl_w| {
-                let Some(destinations) = destinations else {
-                    ui.label(
-                        egui::RichText::new("Discovering printers…")
-                            .small()
-                            .color(pal.text_muted),
-                    );
-                    return;
-                };
-                if destinations.is_empty() {
-                    ui.label(
-                        egui::RichText::new(
+                ui.add_space(4.0);
+            } else {
+                match destinations {
+                    None => {
+                        inline_notice_banner(
+                            ui,
+                            "Discovering CUPS printers…",
+                            InlineNoticeTone::Info,
+                        );
+                        ui.add_space(4.0);
+                    }
+                    Some([]) => {
+                        inline_notice_banner(
+                            ui,
                             "No CUPS queues found. Install/enable CUPS or use Export File → PDF.",
-                        )
-                        .small()
-                        .color(pal.text_muted),
-                    );
-                    return;
+                            InlineNoticeTone::Warning,
+                        );
+                        ui.add_space(4.0);
+                    }
+                    Some(dests) => {
+                        setting_row(ui, "Printer", |ui, ctrl_w| {
+                            let default_dest = dests.iter().find(|d| d.is_default);
+                            let selected_label = draft
+                                .printer
+                                .as_ref()
+                                .and_then(|name| dests.iter().find(|d| &d.name == name))
+                                .or(default_dest)
+                                .or_else(|| dests.first())
+                                .map(|d| {
+                                    if d.is_default {
+                                        format!("{} (default)", d.name)
+                                    } else {
+                                        d.name.clone()
+                                    }
+                                })
+                                .unwrap_or_else(|| "System default".to_owned());
+                            egui::ComboBox::from_id_salt("export-printer-combo")
+                                .selected_text(selected_label)
+                                .width(ctrl_w)
+                                .show_ui(ui, |ui| {
+                                    for dest in dests {
+                                        let label = if dest.is_default {
+                                            format!("{} (default)", dest.name)
+                                        } else if !dest.accepting {
+                                            format!("{} — paused", dest.name)
+                                        } else {
+                                            dest.name.clone()
+                                        };
+                                        let selected = draft.printer.as_deref()
+                                            == Some(dest.name.as_str())
+                                            || (draft.printer.is_none() && dest.is_default);
+                                        if ui
+                                            .selectable_label(selected, label)
+                                            .on_hover_text(dest.description.clone())
+                                            .clicked()
+                                        {
+                                            draft.printer = Some(dest.name.clone());
+                                        }
+                                    }
+                                });
+                        });
+                    }
                 }
-                let default_dest = destinations.iter().find(|d| d.is_default);
-                let selected_label = draft
-                    .printer
-                    .as_ref()
-                    .and_then(|name| destinations.iter().find(|d| &d.name == name))
-                    .or(default_dest)
-                    .or_else(|| destinations.first())
-                    .map(|d| {
-                        if d.is_default {
-                            format!("{} (default)", d.name)
-                        } else {
-                            d.name.clone()
-                        }
-                    })
-                    .unwrap_or_else(|| "System default".to_owned());
-                egui::ComboBox::from_id_salt("export-printer-combo")
-                    .selected_text(selected_label)
-                    .width(ctrl_w)
-                    .show_ui(ui, |ui| {
-                        for dest in destinations {
-                            let label = if dest.is_default {
-                                format!("{} (default)", dest.name)
-                            } else if !dest.accepting {
-                                format!("{} — paused", dest.name)
-                            } else {
-                                dest.name.clone()
-                            };
-                            let selected = draft.printer.as_deref() == Some(dest.name.as_str())
-                                || (draft.printer.is_none() && dest.is_default);
-                            if ui
-                                .selectable_label(selected, label)
-                                .on_hover_text(dest.description.clone())
-                                .clicked()
-                            {
-                                draft.printer = Some(dest.name.clone());
-                            }
-                        }
-                    });
-            });
+            }
 
             let mut keep = draft.keep_pdf;
-            if ui
-                .checkbox(&mut keep, "Also save the generated PDF")
-                .changed()
-            {
+            if setting_toggle_row(ui, "Also save generated PDF", &mut keep, "").changed() {
                 draft.keep_pdf = keep;
             }
             if draft.keep_pdf {
@@ -570,7 +624,7 @@ fn render_body(
                     ui,
                     "print_pdf_path",
                     "PDF Path",
-                    &mut draft.output,
+                    &mut draft.print_pdf_path,
                     "Choose where to keep the PDF…",
                     InputActionSizing::Fluid,
                     "Choose File…",
@@ -578,7 +632,7 @@ fn render_body(
                     true,
                 );
                 if row.input.changed() {
-                    draft.output_edited = true;
+                    draft.print_pdf_edited = true;
                 }
                 if row.action.clicked() {
                     effects.browse_requested = true;
@@ -594,23 +648,13 @@ fn render_body(
     ui.add_space(6.0);
     ui.separator();
     ui.add_space(4.0);
-    ui.label(
-        egui::RichText::new("Content")
-            .small()
-            .color(pal.text_secondary),
-    );
+    section_heading(ui, "Content");
     let mut vw = draft.include_view_transform;
-    if ui
-        .checkbox(&mut vw, "Include current rotation & flip")
-        .changed()
-    {
+    if setting_toggle_row(ui, "Include rotation & flip", &mut vw, "").changed() {
         draft.include_view_transform = vw;
     }
     let mut ca = draft.include_color_adjust;
-    if ui
-        .checkbox(&mut ca, "Include Color & Light adjustments")
-        .changed()
-    {
+    if setting_toggle_row(ui, "Include Color & Light", &mut ca, "").changed() {
         draft.include_color_adjust = ca;
     }
 
@@ -628,13 +672,17 @@ fn render_body(
 
     if let Some(result) = state.edit.last_export.as_ref() {
         ui.add_space(4.0);
-        ui.label(
-            egui::RichText::new(format!(
-                "Last: {} · {} × {} · {} B",
-                result.path, result.width, result.height, result.bytes
-            ))
-            .small()
-            .color(pal.text_muted),
+        let summary = format!(
+            "Last: {} · {} × {} · {}",
+            result.path,
+            result.width,
+            result.height,
+            format_bytes(result.bytes)
+        );
+        truncated_label(
+            ui,
+            egui::RichText::new(summary).small().color(pal.text_muted),
+            ui.available_width(),
         );
     }
 
@@ -650,7 +698,7 @@ fn alpha_matte_row(ui: &mut Ui, draft: &mut ExportDialogDraft) {
             .unwrap_or(0);
         egui::ComboBox::from_id_salt("export-alpha-matte-combo")
             .selected_text(mattes[sel].label())
-            .width(ctrl_w.min(180.0))
+            .width(ctrl_w)
             .show_ui(ui, |ui| {
                 for (idx, matte) in mattes.iter().enumerate() {
                     ui.selectable_value(&mut sel, idx, matte.label());
@@ -668,11 +716,7 @@ fn render_format_options(ui: &mut Ui, draft: &mut ExportDialogDraft) {
     ui.add_space(6.0);
     ui.separator();
     ui.add_space(4.0);
-    ui.label(
-        egui::RichText::new(format!("{} options", draft.format.label()))
-            .small()
-            .color(pal.text_secondary),
-    );
+    section_heading(ui, &format!("{} Options", draft.format.label()));
     match draft.format {
         ViewerExportFormat::Png => {
             setting_row(ui, "Compression", |ui, ctrl_w| {
@@ -683,7 +727,7 @@ fn render_format_options(ui: &mut Ui, draft: &mut ExportDialogDraft) {
                     .unwrap_or(0);
                 egui::ComboBox::from_id_salt("export-png-compression-combo")
                     .selected_text(levels[sel].label())
-                    .width(ctrl_w.min(180.0))
+                    .width(ctrl_w)
                     .show_ui(ui, |ui| {
                         for (idx, level) in levels.iter().enumerate() {
                             ui.selectable_value(&mut sel, idx, level.label());
@@ -699,7 +743,7 @@ fn render_format_options(ui: &mut Ui, draft: &mut ExportDialogDraft) {
                     .unwrap_or(0);
                 egui::ComboBox::from_id_salt("export-png-filter-combo")
                     .selected_text(filters[sel].label())
-                    .width(ctrl_w.min(180.0))
+                    .width(ctrl_w)
                     .show_ui(ui, |ui| {
                         for (idx, filter) in filters.iter().enumerate() {
                             ui.selectable_value(&mut sel, idx, filter.label());
@@ -745,7 +789,7 @@ fn render_format_options(ui: &mut Ui, draft: &mut ExportDialogDraft) {
                     .unwrap_or(0);
                 egui::ComboBox::from_id_salt("export-tiff-compression-combo")
                     .selected_text(algos[sel].label())
-                    .width(ctrl_w.min(180.0))
+                    .width(ctrl_w)
                     .show_ui(ui, |ui| {
                         for (idx, algo) in algos.iter().enumerate() {
                             ui.selectable_value(&mut sel, idx, algo.label());
@@ -763,7 +807,7 @@ fn render_format_options(ui: &mut Ui, draft: &mut ExportDialogDraft) {
                     .unwrap_or(5);
                 egui::ComboBox::from_id_salt("export-ico-size-combo")
                     .selected_text(format!("{} px", SIZES[sel]))
-                    .width(ctrl_w.min(180.0))
+                    .width(ctrl_w)
                     .show_ui(ui, |ui| {
                         for (idx, size) in SIZES.iter().enumerate() {
                             ui.selectable_value(&mut sel, idx, format!("{size} px"));
@@ -774,10 +818,13 @@ fn render_format_options(ui: &mut Ui, draft: &mut ExportDialogDraft) {
         }
         ViewerExportFormat::Pnm => {
             let mut ascii = draft.options.pnm_ascii;
-            if ui
-                .checkbox(&mut ascii, "ASCII text PPM (P3)")
-                .on_hover_text("Writes plain-text P3 PPM instead of binary P6/PAM")
-                .changed()
+            if setting_toggle_row(
+                ui,
+                "ASCII text PPM (P3)",
+                &mut ascii,
+                "Writes plain-text P3 PPM instead of binary P6/PAM",
+            )
+            .changed()
             {
                 draft.options.pnm_ascii = ascii;
                 if ascii {
@@ -813,10 +860,7 @@ fn render_format_options(ui: &mut Ui, draft: &mut ExportDialogDraft) {
         && !(draft.format == ViewerExportFormat::Pnm && draft.options.pnm_ascii)
     {
         let mut include_alpha = draft.options.include_alpha;
-        if ui
-            .checkbox(&mut include_alpha, "Preserve alpha channel")
-            .changed()
-        {
+        if setting_toggle_row(ui, "Preserve alpha channel", &mut include_alpha, "").changed() {
             draft.options.include_alpha = include_alpha;
         }
         if !draft.options.include_alpha {
@@ -826,21 +870,16 @@ fn render_format_options(ui: &mut Ui, draft: &mut ExportDialogDraft) {
 }
 
 fn render_pdf_page_options(ui: &mut Ui, draft: &mut ExportDialogDraft) {
-    let pal = active_palette(ui.ctx());
     ui.add_space(6.0);
     ui.separator();
     ui.add_space(4.0);
-    ui.label(
-        egui::RichText::new("PDF page")
-            .small()
-            .color(pal.text_secondary),
-    );
+    section_heading(ui, "PDF Page");
     setting_row(ui, "Paper", |ui, ctrl_w| {
         let papers = ViewerPdfPaper::ALL;
         let mut sel = papers.iter().position(|p| *p == draft.paper).unwrap_or(0);
         egui::ComboBox::from_id_salt("export-paper-combo")
             .selected_text(papers[sel].label())
-            .width(ctrl_w.min(180.0))
+            .width(ctrl_w)
             .show_ui(ui, |ui| {
                 for (idx, paper) in papers.iter().enumerate() {
                     ui.selectable_value(&mut sel, idx, paper.label());
@@ -854,7 +893,7 @@ fn render_pdf_page_options(ui: &mut Ui, draft: &mut ExportDialogDraft) {
         let labels: Vec<&str> = fits.iter().map(|f| f.label()).collect();
         egui::ComboBox::from_id_salt("export-fit-combo")
             .selected_text(labels[sel])
-            .width(ctrl_w.min(180.0))
+            .width(ctrl_w)
             .show_ui(ui, |ui| {
                 for (idx, label) in labels.iter().enumerate() {
                     ui.selectable_value(&mut sel, idx, *label);
@@ -901,7 +940,7 @@ mod tests {
         let state = state_with("/home/u/Pictures/cat.png");
         assert!(
             draft
-                .build_command(&state, &QuickEditDraft::default())
+                .build_command(&state, &QuickEditDraft::default(), None)
                 .is_none()
         );
         let mut draft = ExportDialogDraft::default();
@@ -930,6 +969,7 @@ mod tests {
                 y: 0.0,
                 width: 0.5,
                 height: 0.5,
+                ..Default::default()
             },
             ..Default::default()
         };
@@ -938,7 +978,8 @@ mod tests {
             format: ViewerExportFormat::Pdf,
             ..Default::default()
         };
-        let Some(ViewerCommand::ExportImage { request }) = draft.build_command(&state, &staged)
+        let Some(ViewerCommand::ExportImage { request }) =
+            draft.build_command(&state, &staged, None)
         else {
             panic!("expected an export command");
         };
@@ -964,10 +1005,10 @@ mod tests {
             printer: Some("Office".to_owned()),
             ..Default::default()
         };
-        draft.output = "/tmp/keep.pdf".to_owned();
+        draft.print_pdf_path = "/tmp/keep.pdf".to_owned();
         draft.keep_pdf = true;
         let Some(ViewerCommand::PrintImage { request }) =
-            draft.build_command(&state, &QuickEditDraft::default())
+            draft.build_command(&state, &QuickEditDraft::default(), None)
         else {
             panic!("expected a print command");
         };
@@ -975,9 +1016,9 @@ mod tests {
         assert_eq!(request.pdf_path.as_deref(), Some("/tmp/keep.pdf"));
 
         draft.keep_pdf = false;
-        draft.output.clear();
+        draft.print_pdf_path.clear();
         let Some(ViewerCommand::PrintImage { request }) =
-            draft.build_command(&state, &QuickEditDraft::default())
+            draft.build_command(&state, &QuickEditDraft::default(), None)
         else {
             panic!("expected a print command");
         };
@@ -1019,8 +1060,19 @@ mod tests {
         assert!(out_body_can_confirm(&draft, None, true));
         draft.mode = ExportMode::Print;
         assert!(!out_body_can_confirm(&draft, None, true));
-        assert!(out_body_can_confirm(&draft, Some(&[]), true));
+        assert!(!out_body_can_confirm(&draft, Some(&[]), true));
+        let dest = ViewerPrintDestination {
+            name: "Office".to_owned(),
+            is_default: true,
+            accepting: true,
+            description: String::new(),
+        };
+        assert!(out_body_can_confirm(
+            &draft,
+            Some(std::slice::from_ref(&dest)),
+            true
+        ));
         // Without CUPS the Print path can never confirm.
-        assert!(!out_body_can_confirm(&draft, Some(&[]), false));
+        assert!(!out_body_can_confirm(&draft, Some(&[dest]), false));
     }
 }

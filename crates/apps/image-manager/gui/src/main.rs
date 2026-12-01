@@ -484,6 +484,7 @@ impl ManagerEguiApp {
             || self.rename_modal_open
             || self.new_folder_modal_open
             || self.delete_confirm_open
+            || self.shortcuts_modal_open
         {
             if ctx.input(|i| i.key_pressed(Key::Escape)) {
                 self.path_editing = false;

@@ -238,19 +238,22 @@ pub fn render_canvas_stage(
             if state.view_mode == ViewerViewMode::Vertical && !state.playlist.is_empty() {
                 tex_cache.clear();
                 tiled_pool.clear();
-                let (canvas_rect, resp) = ui.allocate_exact_size(avail, Sense::hover());
+                let (canvas_rect, _) = ui.allocate_exact_size(avail, Sense::hover());
                 if viewport_checkerboard {
                     paint_alpha_checkerboard(ui.painter(), canvas_rect, 12.0);
                 }
 
-                if !block_canvas_pointer && resp.hovered() {
-                    let (ctrl_held, raw_scroll_y, pinch_delta) = ctx.input(|i| {
-                        (
-                            i.modifiers.ctrl || i.modifiers.mac_cmd,
-                            raw_wheel_scroll_y(i),
-                            i.zoom_delta(),
-                        )
-                    });
+                let (ctrl_held, raw_scroll_y, pinch_delta, hover_pos) = ctx.input(|i| {
+                    (
+                        i.modifiers.ctrl || i.modifiers.mac_cmd,
+                        raw_wheel_scroll_y(i),
+                        i.zoom_delta(),
+                        i.pointer.hover_pos(),
+                    )
+                });
+                let pointer_in_canvas = hover_pos.is_some_and(|p| canvas_rect.contains(p));
+                let zoom_input_active = ctrl_held || (pinch_delta - 1.0).abs() > 1e-4;
+                if !block_canvas_pointer && pointer_in_canvas {
                     let wheel_y = if ctrl_held { raw_scroll_y } else { 0.0 };
                     if let Some(factor) = compute_scroll_zoom_factor(wheel_y, pinch_delta) {
                         intents.push(ViewerUiIntent::Domain(ViewerCommand::ZoomBy { factor }));
@@ -286,6 +289,15 @@ pub fn render_canvas_stage(
 
                 let top_pad = fit_top_inset_pt + 2.0;
                 let bot_pad = fit_bottom_inset_pt + 2.0;
+                let zoom_state_id =
+                    egui::Id::unique(("manhwa_zoom_anchor", state.collection_epoch));
+                let prev_zoom_state = ctx.data(|d| d.get_temp::<ManhwaZoomState>(zoom_state_id));
+                let anchor_y_in_canvas = hover_pos
+                    .filter(|p| canvas_rect.contains(*p))
+                    .map_or(canvas_rect.height() * 0.5, |p| {
+                        (p.y - canvas_rect.top()).clamp(0.0, canvas_rect.height().max(1.0))
+                    });
+                let mut adjusted_scroll_y: Option<f32> = None;
 
                 let is_trackpad_scroll =
                     ctx.input(|i| i.scroll_source() == Some(egui::MouseWheelSource::Trackpad));
@@ -297,12 +309,14 @@ pub fn render_canvas_stage(
                 );
 
                 ui.scope_builder(egui::UiBuilder::new().max_rect(canvas_rect), |ui| {
-                    let mut scroll_area = ScrollArea::vertical()
+                    let mut scroll_area = ScrollArea::both()
                         .id_salt(("manhwa_scroll", state.collection_epoch))
                         .auto_shrink([false, false])
                         .wheel_scroll_multiplier(Vec2::new(1.0, wheel_mult))
                         .scroll_source(if block_canvas_pointer {
                             ScrollSource::NONE
+                        } else if zoom_input_active {
+                            ScrollSource::DRAG
                         } else {
                             ScrollSource::ALL
                         });
@@ -330,6 +344,26 @@ pub fn render_canvas_stage(
                             let target_r = Rect::from_min_size(
                                 Pos2::new(x0, top_y),
                                 Vec2::new(slot.width, slot.height),
+                            );
+                            ui.scroll_to_rect(target_r, Some(Align::TOP));
+                        } else if let Some(prev) = prev_zoom_state
+                            && (state.zoom - prev.last_zoom).abs() > 1e-4
+                            && prev.last_total_h > 1.0
+                        {
+                            let target_y = compute_manhwa_zoom_scroll_y(
+                                prev.last_viewport_min_y,
+                                top_pad,
+                                prev.last_total_h,
+                                total_h,
+                                anchor_y_in_canvas,
+                            );
+                            adjusted_scroll_y = Some(target_y);
+                            let target_r = Rect::from_min_size(
+                                Pos2::new(
+                                    strip_rect.left() + viewport.min.x,
+                                    strip_rect.top() + target_y,
+                                ),
+                                Vec2::new(1.0, canvas_rect.height().max(1.0)),
                             );
                             ui.scroll_to_rect(target_r, Some(Align::TOP));
                         }
@@ -453,6 +487,14 @@ pub fn render_canvas_stage(
                 });
 
                 reader_hub.set_demanded_items(state.collection_epoch, &visible_demanded);
+                let next_zoom_state = ManhwaZoomState {
+                    last_zoom: state.zoom,
+                    last_total_h: total_h,
+                    last_viewport_min_y: adjusted_scroll_y
+                        .or_else(|| manhwa_scroll.map(|m| m.scroll_y))
+                        .unwrap_or(0.0),
+                };
+                ctx.data_mut(|d| d.insert_temp(zoom_state_id, next_zoom_state));
                 if let Some(c_idx) = center_vis_idx
                     && state.current_index != Some(c_idx)
                 {
@@ -1320,6 +1362,28 @@ pub fn compute_edge_nav_zones(
     (left_zone, right_zone)
 }
 
+#[derive(Clone, Copy, Debug)]
+struct ManhwaZoomState {
+    last_zoom: f32,
+    last_total_h: f32,
+    last_viewport_min_y: f32,
+}
+
+fn compute_manhwa_zoom_scroll_y(
+    prev_viewport_min_y: f32,
+    top_pad: f32,
+    prev_total_h: f32,
+    new_total_h: f32,
+    anchor_y_in_canvas: f32,
+) -> f32 {
+    if prev_total_h <= 1.0 || new_total_h <= 1.0 {
+        return prev_viewport_min_y.max(0.0);
+    }
+    let strip_anchor = (prev_viewport_min_y - top_pad + anchor_y_in_canvas).max(0.0);
+    let ratio = strip_anchor / prev_total_h;
+    (ratio * new_total_h - anchor_y_in_canvas + top_pad).max(0.0)
+}
+
 /// Normalize discrete mouse-wheel scroll speed for tall Manhwa strips while keeping
 /// trackpad 1:1 natural pixel scrolling untouched.
 fn compute_manhwa_wheel_scroll_multiplier(
@@ -1338,6 +1402,15 @@ fn compute_manhwa_wheel_scroll_multiplier(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manhwa_zoom_scroll_preserves_anchor_point() {
+        // Total height doubles (zoom 1.0 -> 2.0), viewport was at 500pt with anchor 300pt down
+        // inside canvas (top_pad=40): strip_anchor = 500 - 40 + 300 = 760 -> 760/2000 = 0.38.
+        // At total_h = 4000, new strip_anchor = 1520, new scroll_y = 1520 - 300 + 40 = 1260.
+        let target = compute_manhwa_zoom_scroll_y(500.0, 40.0, 2000.0, 4000.0, 300.0);
+        assert!((target - 1260.0).abs() < 1e-3, "target={target}");
+    }
 
     #[test]
     fn edge_nav_zones_never_overlap_overlay_or_docked_filmstrip() {

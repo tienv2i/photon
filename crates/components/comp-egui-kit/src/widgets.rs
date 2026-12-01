@@ -1928,6 +1928,48 @@ pub fn status_banner(ui: &mut Ui, rect: Rect, title: &str, detail: Option<&str>,
     });
 }
 
+/// Visual tone for [`inline_notice_banner`] inside dialogs and sidebars.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InlineNoticeTone {
+    Info,
+    Warning,
+    Danger,
+}
+
+/// Compact inline notice banner with wrapping text and tone-matched border/tint.
+pub fn inline_notice_banner(ui: &mut Ui, message: &str, tone: InlineNoticeTone) {
+    let pal = active_palette(ui.ctx());
+    let (stroke_color, bg_color, text_color) = match tone {
+        InlineNoticeTone::Info => (pal.border, pal.bg_elevated, pal.text_secondary),
+        InlineNoticeTone::Warning => (
+            pal.warning,
+            Color32::from_rgba_unmultiplied(pal.warning.r(), pal.warning.g(), pal.warning.b(), 24),
+            pal.text_primary,
+        ),
+        InlineNoticeTone::Danger => (
+            pal.danger,
+            Color32::from_rgba_unmultiplied(pal.danger.r(), pal.danger.g(), pal.danger.b(), 24),
+            pal.danger,
+        ),
+    };
+    egui::Frame::new()
+        .fill(bg_color)
+        .stroke(Stroke::new(1.0, stroke_color))
+        .corner_radius(DesignTokens::RADIUS_SM)
+        .inner_margin(egui::Margin::symmetric(8, 6))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.add(
+                egui::Label::new(
+                    RichText::new(message)
+                        .size(DesignTokens::TEXT_CAPTION)
+                        .color(text_color),
+                )
+                .wrap(),
+            );
+        });
+}
+
 /// Shared breadcrumb navigation outcome: returns index of clicked segment (or edit toggle).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct BreadcrumbOutcome {

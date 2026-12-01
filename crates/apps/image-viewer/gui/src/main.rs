@@ -53,7 +53,7 @@ use components::{
     },
     region_mapper::SourceRegion,
     region_overlay::{layout_overlay, paint_overlay},
-    region_panel::{RegionDraft, RegionPanelCtx, render_region_panel, render_region_panel_tracked},
+    region_panel::{RegionDraft, RegionPanelCtx, render_region_panel},
     region_tool::RegionSelection,
     settings_dialog::{
         ViewerCompanionRole, apply_picked_companion_command_to_draft, render_settings_dialog,
@@ -735,7 +735,6 @@ impl ViewerEguiApp {
                     self.workspace_menu_open = false;
                     self.canvas_context_menu_open = false;
                     self.export_draft.mode = if matches!(intent, ViewerUiIntent::OpenPrintDialog) {
-                        self.export_draft.format = ViewerExportFormat::Pdf;
                         ExportMode::Print
                     } else {
                         ExportMode::Export
@@ -744,13 +743,14 @@ impl ViewerEguiApp {
                         // Print always needs a PDF page; the printer list is fetched lazily below.
                         self.print_destinations_requested = false;
                     }
-                    if !self.export_draft.output_edited
-                        || self.export_draft.output.trim().is_empty()
-                    {
+                    if self.export_draft.output.trim().is_empty() {
                         self.export_draft.output_edited = false;
-                        self.export_draft
-                            .refresh_suggested_path(&self.state_rx.borrow().clone());
                     }
+                    if self.export_draft.print_pdf_path.trim().is_empty() {
+                        self.export_draft.print_pdf_edited = false;
+                    }
+                    self.export_draft
+                        .refresh_suggested_path(&self.state_rx.borrow().clone());
                     self.export_dialog_open = true;
                 }
                 ViewerUiIntent::ToggleRegionPanel => {
@@ -1581,9 +1581,13 @@ impl eframe::App for ViewerEguiApp {
         let active_view_mode = self.state_rx.borrow().view_mode;
         let base_zoom_scale = self.last_effective_pixel_scale.max(0.01);
 
-        // Keyboard shortcuts (locked while a system modal dialog is active so underlying views stay untouched)
-        if !ui_locked {
+        // Keyboard shortcuts (locked while a system modal dialog or text input widget is active)
+        if !ui_locked && !ctx.egui_wants_keyboard_input() {
             ctx.input(|input| {
+                let cmd = input.modifiers.command;
+                let shift = input.modifiers.shift;
+                let alt = input.modifiers.alt;
+                let no_mods = !cmd && !shift && !alt;
                 let make_zoom = |factor: f32| -> ViewerCommand {
                     if active_view_mode == ViewerViewMode::Vertical {
                         ViewerCommand::ZoomBy { factor }
@@ -1595,108 +1599,86 @@ impl eframe::App for ViewerEguiApp {
                         ViewerCommand::ZoomBy { factor }
                     }
                 };
-                if input.key_pressed(Key::ArrowRight) {
+                if input.key_pressed(Key::ArrowRight) && !cmd && !alt {
                     intents.push(ViewerUiIntent::Domain(ViewerCommand::Next));
-                } else if input.key_pressed(Key::ArrowLeft) {
+                } else if input.key_pressed(Key::ArrowLeft) && !cmd && !alt {
                     intents.push(ViewerUiIntent::Domain(ViewerCommand::Previous));
-                } else if input.key_pressed(Key::S)
-                    && !input.modifiers.command
-                    && !input.modifiers.shift
-                {
+                } else if input.key_pressed(Key::S) && no_mods {
                     intents.push(ViewerUiIntent::Domain(ViewerCommand::SetViewMode {
                         mode: ViewerViewMode::Single,
                     }));
-                } else if input.key_pressed(Key::D)
-                    && !input.modifiers.command
-                    && !input.modifiers.shift
-                {
+                } else if input.key_pressed(Key::D) && no_mods {
                     intents.push(ViewerUiIntent::Domain(ViewerCommand::SetViewMode {
                         mode: ViewerViewMode::Dual,
                     }));
-                } else if input.key_pressed(Key::M)
-                    && !input.modifiers.command
-                    && !input.modifiers.shift
-                {
+                } else if input.key_pressed(Key::M) && no_mods {
                     intents.push(ViewerUiIntent::Domain(ViewerCommand::SetViewMode {
                         mode: ViewerViewMode::Vertical,
                     }));
-                } else if input.key_pressed(Key::Equals) || input.key_pressed(Key::Plus) {
+                } else if (input.key_pressed(Key::Equals) || input.key_pressed(Key::Plus)) && !alt {
                     intents.push(ViewerUiIntent::Domain(make_zoom(1.25)));
-                } else if input.key_pressed(Key::Minus) {
+                } else if input.key_pressed(Key::Minus) && !alt {
                     intents.push(ViewerUiIntent::Domain(make_zoom(0.8)));
-                } else if input.key_pressed(Key::Num1) && !input.modifiers.command {
+                } else if input.key_pressed(Key::Num1) && no_mods {
                     intents.push(ViewerUiIntent::Domain(ViewerCommand::SetActualSize));
-                } else if input.key_pressed(Key::Num0)
-                    || (input.key_pressed(Key::R)
-                        && !input.modifiers.command
-                        && !input.modifiers.shift)
+                } else if (input.key_pressed(Key::Num0) && no_mods)
+                    || (input.key_pressed(Key::R) && no_mods)
                 {
                     intents.push(ViewerUiIntent::Domain(ViewerCommand::ResetView));
-                } else if input.modifiers.shift
-                    && !input.modifiers.command
-                    && input.key_pressed(Key::R)
-                {
+                } else if shift && !cmd && !alt && input.key_pressed(Key::R) {
                     intents.push(ViewerUiIntent::Domain(ViewerCommand::ResetRotation));
-                } else if input.key_pressed(Key::OpenBracket)
-                    || (input.modifiers.command && input.key_pressed(Key::L))
+                } else if (input.key_pressed(Key::OpenBracket) && no_mods)
+                    || (cmd && !shift && !alt && input.key_pressed(Key::L))
                 {
                     intents.push(ViewerUiIntent::Domain(ViewerCommand::RotateLeft));
-                } else if input.key_pressed(Key::CloseBracket)
-                    || (input.modifiers.command && input.key_pressed(Key::R))
+                } else if (input.key_pressed(Key::CloseBracket) && no_mods)
+                    || (cmd && !shift && !alt && input.key_pressed(Key::R))
                 {
                     intents.push(ViewerUiIntent::Domain(ViewerCommand::RotateRight));
-                } else if input.key_pressed(Key::F5) {
+                } else if input.key_pressed(Key::F5) && no_mods {
                     intents.push(ViewerUiIntent::RefreshRequested);
-                } else if input.key_pressed(Key::F11) {
+                } else if input.key_pressed(Key::F11) && no_mods {
                     intents.push(ViewerUiIntent::ToggleFullscreen);
-                } else if input.key_pressed(Key::H) && !input.modifiers.command {
-                    intents.push(ViewerUiIntent::Domain(ViewerCommand::FlipHorizontal));
-                } else if input.key_pressed(Key::V) && !input.modifiers.command {
+                } else if (input.key_pressed(Key::V) && no_mods)
+                    || (shift && !cmd && !alt && input.key_pressed(Key::H))
+                {
                     intents.push(ViewerUiIntent::Domain(ViewerCommand::FlipVertical));
-                } else if input.key_pressed(Key::A) && !input.modifiers.command {
+                } else if input.key_pressed(Key::H) && no_mods {
+                    intents.push(ViewerUiIntent::Domain(ViewerCommand::FlipHorizontal));
+                } else if input.key_pressed(Key::A) && no_mods {
                     intents.push(ViewerUiIntent::ToggleColorPanel);
-                } else if input.key_pressed(Key::E) && !input.modifiers.command {
+                } else if input.key_pressed(Key::E) && no_mods {
                     intents.push(ViewerUiIntent::EditImageRequested);
-                } else if input.key_pressed(Key::F) && !input.modifiers.command {
+                } else if input.key_pressed(Key::F) && no_mods {
                     intents.push(ViewerUiIntent::ToggleFilmstrip);
-                } else if input.key_pressed(Key::T) && !input.modifiers.command {
+                } else if input.key_pressed(Key::T) && no_mods {
                     intents.push(ViewerUiIntent::ToggleRegionPanel);
-                } else if input.key_pressed(Key::Q)
-                    && !input.modifiers.command
-                    && !self.prefs.show_settings_dialog
-                {
+                } else if input.key_pressed(Key::Q) && no_mods && !self.prefs.show_settings_dialog {
                     intents.push(ViewerUiIntent::ToggleQuickEditPanel);
-                } else if input.modifiers.command
-                    && input.modifiers.shift
-                    && input.key_pressed(Key::E)
-                {
+                } else if cmd && shift && !alt && input.key_pressed(Key::E) {
                     intents.push(ViewerUiIntent::OpenExportDialog);
-                } else if input.modifiers.command && input.key_pressed(Key::P) {
+                } else if cmd && !shift && !alt && input.key_pressed(Key::P) {
                     intents.push(ViewerUiIntent::OpenPrintDialog);
-                } else if input.key_pressed(Key::I) && !input.modifiers.command {
+                } else if input.key_pressed(Key::I) && no_mods {
                     intents.push(ViewerUiIntent::ToggleInfo);
-                } else if input.key_pressed(Key::N) && !input.modifiers.command {
+                } else if input.key_pressed(Key::N) && no_mods {
                     intents.push(ViewerUiIntent::ToggleInspector);
-                } else if input.modifiers.command && input.key_pressed(Key::Comma) {
+                } else if cmd && !shift && !alt && input.key_pressed(Key::Comma) {
                     intents.push(ViewerUiIntent::ToggleAppearance);
-                } else if input.modifiers.command
-                    && input.modifiers.shift
-                    && input.key_pressed(Key::C)
-                {
+                } else if cmd && shift && !alt && input.key_pressed(Key::C) {
                     intents.push(ViewerUiIntent::CopyPathRequested);
-                } else if input.modifiers.command && input.key_pressed(Key::C) {
+                } else if cmd && !shift && !alt && input.key_pressed(Key::C) {
                     intents.push(ViewerUiIntent::CopyImageContentRequested);
-                } else if input.modifiers.shift && input.key_pressed(Key::Delete) {
+                } else if shift && !cmd && !alt && input.key_pressed(Key::Delete) {
                     intents.push(ViewerUiIntent::DeletePermanentRequested);
-                } else if input.key_pressed(Key::Delete) {
+                } else if input.key_pressed(Key::Delete) && no_mods {
                     intents.push(ViewerUiIntent::MoveToTrashRequested);
-                } else if input.modifiers.command
-                    && input.modifiers.shift
-                    && input.key_pressed(Key::O)
-                {
+                } else if cmd && shift && !alt && input.key_pressed(Key::O) {
                     intents.push(ViewerUiIntent::OpenFolderDialogRequested);
-                } else if input.modifiers.command && input.key_pressed(Key::O) {
+                } else if cmd && !shift && !alt && input.key_pressed(Key::O) {
                     intents.push(ViewerUiIntent::OpenDialogRequested);
+                } else if cmd && !shift && !alt && input.key_pressed(Key::Q) {
+                    intents.push(ViewerUiIntent::QuitRequested);
                 } else if input.key_pressed(Key::Escape)
                     && (self.canvas_context_menu_open
                         || self.reader_options_open
@@ -1719,8 +1701,14 @@ impl eframe::App for ViewerEguiApp {
                 } else if input.key_pressed(Key::Escape) && is_fullscreen_now {
                     intents.push(ViewerUiIntent::ToggleFullscreen);
                 } else if input.key_pressed(Key::Escape)
-                    || (input.modifiers.command && input.key_pressed(Key::Q))
+                    && (self.show_color_panel
+                        || self.show_region_panel
+                        || self.show_quick_edit_panel)
                 {
+                    self.show_color_panel = false;
+                    self.show_region_panel = false;
+                    self.show_quick_edit_panel = false;
+                } else if input.key_pressed(Key::Escape) {
                     intents.push(ViewerUiIntent::QuitRequested);
                 }
             });
@@ -2112,12 +2100,23 @@ impl eframe::App for ViewerEguiApp {
                                     can_up,
                                     can_down,
                                     |ui| {
-                                        render_color_body(
+                                        let color_can_apply = quick_edit_can_save_in_place(&state);
+                                        let color_out = render_color_body(
                                             ui,
                                             &mut self.color_params,
                                             &mut self.color_revision,
+                                            color_can_apply,
                                             &mut self.semantics,
                                         );
+                                        if color_out.apply_clicked
+                                            && let Some(color) = export_dialog::to_color_dto(Some(
+                                                &self.color_params,
+                                            ))
+                                        {
+                                            self.submit_command(ViewerCommand::ApplyColorInPlace {
+                                                color,
+                                            });
+                                        }
                                     },
                                 ),
                                 "region_ocr" => sidebar_panel(
@@ -2138,7 +2137,7 @@ impl eframe::App for ViewerEguiApp {
                                     can_down,
                                     |ui| {
                                         let catalog = state.plugin_catalog.clone();
-                                        render_region_panel_tracked(
+                                        render_region_panel(
                                             ui,
                                             RegionPanelCtx {
                                                 state: &state,
@@ -2499,12 +2498,20 @@ impl eframe::App for ViewerEguiApp {
                             Some(&mut rect_slot),
                             &mut collapsed,
                             |ui| {
-                                render_color_body(
+                                let color_can_apply = quick_edit_can_save_in_place(&state);
+                                let color_out = render_color_body(
                                     ui,
                                     &mut self.color_params,
                                     &mut self.color_revision,
+                                    color_can_apply,
                                     &mut self.semantics,
                                 );
+                                if color_out.apply_clicked
+                                    && let Some(color) =
+                                        export_dialog::to_color_dto(Some(&self.color_params))
+                                {
+                                    self.submit_command(ViewerCommand::ApplyColorInPlace { color });
+                                }
                             },
                         ),
                         "region_ocr" => floating_panel(
@@ -2523,18 +2530,17 @@ impl eframe::App for ViewerEguiApp {
                             &mut collapsed,
                             |ui| {
                                 let catalog = state.plugin_catalog.clone();
-                                let mut region_draft = self.region_draft.clone();
-                                let mut region_params = self.region_params.clone();
                                 render_region_panel(
                                     ui,
                                     RegionPanelCtx {
                                         state: &state,
                                         catalog: catalog.as_ref(),
-                                        draft: &mut region_draft,
-                                        params: &mut region_params,
+                                        draft: &mut self.region_draft,
+                                        params: &mut self.region_params,
                                         config: &self.config.region,
                                     },
                                     &mut region_intents,
+                                    &mut self.semantics,
                                 );
                             },
                         ),
@@ -2976,6 +2982,9 @@ impl eframe::App for ViewerEguiApp {
                                 self.quick_edit_draft.crop.y = src_reg.y;
                                 self.quick_edit_draft.crop.width = src_reg.width;
                                 self.quick_edit_draft.crop.height = src_reg.height;
+                                self.quick_edit_draft
+                                    .crop
+                                    .sync_binding(edit_source_size(&state));
                             }
                         }
                     }
@@ -3416,15 +3425,6 @@ impl eframe::App for ViewerEguiApp {
                         danger: false,
                         active: false,
                     }),
-                    PopupMenuEntry::Item(PopupMenuItem {
-                        id: "ws-more-print",
-                        label: "Print…",
-                        shortcut: "Ctrl+P",
-                        icon: Some(Icon::Print),
-                        enabled: state.current_path.is_some(),
-                        danger: false,
-                        active: false,
-                    }),
                     PopupMenuEntry::Separator,
                     PopupMenuEntry::Item(PopupMenuItem {
                         id: "ws-more-fullscreen",
@@ -3543,7 +3543,6 @@ impl eframe::App for ViewerEguiApp {
                         "ws-more-open-with" => {
                             intents.push(ViewerUiIntent::OpenWithDialogRequested)
                         }
-                        "ws-more-print" => intents.push(ViewerUiIntent::OpenPrintDialog),
                         "ws-more-fullscreen" => intents.push(ViewerUiIntent::ToggleFullscreen),
                         "ws-more-back-manager" => {
                             intents.push(ViewerUiIntent::BackToManagerRequested)
@@ -3889,6 +3888,7 @@ impl eframe::App for ViewerEguiApp {
                     draft: &mut self.export_draft,
                     state: &state,
                     staged: &self.quick_edit_draft,
+                    color: (!self.color_params.is_identity()).then_some(&self.color_params),
                     destinations: destinations.as_deref(),
                     cups_available: self.cups_available,
                 },
@@ -3902,33 +3902,46 @@ impl eframe::App for ViewerEguiApp {
                     self.export_dialog_open = false;
                 }
                 if outcome.browse_requested && !self.export_path_dialog.is_open() {
-                    let starting_dir = self
-                        .export_draft
-                        .output
-                        .trim()
+                    let current_target = match self.export_draft.mode {
+                        ExportMode::Export => self.export_draft.output.trim(),
+                        ExportMode::Print => self.export_draft.print_pdf_path.trim(),
+                    };
+                    let starting_dir = current_target
                         .is_empty()
                         .then_some(())
                         .and_then(|()| state.current_path.as_deref())
                         .and_then(|p| Path::new(p).parent().map(Path::to_path_buf));
-                    let default_name = Path::new(self.export_draft.output.trim())
+                    let default_name = Path::new(current_target)
                         .file_name()
                         .and_then(|n| n.to_str())
                         .map(str::to_owned);
+                    let (dialog_title, picker_format) = match self.export_draft.mode {
+                        ExportMode::Export => ("Export Image As", self.export_draft.format),
+                        ExportMode::Print => ("Save Print PDF As", ViewerExportFormat::Pdf),
+                    };
                     self.export_path_dialog.save_file(
                         &ctx,
-                        "Export Image As",
+                        dialog_title,
                         starting_dir,
                         default_name,
-                        export_dialog::file_filters(self.export_draft.format),
+                        export_dialog::file_filters(picker_format),
                     );
                 }
             }
             if let Some(picked) = self.export_path_dialog.poll()
                 && let Some(path) = picked
             {
-                self.export_draft.output = path.to_string_lossy().into_owned();
-                self.export_draft.output_edited = true;
-                self.export_draft.format = ViewerExportFormat::from_path(&path);
+                match self.export_draft.mode {
+                    ExportMode::Export => {
+                        self.export_draft.output = path.to_string_lossy().into_owned();
+                        self.export_draft.output_edited = true;
+                        self.export_draft.format = ViewerExportFormat::from_path(&path);
+                    }
+                    ExportMode::Print => {
+                        self.export_draft.print_pdf_path = path.to_string_lossy().into_owned();
+                        self.export_draft.print_pdf_edited = true;
+                    }
+                }
             }
         } else if self.prefs.show_settings_dialog {
             let outcome = render_settings_dialog(

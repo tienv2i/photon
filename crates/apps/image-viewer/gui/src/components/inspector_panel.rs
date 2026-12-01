@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use comp_egui_kit::{ActiveFontInfo, ScaleState, key_value_row, section_heading};
+use comp_egui_kit::{ActiveFontInfo, ScaleState, format_bytes, key_value_row, section_heading};
 use egui::Ui;
 use viewer_protocol::{FilmstripDiagnostics, IoDiagnostics, ViewerState, ViewportDiagnostics};
 
@@ -194,16 +194,4 @@ pub fn render_inspector_body(ui: &mut Ui, info: InspectorPanelCtx<'_>, state: &V
         },
     );
     key_value_row(ui, "Active Font", &font_info.resolved_family_label);
-}
-
-fn format_bytes(bytes: u64) -> String {
-    const KIB: f64 = 1024.0;
-    const MIB: f64 = 1024.0 * 1024.0;
-    if bytes as f64 >= MIB {
-        format!("{:.2} MiB", (bytes as f64) / MIB)
-    } else if bytes as f64 >= KIB {
-        format!("{:.1} KiB", (bytes as f64) / KIB)
-    } else {
-        format!("{bytes} B")
-    }
 }

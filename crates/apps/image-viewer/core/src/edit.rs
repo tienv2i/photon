@@ -388,16 +388,18 @@ pub fn save_edited_in_place(
     source: &EditSource,
     path: &Path,
     ops: &[ViewerEditOp],
+    color: Option<&ColorAdjustParams>,
 ) -> Result<(u32, u32), String> {
     let format = ViewerExportFormat::try_from_raster_path(path)
         .ok_or_else(|| "in-place save is only supported for raster export formats".to_owned())?;
+    let include_color = color.is_some_and(|p| !p.is_identity());
     let request = ViewerEditRequest {
         ops: ops.to_vec(),
         include_view_transform: true,
-        include_color_adjust: false,
-        color: None,
+        include_color_adjust: include_color,
+        color: color_dto(color.filter(|p| !p.is_identity())),
     };
-    let (width, height, rgba8) = render_edited(source, &request, None)?;
+    let (width, height, rgba8) = render_edited(source, &request, color)?;
     let bytes = encode_export(
         width,
         height,
@@ -889,5 +891,49 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn save_edited_in_place_creates_bak_and_bakes_color_adjust() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!("photon-save-color-test-{nanos}"));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let path = tmp.join("photo.png");
+
+        let src = EditSource::new(2, 2, [100, 100, 100, 255].repeat(4));
+        let orig_bytes = encode_export(
+            2,
+            2,
+            &src.rgba8,
+            ViewerExportFormat::Png,
+            90,
+            &ViewerExportOptions::default(),
+            &ViewerPdfLayout::default(),
+        )
+        .unwrap();
+        std::fs::write(&path, &orig_bytes).unwrap();
+
+        let color = ColorAdjustParams {
+            brightness: 40.0,
+            ..Default::default()
+        };
+        let (w, h) = save_edited_in_place(&src, &path, &[], Some(&color)).unwrap();
+        assert_eq!((w, h), (2, 2));
+
+        let bak = tmp.join("photo.png.bak");
+        assert!(bak.is_file());
+        assert_eq!(std::fs::read(&bak).unwrap(), orig_bytes);
+
+        let updated =
+            comp_image::decode_rgba8(&path, &comp_image::DecodeLimits::default()).unwrap();
+        assert!(
+            updated.rgba8[0] > 100,
+            "expected brightened pixel, got {}",
+            updated.rgba8[0]
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

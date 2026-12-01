@@ -340,6 +340,11 @@ pub enum ViewerCommand {
     ResetEdits,
     /// Backup the original file (`.bak` if absent), overwrite atomically with the edit stack, and reload.
     SaveEditedInPlace,
+    /// Backup the original file (`.bak` if absent), bake the Color & Light adjustment + edit stack
+    /// atomically to disk, and reload.
+    ApplyColorInPlace {
+        color: ViewerColorAdjust,
+    },
     /// Write the current image (edits + view transform baked) to `path`.
     ExportImage {
         request: ViewerExportRequest,
@@ -395,6 +400,7 @@ impl ProtocolCommand for ViewerCommand {
             Self::RedoEdit => "redo_edit",
             Self::ResetEdits => "reset_edits",
             Self::SaveEditedInPlace => "save_edited_in_place",
+            Self::ApplyColorInPlace { .. } => "apply_color_in_place",
             Self::ExportImage { .. } => "export_image",
             Self::PrintImage { .. } => "print_image",
             Self::PrintDestinations { .. } => "print_destinations",

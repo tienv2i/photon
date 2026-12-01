@@ -737,33 +737,37 @@ impl EditorEguiApp {
         ctx.input(|i| {
             let ctrl = i.modifiers.ctrl || i.modifiers.command;
             let shift = i.modifiers.shift;
+            let alt = i.modifiers.alt;
+            let no_mods = !ctrl && !shift && !alt;
             if ctrl && shift && i.key_pressed(Key::N) {
                 intents.push(EditorUiIntent::Command(EditorCommand::AddEmptyLayer {
                     name: None,
                 }));
-            } else if ctrl && i.key_pressed(Key::N) {
+            } else if ctrl && !shift && !alt && i.key_pressed(Key::N) {
                 intents.push(EditorUiIntent::OpenNewDocModal);
-            } else if ctrl && i.key_pressed(Key::O) {
+            } else if ctrl && !shift && !alt && i.key_pressed(Key::O) {
                 intents.push(EditorUiIntent::OpenFileDialog);
-            } else if ctrl && shift && i.key_pressed(Key::S) {
+            } else if ctrl && shift && !alt && i.key_pressed(Key::S) {
                 intents.push(EditorUiIntent::SaveAsDialog);
-            } else if ctrl && i.key_pressed(Key::S) {
+            } else if ctrl && !shift && !alt && i.key_pressed(Key::S) {
                 intents.push(EditorUiIntent::SaveDialog);
-            } else if ctrl && shift && i.key_pressed(Key::E) {
+            } else if ctrl && shift && !alt && i.key_pressed(Key::E) {
                 intents.push(EditorUiIntent::ExportDialog);
-            } else if (ctrl && shift && i.key_pressed(Key::Z)) || (ctrl && i.key_pressed(Key::Y)) {
+            } else if (ctrl && shift && !alt && i.key_pressed(Key::Z))
+                || (ctrl && !shift && !alt && i.key_pressed(Key::Y))
+            {
                 intents.push(EditorUiIntent::Command(EditorCommand::Redo));
-            } else if ctrl && i.key_pressed(Key::Z) {
+            } else if ctrl && !shift && !alt && i.key_pressed(Key::Z) {
                 intents.push(EditorUiIntent::Command(EditorCommand::Undo));
-            } else if ctrl && shift && i.key_pressed(Key::C) {
+            } else if ctrl && shift && !alt && i.key_pressed(Key::C) {
                 intents.push(EditorUiIntent::CopyMergedRequested);
-            } else if ctrl && i.key_pressed(Key::C) {
+            } else if ctrl && !shift && !alt && i.key_pressed(Key::C) {
                 intents.push(EditorUiIntent::CopyLayerRequested);
-            } else if ctrl && i.key_pressed(Key::X) {
+            } else if ctrl && !shift && !alt && i.key_pressed(Key::X) {
                 intents.push(EditorUiIntent::CutLayerRequested);
-            } else if ctrl && i.key_pressed(Key::V) {
+            } else if ctrl && !shift && !alt && i.key_pressed(Key::V) {
                 intents.push(EditorUiIntent::PasteClipboardRequested { at_doc_pos: None });
-            } else if ctrl && i.key_pressed(Key::J) {
+            } else if ctrl && !shift && !alt && i.key_pressed(Key::J) {
                 if let Some(doc) = state.active_document()
                     && let Some(layer_id) = doc.active_layer_id
                 {
@@ -771,41 +775,41 @@ impl EditorEguiApp {
                         layer_id,
                     }));
                 }
-            } else if ctrl && i.key_pressed(Key::Comma) {
+            } else if ctrl && !shift && !alt && i.key_pressed(Key::Comma) {
                 intents.push(EditorUiIntent::OpenSettingsDialog);
-            } else if ctrl && i.key_pressed(Key::R) {
+            } else if ctrl && !shift && !alt && i.key_pressed(Key::R) {
                 intents.push(EditorUiIntent::Command(EditorCommand::ToggleRulers));
-            } else if ctrl && i.key_pressed(Key::Semicolon) {
+            } else if ctrl && !shift && !alt && i.key_pressed(Key::Semicolon) {
                 intents.push(EditorUiIntent::Command(EditorCommand::ToggleGuides));
-            } else if ctrl && i.key_pressed(Key::Quote) {
+            } else if ctrl && !shift && !alt && i.key_pressed(Key::Quote) {
                 intents.push(EditorUiIntent::Command(EditorCommand::ToggleGrid));
-            } else if ctrl && i.key_pressed(Key::Q) {
+            } else if ctrl && !shift && !alt && i.key_pressed(Key::Q) {
                 intents.push(EditorUiIntent::QuitApp);
-            } else if !ctrl && i.key_pressed(Key::V) {
+            } else if no_mods && i.key_pressed(Key::V) {
                 intents.push(EditorUiIntent::Command(EditorCommand::SetActiveTool {
                     tool: EditorTool::Move,
                 }));
-            } else if !ctrl && i.key_pressed(Key::H) {
+            } else if no_mods && i.key_pressed(Key::H) {
                 intents.push(EditorUiIntent::Command(EditorCommand::SetActiveTool {
                     tool: EditorTool::Hand,
                 }));
-            } else if !ctrl && i.key_pressed(Key::Z) {
+            } else if no_mods && i.key_pressed(Key::Z) {
                 intents.push(EditorUiIntent::Command(EditorCommand::SetActiveTool {
                     tool: EditorTool::Zoom,
                 }));
-            } else if !ctrl && i.key_pressed(Key::X) {
+            } else if no_mods && i.key_pressed(Key::X) {
                 intents.push(EditorUiIntent::Command(EditorCommand::SwapColors));
-            } else if !ctrl && i.key_pressed(Key::D) {
+            } else if no_mods && i.key_pressed(Key::D) {
                 intents.push(EditorUiIntent::Command(EditorCommand::ResetColors));
-            } else if !ctrl && i.key_pressed(Key::Num0) {
+            } else if no_mods && i.key_pressed(Key::Num0) {
                 intents.push(EditorUiIntent::ZoomFit);
-            } else if !ctrl && i.key_pressed(Key::Num1) {
+            } else if no_mods && i.key_pressed(Key::Num1) {
                 intents.push(EditorUiIntent::ZoomActualSize);
-            } else if !ctrl && i.key_pressed(Key::Plus) {
+            } else if !ctrl && !alt && (i.key_pressed(Key::Equals) || i.key_pressed(Key::Plus)) {
                 intents.push(EditorUiIntent::ZoomIn);
-            } else if !ctrl && i.key_pressed(Key::Minus) {
+            } else if !ctrl && !alt && i.key_pressed(Key::Minus) {
                 intents.push(EditorUiIntent::ZoomOut);
-            } else if i.key_pressed(Key::F11) {
+            } else if no_mods && i.key_pressed(Key::F11) {
                 intents.push(EditorUiIntent::ToggleFullscreen);
             }
         });

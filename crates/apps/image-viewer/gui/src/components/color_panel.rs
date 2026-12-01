@@ -1,37 +1,64 @@
-//! App-local session-only Color & Light Adjustment panel body.
+//! App-local Color & Light Adjustment panel body.
 //!
 //! Uses shared `comp_egui_kit::labeled_scrubber` controls hosted inside `comp_egui_kit`'s
-//! reusable right `sidebar_container` + `sidebar_panel`; edits live strictly in memory for the
-//! active viewing session and are never persisted to disk, config, or source image files.
+//! reusable right `sidebar_container` + `sidebar_panel`; adjustments preview live on the canvas
+//! and can be baked into the file via `Apply` (creates `.bak` backup, writes atomically, reloads)
+//! or included during Export / Print.
 
-use comp_egui_kit::{ButtonVariant, ScrubberSpec, active_palette, button, labeled_scrubber};
+use comp_egui_kit::{ButtonVariant, Icon, ScrubberSpec, active_palette, button, labeled_scrubber};
 use comp_egui_viewport::SemanticCollector;
 use comp_image::ColorAdjustParams;
 use egui::Ui;
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ColorPanelOutcome {
+    pub apply_clicked: bool,
+}
 
 pub fn render_color_body(
     ui: &mut Ui,
     params: &mut ColorAdjustParams,
     color_revision: &mut u64,
+    can_apply: bool,
     semantics: &mut SemanticCollector,
-) {
+) -> ColorPanelOutcome {
     let pal = active_palette(ui.ctx());
     let mut changed = false;
+    let mut outcome = ColorPanelOutcome::default();
+    let has_adjust = !params.is_identity();
 
     ui.horizontal(|ui| {
         ui.label(
-            egui::RichText::new("Session preview only · never saved")
+            egui::RichText::new("Preview · Apply writes .bak")
                 .small()
                 .color(pal.text_muted),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let reset_btn = button(
+            let apply_btn = button(
                 ui,
-                "Reset",
+                "Apply",
+                Some(Icon::Check),
+                ButtonVariant::Primary,
+                has_adjust && can_apply,
+            )
+            .on_hover_text(if can_apply {
+                "Backup original (.bak), bake adjustments into file, and reload"
+            } else {
+                "In-place apply is only supported for local raster files when ready"
+            });
+            semantics.record_response(
+                "btn-color-apply",
+                "button",
+                "Apply Color Adjustments",
+                &apply_btn,
+                false,
                 None,
-                ButtonVariant::Secondary,
-                !params.is_identity(),
             );
+            if apply_btn.clicked() {
+                outcome.apply_clicked = true;
+            }
+
+            let reset_btn = button(ui, "Reset", None, ButtonVariant::Secondary, has_adjust);
             semantics.record_response(
                 "btn-color-reset",
                 "button",
@@ -183,4 +210,5 @@ pub fn render_color_body(
     if changed {
         *color_revision = color_revision.wrapping_add(1);
     }
+    outcome
 }

@@ -43,6 +43,8 @@ use viewer_protocol::{
 
 pub const MIN_ZOOM: f32 = 0.05;
 pub const MAX_ZOOM: f32 = 64.0;
+pub const MIN_MANHWA_ZOOM: f32 = 0.2;
+pub const MAX_MANHWA_ZOOM: f32 = 6.0;
 
 /// Pluggable directory scanner so deterministic tests can hold enumeration behind a barrier
 /// while proving that the foreground main image decodes and renders with zero scan wait.
@@ -701,6 +703,80 @@ impl ViewerCore {
                 self.state.flip_v,
             ),
         )
+    }
+
+    fn execute_save_in_place(
+        &mut self,
+        request_id: String,
+        color: Option<&comp_image::ColorAdjustParams>,
+    ) -> CommandResponse {
+        let Some(source) = self.edit_source() else {
+            return CommandResponse::failed(
+                request_id,
+                self.state.revision,
+                ProtocolError::new(ERR_NOT_READY, "image content is not ready"),
+            );
+        };
+        let Some(path_str) = self.state.current_path.clone() else {
+            return CommandResponse::failed(
+                request_id,
+                self.state.revision,
+                ProtocolError::new(ERR_NOT_READY, "no active file"),
+            );
+        };
+        let path = PathBuf::from(&path_str);
+        if VirtualEntryRef::is_virtual(&path) {
+            return CommandResponse::failed(
+                request_id,
+                self.state.revision,
+                ProtocolError::new(
+                    ERR_INVALID_REQUEST,
+                    "cannot overwrite archive/PDF entry in place",
+                ),
+            );
+        }
+        let has_color = color.is_some_and(|p| !p.is_identity());
+        if !has_color
+            && self.state.edit.stack.is_empty()
+            && self.state.rotation_deg == 0
+            && !self.state.flip_h
+            && !self.state.flip_v
+        {
+            return CommandResponse::failed(
+                request_id,
+                self.state.revision,
+                ProtocolError::new(ERR_INVALID_REQUEST, "no pending edits to save"),
+            );
+        }
+        match edit::save_edited_in_place(&source, &path, &self.state.edit.stack, color) {
+            Ok((w, h)) => {
+                self.state.edit.stack.clear();
+                self.state.edit.redo.clear();
+                self.state.rotation_deg = 0;
+                self.state.flip_h = false;
+                self.state.flip_v = false;
+                self.refresh_edit_state();
+                if let Some(idx) = self.state.current_index
+                    && let Some(entry) = self.entries.get(idx).cloned()
+                {
+                    self.schedule_decode(&entry);
+                }
+                let mut resp = CommandResponse::completed(request_id, self.state.revision);
+                resp.message = Some(format!("saved:{path_str} ({w}x{h})"));
+                resp.data = Some(serde_json::json!({
+                    "path": path_str,
+                    "width": w,
+                    "height": h,
+                    "edit": self.state.edit,
+                }));
+                resp
+            }
+            Err(message) => CommandResponse::failed(
+                request_id,
+                self.state.revision,
+                ProtocolError::new("io_error", message),
+            ),
+        }
     }
 
     /// Fold the committed Quick Edit stack into an export request.
@@ -1436,7 +1512,12 @@ impl AppCore for ViewerCore {
                     );
                 }
                 self.state.fit_to_window = false;
-                self.state.zoom = zoom.clamp(MIN_ZOOM, MAX_ZOOM);
+                let (min_z, max_z) = if self.state.view_mode == ViewerViewMode::Vertical {
+                    (MIN_MANHWA_ZOOM, MAX_MANHWA_ZOOM)
+                } else {
+                    (MIN_ZOOM, MAX_ZOOM)
+                };
+                self.state.zoom = zoom.clamp(min_z, max_z);
                 self.state.revision += 1;
                 CommandResponse::completed(envelope.id, self.state.revision)
             }
@@ -1452,7 +1533,12 @@ impl AppCore for ViewerCore {
                     );
                 }
                 self.state.fit_to_window = false;
-                self.state.zoom = (self.state.zoom * factor).clamp(MIN_ZOOM, MAX_ZOOM);
+                let (min_z, max_z) = if self.state.view_mode == ViewerViewMode::Vertical {
+                    (MIN_MANHWA_ZOOM, MAX_MANHWA_ZOOM)
+                } else {
+                    (MIN_ZOOM, MAX_ZOOM)
+                };
+                self.state.zoom = (self.state.zoom * factor).clamp(min_z, max_z);
                 self.state.revision += 1;
                 CommandResponse::completed(envelope.id, self.state.revision)
             }
@@ -1890,72 +1976,17 @@ impl AppCore for ViewerCore {
                 resp.data = Some(serde_json::json!({ "edit": self.state.edit }));
                 resp
             }
-            ViewerCommand::SaveEditedInPlace => {
-                let Some(source) = self.edit_source() else {
+            ViewerCommand::SaveEditedInPlace => self.execute_save_in_place(envelope.id, None),
+            ViewerCommand::ApplyColorInPlace { color } => {
+                let params = edit::color_params_of(&color);
+                if params.is_identity() {
                     return CommandResponse::failed(
                         envelope.id,
                         self.state.revision,
-                        ProtocolError::new(ERR_NOT_READY, "image content is not ready"),
-                    );
-                };
-                let Some(path_str) = self.state.current_path.clone() else {
-                    return CommandResponse::failed(
-                        envelope.id,
-                        self.state.revision,
-                        ProtocolError::new(ERR_NOT_READY, "no active file"),
-                    );
-                };
-                let path = PathBuf::from(&path_str);
-                if VirtualEntryRef::is_virtual(&path) {
-                    return CommandResponse::failed(
-                        envelope.id,
-                        self.state.revision,
-                        ProtocolError::new(
-                            ERR_INVALID_REQUEST,
-                            "cannot overwrite archive/PDF entry in place",
-                        ),
+                        ProtocolError::new(ERR_INVALID_REQUEST, "no color adjustments to apply"),
                     );
                 }
-                if self.state.edit.stack.is_empty()
-                    && self.state.rotation_deg == 0
-                    && !self.state.flip_h
-                    && !self.state.flip_v
-                {
-                    return CommandResponse::failed(
-                        envelope.id,
-                        self.state.revision,
-                        ProtocolError::new(ERR_INVALID_REQUEST, "no pending edits to save"),
-                    );
-                }
-                match edit::save_edited_in_place(&source, &path, &self.state.edit.stack) {
-                    Ok((w, h)) => {
-                        self.state.edit.stack.clear();
-                        self.state.edit.redo.clear();
-                        self.state.rotation_deg = 0;
-                        self.state.flip_h = false;
-                        self.state.flip_v = false;
-                        self.refresh_edit_state();
-                        if let Some(idx) = self.state.current_index
-                            && let Some(entry) = self.entries.get(idx).cloned()
-                        {
-                            self.schedule_decode(&entry);
-                        }
-                        let mut resp = CommandResponse::completed(envelope.id, self.state.revision);
-                        resp.message = Some(format!("saved:{path_str} ({w}x{h})"));
-                        resp.data = Some(serde_json::json!({
-                            "path": path_str,
-                            "width": w,
-                            "height": h,
-                            "edit": self.state.edit,
-                        }));
-                        resp
-                    }
-                    Err(message) => CommandResponse::failed(
-                        envelope.id,
-                        self.state.revision,
-                        ProtocolError::new("io_error", message),
-                    ),
-                }
+                self.execute_save_in_place(envelope.id, Some(&params))
             }
             ViewerCommand::ExportImage { request } => {
                 let Some(source) = self.edit_source() else {

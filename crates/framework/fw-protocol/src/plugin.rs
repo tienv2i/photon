@@ -43,6 +43,22 @@ pub const CAP_OCR_BLOCKS: &str = "photon.cap.ocr_blocks.v1";
 pub const CAP_TRANSLATION: &str = "photon.cap.translation.v1";
 /// Plugin may report detected/source/target language metadata.
 pub const CAP_LANGUAGE_METADATA: &str = "photon.cap.language_metadata.v1";
+/// Plugin may register a declarative sidebar panel in supported host applications.
+pub const CAP_UI_SIDEBAR_PANEL: &str = "photon.cap.ui_sidebar_panel.v1";
+/// Plugin may register a declarative quick action button in host toolbars.
+pub const CAP_UI_QUICK_ACTION: &str = "photon.cap.ui_quick_action.v1";
+/// Plugin may register declarative items in host context menus.
+pub const CAP_UI_CONTEXT_MENU: &str = "photon.cap.ui_context_menu.v1";
+/// Plugin may register declarative items in host options or workspace menus.
+pub const CAP_UI_OPTIONS_MENU: &str = "photon.cap.ui_options_menu.v1";
+/// Plugin receives currently selected file or entry paths from the host.
+pub const CAP_SELECTION_PATHS: &str = "photon.cap.selection_paths.v1";
+/// Plugin receives active document or canvas metadata from the host.
+pub const CAP_DOCUMENT_META: &str = "photon.cap.document_meta.v1";
+/// Plugin may request the host Editor to import a generated image or layer path.
+pub const CAP_IMPORT_LAYER: &str = "photon.cap.import_layer.v1";
+/// Plugin may publish or update region overlay results on the canvas.
+pub const CAP_REGION_OVERLAY: &str = "photon.cap.region_overlay.v1";
 
 /// All capabilities currently understood by the framework.
 pub const KNOWN_CAPABILITIES: &[&str] = &[
@@ -55,16 +71,59 @@ pub const KNOWN_CAPABILITIES: &[&str] = &[
     CAP_OCR_BLOCKS,
     CAP_TRANSLATION,
     CAP_LANGUAGE_METADATA,
+    CAP_UI_SIDEBAR_PANEL,
+    CAP_UI_QUICK_ACTION,
+    CAP_UI_CONTEXT_MENU,
+    CAP_UI_OPTIONS_MENU,
+    CAP_SELECTION_PATHS,
+    CAP_DOCUMENT_META,
+    CAP_IMPORT_LAYER,
+    CAP_REGION_OVERLAY,
 ];
 
 // ---------------------------------------------------------------------------
-// Hooks & operations
+// Target applications, hooks & operations
 // ---------------------------------------------------------------------------
+
+/// Target Photon suite application where a plugin or contribution applies.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginTargetApp {
+    Viewer,
+    Manager,
+    Editor,
+}
+
+impl PluginTargetApp {
+    pub const ALL: [Self; 3] = [Self::Viewer, Self::Manager, Self::Editor];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Viewer => "viewer",
+            Self::Manager => "manager",
+            Self::Editor => "editor",
+        }
+    }
+}
+
+impl std::fmt::Display for PluginTargetApp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
 
 /// Hook invoked for a whole-image action (Phase 1 plugin engine).
 pub const HOOK_IMAGE_ACTION: &str = "viewer.image_action";
 /// Hook invoked for a selected image region (Phase 2 OCR/Translate).
 pub const HOOK_IMAGE_REGION_ACTION: &str = "viewer.image_region_action.v1";
+/// Hook invoked for selected file/folder entries in Photon Image Manager.
+pub const HOOK_MANAGER_ENTRY_ACTION: &str = "manager.entry_action.v1";
+/// Hook invoked for an active document/layer in Photon Image Editor.
+pub const HOOK_EDITOR_DOCUMENT_ACTION: &str = "editor.document_action.v1";
+/// Generic cross-app action hook used by declarative plugin actions.
+pub const HOOK_PHOTON_ACTION: &str = "photon.action.v1";
 
 /// Plugin hook identifier.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -73,6 +132,9 @@ pub enum PluginHook {
     #[default]
     ImageAction,
     ImageRegionAction,
+    ManagerEntryAction,
+    EditorDocumentAction,
+    PhotonAction,
 }
 
 impl PluginHook {
@@ -80,6 +142,9 @@ impl PluginHook {
         match self {
             Self::ImageAction => HOOK_IMAGE_ACTION,
             Self::ImageRegionAction => HOOK_IMAGE_REGION_ACTION,
+            Self::ManagerEntryAction => HOOK_MANAGER_ENTRY_ACTION,
+            Self::EditorDocumentAction => HOOK_EDITOR_DOCUMENT_ACTION,
+            Self::PhotonAction => HOOK_PHOTON_ACTION,
         }
     }
 }
@@ -267,6 +332,220 @@ impl PluginsUserConfig {
     }
 }
 
+/// Sidebar dock edge for a declarative plugin panel.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginPanelDockSide {
+    Left,
+    #[default]
+    Right,
+}
+
+/// Interactive canvas tool mode activated by a plugin sidebar panel.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginPanelToolMode {
+    #[default]
+    None,
+    RegionSelect,
+}
+
+/// Preferred layout used by the host to render a plugin panel's action results.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginResultLayout {
+    #[default]
+    Auto,
+    KvList,
+    TextBlocks,
+    SplitTextPair,
+    RegionOverlays,
+    Log,
+}
+
+/// Precondition checked by the host before enabling or invoking a plugin action.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginActionTargetRequirement {
+    #[default]
+    None,
+    ActiveFile,
+    RegularFile,
+    Selection,
+    ActiveDocument,
+}
+
+/// Behavior executed when activating a quick action or context menu item.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum PluginActionTrigger {
+    TogglePanel {
+        #[serde(default)]
+        panel_id: String,
+    },
+    RunAction {
+        #[serde(default)]
+        action_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hook: Option<String>,
+    },
+    OpenSettings,
+}
+
+/// Action button rendered inside a declarative plugin sidebar panel.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PluginPanelActionSpec {
+    pub id: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tooltip: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hook: Option<String>,
+    #[serde(default)]
+    pub primary: bool,
+    #[serde(default)]
+    pub requires_target: PluginActionTargetRequirement,
+}
+
+/// Declarative sidebar panel contributed by a plugin.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PluginSidebarPanelSpec {
+    pub id: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    #[serde(default)]
+    pub apps: Vec<PluginTargetApp>,
+    #[serde(default)]
+    pub dock_side: PluginPanelDockSide,
+    #[serde(default)]
+    pub default_open: bool,
+    #[serde(default)]
+    pub has_options: bool,
+    #[serde(default)]
+    pub tool_mode: PluginPanelToolMode,
+    #[serde(default)]
+    pub result_layout: PluginResultLayout,
+    #[serde(default)]
+    pub param_keys: Vec<String>,
+    #[serde(default)]
+    pub actions: Vec<PluginPanelActionSpec>,
+}
+
+/// Declarative quick action button contributed to host toolbars.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PluginQuickActionSpec {
+    pub id: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tooltip: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shortcut: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    #[serde(default)]
+    pub apps: Vec<PluginTargetApp>,
+    #[serde(default)]
+    pub default_visible: bool,
+    pub trigger: PluginActionTrigger,
+    #[serde(default)]
+    pub requires_target: PluginActionTargetRequirement,
+}
+
+/// Surface target where a plugin context menu item can appear.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginContextTarget {
+    ViewerCanvas,
+    ManagerFile,
+    ManagerImage,
+    ManagerFolder,
+    ManagerMultiSelection,
+    EditorCanvas,
+    EditorLayer,
+}
+
+/// Declarative context menu entry contributed by a plugin.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PluginContextMenuSpec {
+    pub id: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shortcut: Option<String>,
+    #[serde(default)]
+    pub apps: Vec<PluginTargetApp>,
+    #[serde(default)]
+    pub targets: Vec<PluginContextTarget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submenu: Option<String>,
+    pub trigger: PluginActionTrigger,
+    #[serde(default)]
+    pub requires_target: PluginActionTargetRequirement,
+}
+
+/// Host options/workspace menu surface where a plugin options item can appear.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum PluginOptionsSurface {
+    WorkspaceMenu,
+    ReaderOptions,
+    PanelOptions { panel_id: String },
+}
+
+/// Action kind performed by a plugin options menu item.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum PluginOptionsMenuKind {
+    ToggleParam {
+        param_key: String,
+    },
+    SelectParam {
+        param_key: String,
+        value: serde_json::Value,
+    },
+    TogglePanel {
+        panel_id: String,
+    },
+    RunAction {
+        action_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hook: Option<String>,
+    },
+    OpenPluginSettings,
+}
+
+/// Declarative options/workspace menu entry contributed by a plugin.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct PluginOptionsMenuSpec {
+    pub id: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shortcut: Option<String>,
+    #[serde(default)]
+    pub apps: Vec<PluginTargetApp>,
+    #[serde(default)]
+    pub surfaces: Vec<PluginOptionsSurface>,
+    pub kind: PluginOptionsMenuKind,
+}
+
+/// Declarative UI extensions declared in `plugin.json` (`contributions`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct PluginContributions {
+    pub sidebar_panels: Vec<PluginSidebarPanelSpec>,
+    pub quick_actions: Vec<PluginQuickActionSpec>,
+    pub context_menus: Vec<PluginContextMenuSpec>,
+    pub options_menus: Vec<PluginOptionsMenuSpec>,
+}
+
 /// `plugin.json` manifest.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct PluginManifest {
@@ -279,6 +558,8 @@ pub struct PluginManifest {
     pub api_version: String,
     pub entrypoint: String,
     #[serde(default)]
+    pub apps: Vec<PluginTargetApp>,
+    #[serde(default)]
     pub hooks: Vec<String>,
     #[serde(default)]
     pub operations: Vec<RegionOperation>,
@@ -290,6 +571,8 @@ pub struct PluginManifest {
     pub params: Vec<PluginParamSpec>,
     #[serde(default)]
     pub models: Vec<PluginModelSpec>,
+    #[serde(default)]
+    pub contributions: PluginContributions,
     #[serde(default)]
     pub runtime: PluginRuntime,
     #[serde(default)]
@@ -426,6 +709,131 @@ pub struct JobProgress {
 }
 
 // ---------------------------------------------------------------------------
+// Generic action context & result payloads
+// ---------------------------------------------------------------------------
+
+/// Active document or canvas metadata passed when `CAP_DOCUMENT_META` is granted.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct PluginDocumentMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub document_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_index: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_layer_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+/// Host execution context passed in [`PluginRequest::InvokeAction`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct PluginActionContext {
+    #[serde(default)]
+    pub file_paths: Vec<PathBuf>,
+    #[serde(default)]
+    pub selection_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub document_meta: Option<PluginDocumentMeta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<RegionSnapshotDescriptor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub geometry: Option<RegionGeometry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation: Option<RegionOperation>,
+}
+
+/// Visual tone for an inline notice returned by a plugin action.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginNoticeTone {
+    #[default]
+    Info,
+    Success,
+    Warning,
+    Error,
+}
+
+/// Inline status banner returned by a plugin action.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PluginActionNotice {
+    pub message: String,
+    #[serde(default)]
+    pub tone: PluginNoticeTone,
+}
+
+/// One key/value row inside a [`PluginInspectorSection`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PluginInspectorRow {
+    pub key: String,
+    pub value: String,
+}
+
+/// Titled key/value inspector section returned by a plugin action.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct PluginInspectorSection {
+    pub title: String,
+    pub rows: Vec<PluginInspectorRow>,
+}
+
+/// Copyable text block returned by a plugin action.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PluginTextBlock {
+    pub title: String,
+    pub text: String,
+    #[serde(default = "default_true")]
+    pub copyable: bool,
+}
+
+/// Optional preview image produced on disk by a plugin action.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PluginPreviewImage {
+    pub path: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+/// Generic result payload returned in [`PluginEvent::ActionResult`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct PluginActionResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<PluginActionNotice>,
+    #[serde(default)]
+    pub inspector_sections: Vec<PluginInspectorSection>,
+    #[serde(default)]
+    pub text_blocks: Vec<PluginTextBlock>,
+    #[serde(default)]
+    pub open_paths: Vec<PathBuf>,
+    #[serde(default)]
+    pub import_layer_paths: Vec<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_image: Option<PluginPreviewImage>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub param_patches: BTreeMap<String, serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region_result: Option<RegionJobResult>,
+}
+
+// ---------------------------------------------------------------------------
 // NDJSON messages
 // ---------------------------------------------------------------------------
 
@@ -450,6 +858,22 @@ pub enum PluginRequest {
         snapshot: Box<RegionSnapshotDescriptor>,
         geometry: Box<RegionGeometry>,
     },
+    InvokeAction {
+        #[serde(default = "default_schema_version")]
+        schema_version: u32,
+        job_id: String,
+        hook: String,
+        app: PluginTargetApp,
+        action_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        panel_id: Option<String>,
+        #[serde(default)]
+        granted_capabilities: Vec<String>,
+        #[serde(default)]
+        params: serde_json::Value,
+        #[serde(default)]
+        context: Box<PluginActionContext>,
+    },
     Cancel {
         #[serde(default = "default_schema_version")]
         schema_version: u32,
@@ -460,7 +884,9 @@ pub enum PluginRequest {
 impl PluginRequest {
     pub fn job_id(&self) -> &str {
         match self {
-            Self::Run { job_id, .. } | Self::Cancel { job_id, .. } => job_id,
+            Self::Run { job_id, .. }
+            | Self::InvokeAction { job_id, .. }
+            | Self::Cancel { job_id, .. } => job_id,
         }
     }
 }
@@ -481,6 +907,12 @@ pub enum PluginEvent {
         job_id: String,
         result: RegionJobResult,
     },
+    ActionResult {
+        #[serde(default = "default_schema_version")]
+        schema_version: u32,
+        job_id: String,
+        result: Box<PluginActionResult>,
+    },
     Error {
         #[serde(default = "default_schema_version")]
         schema_version: u32,
@@ -495,6 +927,7 @@ impl PluginEvent {
         match self {
             Self::Progress { job_id, .. }
             | Self::Result { job_id, .. }
+            | Self::ActionResult { job_id, .. }
             | Self::Error { job_id, .. } => job_id,
         }
     }
@@ -637,5 +1070,174 @@ mod tests {
         let decoded: RegionJobResult = serde_json::from_str(&encoded).expect("result decode");
         assert_eq!(decoded.translations[0].block_index, 0);
         assert_eq!(decoded, result);
+    }
+
+    #[test]
+    fn manifest_parses_declarative_contributions_and_preserves_legacy_defaults() {
+        let legacy_raw = r#"{
+            "id": "org.example.legacy",
+            "name": "Legacy",
+            "version": "0.1.0",
+            "entrypoint": "./run"
+        }"#;
+        let legacy: PluginManifest = serde_json::from_str(legacy_raw).unwrap();
+        assert!(legacy.apps.is_empty());
+        assert_eq!(legacy.contributions, PluginContributions::default());
+
+        let rich_raw = serde_json::json!({
+            "id": "org.photon.ocr-translate",
+            "name": "OCR & Translate",
+            "version": "1.0.0",
+            "entrypoint": "./run.py",
+            "apps": ["viewer", "editor"],
+            "hooks": [HOOK_IMAGE_REGION_ACTION, HOOK_PHOTON_ACTION],
+            "requires": [CAP_UI_SIDEBAR_PANEL, CAP_REGION_SNAPSHOT],
+            "optional": [CAP_UI_QUICK_ACTION, CAP_UI_CONTEXT_MENU, CAP_UI_OPTIONS_MENU, CAP_IMPORT_LAYER],
+            "contributions": {
+                "sidebar_panels": [{
+                    "id": "ocr_panel",
+                    "title": "OCR & Translate",
+                    "icon": "text",
+                    "apps": ["viewer"],
+                    "dock_side": "right",
+                    "default_open": false,
+                    "has_options": true,
+                    "tool_mode": "region_select",
+                    "result_layout": "region_overlays",
+                    "param_keys": ["target_language"],
+                    "actions": [{
+                        "id": "run_ocr",
+                        "label": "Run OCR",
+                        "primary": true,
+                        "requires_target": "active_file"
+                    }]
+                }],
+                "quick_actions": [{
+                    "id": "toggle_ocr",
+                    "label": "OCR",
+                    "tooltip": "Toggle OCR & Translate panel",
+                    "shortcut": "Ctrl+Shift+O",
+                    "icon": "text",
+                    "default_visible": true,
+                    "trigger": {"type": "toggle_panel", "panel_id": "ocr_panel"},
+                    "requires_target": "active_file"
+                }],
+                "context_menus": [{
+                    "id": "ctx_ocr",
+                    "label": "Recognize Text",
+                    "targets": ["viewer_canvas", "manager_image"],
+                    "submenu": "Plugins",
+                    "trigger": {"type": "run_action", "action_id": "run_ocr", "hook": HOOK_PHOTON_ACTION},
+                    "requires_target": "regular_file"
+                }],
+                "options_menus": [{
+                    "id": "opt_auto",
+                    "label": "Auto Translate",
+                    "surfaces": [
+                        {"type": "workspace_menu"},
+                        {"type": "reader_options"},
+                        {"type": "panel_options", "panel_id": "ocr_panel"}
+                    ],
+                    "kind": {"type": "toggle_param", "param_key": "auto_translate"}
+                }]
+            }
+        })
+        .to_string();
+
+        let rich: PluginManifest = serde_json::from_str(&rich_raw).unwrap();
+        assert_eq!(
+            rich.apps,
+            vec![PluginTargetApp::Viewer, PluginTargetApp::Editor]
+        );
+        assert_eq!(rich.contributions.sidebar_panels.len(), 1);
+        assert_eq!(
+            rich.contributions.sidebar_panels[0].tool_mode,
+            PluginPanelToolMode::RegionSelect
+        );
+        assert_eq!(
+            rich.contributions.sidebar_panels[0].result_layout,
+            PluginResultLayout::RegionOverlays
+        );
+        assert_eq!(rich.contributions.quick_actions.len(), 1);
+        assert_eq!(rich.contributions.context_menus.len(), 1);
+        assert_eq!(
+            rich.contributions.context_menus[0].targets,
+            vec![
+                PluginContextTarget::ViewerCanvas,
+                PluginContextTarget::ManagerImage
+            ]
+        );
+        assert_eq!(rich.contributions.options_menus.len(), 1);
+    }
+
+    #[test]
+    fn invoke_action_and_action_result_round_trip() {
+        let req = PluginRequest::InvokeAction {
+            schema_version: PLUGIN_SCHEMA_VERSION,
+            job_id: "act-1".to_owned(),
+            hook: HOOK_MANAGER_ENTRY_ACTION.to_owned(),
+            app: PluginTargetApp::Manager,
+            action_id: "batch_tag".to_owned(),
+            panel_id: Some("tagger".to_owned()),
+            granted_capabilities: vec![
+                CAP_SELECTION_PATHS.to_owned(),
+                CAP_DOCUMENT_META.to_owned(),
+            ],
+            params: serde_json::json!({"mode": "fast"}),
+            context: Box::new(PluginActionContext {
+                file_paths: vec![PathBuf::from("/tmp/a.png"), PathBuf::from("/tmp/b.png")],
+                selection_count: 2,
+                document_meta: Some(PluginDocumentMeta {
+                    document_id: Some("doc-1".to_owned()),
+                    width: Some(1920),
+                    height: Some(1080),
+                    ..PluginDocumentMeta::default()
+                }),
+                snapshot: None,
+                geometry: None,
+                operation: None,
+            }),
+        };
+        let encoded_req = serde_json::to_string(&req).unwrap();
+        let decoded_req: PluginRequest = serde_json::from_str(&encoded_req).unwrap();
+        assert_eq!(decoded_req, req);
+        assert_eq!(decoded_req.job_id(), "act-1");
+
+        let ev = PluginEvent::ActionResult {
+            schema_version: PLUGIN_SCHEMA_VERSION,
+            job_id: "act-1".to_owned(),
+            result: Box::new(PluginActionResult {
+                notice: Some(PluginActionNotice {
+                    message: "Tagged 2 files".to_owned(),
+                    tone: PluginNoticeTone::Success,
+                }),
+                inspector_sections: vec![PluginInspectorSection {
+                    title: "Summary".to_owned(),
+                    rows: vec![PluginInspectorRow {
+                        key: "Count".to_owned(),
+                        value: "2".to_owned(),
+                    }],
+                }],
+                text_blocks: vec![PluginTextBlock {
+                    title: "Log".to_owned(),
+                    text: "a.png\nb.png".to_owned(),
+                    copyable: true,
+                }],
+                open_paths: vec![PathBuf::from("/tmp/out.png")],
+                import_layer_paths: vec![PathBuf::from("/tmp/layer.png")],
+                preview_image: Some(PluginPreviewImage {
+                    path: PathBuf::from("/tmp/preview.png"),
+                    width: Some(256),
+                    height: Some(256),
+                    label: Some("Mask".to_owned()),
+                }),
+                param_patches: BTreeMap::from([("last_run".to_owned(), serde_json::json!("ok"))]),
+                region_result: None,
+            }),
+        };
+        let encoded_ev = serde_json::to_string(&ev).unwrap();
+        let decoded_ev: PluginEvent = serde_json::from_str(&encoded_ev).unwrap();
+        assert_eq!(decoded_ev, ev);
+        assert_eq!(decoded_ev.job_id(), "act-1");
     }
 }

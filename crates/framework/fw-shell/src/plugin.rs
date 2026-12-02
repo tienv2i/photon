@@ -8,20 +8,26 @@
 //! import/link time; callers opt in explicitly through [`PluginRegistry::discover`]
 //! and [`PluginProcess::spawn`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Read, Write};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use fw_protocol::QuickSlotToken;
 use fw_protocol::plugin::{
-    JobProgress, MAX_PLUGIN_FRAME_BYTES, PLUGIN_API_VERSION, PLUGIN_SCHEMA_VERSION,
-    PluginAvailability, PluginEvent, PluginHook, PluginManifest, PluginModelSpec, PluginRequest,
-    PluginsUserConfig, RegionJobResult,
+    CAP_UI_CONTEXT_MENU, CAP_UI_OPTIONS_MENU, CAP_UI_QUICK_ACTION, CAP_UI_SIDEBAR_PANEL,
+    HOOK_PHOTON_ACTION, JobProgress, MAX_PLUGIN_FRAME_BYTES, PLUGIN_API_VERSION,
+    PLUGIN_SCHEMA_VERSION, PluginActionContext, PluginActionResult, PluginActionTrigger,
+    PluginAvailability, PluginContextMenuSpec, PluginContextTarget, PluginEvent, PluginHook,
+    PluginManifest, PluginModelSpec, PluginOptionsMenuKind, PluginOptionsMenuSpec,
+    PluginOptionsSurface, PluginParamSpec, PluginQuickActionSpec, PluginRequest,
+    PluginSidebarPanelSpec, PluginTargetApp, PluginsUserConfig, RegionJobResult,
 };
 use fw_storage::{load_json_or_recover, write_json_atomically};
 use serde::{Deserialize, Serialize};
@@ -413,7 +419,7 @@ impl std::fmt::Display for PluginRuntimeError {
 
 impl std::error::Error for PluginRuntimeError {}
 
-/// Terminal outcome of one plugin job.
+/// Terminal outcome of one legacy region plugin job.
 #[derive(Debug, Clone, PartialEq)]
 pub enum PluginJobOutcome {
     /// Plugin produced a result for this job.
@@ -421,6 +427,22 @@ pub enum PluginJobOutcome {
     /// Plugin reported an error or violated the protocol.
     Failed { code: String, message: String },
     /// Caller set the cancel flag.
+    Cancelled,
+}
+
+/// Terminal outcome of one generic plugin action or region job.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PluginActionOutcome {
+    ActionResult(Box<PluginActionResult>),
+    RegionResult(Box<RegionJobResult>),
+    Failed { code: String, message: String },
+    Cancelled,
+}
+
+enum RawPluginOutcome {
+    RegionResult(RegionJobResult),
+    ActionResult(Box<PluginActionResult>),
+    Failed { code: String, message: String },
     Cancelled,
 }
 
@@ -519,18 +541,67 @@ impl PluginProcess {
             .map_err(|err| PluginRuntimeError::new("write_failed", err.to_string()))
     }
 
-    /// Run one request to completion, forwarding progress and honoring cancel.
+    /// Run one legacy region request to completion, forwarding progress and honoring cancel.
     pub fn run_job<F>(
         &mut self,
         request: &PluginRequest,
         cancel: Option<&AtomicBool>,
-        mut on_progress: F,
+        on_progress: F,
     ) -> PluginJobOutcome
     where
         F: FnMut(JobProgress),
     {
+        match self.run_job_raw(request, cancel, on_progress) {
+            RawPluginOutcome::RegionResult(result) => PluginJobOutcome::Result(result),
+            RawPluginOutcome::ActionResult(result) => match result.region_result {
+                Some(region_result) => PluginJobOutcome::Result(region_result),
+                None => PluginJobOutcome::Failed {
+                    code: "protocol_violation".to_owned(),
+                    message: "plugin returned action_result without region_result for run job"
+                        .to_owned(),
+                },
+            },
+            RawPluginOutcome::Failed { code, message } => {
+                PluginJobOutcome::Failed { code, message }
+            }
+            RawPluginOutcome::Cancelled => PluginJobOutcome::Cancelled,
+        }
+    }
+
+    /// Run any [`PluginRequest`] (`InvokeAction` or `Run`) to completion, forwarding progress and
+    /// honoring cooperative cancellation.
+    pub fn run_action_job<F>(
+        &mut self,
+        request: &PluginRequest,
+        cancel: Option<&AtomicBool>,
+        on_progress: F,
+    ) -> PluginActionOutcome
+    where
+        F: FnMut(JobProgress),
+    {
+        match self.run_job_raw(request, cancel, on_progress) {
+            RawPluginOutcome::ActionResult(result) => PluginActionOutcome::ActionResult(result),
+            RawPluginOutcome::RegionResult(result) => {
+                PluginActionOutcome::RegionResult(Box::new(result))
+            }
+            RawPluginOutcome::Failed { code, message } => {
+                PluginActionOutcome::Failed { code, message }
+            }
+            RawPluginOutcome::Cancelled => PluginActionOutcome::Cancelled,
+        }
+    }
+
+    fn run_job_raw<F>(
+        &mut self,
+        request: &PluginRequest,
+        cancel: Option<&AtomicBool>,
+        mut on_progress: F,
+    ) -> RawPluginOutcome
+    where
+        F: FnMut(JobProgress),
+    {
         if let Err(err) = self.send(request) {
-            return PluginJobOutcome::Failed {
+            return RawPluginOutcome::Failed {
                 code: err.code.to_owned(),
                 message: err.message,
             };
@@ -538,11 +609,11 @@ impl PluginProcess {
         let deadline = Instant::now() + self.timeout;
         loop {
             if is_cancelled(cancel) {
-                return PluginJobOutcome::Cancelled;
+                return RawPluginOutcome::Cancelled;
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                return PluginJobOutcome::Failed {
+                return RawPluginOutcome::Failed {
                     code: "job_timeout".to_owned(),
                     message: format!("plugin job exceeded {:?}", self.timeout),
                 };
@@ -555,15 +626,18 @@ impl PluginProcess {
                     match *event {
                         PluginEvent::Progress { progress, .. } => on_progress(progress),
                         PluginEvent::Result { result, .. } => {
-                            return PluginJobOutcome::Result(result);
+                            return RawPluginOutcome::RegionResult(result);
+                        }
+                        PluginEvent::ActionResult { result, .. } => {
+                            return RawPluginOutcome::ActionResult(result);
                         }
                         PluginEvent::Error { code, message, .. } => {
-                            return PluginJobOutcome::Failed { code, message };
+                            return RawPluginOutcome::Failed { code, message };
                         }
                     }
                 }
                 Ok(EventLine::Error(err)) => {
-                    return PluginJobOutcome::Failed {
+                    return RawPluginOutcome::Failed {
                         code: err.code.to_owned(),
                         message: err.message,
                     };
@@ -573,14 +647,14 @@ impl PluginProcess {
                         Ok(Some(status)) => format!("child_exited:{status}"),
                         _ => "child_exited".to_owned(),
                     };
-                    return PluginJobOutcome::Failed {
+                    return RawPluginOutcome::Failed {
                         code: code.clone(),
                         message: "plugin closed stdout before returning a result".to_owned(),
                     };
                 }
                 Err(RecvTimeoutError::Timeout) => continue,
                 Err(RecvTimeoutError::Disconnected) => {
-                    return PluginJobOutcome::Failed {
+                    return RawPluginOutcome::Failed {
                         code: "child_exited".to_owned(),
                         message: "plugin reader stopped unexpectedly".to_owned(),
                     };
@@ -608,6 +682,15 @@ impl PluginProcess {
             thread::sleep(Duration::from_millis(10));
         }
         let _ = self.child.kill();
+        #[cfg(unix)]
+        {
+            let pid = self.child.id() as libc::pid_t;
+            if pid > 0 {
+                unsafe {
+                    let _ = libc::kill(-pid, libc::SIGKILL);
+                }
+            }
+        }
         let status = self.child.wait().ok();
         self.join_reader();
         status
@@ -634,13 +717,16 @@ fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
     cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
 }
 
-/// Kill the child if the host process dies (Linux/Android `PR_SET_PDEATHSIG`).
+/// Put the child in its own process group (so `terminate` cleans up sub-processes) and
+/// kill the child if the host process dies (Linux/Android `PR_SET_PDEATHSIG`).
 fn configure_child_lifetime(command: &mut Command) {
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
         unsafe {
             command.pre_exec(|| {
+                let _ = libc::setpgid(0, 0);
+                #[cfg(target_os = "linux")]
                 if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) == -1 {
                     return Err(std::io::Error::last_os_error());
                 }
@@ -648,7 +734,7 @@ fn configure_child_lifetime(command: &mut Command) {
             });
         }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(unix))]
     {
         let _ = command;
     }
@@ -719,6 +805,7 @@ fn event_schema_version(event: &PluginEvent) -> u32 {
     match event {
         PluginEvent::Progress { schema_version, .. }
         | PluginEvent::Result { schema_version, .. }
+        | PluginEvent::ActionResult { schema_version, .. }
         | PluginEvent::Error { schema_version, .. } => *schema_version,
     }
 }
@@ -1517,6 +1604,713 @@ fn json_scalar_to_string(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Declarative extension catalog projection (Viewer / Manager / Editor)
+// ---------------------------------------------------------------------------
+
+/// Build the globally unique contribution identifier `"plugin:<plugin_id>:<contrib_id>"`.
+pub fn plugin_contrib_id(plugin_id: &str, contrib_id: &str) -> String {
+    QuickSlotToken::format_id(plugin_id, contrib_id)
+}
+
+fn matches_target_app(
+    manifest_apps: &[PluginTargetApp],
+    item_apps: &[PluginTargetApp],
+    target: PluginTargetApp,
+) -> bool {
+    if !item_apps.is_empty() {
+        item_apps.contains(&target)
+    } else if !manifest_apps.is_empty() {
+        manifest_apps.contains(&target)
+    } else {
+        true
+    }
+}
+
+fn is_valid_contrib_id(id: &str) -> bool {
+    !id.trim().is_empty() && !id.chars().any(char::is_whitespace)
+}
+
+fn target_panel_unique_id_from_trigger(
+    plugin_id: &str,
+    trigger: &PluginActionTrigger,
+) -> Option<String> {
+    match trigger {
+        PluginActionTrigger::TogglePanel { panel_id } if !panel_id.trim().is_empty() => {
+            Some(plugin_contrib_id(plugin_id, panel_id))
+        }
+        _ => None,
+    }
+}
+
+/// Projected sidebar panel contributed by an enabled, compatible plugin for a target app.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProjectedPluginPanel {
+    pub unique_id: String,
+    pub plugin_id: String,
+    pub plugin_name: String,
+    pub plugin_description: String,
+    pub spec: PluginSidebarPanelSpec,
+    pub params: Vec<PluginParamSpec>,
+    pub param_values: BTreeMap<String, serde_json::Value>,
+    pub granted_capabilities: Vec<String>,
+    pub default_hook: String,
+}
+
+/// Projected quick-action toolbar button contributed by an enabled, compatible plugin.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectedQuickAction {
+    pub unique_id: String,
+    pub slot_token: QuickSlotToken,
+    pub plugin_id: String,
+    pub plugin_name: String,
+    pub spec: PluginQuickActionSpec,
+    pub target_panel_unique_id: Option<String>,
+}
+
+/// Projected context menu item contributed by an enabled, compatible plugin.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectedContextMenuItem {
+    pub unique_id: String,
+    pub plugin_id: String,
+    pub plugin_name: String,
+    pub spec: PluginContextMenuSpec,
+    pub target_panel_unique_id: Option<String>,
+}
+
+/// Projected options/workspace menu item contributed by an enabled, compatible plugin.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProjectedOptionsMenuItem {
+    pub unique_id: String,
+    pub plugin_id: String,
+    pub plugin_name: String,
+    pub spec: PluginOptionsMenuSpec,
+    pub target_panel_unique_id: Option<String>,
+}
+
+/// Enabled, capability-filtered UI extensions projected for a specific [`PluginTargetApp`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct PluginExtensionCatalog {
+    pub app: PluginTargetApp,
+    pub panels: Vec<ProjectedPluginPanel>,
+    pub quick_actions: Vec<ProjectedQuickAction>,
+    pub context_menus: Vec<ProjectedContextMenuItem>,
+    pub options_menus: Vec<ProjectedOptionsMenuItem>,
+}
+
+impl Default for PluginExtensionCatalog {
+    fn default() -> Self {
+        Self::empty(PluginTargetApp::Viewer)
+    }
+}
+
+impl PluginExtensionCatalog {
+    pub fn empty(app: PluginTargetApp) -> Self {
+        Self {
+            app,
+            panels: Vec::new(),
+            quick_actions: Vec::new(),
+            context_menus: Vec::new(),
+            options_menus: Vec::new(),
+        }
+    }
+
+    /// Project all enabled and compatible plugins in `registry` for `app`, filtering every
+    /// contribution surface by the plugin's negotiated capabilities.
+    pub fn project(
+        registry: &PluginRegistry,
+        user_config: &PluginsUserConfig,
+        app: PluginTargetApp,
+    ) -> Self {
+        let mut catalog = Self::empty(app);
+        let mut seen_panels = BTreeSet::new();
+        let mut seen_quick_actions = BTreeSet::new();
+        let mut seen_context_menus = BTreeSet::new();
+        let mut seen_options_menus = BTreeSet::new();
+
+        for plugin in registry.plugins() {
+            if !plugin.availability.is_available() || !user_config.is_enabled(&plugin.manifest.id) {
+                continue;
+            }
+
+            let plugin_id = &plugin.manifest.id;
+            let plugin_name = &plugin.manifest.name;
+            let manifest_apps = &plugin.manifest.apps;
+            let has_cap = |cap: &str| {
+                plugin
+                    .granted_capabilities
+                    .iter()
+                    .any(|granted| granted == cap)
+            };
+
+            let saved_params = user_config.params_for(plugin_id);
+            let mut merged_param_values = BTreeMap::new();
+            for param in &plugin.manifest.params {
+                if let Some(default_val) = &param.default {
+                    merged_param_values.insert(param.key.clone(), default_val.clone());
+                }
+            }
+            for (k, v) in saved_params {
+                merged_param_values.insert(k, v);
+            }
+
+            if has_cap(CAP_UI_SIDEBAR_PANEL) {
+                for spec in &plugin.manifest.contributions.sidebar_panels {
+                    if !is_valid_contrib_id(&spec.id)
+                        || !matches_target_app(manifest_apps, &spec.apps, app)
+                    {
+                        continue;
+                    }
+                    let unique_id = plugin_contrib_id(plugin_id, &spec.id);
+                    if !seen_panels.insert(unique_id.clone()) {
+                        continue;
+                    }
+                    let params = if spec.param_keys.is_empty() {
+                        plugin.manifest.params.clone()
+                    } else {
+                        plugin
+                            .manifest
+                            .params
+                            .iter()
+                            .filter(|p| spec.param_keys.iter().any(|k| k == &p.key))
+                            .cloned()
+                            .collect()
+                    };
+                    let default_hook = spec
+                        .actions
+                        .iter()
+                        .find_map(|a| a.hook.as_deref())
+                        .or_else(|| plugin.manifest.hooks.first().map(String::as_str))
+                        .unwrap_or(HOOK_PHOTON_ACTION)
+                        .to_owned();
+                    catalog.panels.push(ProjectedPluginPanel {
+                        unique_id,
+                        plugin_id: plugin_id.clone(),
+                        plugin_name: plugin_name.clone(),
+                        plugin_description: plugin.manifest.description.clone(),
+                        spec: spec.clone(),
+                        params,
+                        param_values: merged_param_values.clone(),
+                        granted_capabilities: plugin.granted_capabilities.clone(),
+                        default_hook,
+                    });
+                }
+            }
+
+            if has_cap(CAP_UI_QUICK_ACTION) {
+                for spec in &plugin.manifest.contributions.quick_actions {
+                    if !is_valid_contrib_id(&spec.id)
+                        || !matches_target_app(manifest_apps, &spec.apps, app)
+                    {
+                        continue;
+                    }
+                    let unique_id = plugin_contrib_id(plugin_id, &spec.id);
+                    if !seen_quick_actions.insert(unique_id.clone()) {
+                        continue;
+                    }
+                    let target_panel_unique_id =
+                        target_panel_unique_id_from_trigger(plugin_id, &spec.trigger);
+                    catalog.quick_actions.push(ProjectedQuickAction {
+                        unique_id,
+                        slot_token: QuickSlotToken::new(plugin_id.clone(), spec.id.clone()),
+                        plugin_id: plugin_id.clone(),
+                        plugin_name: plugin_name.clone(),
+                        spec: spec.clone(),
+                        target_panel_unique_id,
+                    });
+                }
+            }
+
+            if has_cap(CAP_UI_CONTEXT_MENU) {
+                for spec in &plugin.manifest.contributions.context_menus {
+                    if !is_valid_contrib_id(&spec.id)
+                        || !matches_target_app(manifest_apps, &spec.apps, app)
+                    {
+                        continue;
+                    }
+                    let unique_id = plugin_contrib_id(plugin_id, &spec.id);
+                    if !seen_context_menus.insert(unique_id.clone()) {
+                        continue;
+                    }
+                    let target_panel_unique_id =
+                        target_panel_unique_id_from_trigger(plugin_id, &spec.trigger);
+                    catalog.context_menus.push(ProjectedContextMenuItem {
+                        unique_id,
+                        plugin_id: plugin_id.clone(),
+                        plugin_name: plugin_name.clone(),
+                        spec: spec.clone(),
+                        target_panel_unique_id,
+                    });
+                }
+            }
+
+            if has_cap(CAP_UI_OPTIONS_MENU) {
+                for spec in &plugin.manifest.contributions.options_menus {
+                    if !is_valid_contrib_id(&spec.id)
+                        || !matches_target_app(manifest_apps, &spec.apps, app)
+                    {
+                        continue;
+                    }
+                    let unique_id = plugin_contrib_id(plugin_id, &spec.id);
+                    if !seen_options_menus.insert(unique_id.clone()) {
+                        continue;
+                    }
+                    let target_panel_unique_id = match &spec.kind {
+                        PluginOptionsMenuKind::TogglePanel { panel_id }
+                            if !panel_id.trim().is_empty() =>
+                        {
+                            Some(plugin_contrib_id(plugin_id, panel_id))
+                        }
+                        _ => None,
+                    };
+                    catalog.options_menus.push(ProjectedOptionsMenuItem {
+                        unique_id,
+                        plugin_id: plugin_id.clone(),
+                        plugin_name: plugin_name.clone(),
+                        spec: spec.clone(),
+                        target_panel_unique_id,
+                    });
+                }
+            }
+        }
+
+        catalog
+    }
+
+    pub fn find_panel(&self, unique_id: &str) -> Option<&ProjectedPluginPanel> {
+        self.panels.iter().find(|p| p.unique_id == unique_id)
+    }
+
+    pub fn find_quick_action(&self, unique_id: &str) -> Option<&ProjectedQuickAction> {
+        self.quick_actions.iter().find(|q| q.unique_id == unique_id)
+    }
+
+    pub fn find_context_menu(&self, unique_id: &str) -> Option<&ProjectedContextMenuItem> {
+        self.context_menus.iter().find(|c| c.unique_id == unique_id)
+    }
+
+    pub fn find_options_menu(&self, unique_id: &str) -> Option<&ProjectedOptionsMenuItem> {
+        self.options_menus.iter().find(|o| o.unique_id == unique_id)
+    }
+
+    pub fn context_menus_for_target(
+        &self,
+        target: PluginContextTarget,
+    ) -> Vec<&ProjectedContextMenuItem> {
+        self.context_menus
+            .iter()
+            .filter(|item| item.spec.targets.is_empty() || item.spec.targets.contains(&target))
+            .collect()
+    }
+
+    pub fn options_menus_for_surface(
+        &self,
+        surface: &PluginOptionsSurface,
+    ) -> Vec<&ProjectedOptionsMenuItem> {
+        self.options_menus
+            .iter()
+            .filter(|item| item.spec.surfaces.contains(surface))
+            .collect()
+    }
+
+    pub fn default_visible_quick_action_tokens(&self) -> Vec<QuickSlotToken> {
+        self.quick_actions
+            .iter()
+            .filter(|q| q.spec.default_visible)
+            .map(|q| q.slot_token.clone())
+            .collect()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Generic background plugin action runner
+// ---------------------------------------------------------------------------
+
+/// Default worker threads spawned lazily by [`PluginActionRunner`].
+pub const DEFAULT_ACTION_WORKERS: usize = 2;
+/// Default bounded job queue depth for [`PluginActionRunner`].
+pub const DEFAULT_ACTION_QUEUE_CAPACITY: usize = 32;
+/// Default bounded event queue depth for [`PluginActionRunner`].
+pub const DEFAULT_ACTION_EVENT_CAPACITY: usize = 128;
+
+/// Submission descriptor for [`PluginActionRunner::submit`].
+#[derive(Debug, Clone)]
+pub struct PluginActionJobRequest {
+    pub job_id: String,
+    pub plugin_id: String,
+    pub process_spec: PluginProcessSpec,
+    pub request: PluginRequest,
+    pub timeout: Option<Duration>,
+}
+
+impl PluginActionJobRequest {
+    #[allow(clippy::too_many_arguments)]
+    pub fn invoke_action(
+        job_id: impl Into<String>,
+        plugin: &DiscoveredPlugin,
+        hook: impl Into<String>,
+        app: PluginTargetApp,
+        action_id: impl Into<String>,
+        panel_id: Option<String>,
+        params: serde_json::Value,
+        context: PluginActionContext,
+    ) -> Self {
+        let job_id = job_id.into();
+        Self {
+            plugin_id: plugin.manifest.id.clone(),
+            process_spec: plugin.process_spec(),
+            request: PluginRequest::InvokeAction {
+                schema_version: PLUGIN_SCHEMA_VERSION,
+                job_id: job_id.clone(),
+                hook: hook.into(),
+                app,
+                action_id: action_id.into(),
+                panel_id,
+                granted_capabilities: plugin.granted_capabilities.clone(),
+                params,
+                context: Box::new(context),
+            },
+            timeout: None,
+            job_id,
+        }
+    }
+
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = Some(timeout);
+        self
+    }
+}
+
+/// Progress or completion event emitted asynchronously by [`PluginActionRunner`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum PluginActionEvent {
+    Progress {
+        job_id: String,
+        plugin_id: String,
+        progress: JobProgress,
+    },
+    Finished {
+        job_id: String,
+        plugin_id: String,
+        outcome: PluginActionOutcome,
+    },
+}
+
+struct QueuedActionJob {
+    job: PluginActionJobRequest,
+    cancel: Arc<AtomicBool>,
+}
+
+/// Non-blocking, lazily spawned worker pool for running plugin actions out-of-process with
+/// bounded `mpsc` channels, cooperative [`AtomicBool`] cancellation, timeouts, crash isolation,
+/// and repaint notifications.
+pub struct PluginActionRunner {
+    job_tx: Mutex<Option<SyncSender<QueuedActionJob>>>,
+    job_rx: Arc<Mutex<Receiver<QueuedActionJob>>>,
+    event_tx: SyncSender<PluginActionEvent>,
+    event_rx: Mutex<Receiver<PluginActionEvent>>,
+    active_cancels: Arc<Mutex<BTreeMap<String, Arc<AtomicBool>>>>,
+    workers: Mutex<Vec<JoinHandle<()>>>,
+    max_workers: usize,
+    shutting_down: Arc<AtomicBool>,
+    repaint_hook: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl Default for PluginActionRunner {
+    fn default() -> Self {
+        Self::new(Arc::new(|| {}))
+    }
+}
+
+impl PluginActionRunner {
+    /// Construct a runner with zero background threads until the first job is submitted.
+    pub fn new(repaint_hook: Arc<dyn Fn() + Send + Sync>) -> Self {
+        Self::with_limits(
+            repaint_hook,
+            DEFAULT_ACTION_WORKERS,
+            DEFAULT_ACTION_QUEUE_CAPACITY,
+            DEFAULT_ACTION_EVENT_CAPACITY,
+        )
+    }
+
+    pub fn with_limits(
+        repaint_hook: Arc<dyn Fn() + Send + Sync>,
+        max_workers: usize,
+        queue_capacity: usize,
+        event_capacity: usize,
+    ) -> Self {
+        let (job_tx, job_rx) = mpsc::sync_channel(queue_capacity.max(1));
+        let (event_tx, event_rx) = mpsc::sync_channel(event_capacity.max(2));
+        Self {
+            job_tx: Mutex::new(Some(job_tx)),
+            job_rx: Arc::new(Mutex::new(job_rx)),
+            event_tx,
+            event_rx: Mutex::new(event_rx),
+            active_cancels: Arc::new(Mutex::new(BTreeMap::new())),
+            workers: Mutex::new(Vec::new()),
+            max_workers: max_workers.max(1),
+            shutting_down: Arc::new(AtomicBool::new(false)),
+            repaint_hook,
+        }
+    }
+
+    pub fn repaint_hook(&self) -> &Arc<dyn Fn() + Send + Sync> {
+        &self.repaint_hook
+    }
+
+    /// Enqueue a plugin action job without blocking the caller.
+    pub fn submit(&self, job: PluginActionJobRequest) -> Result<CancelFlag, PluginRuntimeError> {
+        if self.shutting_down.load(Ordering::Acquire) {
+            return Err(PluginRuntimeError::new(
+                "shutting_down",
+                "plugin action runner is shutting down",
+            ));
+        }
+        let cancel = CancelFlag::new();
+        {
+            let mut active = lock_unpoisoned(&self.active_cancels);
+            if active.contains_key(&job.job_id) {
+                return Err(PluginRuntimeError::new(
+                    "duplicate_job_id",
+                    format!("job '{}' is already active", job.job_id),
+                ));
+            }
+            active.insert(job.job_id.clone(), cancel.handle());
+        }
+
+        if let Err(err) = self.ensure_worker_started() {
+            lock_unpoisoned(&self.active_cancels).remove(&job.job_id);
+            return Err(err);
+        }
+
+        let tx_guard = lock_unpoisoned(&self.job_tx);
+        let Some(tx) = tx_guard.as_ref() else {
+            lock_unpoisoned(&self.active_cancels).remove(&job.job_id);
+            return Err(PluginRuntimeError::new(
+                "shutting_down",
+                "plugin action runner is shutting down",
+            ));
+        };
+        let job_id = job.job_id.clone();
+        match tx.try_send(QueuedActionJob {
+            job,
+            cancel: cancel.handle(),
+        }) {
+            Ok(()) => Ok(cancel),
+            Err(TrySendError::Full(_)) => {
+                lock_unpoisoned(&self.active_cancels).remove(&job_id);
+                Err(PluginRuntimeError::new(
+                    "queue_full",
+                    "plugin action queue is full",
+                ))
+            }
+            Err(TrySendError::Disconnected(_)) => {
+                lock_unpoisoned(&self.active_cancels).remove(&job_id);
+                Err(PluginRuntimeError::new(
+                    "shutting_down",
+                    "plugin action queue disconnected",
+                ))
+            }
+        }
+    }
+
+    fn ensure_worker_started(&self) -> Result<(), PluginRuntimeError> {
+        let mut workers = lock_unpoisoned(&self.workers);
+        let active_count = lock_unpoisoned(&self.active_cancels).len();
+        if workers.len() >= self.max_workers
+            || (workers.len() >= active_count && !workers.is_empty())
+        {
+            return Ok(());
+        }
+        let worker_idx = workers.len();
+        let job_rx = Arc::clone(&self.job_rx);
+        let event_tx = self.event_tx.clone();
+        let active_cancels = Arc::clone(&self.active_cancels);
+        let shutting_down = Arc::clone(&self.shutting_down);
+        let repaint_hook = Arc::clone(&self.repaint_hook);
+        let handle = thread::Builder::new()
+            .name(format!("photon-plugin-worker-{worker_idx}"))
+            .spawn(move || {
+                action_worker_loop(
+                    job_rx,
+                    event_tx,
+                    active_cancels,
+                    shutting_down,
+                    repaint_hook,
+                );
+            })
+            .map_err(|err| {
+                PluginRuntimeError::new(
+                    "spawn_failed",
+                    format!("failed to spawn plugin worker: {err}"),
+                )
+            })?;
+        workers.push(handle);
+        Ok(())
+    }
+
+    /// Signal cooperative cancellation for a specific active or queued `job_id`.
+    pub fn cancel(&self, job_id: &str) -> bool {
+        let active = lock_unpoisoned(&self.active_cancels);
+        if let Some(flag) = active.get(job_id) {
+            flag.store(true, Ordering::Release);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Signal cooperative cancellation for all active and queued jobs.
+    pub fn cancel_all(&self) {
+        let active = lock_unpoisoned(&self.active_cancels);
+        for flag in active.values() {
+            flag.store(true, Ordering::Release);
+        }
+    }
+
+    pub fn active_job_ids(&self) -> Vec<String> {
+        lock_unpoisoned(&self.active_cancels)
+            .keys()
+            .cloned()
+            .collect()
+    }
+
+    pub fn is_busy(&self) -> bool {
+        !lock_unpoisoned(&self.active_cancels).is_empty()
+    }
+
+    /// Non-blocking receive of the next queued event.
+    pub fn try_recv(&self) -> Option<PluginActionEvent> {
+        lock_unpoisoned(&self.event_rx).try_recv().ok()
+    }
+
+    /// Drain all currently buffered events without blocking.
+    pub fn drain_events(&self) -> Vec<PluginActionEvent> {
+        let rx = lock_unpoisoned(&self.event_rx);
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            events.push(ev);
+        }
+        events
+    }
+
+    /// Wait up to `timeout` for the next event (handy for headless/CLI/tests).
+    pub fn recv_timeout(&self, timeout: Duration) -> Option<PluginActionEvent> {
+        lock_unpoisoned(&self.event_rx).recv_timeout(timeout).ok()
+    }
+
+    /// Cancel active jobs, close the submission queue, and join worker threads.
+    pub fn shutdown(&self) {
+        self.shutting_down.store(true, Ordering::Release);
+        self.cancel_all();
+        lock_unpoisoned(&self.job_tx).take();
+        let handles: Vec<JoinHandle<()>> = lock_unpoisoned(&self.workers).drain(..).collect();
+        for handle in handles {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for PluginActionRunner {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn action_worker_loop(
+    job_rx: Arc<Mutex<Receiver<QueuedActionJob>>>,
+    event_tx: SyncSender<PluginActionEvent>,
+    active_cancels: Arc<Mutex<BTreeMap<String, Arc<AtomicBool>>>>,
+    shutting_down: Arc<AtomicBool>,
+    repaint_hook: Arc<dyn Fn() + Send + Sync>,
+) {
+    loop {
+        if shutting_down.load(Ordering::Acquire) {
+            break;
+        }
+        let next = {
+            let rx = lock_unpoisoned(&job_rx);
+            rx.recv()
+        };
+        let Ok(queued) = next else {
+            break;
+        };
+        let job_id = queued.job.job_id.clone();
+        let plugin_id = queued.job.plugin_id.clone();
+        let res = catch_unwind(AssertUnwindSafe(|| {
+            execute_queued_action(queued, &event_tx, &active_cancels, &repaint_hook);
+        }));
+        if let Err(payload) = res {
+            lock_unpoisoned(&active_cancels).remove(&job_id);
+            let msg = payload
+                .downcast_ref::<&str>()
+                .map(|s| (*s).to_owned())
+                .or_else(|| payload.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "plugin worker panicked".to_owned());
+            let _ = event_tx.send(PluginActionEvent::Finished {
+                job_id,
+                plugin_id,
+                outcome: PluginActionOutcome::Failed {
+                    code: "worker_panic".to_owned(),
+                    message: msg,
+                },
+            });
+            repaint_hook();
+        }
+    }
+}
+
+fn execute_queued_action(
+    queued: QueuedActionJob,
+    event_tx: &SyncSender<PluginActionEvent>,
+    active_cancels: &Arc<Mutex<BTreeMap<String, Arc<AtomicBool>>>>,
+    repaint_hook: &Arc<dyn Fn() + Send + Sync>,
+) {
+    let QueuedActionJob { job, cancel } = queued;
+    let job_id = job.job_id.clone();
+    let plugin_id = job.plugin_id.clone();
+
+    let mut spawned_process: Option<PluginProcess> = None;
+    let outcome = if cancel.load(Ordering::Acquire) {
+        PluginActionOutcome::Cancelled
+    } else {
+        let mut spec = job.process_spec;
+        if let Some(timeout) = job.timeout {
+            spec.timeout = timeout;
+        }
+        match PluginProcess::spawn(&spec) {
+            Ok(mut process) => {
+                let outcome = process.run_action_job(&job.request, Some(&cancel), |progress| {
+                    let _ = event_tx.try_send(PluginActionEvent::Progress {
+                        job_id: job_id.clone(),
+                        plugin_id: plugin_id.clone(),
+                        progress,
+                    });
+                    repaint_hook();
+                });
+                spawned_process = Some(process);
+                outcome
+            }
+            Err(err) => PluginActionOutcome::Failed {
+                code: err.code.to_owned(),
+                message: err.message,
+            },
+        }
+    };
+
+    lock_unpoisoned(active_cancels).remove(&job_id);
+    let _ = event_tx.send(PluginActionEvent::Finished {
+        job_id,
+        plugin_id,
+        outcome,
+    });
+    repaint_hook();
+
+    if let Some(mut process) = spawned_process {
+        process.terminate(DEFAULT_CANCEL_GRACE);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1641,6 +2435,8 @@ mod tests {
             description: String::new(),
             runtime: Default::default(),
             model_runtime: Default::default(),
+            apps: Vec::new(),
+            contributions: Default::default(),
             network_required: false,
             memory_hint_mib: 0,
         };
@@ -1916,6 +2712,303 @@ printf '{"type":"result","schema_version":1,"job_id":"%s","result":{"operation":
 
         uninstall_plugin_from_root("org.photon.test.installer", &dest_plugins).expect("uninstall");
         assert!(!dest_plugins.join("org.photon.test.installer").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn extension_catalog_projects_enabled_compatible_app_and_capability_filtered_items() {
+        let root = temp_root("ext-catalog");
+        let ocr_manifest = serde_json::json!({
+            "id": "org.photon.ocr-translate",
+            "name": "OCR & Translate",
+            "version": "1.0.0",
+            "entrypoint": "./run-plugin",
+            "apps": ["viewer", "editor"],
+            "hooks": [HOOK_IMAGE_REGION_ACTION, HOOK_PHOTON_ACTION],
+            "requires": [CAP_UI_SIDEBAR_PANEL, CAP_REGION_SNAPSHOT],
+            "optional": [CAP_UI_QUICK_ACTION, CAP_UI_CONTEXT_MENU, CAP_UI_OPTIONS_MENU],
+            "params": [
+                {"key": "target_language", "label": "Target Language", "type": "language", "default": "vi"},
+                {"key": "auto_translate", "label": "Auto Translate", "type": "bool", "default": true}
+            ],
+            "contributions": {
+                "sidebar_panels": [{
+                    "id": "ocr_panel",
+                    "title": "OCR & Translate",
+                    "apps": ["viewer"],
+                    "tool_mode": "region_select",
+                    "result_layout": "region_overlays",
+                    "param_keys": ["target_language"],
+                    "actions": [{"id": "run_ocr", "label": "Run", "primary": true}]
+                }],
+                "quick_actions": [{
+                    "id": "toggle_ocr",
+                    "label": "OCR",
+                    "default_visible": true,
+                    "trigger": {"type": "toggle_panel", "panel_id": "ocr_panel"}
+                }],
+                "context_menus": [{
+                    "id": "ctx_ocr",
+                    "label": "Recognize Region",
+                    "targets": ["viewer_canvas"],
+                    "trigger": {"type": "run_action", "action_id": "run_ocr"}
+                }],
+                "options_menus": [{
+                    "id": "opt_auto",
+                    "label": "Auto Translate",
+                    "surfaces": [{"type": "panel_options", "panel_id": "ocr_panel"}],
+                    "kind": {"type": "toggle_param", "param_key": "auto_translate"}
+                }]
+            }
+        })
+        .to_string();
+        write_plugin(
+            &root,
+            "org.photon.ocr-translate",
+            &ocr_manifest,
+            "#!/bin/sh\n",
+        );
+
+        // Plugin missing CAP_UI_QUICK_ACTION in requires/optional should NOT emit quick actions.
+        let no_qa_manifest = serde_json::json!({
+            "id": "org.photon.panel-only",
+            "name": "Panel Only",
+            "version": "1.0.0",
+            "entrypoint": "./run-plugin",
+            "apps": ["viewer"],
+            "requires": [CAP_UI_SIDEBAR_PANEL],
+            "contributions": {
+                "sidebar_panels": [{"id": "info", "title": "Extra Info"}],
+                "quick_actions": [{
+                    "id": "should_hide",
+                    "label": "Hidden",
+                    "default_visible": true,
+                    "trigger": {"type": "open_settings"}
+                }]
+            }
+        })
+        .to_string();
+        write_plugin(
+            &root,
+            "org.photon.panel-only",
+            &no_qa_manifest,
+            "#!/bin/sh\n",
+        );
+
+        let host_caps = vec![
+            CAP_UI_SIDEBAR_PANEL.to_owned(),
+            CAP_UI_QUICK_ACTION.to_owned(),
+            CAP_UI_CONTEXT_MENU.to_owned(),
+            CAP_UI_OPTIONS_MENU.to_owned(),
+            CAP_REGION_SNAPSHOT.to_owned(),
+        ];
+        let registry = PluginRegistry::discover(vec![root.clone()], &host_caps);
+        let mut user_cfg = PluginsUserConfig::default();
+        user_cfg.set_params(
+            "org.photon.ocr-translate",
+            BTreeMap::from([("target_language".to_owned(), serde_json::json!("en"))]),
+        );
+
+        let viewer_cat =
+            PluginExtensionCatalog::project(&registry, &user_cfg, PluginTargetApp::Viewer);
+        assert_eq!(viewer_cat.panels.len(), 2);
+        let ocr_panel = viewer_cat
+            .find_panel("plugin:org.photon.ocr-translate:ocr_panel")
+            .expect("ocr panel projected");
+        assert_eq!(ocr_panel.params.len(), 1);
+        assert_eq!(ocr_panel.params[0].key, "target_language");
+        assert_eq!(
+            ocr_panel.param_values.get("target_language"),
+            Some(&serde_json::json!("en"))
+        );
+
+        assert_eq!(viewer_cat.quick_actions.len(), 1);
+        assert_eq!(
+            viewer_cat.quick_actions[0].unique_id,
+            "plugin:org.photon.ocr-translate:toggle_ocr"
+        );
+        assert_eq!(
+            viewer_cat.quick_actions[0]
+                .target_panel_unique_id
+                .as_deref(),
+            Some("plugin:org.photon.ocr-translate:ocr_panel")
+        );
+        assert_eq!(viewer_cat.default_visible_quick_action_tokens().len(), 1);
+        assert_eq!(
+            viewer_cat
+                .context_menus_for_target(PluginContextTarget::ViewerCanvas)
+                .len(),
+            1
+        );
+        assert_eq!(
+            viewer_cat
+                .options_menus_for_surface(&PluginOptionsSurface::PanelOptions {
+                    panel_id: "ocr_panel".to_owned()
+                })
+                .len(),
+            1
+        );
+
+        // Manager is not in org.photon.ocr-translate.apps or org.photon.panel-only.apps
+        let manager_cat =
+            PluginExtensionCatalog::project(&registry, &user_cfg, PluginTargetApp::Manager);
+        assert!(manager_cat.panels.is_empty());
+        assert!(manager_cat.quick_actions.is_empty());
+
+        // Editor is in org.photon.ocr-translate.apps (quick_action inherits manifest apps),
+        // while sidebar_panels explicitly restricted apps to ["viewer"].
+        let editor_cat =
+            PluginExtensionCatalog::project(&registry, &user_cfg, PluginTargetApp::Editor);
+        assert!(editor_cat.panels.is_empty());
+        assert_eq!(editor_cat.quick_actions.len(), 1);
+
+        // Disabling plugin removes all its projected contributions.
+        user_cfg.set_enabled("org.photon.ocr-translate", false);
+        let disabled_cat =
+            PluginExtensionCatalog::project(&registry, &user_cfg, PluginTargetApp::Viewer);
+        assert_eq!(disabled_cat.panels.len(), 1);
+        assert_eq!(disabled_cat.panels[0].plugin_id, "org.photon.panel-only");
+        assert!(disabled_cat.quick_actions.is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn action_runner_runs_invoke_action_with_progress_cancel_and_timeout() {
+        use std::sync::atomic::AtomicUsize;
+
+        let root = temp_root("action-runner");
+        let ok_script = r#"#!/bin/sh
+IFS= read -r req
+job=$(printf '%s\n' "$req" | sed -n 's/.*"job_id":"\([^"]*\)".*/\1/p' | head -n1)
+printf '{"type":"progress","schema_version":1,"job_id":"%s","progress":{"percent":50.0,"stage":"tag","message":"working"}}\n' "$job"
+printf '{"type":"action_result","schema_version":1,"job_id":"%s","result":{"notice":{"message":"Done","tone":"success"},"inspector_sections":[{"title":"Info","rows":[{"key":"Files","value":"1"}]}],"text_blocks":[{"title":"Output","text":"ok","copyable":true}]}}\n' "$job"
+"#;
+        let slow_script = "#!/bin/sh\nIFS= read -r req\nsleep 5\n";
+
+        let manifest = serde_json::json!({
+            "id": "org.photon.runner-ok",
+            "name": "Runner OK",
+            "version": "1.0.0",
+            "entrypoint": "./run-plugin",
+            "hooks": [HOOK_PHOTON_ACTION]
+        })
+        .to_string();
+        write_plugin(&root, "org.photon.runner-ok", &manifest, ok_script);
+
+        let slow_manifest = serde_json::json!({
+            "id": "org.photon.runner-slow",
+            "name": "Runner Slow",
+            "version": "1.0.0",
+            "entrypoint": "./run-plugin",
+            "hooks": [HOOK_PHOTON_ACTION]
+        })
+        .to_string();
+        write_plugin(&root, "org.photon.runner-slow", &slow_manifest, slow_script);
+
+        let registry = PluginRegistry::discover(vec![root.clone()], &[]);
+        let ok_plugin = registry.find("org.photon.runner-ok").unwrap();
+        let slow_plugin = registry.find("org.photon.runner-slow").unwrap();
+
+        let repaints = Arc::new(AtomicUsize::new(0));
+        let repaints_hook = Arc::clone(&repaints);
+        let runner = PluginActionRunner::new(Arc::new(move || {
+            repaints_hook.fetch_add(1, Ordering::Relaxed);
+        }));
+
+        // 1. Happy path with progress + ActionResult + repaint notifications
+        let job = PluginActionJobRequest::invoke_action(
+            "job-ok",
+            ok_plugin,
+            HOOK_PHOTON_ACTION,
+            PluginTargetApp::Manager,
+            "inspect",
+            None,
+            serde_json::json!({}),
+            PluginActionContext::default(),
+        );
+        runner.submit(job).unwrap();
+
+        let mut saw_progress = false;
+        let mut finished = None;
+        for _ in 0..10 {
+            let Some(ev) = runner.recv_timeout(Duration::from_secs(3)) else {
+                break;
+            };
+            match ev {
+                PluginActionEvent::Progress { progress, .. } => {
+                    assert_eq!(progress.percent, 50.0);
+                    saw_progress = true;
+                }
+                PluginActionEvent::Finished { outcome, .. } => {
+                    finished = Some(outcome);
+                    break;
+                }
+            }
+        }
+        assert!(saw_progress);
+        match finished.expect("finished event") {
+            PluginActionOutcome::ActionResult(res) => {
+                assert_eq!(res.notice.as_ref().unwrap().message, "Done");
+                assert_eq!(res.inspector_sections[0].rows[0].value, "1");
+                assert_eq!(res.text_blocks[0].text, "ok");
+            }
+            other => panic!("expected ActionResult, got {other:?}"),
+        }
+        assert!(repaints.load(Ordering::Relaxed) >= 2);
+        assert!(!runner.is_busy());
+
+        // 2. Cooperative cancel
+        let cancel_job = PluginActionJobRequest::invoke_action(
+            "job-cancel",
+            slow_plugin,
+            HOOK_PHOTON_ACTION,
+            PluginTargetApp::Editor,
+            "slow",
+            None,
+            serde_json::json!({}),
+            PluginActionContext::default(),
+        );
+        runner.submit(cancel_job).unwrap();
+        assert!(runner.cancel("job-cancel"));
+        let ev = runner
+            .recv_timeout(Duration::from_secs(3))
+            .expect("cancel finished");
+        assert_eq!(
+            ev,
+            PluginActionEvent::Finished {
+                job_id: "job-cancel".to_owned(),
+                plugin_id: "org.photon.runner-slow".to_owned(),
+                outcome: PluginActionOutcome::Cancelled,
+            }
+        );
+
+        // 3. Timeout
+        let timeout_job = PluginActionJobRequest::invoke_action(
+            "job-timeout",
+            slow_plugin,
+            HOOK_PHOTON_ACTION,
+            PluginTargetApp::Viewer,
+            "hang",
+            None,
+            serde_json::json!({}),
+            PluginActionContext::default(),
+        )
+        .with_timeout(Duration::from_millis(200));
+        runner.submit(timeout_job).unwrap();
+        let ev = runner
+            .recv_timeout(Duration::from_secs(3))
+            .expect("timeout finished");
+        match ev {
+            PluginActionEvent::Finished {
+                outcome: PluginActionOutcome::Failed { code, .. },
+                ..
+            } => assert_eq!(code, "job_timeout"),
+            other => panic!("expected job_timeout failure, got {other:?}"),
+        }
+
+        runner.shutdown();
         let _ = std::fs::remove_dir_all(&root);
     }
 }

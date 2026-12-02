@@ -6,7 +6,8 @@ pub mod plugin;
 
 pub use config::{
     CommonAppearanceConfig, ConfigAntiAliasingMode, ConfigFontChoice, ConfigThemeMode,
-    IoModeSetting, QuickSlotKind, sanitize_quick_actions,
+    ExtensibleQuickActionId, IoModeSetting, PLUGIN_QUICK_SLOT_PREFIX, QuickSlotKind,
+    QuickSlotToken, sanitize_extensible_quick_actions, sanitize_quick_actions,
 };
 
 use std::collections::BTreeMap;

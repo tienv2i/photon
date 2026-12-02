@@ -169,6 +169,82 @@ pub fn distribute_spring_width<A>(available_w: f32, fixed_w: f32, slots: &[Toolb
     }
 }
 
+/// Indexed representation of non-`Copy` toolbar entries (e.g., mixed built-in and
+/// `"plugin:<plugin_id>:<action_id>"` tokens) mapped onto `usize` indices so callers
+/// can run [`build_toolbar_slots`] and [`resolve_overflow_with_priority`] uniformly.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexedToolbarEntries<'a, T> {
+    pub tokens: Vec<&'a T>,
+    pub entries: Vec<ToolbarEntry<usize>>,
+}
+
+/// Map an arbitrary slice of `ToolbarEntry<T>` (where `T: PartialEq` does not need to be `Copy`)
+/// into deduplicated token references and `ToolbarEntry<usize>` indices.
+pub fn index_toolbar_entries<T: PartialEq>(
+    entries: &[ToolbarEntry<T>],
+) -> IndexedToolbarEntries<'_, T> {
+    let mut tokens: Vec<&T> = Vec::new();
+    let mut indexed: Vec<ToolbarEntry<usize>> = Vec::with_capacity(entries.len());
+    for entry in entries {
+        match entry {
+            ToolbarEntry::Action(token) => {
+                let idx = if let Some(pos) = tokens.iter().position(|t| *t == token) {
+                    pos
+                } else {
+                    tokens.push(token);
+                    tokens.len() - 1
+                };
+                indexed.push(ToolbarEntry::Action(idx));
+            }
+            ToolbarEntry::Separator => indexed.push(ToolbarEntry::Separator),
+            ToolbarEntry::Spring => indexed.push(ToolbarEntry::Spring),
+        }
+    }
+    IndexedToolbarEntries {
+        tokens,
+        entries: indexed,
+    }
+}
+
+/// Priority-aware overflow resolver for non-`Copy` action tokens indexed via [`index_toolbar_entries`].
+/// Returns the `usize` indices into `indexed.tokens` that must demote to the `...` overflow menu.
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_overflow_indexed_with_priority<T: PartialEq>(
+    row_width: f32,
+    right_reserved_w: f32,
+    inter_gap: f32,
+    indexed: &IndexedToolbarEntries<'_, T>,
+    demotion_order: &[T],
+    is_visible: impl Fn(&T) -> bool,
+    is_pinned: impl Fn(&T) -> bool,
+    overflow_btn_side: f32,
+    btn_w: f32,
+    gap: f32,
+    sep_w: f32,
+) -> Vec<usize> {
+    let mut demotion_indices: Vec<usize> = Vec::with_capacity(demotion_order.len());
+    for token in demotion_order {
+        if let Some(idx) = indexed.tokens.iter().position(|t| *t == token)
+            && !demotion_indices.contains(&idx)
+        {
+            demotion_indices.push(idx);
+        }
+    }
+    resolve_overflow_with_priority(
+        row_width,
+        right_reserved_w,
+        inter_gap,
+        &indexed.entries,
+        &demotion_indices,
+        |idx| indexed.tokens.get(idx).is_some_and(|t| is_visible(t)),
+        |idx| indexed.tokens.get(idx).is_some_and(|t| is_pinned(t)),
+        overflow_btn_side,
+        btn_w,
+        gap,
+        sep_w,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -201,5 +277,56 @@ mod tests {
         );
         assert!(demoted.contains(&2));
         assert!(!demoted.contains(&1), "pinned action 1 stays visible first");
+    }
+
+    #[test]
+    fn mixed_builtin_and_plugin_tokens_index_and_demote_cleanly() {
+        let entries = vec![
+            ToolbarEntry::Action("builtin:open".to_owned()),
+            ToolbarEntry::Separator,
+            ToolbarEntry::Action("plugin:org.photon.ocr:panel".to_owned()),
+            ToolbarEntry::Spring,
+            ToolbarEntry::Action("plugin:org.photon.upscale:run".to_owned()),
+            ToolbarEntry::Action("plugin:org.photon.batch:run".to_owned()),
+        ];
+        let indexed = index_toolbar_entries(&entries);
+        assert_eq!(indexed.tokens.len(), 4);
+
+        let demotion_order = vec![
+            "plugin:org.photon.upscale:run".to_owned(),
+            "plugin:org.photon.batch:run".to_owned(),
+            "plugin:org.photon.ocr:panel".to_owned(),
+            "builtin:open".to_owned(),
+        ];
+        let hidden = resolve_overflow_indexed_with_priority(
+            145.0,
+            28.0,
+            8.0,
+            &indexed,
+            &demotion_order,
+            |_| true,
+            |tok| tok == "builtin:open" || tok == "plugin:org.photon.ocr:panel",
+            28.0,
+            28.0,
+            4.0,
+            1.0,
+        );
+        let hidden_tokens: Vec<&str> = hidden
+            .iter()
+            .map(|&idx| indexed.tokens[idx].as_str())
+            .collect();
+        assert_eq!(
+            hidden_tokens,
+            vec![
+                "plugin:org.photon.upscale:run",
+                "plugin:org.photon.batch:run",
+            ]
+        );
+
+        let slots = build_toolbar_slots(&indexed.entries, &hidden);
+        assert_eq!(
+            slots,
+            vec![ToolbarSlot::Group(vec![0]), ToolbarSlot::Group(vec![1])]
+        );
     }
 }

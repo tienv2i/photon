@@ -28,15 +28,16 @@ pub use comp_dir_scan::browser::format_bytes;
 pub use dialogs::{
     ClipboardService, ColorPickerOutcome, CompanionAppLaunchSpec, CompanionLaunchMode,
     DialogAction, DialogFooterButton, DialogFooterOutcome, DialogFooterSpec, FileFilterSpec,
-    MenubarItemSpec, MenubarOutcome, ModalDialogOptions, ModalFooterOutcome, PendingDialog,
-    PopupMenuEntry, PopupMenuItem, PopupMenuOptions, PopupMenuOutcome, SettingsDialogResponse,
-    color_picker_dialog, compute_context_menu_pos, confirm_dialog, copy_file_to_dir,
-    create_folder_safely, delete_file_permanently, dialog_footer, duplicate_file_safely,
-    launch_companion_app, launch_companion_app_with_activation, menubar_row, modal_dialog,
-    modal_dialog_with_footer, modal_dialog_with_footer_opts, move_file_to_dir, move_to_trash,
-    open_externally_system, open_with_system_app_picker, popover_window, popup_menu,
-    popup_menu_with_options, popup_menu_with_rects, rename_path_safely, reveal_in_file_manager,
-    settings_dialog,
+    MenubarItemSpec, MenubarOutcome, ModalDialogOptions, ModalFooterOutcome, OwnedPopupMenuEntry,
+    OwnedPopupMenuItem, OwnedSegmentOption, PendingDialog, PopupMenuEntry, PopupMenuItem,
+    PopupMenuOptions, PopupMenuOutcome, SettingsDialogResponse, color_picker_dialog,
+    compute_context_menu_pos, confirm_dialog, copy_file_to_dir, create_folder_safely,
+    delete_file_permanently, dialog_footer, duplicate_file_safely, launch_companion_app,
+    launch_companion_app_with_activation, menubar_row, modal_dialog, modal_dialog_with_footer,
+    modal_dialog_with_footer_opts, move_file_to_dir, move_to_trash, open_externally_system,
+    open_with_system_app_picker, owned_popup_menu, owned_popup_menu_with_options,
+    owned_popup_menu_with_rects, popover_window, popup_menu, popup_menu_with_options,
+    popup_menu_with_rects, rename_path_safely, reveal_in_file_manager, settings_dialog,
 };
 pub use dpi::{
     DesktopEnvironment, DpiController, FONT_SCALE_PCT_MAX, FONT_SCALE_PCT_MIN, PlatformDpiProbe,
@@ -50,12 +51,14 @@ pub use fonts::{
 pub use icons::{Icon, paint_icon, set_use_svg_icons, use_svg_icons};
 pub use plugin_ui::{
     PluginAvailabilityBadge, PluginCatalogEntry, PluginCatalogRowOutcome, PluginJobProgress,
-    PluginJobProgressOutcome, PluginManagementEntry, PluginModelDownloadState, PluginModelUiItem,
-    PluginParamField, PluginParamKind, PluginResultCardOutcome, PluginResultLine,
-    PluginSettingsModalOutcome, PluginsTabControllerOutcome, PluginsTabOutcome, param_control,
+    PluginJobProgressOutcome, PluginKvSectionView, PluginManagementEntry, PluginModelDownloadState,
+    PluginModelUiItem, PluginPanelActionView, PluginPanelOutcome, PluginPanelRegionToolView,
+    PluginPanelSemanticItem, PluginPanelViewModel, PluginParamField, PluginParamKind,
+    PluginRegionItemView, PluginResultCardOutcome, PluginResultLine, PluginSettingsModalOutcome,
+    PluginTextBlockView, PluginsTabControllerOutcome, PluginsTabOutcome, param_control,
     param_widget_id, plugin_catalog_row, plugin_job_progress_row, plugin_result_card,
     plugin_settings_dialog, plugins_management_section, render_plugin_detail_modal_step,
-    render_plugins_tab_step, request_open_plugin_settings_modal,
+    render_plugin_panel_body, render_plugins_tab_step, request_open_plugin_settings_modal,
 };
 pub use settings_shared::{
     AppearanceSectionOptions, AppearanceSectionOutcome, CommonUiPrefs, CompanionAppField,
@@ -83,8 +86,9 @@ pub use theme::{
     apply_anti_aliasing,
 };
 pub use toolbar_layout::{
-    ToolbarEntry, ToolbarSlot, build_toolbar_slots, distribute_spring_width,
-    measure_fixed_slots_width, resolve_overflow_with_priority,
+    IndexedToolbarEntries, ToolbarEntry, ToolbarSlot, build_toolbar_slots, distribute_spring_width,
+    index_toolbar_entries, measure_fixed_slots_width, resolve_overflow_indexed_with_priority,
+    resolve_overflow_with_priority,
 };
 pub use widgets::{
     BannerKind, BreadcrumbOutcome, ButtonVariant, ColorDropdownOutcome, ColorPresetOption,

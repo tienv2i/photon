@@ -377,6 +377,39 @@ impl Icon {
             }
         }
     }
+
+    /// Resolve a declarative manifest/UI icon token into a built-in vector [`Icon`].
+    pub fn from_token(token: &str) -> Option<Self> {
+        match token.trim().to_ascii_lowercase().as_str() {
+            "info" => Some(Self::Info),
+            "search" => Some(Self::Search),
+            "sliders" => Some(Self::Sliders),
+            "settings" => Some(Self::Settings),
+            "color_tune" | "sparkles" => Some(Self::ColorTune),
+            "edit" => Some(Self::Edit),
+            "layers" => Some(Self::Layers),
+            "star" => Some(Self::Star),
+            "select_rect" => Some(Self::SelectRect),
+            "crop" => Some(Self::Crop),
+            "brush" => Some(Self::Brush),
+            "eraser" => Some(Self::Eraser),
+            "text" => Some(Self::Text),
+            "shape" => Some(Self::Shape),
+            "gradient" => Some(Self::Gradient),
+            "export" => Some(Self::Export),
+            "external_open" => Some(Self::ExternalOpen),
+            "eye" => Some(Self::Eye),
+            "eye_off" => Some(Self::EyeOff),
+            "refresh" => Some(Self::Refresh),
+            "copy" => Some(Self::Copy),
+            "folder" => Some(Self::Folder),
+            "image" => Some(Self::ImageFile),
+            "hand" => Some(Self::Hand),
+            "trash" => Some(Self::Trash),
+            "plus" => Some(Self::Plus),
+            _ => None,
+        }
+    }
 }
 
 fn svg_icon_pref_id() -> Id {
@@ -2124,5 +2157,39 @@ mod tests {
             }
         });
         out.textures_delta.clear();
+    }
+
+    #[test]
+    fn from_token_maps_declarative_icon_names() {
+        let cases = [
+            ("info", Icon::Info),
+            ("search", Icon::Search),
+            ("sliders", Icon::Sliders),
+            ("settings", Icon::Settings),
+            ("color_tune", Icon::ColorTune),
+            ("sparkles", Icon::ColorTune),
+            ("edit", Icon::Edit),
+            ("layers", Icon::Layers),
+            ("star", Icon::Star),
+            ("select_rect", Icon::SelectRect),
+            ("crop", Icon::Crop),
+            ("brush", Icon::Brush),
+            ("eraser", Icon::Eraser),
+            ("text", Icon::Text),
+            ("shape", Icon::Shape),
+            ("gradient", Icon::Gradient),
+            ("export", Icon::Export),
+            ("external_open", Icon::ExternalOpen),
+            ("eye", Icon::Eye),
+            ("refresh", Icon::Refresh),
+            ("copy", Icon::Copy),
+            ("folder", Icon::Folder),
+            ("image", Icon::ImageFile),
+        ];
+        for (token, expected) in cases {
+            assert_eq!(Icon::from_token(token), Some(expected), "token={token}");
+        }
+        assert_eq!(Icon::from_token("  SPARKLES "), Some(Icon::ColorTune));
+        assert_eq!(Icon::from_token("unknown_icon_token"), None);
     }
 }

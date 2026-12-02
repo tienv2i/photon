@@ -1107,6 +1107,189 @@ pub enum PopupMenuEntry<'a> {
     Separator,
 }
 
+/// Owned item descriptor rendered inside [`owned_popup_menu_with_options`], allowing apps to
+/// dynamically merge built-in items and plugin-contributed items without lifetime constraints.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnedPopupMenuItem {
+    pub id: String,
+    pub label: String,
+    pub shortcut: String,
+    pub icon: Option<Icon>,
+    pub enabled: bool,
+    pub danger: bool,
+    pub active: bool,
+}
+
+impl OwnedPopupMenuItem {
+    pub fn new(id: impl Into<String>, label: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            label: label.into(),
+            shortcut: String::new(),
+            icon: None,
+            enabled: true,
+            danger: false,
+            active: false,
+        }
+    }
+
+    pub fn with_shortcut(mut self, shortcut: impl Into<String>) -> Self {
+        self.shortcut = shortcut.into();
+        self
+    }
+
+    pub fn with_icon(mut self, icon: Option<Icon>) -> Self {
+        self.icon = icon;
+        self
+    }
+
+    pub fn with_enabled(mut self, enabled: bool) -> Self {
+        self.enabled = enabled;
+        self
+    }
+
+    pub fn with_danger(mut self, danger: bool) -> Self {
+        self.danger = danger;
+        self
+    }
+
+    pub fn with_active(mut self, active: bool) -> Self {
+        self.active = active;
+        self
+    }
+
+    pub fn as_borrowed(&self) -> PopupMenuItem<'_> {
+        PopupMenuItem {
+            id: &self.id,
+            label: &self.label,
+            shortcut: &self.shortcut,
+            icon: self.icon,
+            enabled: self.enabled,
+            danger: self.danger,
+            active: self.active,
+        }
+    }
+}
+
+impl From<PopupMenuItem<'_>> for OwnedPopupMenuItem {
+    fn from(item: PopupMenuItem<'_>) -> Self {
+        Self {
+            id: item.id.to_owned(),
+            label: item.label.to_owned(),
+            shortcut: item.shortcut.to_owned(),
+            icon: item.icon,
+            enabled: item.enabled,
+            danger: item.danger,
+            active: item.active,
+        }
+    }
+}
+
+/// Owned segment option for [`OwnedPopupMenuEntry::Segmented`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnedSegmentOption {
+    pub id: String,
+    pub label: String,
+    pub icon: Option<Icon>,
+    pub tooltip: String,
+}
+
+impl From<SegmentOption<'_>> for OwnedSegmentOption {
+    fn from(opt: SegmentOption<'_>) -> Self {
+        Self {
+            id: opt.id.to_owned(),
+            label: opt.label.to_owned(),
+            icon: opt.icon,
+            tooltip: opt.tooltip.to_owned(),
+        }
+    }
+}
+
+/// Owned entry in an [`owned_popup_menu_with_options`] list (supports dynamic merging of
+/// built-in entries and plugin-contributed items/submenus).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OwnedPopupMenuEntry {
+    Item(OwnedPopupMenuItem),
+    Submenu {
+        id: String,
+        label: String,
+        icon: Option<Icon>,
+        enabled: bool,
+        items: Vec<OwnedPopupMenuEntry>,
+    },
+    Segmented {
+        items: Vec<OwnedSegmentOption>,
+        selected: usize,
+    },
+    Separator,
+}
+
+impl OwnedPopupMenuEntry {
+    pub fn item(item: OwnedPopupMenuItem) -> Self {
+        Self::Item(item)
+    }
+
+    pub fn submenu(
+        id: impl Into<String>,
+        label: impl Into<String>,
+        icon: Option<Icon>,
+        enabled: bool,
+        items: Vec<OwnedPopupMenuEntry>,
+    ) -> Self {
+        Self::Submenu {
+            id: id.into(),
+            label: label.into(),
+            icon,
+            enabled,
+            items,
+        }
+    }
+
+    pub fn segmented(items: Vec<OwnedSegmentOption>, selected: usize) -> Self {
+        Self::Segmented { items, selected }
+    }
+
+    pub fn separator() -> Self {
+        Self::Separator
+    }
+}
+
+impl From<&PopupMenuEntry<'_>> for OwnedPopupMenuEntry {
+    fn from(entry: &PopupMenuEntry<'_>) -> Self {
+        match entry {
+            PopupMenuEntry::Item(it) => Self::Item((*it).into()),
+            PopupMenuEntry::Submenu {
+                id,
+                label,
+                icon,
+                enabled,
+                items,
+            } => Self::Submenu {
+                id: (*id).to_owned(),
+                label: (*label).to_owned(),
+                icon: *icon,
+                enabled: *enabled,
+                items: items.iter().map(Self::from).collect(),
+            },
+            PopupMenuEntry::Segmented { items, selected } => Self::Segmented {
+                items: items
+                    .iter()
+                    .copied()
+                    .map(OwnedSegmentOption::from)
+                    .collect(),
+                selected: *selected,
+            },
+            PopupMenuEntry::Separator => Self::Separator,
+        }
+    }
+}
+
+impl From<PopupMenuEntry<'_>> for OwnedPopupMenuEntry {
+    fn from(entry: PopupMenuEntry<'_>) -> Self {
+        Self::from(&entry)
+    }
+}
+
 /// Compute edge-aware popup top-left coordinates within `viewport_rect` so menus invoked
 /// near right/bottom window edges flip cleanly inward without clipping off-screen.
 pub fn compute_context_menu_pos(
@@ -1202,6 +1385,175 @@ pub fn popup_menu_with_options(
     id_salt: &str,
     anchor_pos: Pos2,
     entries: &[PopupMenuEntry<'_>],
+    open: &mut bool,
+    options: PopupMenuOptions<'_>,
+) -> PopupMenuOutcome {
+    popup_menu_with_options_impl(
+        ctx,
+        id_salt,
+        anchor_pos,
+        AnyMenuEntries::Borrowed(entries),
+        open,
+        options,
+    )
+}
+
+/// Render an owned popup/context menu built from [`OwnedPopupMenuEntry`] items.
+pub fn owned_popup_menu(
+    ctx: &Context,
+    id_salt: &str,
+    anchor_pos: Pos2,
+    entries: &[OwnedPopupMenuEntry],
+    open: &mut bool,
+) -> Option<String> {
+    owned_popup_menu_with_rects(ctx, id_salt, anchor_pos, entries, open).clicked_id
+}
+
+/// Variant of [`owned_popup_menu`] returning `item_rects` for semantic `ui-tree` tracking.
+pub fn owned_popup_menu_with_rects(
+    ctx: &Context,
+    id_salt: &str,
+    anchor_pos: Pos2,
+    entries: &[OwnedPopupMenuEntry],
+    open: &mut bool,
+) -> PopupMenuOutcome {
+    owned_popup_menu_with_options(
+        ctx,
+        id_salt,
+        anchor_pos,
+        entries,
+        open,
+        PopupMenuOptions::default(),
+    )
+}
+
+/// Full variant of [`owned_popup_menu`] supporting dynamic merging of built-in and plugin
+/// items/submenus while preserving `trigger_rect`, `trailing_check`, `stay_open_ids`, and `item_rects`.
+pub fn owned_popup_menu_with_options(
+    ctx: &Context,
+    id_salt: &str,
+    anchor_pos: Pos2,
+    entries: &[OwnedPopupMenuEntry],
+    open: &mut bool,
+    options: PopupMenuOptions<'_>,
+) -> PopupMenuOutcome {
+    popup_menu_with_options_impl(
+        ctx,
+        id_salt,
+        anchor_pos,
+        AnyMenuEntries::Owned(entries),
+        open,
+        options,
+    )
+}
+
+#[derive(Clone, Copy)]
+enum AnyMenuEntries<'a> {
+    Borrowed(&'a [PopupMenuEntry<'a>]),
+    Owned(&'a [OwnedPopupMenuEntry]),
+}
+
+#[derive(Clone, Copy)]
+enum SegmentSource<'a> {
+    Borrowed(&'a [SegmentOption<'a>]),
+    Owned(&'a [OwnedSegmentOption]),
+}
+
+impl SegmentSource<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Borrowed(s) => s.len(),
+            Self::Owned(s) => s.len(),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum AnyMenuEntry<'a> {
+    Item(PopupMenuItem<'a>),
+    Submenu {
+        id: &'a str,
+        label: &'a str,
+        icon: Option<Icon>,
+        enabled: bool,
+        items: AnyMenuEntries<'a>,
+    },
+    Segmented {
+        items: SegmentSource<'a>,
+        selected: usize,
+    },
+    Separator,
+}
+
+impl<'a> AnyMenuEntries<'a> {
+    fn iter(self) -> impl Iterator<Item = AnyMenuEntry<'a>> {
+        enum Iter<'a> {
+            Borrowed(std::slice::Iter<'a, PopupMenuEntry<'a>>),
+            Owned(std::slice::Iter<'a, OwnedPopupMenuEntry>),
+        }
+        impl<'a> Iterator for Iter<'a> {
+            type Item = AnyMenuEntry<'a>;
+            fn next(&mut self) -> Option<Self::Item> {
+                match self {
+                    Self::Borrowed(it) => it.next().map(|entry| match entry {
+                        PopupMenuEntry::Item(item) => AnyMenuEntry::Item(*item),
+                        PopupMenuEntry::Submenu {
+                            id,
+                            label,
+                            icon,
+                            enabled,
+                            items,
+                        } => AnyMenuEntry::Submenu {
+                            id,
+                            label,
+                            icon: *icon,
+                            enabled: *enabled,
+                            items: AnyMenuEntries::Borrowed(items),
+                        },
+                        PopupMenuEntry::Segmented { items, selected } => AnyMenuEntry::Segmented {
+                            items: SegmentSource::Borrowed(items),
+                            selected: *selected,
+                        },
+                        PopupMenuEntry::Separator => AnyMenuEntry::Separator,
+                    }),
+                    Self::Owned(it) => it.next().map(|entry| match entry {
+                        OwnedPopupMenuEntry::Item(item) => AnyMenuEntry::Item(item.as_borrowed()),
+                        OwnedPopupMenuEntry::Submenu {
+                            id,
+                            label,
+                            icon,
+                            enabled,
+                            items,
+                        } => AnyMenuEntry::Submenu {
+                            id: id.as_str(),
+                            label: label.as_str(),
+                            icon: *icon,
+                            enabled: *enabled,
+                            items: AnyMenuEntries::Owned(items.as_slice()),
+                        },
+                        OwnedPopupMenuEntry::Segmented { items, selected } => {
+                            AnyMenuEntry::Segmented {
+                                items: SegmentSource::Owned(items.as_slice()),
+                                selected: *selected,
+                            }
+                        }
+                        OwnedPopupMenuEntry::Separator => AnyMenuEntry::Separator,
+                    }),
+                }
+            }
+        }
+        match self {
+            Self::Borrowed(s) => Iter::Borrowed(s.iter()),
+            Self::Owned(s) => Iter::Owned(s.iter()),
+        }
+    }
+}
+
+fn popup_menu_with_options_impl(
+    ctx: &Context,
+    id_salt: &str,
+    anchor_pos: Pos2,
+    entries: AnyMenuEntries<'_>,
     open: &mut bool,
     options: PopupMenuOptions<'_>,
 ) -> PopupMenuOutcome {
@@ -1310,7 +1662,7 @@ fn render_popup_menu_panel<'a>(
     ctx: &Context,
     id_salt: &str,
     anchor_pos: Pos2,
-    entries: &'a [PopupMenuEntry<'a>],
+    entries: AnyMenuEntries<'a>,
     options: PopupMenuOptions<'_>,
     prev_sub_id: Option<&str>,
     ptr_in_prev_sub: bool,
@@ -1318,7 +1670,7 @@ fn render_popup_menu_panel<'a>(
 ) -> (
     PopupMenuOutcome,
     Rect,
-    Option<(String, Rect, &'a [PopupMenuEntry<'a>])>,
+    Option<(String, Rect, AnyMenuEntries<'a>)>,
 ) {
     let pal = active_palette(ctx);
     let viewport = ctx.content_rect();
@@ -1338,9 +1690,9 @@ fn render_popup_menu_panel<'a>(
         let mut lw = 80.0_f32;
         let mut sw = 0.0_f32;
         let mut h = 0.0_f32;
-        for e in entries {
+        for e in entries.iter() {
             match e {
-                PopupMenuEntry::Item(it) => {
+                AnyMenuEntry::Item(it) => {
                     h += row_h;
                     let gl = fonts.layout_no_wrap(
                         it.label.to_owned(),
@@ -1357,20 +1709,17 @@ fn render_popup_menu_panel<'a>(
                         sw = sw.max(gs.size().x);
                     }
                 }
-                PopupMenuEntry::Submenu { label, .. } => {
+                AnyMenuEntry::Submenu { label, .. } => {
                     h += row_h;
-                    let gl = fonts.layout_no_wrap(
-                        (*label).to_owned(),
-                        font_id.clone(),
-                        pal.text_primary,
-                    );
+                    let gl =
+                        fonts.layout_no_wrap(label.to_owned(), font_id.clone(), pal.text_primary);
                     lw = lw.max(gl.size().x + 14.0);
                     sw = sw.max(12.0);
                 }
-                PopupMenuEntry::Separator => {
+                AnyMenuEntry::Separator => {
                     h += sep_h;
                 }
-                PopupMenuEntry::Segmented { items, .. } => {
+                AnyMenuEntry::Segmented { items, .. } => {
                     h += row_h + 4.0;
                     let est_seg_w = (items.len() as f32) * 58.0;
                     lw = lw.max(est_seg_w);
@@ -1443,13 +1792,13 @@ fn render_popup_menu_panel<'a>(
 
     let mut clicked_id: Option<String> = None;
     let mut item_rects: Vec<(String, Rect)> = Vec::new();
-    let mut next_sub: Option<(String, Rect, &'a [PopupMenuEntry<'a>])> = None;
+    let mut next_sub: Option<(String, Rect, AnyMenuEntries<'a>)> = None;
     let mut hovered_other_row = false;
 
     let render_menu_body = |ui: &mut Ui,
                             clicked_id: &mut Option<String>,
                             item_rects: &mut Vec<(String, Rect)>,
-                            next_sub: &mut Option<(String, Rect, &'a [PopupMenuEntry<'a>])>,
+                            next_sub: &mut Option<(String, Rect, AnyMenuEntries<'a>)>,
                             hovered_other_row: &mut bool| {
         Frame::NONE
             .inner_margin(Margin {
@@ -1461,9 +1810,9 @@ fn render_popup_menu_panel<'a>(
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 let row_w = (inner_content_w - scroll_right_pad - 2.0).max(110.0);
-                for entry in entries {
+                for entry in entries.iter() {
                     match entry {
-                        PopupMenuEntry::Separator => {
+                        AnyMenuEntry::Separator => {
                             let (sep_rect, _) =
                                 ui.allocate_exact_size(Vec2::new(row_w, sep_h), Sense::hover());
                             let y = sep_rect.center().y;
@@ -1475,25 +1824,25 @@ fn render_popup_menu_panel<'a>(
                                 Stroke::new(1.0, pal.border),
                             );
                         }
-                        PopupMenuEntry::Submenu {
+                        AnyMenuEntry::Submenu {
                             id,
                             label,
                             icon,
                             enabled,
                             items,
                         } => {
-                            let sense = if *enabled {
+                            let sense = if enabled {
                                 Sense::click()
                             } else {
                                 Sense::hover()
                             };
                             let (row_rect, resp) =
                                 ui.allocate_exact_size(Vec2::new(row_w, row_h), sense);
-                            item_rects.push(((*id).to_owned(), row_rect));
-                            let is_open_sub = prev_sub_id == Some(*id);
-                            let hovered = *enabled && (resp.hovered() || resp.clicked());
+                            item_rects.push((id.to_owned(), row_rect));
+                            let is_open_sub = prev_sub_id == Some(id);
+                            let hovered = enabled && (resp.hovered() || resp.clicked());
                             if hovered || (is_open_sub && ptr_in_prev_sub) {
-                                *next_sub = Some(((*id).to_owned(), row_rect, *items));
+                                *next_sub = Some((id.to_owned(), row_rect, items));
                             }
                             if hovered || (is_open_sub && next_sub.is_some()) {
                                 ui.painter().rect_filled(
@@ -1502,7 +1851,7 @@ fn render_popup_menu_panel<'a>(
                                     pal.bg_hover,
                                 );
                             }
-                            let fg = if !*enabled {
+                            let fg = if !enabled {
                                 pal.text_muted.gamma_multiply(0.55)
                             } else if hovered || is_open_sub {
                                 pal.text_primary
@@ -1515,13 +1864,13 @@ fn render_popup_menu_panel<'a>(
                                     Pos2::new(x, row_rect.center().y - 7.0),
                                     Vec2::splat(14.0),
                                 );
-                                paint_icon(ui.painter(), ic_rect, *ic, fg);
+                                paint_icon(ui.painter(), ic_rect, ic, fg);
                             }
                             x += 20.0;
                             ui.painter().text(
                                 Pos2::new(x, row_rect.center().y),
                                 Align2::LEFT_CENTER,
-                                *label,
+                                label,
                                 font_id.clone(),
                                 fg,
                             );
@@ -1533,7 +1882,7 @@ fn render_popup_menu_panel<'a>(
                                 fg,
                             );
                         }
-                        PopupMenuEntry::Item(it) => {
+                        AnyMenuEntry::Item(it) => {
                             let sense = if it.enabled {
                                 Sense::click()
                             } else {
@@ -1621,7 +1970,7 @@ fn render_popup_menu_panel<'a>(
                                 *clicked_id = Some(it.id.to_owned());
                             }
                         }
-                        PopupMenuEntry::Segmented { items, selected } => {
+                        AnyMenuEntry::Segmented { items, selected } => {
                             let pad_x = 4.0;
                             let seg_w = (row_w - pad_x * 2.0).max(120.0);
                             ui.allocate_ui_with_layout(
@@ -1629,13 +1978,30 @@ fn render_popup_menu_panel<'a>(
                                 egui::Layout::left_to_right(egui::Align::Center),
                                 |ui| {
                                     ui.add_space(pad_x);
-                                    let out =
-                                        segmented_control_sized(ui, items, *selected, seg_w, 24.0);
-                                    for (opt, &r) in items.iter().zip(out.item_rects.iter()) {
+                                    let owned_borrowed: Vec<SegmentOption<'_>> = match items {
+                                        SegmentSource::Borrowed(_) => Vec::new(),
+                                        SegmentSource::Owned(slice) => slice
+                                            .iter()
+                                            .map(|opt| SegmentOption {
+                                                id: &opt.id,
+                                                label: &opt.label,
+                                                icon: opt.icon,
+                                                tooltip: &opt.tooltip,
+                                            })
+                                            .collect(),
+                                    };
+                                    let seg_slice: &[SegmentOption<'_>] = match items {
+                                        SegmentSource::Borrowed(slice) => slice,
+                                        SegmentSource::Owned(_) => &owned_borrowed,
+                                    };
+                                    let out = segmented_control_sized(
+                                        ui, seg_slice, selected, seg_w, 24.0,
+                                    );
+                                    for (opt, &r) in seg_slice.iter().zip(out.item_rects.iter()) {
                                         item_rects.push((opt.id.to_owned(), r));
                                     }
                                     if let Some(c_idx) = out.clicked_index
-                                        && let Some(opt) = items.get(c_idx)
+                                        && let Some(opt) = seg_slice.get(c_idx)
                                     {
                                         *clicked_id = Some(opt.id.to_owned());
                                     }
@@ -1688,17 +2054,17 @@ fn render_popup_menu_panel<'a>(
         && let Some(pid) = prev_sub_id
     {
         // Keep open submenu alive while moving pointer from trigger row into submenu.
-        for entry in entries {
-            if let PopupMenuEntry::Submenu {
+        for entry in entries.iter() {
+            if let AnyMenuEntry::Submenu {
                 id,
                 enabled: true,
                 items,
                 ..
             } = entry
-                && *id == pid
+                && id == pid
                 && let Some((_, rect)) = item_rects.iter().find(|(rid, _)| rid == id)
             {
-                next_sub = Some(((*id).to_owned(), *rect, *items));
+                next_sub = Some((id.to_owned(), *rect, items));
                 break;
             }
         }
@@ -2850,5 +3216,77 @@ mod tests {
         let r3 = render("Print Image", true);
         assert!(r3.is_none());
         assert!(!open);
+    }
+
+    #[test]
+    fn owned_popup_menu_merges_builtin_and_plugin_items_with_rects() {
+        let ctx = Context::default();
+        install_builtin_noto(&ctx);
+        let viewport = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0));
+        let trigger_rect = Rect::from_min_size(Pos2::new(740.0, 8.0), Vec2::new(28.0, 28.0));
+        let mut open = true;
+        let plugin_id = "org.photon.ocr".to_owned();
+        let mut entries = vec![
+            OwnedPopupMenuEntry::from(&PopupMenuEntry::Item(PopupMenuItem {
+                id: "builtin-toggle",
+                label: "Built-in Option",
+                shortcut: "O",
+                icon: Some(Icon::Sliders),
+                enabled: true,
+                danger: false,
+                active: true,
+            })),
+            OwnedPopupMenuEntry::separator(),
+            OwnedPopupMenuEntry::submenu(
+                format!("plugin:{plugin_id}:sub"),
+                "Plugin Actions",
+                Some(Icon::ColorTune),
+                true,
+                vec![OwnedPopupMenuEntry::item(
+                    OwnedPopupMenuItem::new(format!("plugin:{plugin_id}:run"), "Run Plugin")
+                        .with_icon(Some(Icon::Edit)),
+                )],
+            ),
+        ];
+        entries.push(OwnedPopupMenuEntry::item(
+            OwnedPopupMenuItem::new(format!("plugin:{plugin_id}:opt"), "Dynamic Toggle")
+                .with_active(true),
+        ));
+
+        let mut outcome = PopupMenuOutcome::default();
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(viewport),
+                ..Default::default()
+            },
+            |ui| {
+                outcome = owned_popup_menu_with_options(
+                    ui.ctx(),
+                    "owned-popup-test",
+                    Pos2::new(740.0, 40.0),
+                    &entries,
+                    &mut open,
+                    PopupMenuOptions {
+                        trigger_rect: Some(trigger_rect),
+                        trailing_check: true,
+                        stay_open_ids: &[],
+                    },
+                );
+            },
+        );
+        out.textures_delta.clear();
+        assert!(open);
+        assert!(
+            outcome
+                .item_rects
+                .iter()
+                .any(|(id, r)| id == "builtin-toggle" && r.width() > 40.0)
+        );
+        assert!(
+            outcome
+                .item_rects
+                .iter()
+                .any(|(id, r)| id == "plugin:org.photon.ocr:opt" && r.width() > 40.0)
+        );
     }
 }

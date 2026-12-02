@@ -13,10 +13,12 @@ use egui::{
 use crate::dialogs::{DialogAction, DialogFooterSpec, dialog_footer};
 use crate::format_bytes;
 use crate::icons::Icon;
+use crate::sidebar::sidebar_spring;
 use crate::theme::{DesignTokens, active_palette};
 use crate::widgets::{
-    ButtonVariant, InlineNoticeTone, SegmentOption, button, inline_notice_banner, section_heading,
-    segmented_control_sized, setting_row, setting_toggle_row, toggle_switch, truncated_label,
+    ButtonVariant, InlineNoticeTone, SegmentOption, button, inline_notice_banner, key_value_row,
+    section_heading, segmented_control_sized, setting_row, setting_toggle_row, toggle_switch,
+    toolbar_icon_button, truncated_label,
 };
 
 // ---------------------------------------------------------------------------
@@ -1191,6 +1193,918 @@ pub fn render_plugins_tab_step(
     });
 }
 
+// ---------------------------------------------------------------------------
+// Generic Declarative Plugin Sidebar Panel View-Models & Renderer (L2)
+// ---------------------------------------------------------------------------
+
+/// Action button descriptor rendered inside [`render_plugin_panel_body`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginPanelActionView {
+    pub id: String,
+    pub label: String,
+    pub icon: Option<Icon>,
+    pub primary: bool,
+    pub enabled: bool,
+}
+
+/// Key-value metadata section rendered with [`key_value_row`] inside [`render_plugin_panel_body`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PluginKvSectionView {
+    pub title: String,
+    pub rows: Vec<(String, String)>,
+}
+
+/// Scrollable text output block rendered inside [`render_plugin_panel_body`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PluginTextBlockView {
+    pub title: String,
+    pub text: String,
+    pub copyable: bool,
+}
+
+/// One selectable/toggleable region entry inside [`PluginPanelRegionToolView`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PluginRegionItemView {
+    pub id: String,
+    pub label: String,
+    pub preview: String,
+    pub selected: bool,
+    pub visible: bool,
+}
+
+/// Generic region-tool state for plugins that operate on canvas regions (e.g., marquee select,
+/// split source/target text pair, and per-region overlay list) without hardcoding any plugin.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PluginPanelRegionToolView {
+    pub enabled: bool,
+    /// `false` = region selection/draw mode, `true` = pointer pan/select mode.
+    pub pointer_mode: bool,
+    pub can_arm: bool,
+    pub status_text: String,
+    pub source_title: String,
+    pub source_meta: String,
+    pub source_text: String,
+    pub source_placeholder: String,
+    pub target_title: String,
+    pub target_meta: String,
+    pub target_text: String,
+    pub target_placeholder: String,
+    pub regions_title: String,
+    pub regions: Vec<PluginRegionItemView>,
+    pub can_retry_selected: bool,
+    pub has_clearable_regions: bool,
+}
+
+/// Pure UI view-model consumed by [`render_plugin_panel_body`].
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PluginPanelViewModel {
+    pub plugin_id: String,
+    pub panel_id: String,
+    pub description: String,
+    pub actions: Vec<PluginPanelActionView>,
+    pub active_job: Option<PluginJobProgress>,
+    pub notice: Option<(String, InlineNoticeTone)>,
+    pub kv_sections: Vec<PluginKvSectionView>,
+    pub text_blocks: Vec<PluginTextBlockView>,
+    pub open_paths: Vec<String>,
+    pub region_tool: Option<PluginPanelRegionToolView>,
+}
+
+/// Semantic bounds emitted by [`render_plugin_panel_body`] for `ui-tree` / automation.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PluginPanelSemanticItem {
+    pub id: String,
+    pub role: &'static str,
+    pub label: String,
+    pub rect: Rect,
+    pub enabled: bool,
+    pub selected: bool,
+    pub value: Option<String>,
+}
+
+/// User interactions returned by [`render_plugin_panel_body`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PluginPanelOutcome {
+    pub clicked_action_id: Option<String>,
+    pub cancel_job_clicked: bool,
+    pub open_settings_clicked: bool,
+    pub open_path_clicked: Option<String>,
+    pub copy_text_clicked: Option<String>,
+    pub tool_mode_toggled: Option<bool>,
+    pub region_selected: Option<String>,
+    pub region_toggled_visibility: Option<String>,
+    pub region_retry: Option<String>,
+    pub region_delete: Option<String>,
+    pub region_clear_all: bool,
+}
+
+fn render_panel_text_well(
+    ui: &mut Ui,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    text: &str,
+    placeholder: &str,
+    max_h: f32,
+) {
+    let pal = active_palette(ui.ctx());
+    let well_w = ui.available_width().max(120.0);
+    Frame::NONE
+        .fill(pal.bg_canvas)
+        .stroke(Stroke::new(1.0, pal.border))
+        .corner_radius(CornerRadius::same(DesignTokens::RADIUS_SM))
+        .inner_margin(Margin::same(DesignTokens::SPACE_SM as i8))
+        .show(ui, |ui| {
+            ui.set_width((well_w - DesignTokens::SPACE_SM * 2.0).max(80.0));
+            ui.set_min_height(44.0);
+            egui::ScrollArea::vertical()
+                .id_salt(id_salt)
+                .max_height(max_h)
+                .show(ui, |ui| {
+                    if text.trim().is_empty() {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(placeholder)
+                                    .size(DesignTokens::TEXT_CAPTION)
+                                    .color(pal.text_muted),
+                            )
+                            .wrap(),
+                        );
+                    } else {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(text)
+                                    .size(DesignTokens::TEXT_CONTROL)
+                                    .color(pal.text_primary),
+                            )
+                            .wrap(),
+                        );
+                    }
+                });
+        });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_panel_semantic(
+    semantic_items: &mut Vec<PluginPanelSemanticItem>,
+    id: String,
+    role: &'static str,
+    label: impl Into<String>,
+    resp: &egui::Response,
+    enabled: bool,
+    selected: bool,
+    value: Option<String>,
+) {
+    semantic_items.push(PluginPanelSemanticItem {
+        id,
+        role,
+        label: label.into(),
+        rect: resp.rect,
+        enabled,
+        selected,
+        value,
+    });
+}
+
+/// Render a generic, declarative plugin sidebar panel body obeying all 13 UI rules:
+/// - No nested card frames (flat rows + recessed `bg_canvas` text wells only)
+/// - `DesignTokens::CONTROL_HEIGHT` (`28.0 pt`) interactive controls
+/// - Right-aligned controls and action buttons
+/// - Emits [`PluginPanelSemanticItem`] records for every interactive element
+/// - Ends with [`sidebar_spring`] to absorb remaining vertical space cleanly
+pub fn render_plugin_panel_body(
+    ui: &mut Ui,
+    vm: &PluginPanelViewModel,
+    params: &mut [PluginParamField],
+    semantic_items: &mut Vec<PluginPanelSemanticItem>,
+) -> PluginPanelOutcome {
+    let pal = active_palette(ui.ctx());
+    let mut outcome = PluginPanelOutcome::default();
+    let ctrl_h = DesignTokens::CONTROL_HEIGHT;
+
+    // 1. Top strip: optional Region/Pointer tool strip + Plugin Settings button
+    if let Some(rt) = &vm.region_tool {
+        let row_w = ui.available_width().max(180.0);
+        let right_btn_count = if rt.has_clearable_regions || !rt.regions.is_empty() {
+            2.0
+        } else {
+            1.0
+        };
+        let right_w =
+            ctrl_h * right_btn_count + DesignTokens::SPACE_XS * (right_btn_count - 1.0).max(0.0);
+        let seg_w = (row_w - right_w - DesignTokens::SPACE_SM).clamp(112.0, 210.0);
+
+        ui.allocate_ui_with_layout(
+            Vec2::new(row_w, ctrl_h),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = DesignTokens::SPACE_XS;
+                let seg_opts = [
+                    SegmentOption {
+                        id: "region",
+                        label: "Region",
+                        icon: Some(Icon::SelectRect),
+                        tooltip: "Select region on canvas",
+                    },
+                    SegmentOption {
+                        id: "pointer",
+                        label: "Pointer",
+                        icon: Some(Icon::Hand),
+                        tooltip: "Pan and select existing overlays",
+                    },
+                ];
+                let seg_out = segmented_control_sized(
+                    ui,
+                    &seg_opts,
+                    if rt.pointer_mode { 1 } else { 0 },
+                    seg_w,
+                    ctrl_h,
+                );
+                let region_can_use = rt.enabled && rt.can_arm;
+                if let Some(&rect) = seg_out.item_rects.first() {
+                    semantic_items.push(PluginPanelSemanticItem {
+                        id: format!("plugin-{}-tool-region", vm.panel_id),
+                        role: "button",
+                        label: "Region Tool".to_owned(),
+                        rect,
+                        enabled: region_can_use,
+                        selected: !rt.pointer_mode,
+                        value: Some(if !rt.pointer_mode { "region" } else { "idle" }.to_owned()),
+                    });
+                }
+                if let Some(&rect) = seg_out.item_rects.get(1) {
+                    semantic_items.push(PluginPanelSemanticItem {
+                        id: format!("plugin-{}-tool-pointer", vm.panel_id),
+                        role: "button",
+                        label: "Pointer Tool".to_owned(),
+                        rect,
+                        enabled: true,
+                        selected: rt.pointer_mode,
+                        value: Some(if rt.pointer_mode { "pointer" } else { "idle" }.to_owned()),
+                    });
+                }
+                if let Some(clicked_idx) = seg_out.clicked_index {
+                    match clicked_idx {
+                        0 if region_can_use => outcome.tool_mode_toggled = Some(false),
+                        1 => outcome.tool_mode_toggled = Some(true),
+                        _ => {}
+                    }
+                }
+
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = DesignTokens::SPACE_XS;
+                    let settings_r = toolbar_icon_button(
+                        ui,
+                        Icon::Settings,
+                        false,
+                        true,
+                        "Plugin Settings",
+                        ctrl_h,
+                    );
+                    push_panel_semantic(
+                        semantic_items,
+                        format!("plugin-{}-settings", vm.panel_id),
+                        "button",
+                        "Plugin Settings",
+                        &settings_r,
+                        true,
+                        false,
+                        (!vm.plugin_id.is_empty()).then(|| vm.plugin_id.clone()),
+                    );
+                    if settings_r.clicked() {
+                        outcome.open_settings_clicked = true;
+                    }
+
+                    if rt.has_clearable_regions || !rt.regions.is_empty() {
+                        let clear_r = toolbar_icon_button(
+                            ui,
+                            Icon::Trash,
+                            false,
+                            rt.has_clearable_regions,
+                            "Clear All Regions",
+                            ctrl_h,
+                        );
+                        push_panel_semantic(
+                            semantic_items,
+                            format!("plugin-{}-clear-all", vm.panel_id),
+                            "button",
+                            "Clear All Regions",
+                            &clear_r,
+                            rt.has_clearable_regions,
+                            false,
+                            None,
+                        );
+                        if rt.has_clearable_regions && clear_r.clicked() {
+                            outcome.region_clear_all = true;
+                        }
+                    }
+                });
+            },
+        );
+
+        if !rt.status_text.trim().is_empty() {
+            ui.add_space(DesignTokens::SPACE_XS);
+            truncated_label(
+                ui,
+                RichText::new(&rt.status_text)
+                    .size(DesignTokens::TEXT_CAPTION)
+                    .color(pal.text_muted),
+                ui.available_width(),
+            );
+        }
+        if !vm.description.trim().is_empty() {
+            ui.add_space(DesignTokens::SPACE_XS);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(&vm.description)
+                        .size(DesignTokens::TEXT_CAPTION)
+                        .color(pal.text_secondary),
+                )
+                .wrap(),
+            );
+        }
+    } else {
+        let row_w = ui.available_width().max(120.0);
+        ui.horizontal(|ui| {
+            let desc_w = (row_w - ctrl_h - DesignTokens::SPACE_SM).max(60.0);
+            ui.allocate_ui_with_layout(
+                Vec2::new(desc_w, ctrl_h),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    let text = if !vm.description.trim().is_empty() {
+                        vm.description.as_str()
+                    } else {
+                        "Plugin Parameters & Actions"
+                    };
+                    truncated_label(
+                        ui,
+                        RichText::new(text)
+                            .size(DesignTokens::TEXT_CAPTION)
+                            .color(pal.text_secondary),
+                        desc_w,
+                    );
+                },
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let settings_r =
+                    toolbar_icon_button(ui, Icon::Settings, false, true, "Plugin Settings", ctrl_h);
+                push_panel_semantic(
+                    semantic_items,
+                    format!("plugin-{}-settings", vm.panel_id),
+                    "button",
+                    "Plugin Settings",
+                    &settings_r,
+                    true,
+                    false,
+                    (!vm.plugin_id.is_empty()).then(|| vm.plugin_id.clone()),
+                );
+                if settings_r.clicked() {
+                    outcome.open_settings_clicked = true;
+                }
+            });
+        });
+    }
+
+    // 2. Optional inline notice banner
+    if let Some((msg, tone)) = &vm.notice
+        && !msg.trim().is_empty()
+    {
+        ui.add_space(DesignTokens::SPACE_XS);
+        inline_notice_banner(ui, msg, *tone);
+    }
+
+    // 3. Declarative parameters (`param_control` -> `setting_row` / `setting_toggle_row`)
+    if !params.is_empty() {
+        ui.add_space(DesignTokens::SPACE_SM);
+        ui.separator();
+        ui.add_space(DesignTokens::SPACE_XS);
+        for field in params.iter_mut() {
+            let key = field.key.clone();
+            let label = field.label.clone();
+            let scope = ui.scope(|ui| param_control(ui, &vm.plugin_id, field));
+            semantic_items.push(PluginPanelSemanticItem {
+                id: format!("plugin-param-{}-{}", vm.plugin_id, key),
+                role: "control",
+                label,
+                rect: scope.response.rect,
+                enabled: true,
+                selected: false,
+                value: Some(field.value.clone()),
+            });
+        }
+    }
+
+    // 4. Panel actions (right-aligned, wrapping cleanly on narrow panels)
+    if !vm.actions.is_empty() {
+        ui.add_space(DesignTokens::SPACE_XS);
+        let row_w = ui.available_width().max(120.0);
+        ui.allocate_ui_with_layout(
+            Vec2::new(row_w, ctrl_h),
+            Layout::right_to_left(Align::Center).with_main_wrap(true),
+            |ui| {
+                ui.spacing_mut().item_spacing = Vec2::splat(DesignTokens::SPACE_XS);
+                for act in vm.actions.iter().rev() {
+                    let variant = if act.primary {
+                        ButtonVariant::Primary
+                    } else {
+                        ButtonVariant::Secondary
+                    };
+                    let resp = button(ui, &act.label, act.icon, variant, act.enabled);
+                    push_panel_semantic(
+                        semantic_items,
+                        format!("plugin-{}-action-{}", vm.panel_id, act.id),
+                        "button",
+                        &act.label,
+                        &resp,
+                        act.enabled,
+                        false,
+                        None,
+                    );
+                    if act.enabled && resp.clicked() {
+                        outcome.clicked_action_id = Some(act.id.clone());
+                    }
+                }
+            },
+        );
+    }
+
+    // 5. Active background job progress
+    if let Some(progress) = &vm.active_job {
+        ui.add_space(DesignTokens::SPACE_XS);
+        let job_out = plugin_job_progress_row(ui, progress, true);
+        if job_out.cancel_clicked {
+            outcome.cancel_job_clicked = true;
+        }
+    }
+
+    // 6. Optional Region Tool split source/target text pair + region list
+    if let Some(rt) = &vm.region_tool {
+        ui.add_space(DesignTokens::SPACE_SM);
+        ui.separator();
+        ui.add_space(DesignTokens::SPACE_XS);
+
+        // Source text well
+        let source_title = if rt.source_title.trim().is_empty() {
+            "Original"
+        } else {
+            rt.source_title.as_str()
+        };
+        let row_w = ui.available_width().max(120.0);
+        ui.allocate_ui_with_layout(
+            Vec2::new(row_w, ctrl_h),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.label(
+                    RichText::new(source_title)
+                        .size(DesignTokens::TEXT_CONTROL)
+                        .strong()
+                        .color(pal.text_primary),
+                );
+                if !rt.source_meta.trim().is_empty() {
+                    ui.label(
+                        RichText::new(&rt.source_meta)
+                            .size(DesignTokens::TEXT_CAPTION)
+                            .color(pal.text_muted),
+                    );
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let copy_enabled = !rt.source_text.is_empty();
+                    let copy_r = toolbar_icon_button(
+                        ui,
+                        Icon::Copy,
+                        false,
+                        copy_enabled,
+                        "Copy Text",
+                        ctrl_h,
+                    );
+                    push_panel_semantic(
+                        semantic_items,
+                        format!("plugin-{}-copy-source", vm.panel_id),
+                        "button",
+                        format!("Copy {source_title}"),
+                        &copy_r,
+                        copy_enabled,
+                        false,
+                        None,
+                    );
+                    if copy_enabled && copy_r.clicked() {
+                        outcome.copy_text_clicked = Some(rt.source_text.clone());
+                    }
+                });
+            },
+        );
+        render_panel_text_well(
+            ui,
+            ("plugin_panel_source_well", &vm.plugin_id, &vm.panel_id),
+            &rt.source_text,
+            if rt.source_placeholder.trim().is_empty() {
+                "Select a region on the canvas."
+            } else {
+                rt.source_placeholder.as_str()
+            },
+            84.0,
+        );
+
+        ui.add_space(DesignTokens::SPACE_SM);
+
+        // Target text well
+        let target_title = if rt.target_title.trim().is_empty() {
+            "Translated"
+        } else {
+            rt.target_title.as_str()
+        };
+        let row_w = ui.available_width().max(120.0);
+        ui.allocate_ui_with_layout(
+            Vec2::new(row_w, ctrl_h),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.label(
+                    RichText::new(target_title)
+                        .size(DesignTokens::TEXT_CONTROL)
+                        .strong()
+                        .color(pal.text_primary),
+                );
+                if !rt.target_meta.trim().is_empty() {
+                    ui.label(
+                        RichText::new(&rt.target_meta)
+                            .size(DesignTokens::TEXT_CAPTION)
+                            .color(pal.text_muted),
+                    );
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = DesignTokens::SPACE_XS;
+                    let copy_enabled = !rt.target_text.is_empty();
+                    let copy_r = toolbar_icon_button(
+                        ui,
+                        Icon::Copy,
+                        false,
+                        copy_enabled,
+                        "Copy Output",
+                        ctrl_h,
+                    );
+                    push_panel_semantic(
+                        semantic_items,
+                        format!("plugin-{}-copy-target", vm.panel_id),
+                        "button",
+                        format!("Copy {target_title}"),
+                        &copy_r,
+                        copy_enabled,
+                        false,
+                        None,
+                    );
+                    if copy_enabled && copy_r.clicked() {
+                        outcome.copy_text_clicked = Some(rt.target_text.clone());
+                    }
+
+                    let retry_r = toolbar_icon_button(
+                        ui,
+                        Icon::Refresh,
+                        false,
+                        rt.can_retry_selected,
+                        "Retry Selected Region",
+                        ctrl_h,
+                    );
+                    push_panel_semantic(
+                        semantic_items,
+                        format!("plugin-{}-retry-selected", vm.panel_id),
+                        "button",
+                        "Retry Selected Region",
+                        &retry_r,
+                        rt.can_retry_selected,
+                        false,
+                        None,
+                    );
+                    if rt.can_retry_selected && retry_r.clicked() {
+                        let target_id = rt
+                            .regions
+                            .iter()
+                            .find(|r| r.selected)
+                            .or_else(|| rt.regions.last())
+                            .map(|r| r.id.clone());
+                        outcome.region_retry = target_id;
+                    }
+                });
+            },
+        );
+        render_panel_text_well(
+            ui,
+            ("plugin_panel_target_well", &vm.plugin_id, &vm.panel_id),
+            &rt.target_text,
+            if rt.target_placeholder.trim().is_empty() {
+                "Processed output will appear here."
+            } else {
+                rt.target_placeholder.as_str()
+            },
+            84.0,
+        );
+
+        // Regions list (flat rows, zero nested card frames)
+        ui.add_space(DesignTokens::SPACE_SM);
+        ui.separator();
+        ui.add_space(DesignTokens::SPACE_XS);
+        let regions_title = if rt.regions_title.trim().is_empty() {
+            "Regions"
+        } else {
+            rt.regions_title.as_str()
+        };
+        let row_w = ui.available_width().max(120.0);
+        ui.allocate_ui_with_layout(
+            Vec2::new(row_w, ctrl_h),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                section_heading(ui, regions_title);
+                if !rt.regions.is_empty() {
+                    ui.label(
+                        RichText::new(format!("({})", rt.regions.len()))
+                            .size(DesignTokens::TEXT_CAPTION)
+                            .color(pal.text_muted),
+                    );
+                }
+                if !rt.regions.is_empty() {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let clear_r = button(
+                            ui,
+                            "Clear",
+                            Some(Icon::Trash),
+                            ButtonVariant::Ghost,
+                            rt.has_clearable_regions,
+                        );
+                        push_panel_semantic(
+                            semantic_items,
+                            format!("plugin-{}-clear-regions", vm.panel_id),
+                            "button",
+                            "Clear Regions",
+                            &clear_r,
+                            rt.has_clearable_regions,
+                            false,
+                            None,
+                        );
+                        if rt.has_clearable_regions && clear_r.clicked() {
+                            outcome.region_clear_all = true;
+                        }
+                    });
+                }
+            },
+        );
+
+        if rt.regions.is_empty() {
+            ui.label(
+                RichText::new("No regions drawn yet.")
+                    .size(DesignTokens::TEXT_CAPTION)
+                    .color(pal.text_muted),
+            );
+        } else {
+            egui::ScrollArea::vertical()
+                .id_salt(("plugin_panel_regions", &vm.plugin_id, &vm.panel_id))
+                .max_height(160.0)
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    for (idx, item) in rt.regions.iter().enumerate() {
+                        let item_w = ui.available_width().max(120.0);
+                        let actions_w = ctrl_h * 3.0 + DesignTokens::SPACE_XS * 2.0;
+                        let text_w = (item_w - actions_w - DesignTokens::SPACE_SM).max(56.0);
+                        let row_resp = ui.allocate_ui_with_layout(
+                            Vec2::new(item_w, ctrl_h),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                let row_rect = ui.max_rect();
+                                if item.selected {
+                                    ui.painter().rect_filled(
+                                        row_rect,
+                                        CornerRadius::same(DesignTokens::RADIUS_SM),
+                                        pal.bg_selected,
+                                    );
+                                }
+                                let summary = if item.preview.trim().is_empty() {
+                                    item.label.clone()
+                                } else {
+                                    format!("{} · {}", item.label, item.preview)
+                                };
+                                let select_r = ui
+                                    .allocate_ui_with_layout(
+                                        Vec2::new(text_w, ctrl_h),
+                                        Layout::left_to_right(Align::Center),
+                                        |ui| {
+                                            ui.add_space(DesignTokens::SPACE_XS);
+                                            let lbl = truncated_label(
+                                                ui,
+                                                RichText::new(&summary)
+                                                    .size(DesignTokens::TEXT_CAPTION)
+                                                    .color(if item.selected {
+                                                        pal.text_primary
+                                                    } else {
+                                                        pal.text_secondary
+                                                    }),
+                                                (text_w - DesignTokens::SPACE_XS).max(40.0),
+                                            );
+                                            lbl.interact(Sense::click())
+                                        },
+                                    )
+                                    .inner;
+                                push_panel_semantic(
+                                    semantic_items,
+                                    format!("plugin-{}-region-{}", vm.panel_id, idx + 1),
+                                    "button",
+                                    format!("Select {}", item.label),
+                                    &select_r,
+                                    true,
+                                    item.selected,
+                                    Some(item.id.clone()),
+                                );
+                                if select_r.clicked() {
+                                    outcome.region_selected = Some(item.id.clone());
+                                }
+
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.spacing_mut().item_spacing.x = DesignTokens::SPACE_XS;
+                                    let del_r = toolbar_icon_button(
+                                        ui,
+                                        Icon::Trash,
+                                        false,
+                                        true,
+                                        "Delete Region",
+                                        ctrl_h,
+                                    );
+                                    push_panel_semantic(
+                                        semantic_items,
+                                        format!("plugin-{}-region-delete-{}", vm.panel_id, idx + 1),
+                                        "button",
+                                        format!("Delete {}", item.label),
+                                        &del_r,
+                                        true,
+                                        false,
+                                        Some(item.id.clone()),
+                                    );
+                                    if del_r.clicked() {
+                                        outcome.region_delete = Some(item.id.clone());
+                                    }
+
+                                    let retry_r = toolbar_icon_button(
+                                        ui,
+                                        Icon::Refresh,
+                                        false,
+                                        true,
+                                        "Retry Region",
+                                        ctrl_h,
+                                    );
+                                    push_panel_semantic(
+                                        semantic_items,
+                                        format!("plugin-{}-region-retry-{}", vm.panel_id, idx + 1),
+                                        "button",
+                                        format!("Retry {}", item.label),
+                                        &retry_r,
+                                        true,
+                                        false,
+                                        Some(item.id.clone()),
+                                    );
+                                    if retry_r.clicked() {
+                                        outcome.region_retry = Some(item.id.clone());
+                                    }
+
+                                    let eye_r = toolbar_icon_button(
+                                        ui,
+                                        if item.visible {
+                                            Icon::Eye
+                                        } else {
+                                            Icon::EyeOff
+                                        },
+                                        item.visible,
+                                        true,
+                                        if item.visible {
+                                            "Hide Region Overlay"
+                                        } else {
+                                            "Show Region Overlay"
+                                        },
+                                        ctrl_h,
+                                    );
+                                    push_panel_semantic(
+                                        semantic_items,
+                                        format!("plugin-{}-region-vis-{}", vm.panel_id, idx + 1),
+                                        "button",
+                                        format!("Toggle {} Visibility", item.label),
+                                        &eye_r,
+                                        true,
+                                        item.visible,
+                                        Some(item.id.clone()),
+                                    );
+                                    if eye_r.clicked() {
+                                        outcome.region_toggled_visibility = Some(item.id.clone());
+                                    }
+                                });
+                            },
+                        );
+                        let _ = row_resp;
+                    }
+                });
+        }
+    }
+
+    // 7. Key-value sections
+    for section in &vm.kv_sections {
+        ui.add_space(DesignTokens::SPACE_SM);
+        ui.separator();
+        ui.add_space(DesignTokens::SPACE_XS);
+        if !section.title.trim().is_empty() {
+            section_heading(ui, &section.title);
+            ui.add_space(DesignTokens::SPACE_XS);
+        }
+        for (k, v) in &section.rows {
+            key_value_row(ui, k, v);
+        }
+    }
+
+    // 8. Generic text blocks
+    for (idx, block) in vm.text_blocks.iter().enumerate() {
+        ui.add_space(DesignTokens::SPACE_SM);
+        ui.separator();
+        ui.add_space(DesignTokens::SPACE_XS);
+        let row_w = ui.available_width().max(120.0);
+        ui.allocate_ui_with_layout(
+            Vec2::new(row_w, ctrl_h),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                section_heading(ui, &block.title);
+                if block.copyable {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let can_copy = !block.text.is_empty();
+                        let copy_r =
+                            button(ui, "Copy", Some(Icon::Copy), ButtonVariant::Ghost, can_copy);
+                        push_panel_semantic(
+                            semantic_items,
+                            format!("plugin-{}-copy-block-{}", vm.panel_id, idx),
+                            "button",
+                            format!("Copy {}", block.title),
+                            &copy_r,
+                            can_copy,
+                            false,
+                            None,
+                        );
+                        if can_copy && copy_r.clicked() {
+                            outcome.copy_text_clicked = Some(block.text.clone());
+                        }
+                    });
+                }
+            },
+        );
+        render_panel_text_well(
+            ui,
+            ("plugin_panel_text_block", &vm.plugin_id, &vm.panel_id, idx),
+            &block.text,
+            "No output yet.",
+            120.0,
+        );
+    }
+
+    // 9. Openable output paths
+    if !vm.open_paths.is_empty() {
+        ui.add_space(DesignTokens::SPACE_SM);
+        ui.separator();
+        ui.add_space(DesignTokens::SPACE_XS);
+        section_heading(ui, "Outputs");
+        ui.add_space(DesignTokens::SPACE_XS);
+        for (idx, path) in vm.open_paths.iter().enumerate() {
+            let row_w = ui.available_width().max(120.0);
+            ui.allocate_ui_with_layout(
+                Vec2::new(row_w, ctrl_h),
+                Layout::right_to_left(Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = DesignTokens::SPACE_XS;
+                    let open_r = button(
+                        ui,
+                        "Open",
+                        Some(Icon::ExternalOpen),
+                        ButtonVariant::Secondary,
+                        true,
+                    );
+                    push_panel_semantic(
+                        semantic_items,
+                        format!("plugin-{}-open-path-{}", vm.panel_id, idx),
+                        "button",
+                        "Open Output",
+                        &open_r,
+                        true,
+                        false,
+                        Some(path.clone()),
+                    );
+                    if open_r.clicked() {
+                        outcome.open_path_clicked = Some(path.clone());
+                    }
+                    let path_w = ui.available_width().max(48.0);
+                    truncated_label(
+                        ui,
+                        RichText::new(path)
+                            .size(DesignTokens::TEXT_CAPTION)
+                            .color(pal.text_secondary),
+                        path_w,
+                    );
+                },
+            );
+        }
+    }
+
+    // 10. Docked spring absorbs trailing vertical slack
+    sidebar_spring(ui);
+    outcome
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1384,5 +2298,141 @@ mod tests {
         raw.textures_delta.clear();
         assert!(!open, "Escape must close per-plugin settings modal");
         assert!(modal_out.cancel_clicked);
+    }
+
+    #[test]
+    fn render_plugin_panel_body_handles_generic_and_region_panels_with_semantics() {
+        let generic_vm = PluginPanelViewModel {
+            plugin_id: "org.photon.exif".to_owned(),
+            panel_id: "exif_panel".to_owned(),
+            description: "Inspect extended metadata and export reports.".to_owned(),
+            actions: vec![
+                PluginPanelActionView {
+                    id: "analyze".to_owned(),
+                    label: "Analyze".to_owned(),
+                    icon: Some(Icon::Search),
+                    primary: true,
+                    enabled: true,
+                },
+                PluginPanelActionView {
+                    id: "export".to_owned(),
+                    label: "Export".to_owned(),
+                    icon: Some(Icon::Export),
+                    primary: false,
+                    enabled: false,
+                },
+            ],
+            active_job: Some(PluginJobProgress {
+                stage: "Scanning".to_owned(),
+                message: "50%".to_owned(),
+                percent: Some(50.0),
+            }),
+            notice: Some(("Ready to inspect".to_owned(), InlineNoticeTone::Info)),
+            kv_sections: vec![PluginKvSectionView {
+                title: "Summary".to_owned(),
+                rows: vec![
+                    ("Camera".to_owned(), "Fujifilm X-T5".to_owned()),
+                    ("ISO".to_owned(), "400".to_owned()),
+                ],
+            }],
+            text_blocks: vec![PluginTextBlockView {
+                title: "Raw Notes".to_owned(),
+                text: "sRGB IEC61966-2.1".to_owned(),
+                copyable: true,
+            }],
+            open_paths: vec!["/tmp/report.json".to_owned()],
+            region_tool: None,
+        };
+        let mut generic_params = vec![PluginParamField::new(
+            "deep_scan",
+            "Deep Scan",
+            PluginParamKind::Bool,
+            "true",
+        )];
+        run_ui(|ui| {
+            let mut sem = Vec::new();
+            let out = render_plugin_panel_body(ui, &generic_vm, &mut generic_params, &mut sem);
+            assert_eq!(out, PluginPanelOutcome::default());
+            assert!(
+                sem.iter()
+                    .any(|s| s.id == "plugin-exif_panel-settings" && s.enabled)
+            );
+            assert!(
+                sem.iter()
+                    .any(|s| s.id == "plugin-exif_panel-action-analyze" && s.enabled)
+            );
+            assert!(
+                sem.iter()
+                    .any(|s| s.id == "plugin-exif_panel-action-export" && !s.enabled)
+            );
+            assert!(sem.iter().any(|s| s.id == "plugin-exif_panel-copy-block-0"));
+            assert!(sem.iter().any(|s| s.id == "plugin-exif_panel-open-path-0"));
+        });
+
+        let region_vm = PluginPanelViewModel {
+            plugin_id: "org.photon.region".to_owned(),
+            panel_id: "region_panel".to_owned(),
+            description: String::new(),
+            actions: Vec::new(),
+            active_job: None,
+            notice: None,
+            kv_sections: Vec::new(),
+            text_blocks: Vec::new(),
+            open_paths: Vec::new(),
+            region_tool: Some(PluginPanelRegionToolView {
+                enabled: true,
+                pointer_mode: false,
+                can_arm: true,
+                status_text: "Ready".to_owned(),
+                source_title: "Original".to_owned(),
+                source_meta: "ja · 94%".to_owned(),
+                source_text: "こんにちは".to_owned(),
+                source_placeholder: String::new(),
+                target_title: "Translated".to_owned(),
+                target_meta: "ja -> vi".to_owned(),
+                target_text: "Xin chao".to_owned(),
+                target_placeholder: String::new(),
+                regions_title: "Regions".to_owned(),
+                regions: vec![PluginRegionItemView {
+                    id: "r1".to_owned(),
+                    label: "#1 · 20x15%".to_owned(),
+                    preview: "\"Xin chao\"".to_owned(),
+                    selected: true,
+                    visible: true,
+                }],
+                can_retry_selected: true,
+                has_clearable_regions: true,
+            }),
+        };
+        let mut region_params = Vec::new();
+        run_ui(|ui| {
+            let mut sem = Vec::new();
+            let out = render_plugin_panel_body(ui, &region_vm, &mut region_params, &mut sem);
+            assert_eq!(out, PluginPanelOutcome::default());
+            assert!(
+                sem.iter()
+                    .any(|s| s.id == "plugin-region_panel-tool-region" && s.selected && s.enabled)
+            );
+            assert!(
+                sem.iter()
+                    .any(|s| s.id == "plugin-region_panel-tool-pointer" && !s.selected)
+            );
+            assert!(
+                sem.iter()
+                    .any(|s| s.id == "plugin-region_panel-region-1" && s.selected)
+            );
+            assert!(
+                sem.iter()
+                    .any(|s| s.id == "plugin-region_panel-region-vis-1" && s.selected)
+            );
+            assert!(
+                sem.iter()
+                    .any(|s| s.id == "plugin-region_panel-region-retry-1")
+            );
+            assert!(
+                sem.iter()
+                    .any(|s| s.id == "plugin-region_panel-region-delete-1")
+            );
+        });
     }
 }

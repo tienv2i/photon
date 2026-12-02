@@ -12,10 +12,12 @@ pub mod system;
 pub use color_picker::{ColorPickerOutcome, color_picker_dialog};
 pub use custom::{
     DialogAction, DialogFooterButton, DialogFooterOutcome, DialogFooterSpec, MenubarItemSpec,
-    MenubarOutcome, ModalDialogOptions, ModalFooterOutcome, PopupMenuEntry, PopupMenuItem,
-    PopupMenuOptions, PopupMenuOutcome, SettingsDialogResponse, compute_context_menu_pos,
+    MenubarOutcome, ModalDialogOptions, ModalFooterOutcome, OwnedPopupMenuEntry,
+    OwnedPopupMenuItem, OwnedSegmentOption, PopupMenuEntry, PopupMenuItem, PopupMenuOptions,
+    PopupMenuOutcome, SettingsDialogResponse, compute_context_menu_pos,
     compute_dialog_transition_rect, confirm_dialog, dialog_footer, menubar_row, modal_dialog,
-    modal_dialog_with_footer, modal_dialog_with_footer_opts, popover_window, popup_menu,
+    modal_dialog_with_footer, modal_dialog_with_footer_opts, owned_popup_menu,
+    owned_popup_menu_with_options, owned_popup_menu_with_rects, popover_window, popup_menu,
     popup_menu_with_options, popup_menu_with_rects, settings_dialog,
 };
 pub use system::{

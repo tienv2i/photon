@@ -432,13 +432,27 @@ impl TiledViewportPool {
         upload: PaddedTileUpload,
         options: TextureOptions,
     ) {
+        self.upload_tile_with_options_and_stale(ctx, key, upload, options, false);
+    }
+
+    /// Same as [`Self::upload_tile_with_options`], but lets the caller keep `stale = true` when
+    /// uploading an intermediate revision during continuous interactive drags so the latest revision
+    /// is still scheduled cleanly without reverting to stale older content.
+    pub fn upload_tile_with_options_and_stale(
+        &mut self,
+        ctx: &Context,
+        key: TileKey,
+        upload: PaddedTileUpload,
+        options: TextureOptions,
+        keep_stale: bool,
+    ) {
         self.ensure_generation(key.generation);
         if let Some(existing) = self.tiles.get_mut(&key) {
             existing.texture.set_partial([0, 0], upload.image, options);
             existing.content_width = upload.content_width;
             existing.content_height = upload.content_height;
             existing.magnification = options.magnification;
-            existing.stale = false;
+            existing.stale = keep_stale;
             self.gl_sub_image_reuses += 1;
             self.tiles_uploaded_total += 1;
             self.touch_lru(key);
@@ -469,7 +483,7 @@ impl TiledViewportPool {
                 content_width: upload.content_width,
                 content_height: upload.content_height,
                 magnification: options.magnification,
-                stale: false,
+                stale: keep_stale,
                 last_used_tick: tick,
             },
         );

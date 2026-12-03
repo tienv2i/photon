@@ -1027,6 +1027,137 @@ pub fn build_padded_gpu_tile_rgba_snapshot(
     })
 }
 
+/// Atomically build a batch of `512×512` padded GPU tiles at `lod` from a single
+/// [`DocumentRenderSnapshot`].
+///
+/// Deduplicates all intersecting `256×256` CPU composite tiles across the entire batch, composites
+/// missing CPU tiles in one `rayon` parallel sweep, and assembles all GPU tiles in parallel so the
+/// UI thread can swap every visible tile in the same frame with **0 tile tearing**.
+pub fn build_padded_gpu_tiles_batch_snapshot(
+    snap: &DocumentRenderSnapshot,
+    cache: &mut CpuCompositeCache,
+    level_dims: &[[u32; 2]],
+    lod: u8,
+    gpu_coords: &[(u32, u32)],
+    cancel: Option<CancelToken<'_>>,
+) -> Option<Vec<((u32, u32), PaddedGpuTileData)>> {
+    if gpu_coords.is_empty() {
+        return Some(Vec::new());
+    }
+    let lvl_dim = *level_dims.get(usize::from(lod))?;
+    let lvl_w = i64::from(lvl_dim[0].max(1));
+    let lvl_h = i64::from(lvl_dim[1].max(1));
+
+    struct TileSpec {
+        gpu_tx: u32,
+        gpu_ty: u32,
+        x0_lvl: u32,
+        y0_lvl: u32,
+        content_width: u32,
+        content_height: u32,
+        cpu_tx0: i32,
+        cpu_ty0: i32,
+        cpu_tx1: i32,
+        cpu_ty1: i32,
+    }
+
+    let mut specs = Vec::with_capacity(gpu_coords.len());
+    let mut cpu_coord_index: HashMap<TileCoord, usize> = HashMap::new();
+    let mut unique_cpu_coords: Vec<TileCoord> = Vec::new();
+
+    for &(gpu_tx, gpu_ty) in gpu_coords {
+        let Some(x0_lvl) = gpu_tx.checked_mul(GPU_TILE_CONTENT_PX) else {
+            continue;
+        };
+        let Some(y0_lvl) = gpu_ty.checked_mul(GPU_TILE_CONTENT_PX) else {
+            continue;
+        };
+        if x0_lvl >= lvl_dim[0] || y0_lvl >= lvl_dim[1] {
+            continue;
+        }
+        let content_width = (lvl_dim[0] - x0_lvl).min(GPU_TILE_CONTENT_PX);
+        let content_height = (lvl_dim[1] - y0_lvl).min(GPU_TILE_CONTENT_PX);
+
+        let src_x0 = (i64::from(x0_lvl) - 1).clamp(0, lvl_w - 1);
+        let src_y0 = (i64::from(y0_lvl) - 1).clamp(0, lvl_h - 1);
+        let src_x1 = (i64::from(x0_lvl + content_width)).clamp(0, lvl_w - 1);
+        let src_y1 = (i64::from(y0_lvl + content_height)).clamp(0, lvl_h - 1);
+
+        let cpu_tx0 = src_x0.div_euclid(CPU_TILE_SIZE_I64) as i32;
+        let cpu_ty0 = src_y0.div_euclid(CPU_TILE_SIZE_I64) as i32;
+        let cpu_tx1 = src_x1.div_euclid(CPU_TILE_SIZE_I64) as i32;
+        let cpu_ty1 = src_y1.div_euclid(CPU_TILE_SIZE_I64) as i32;
+
+        for ty in cpu_ty0..=cpu_ty1 {
+            for tx in cpu_tx0..=cpu_tx1 {
+                let c = TileCoord::new(tx, ty);
+                cpu_coord_index.entry(c).or_insert_with(|| {
+                    let idx = unique_cpu_coords.len();
+                    unique_cpu_coords.push(c);
+                    idx
+                });
+            }
+        }
+
+        specs.push(TileSpec {
+            gpu_tx,
+            gpu_ty,
+            x0_lvl,
+            y0_lvl,
+            content_width,
+            content_height,
+            cpu_tx0,
+            cpu_ty0,
+            cpu_tx1,
+            cpu_ty1,
+        });
+    }
+
+    if specs.is_empty() {
+        return Some(Vec::new());
+    }
+
+    let cpu_tiles =
+        cache.get_or_composite_tiles_lod_batch(snap, lod, &unique_cpu_coords, cancel)?;
+    if cancel.is_some_and(|c| c.is_cancelled()) {
+        return None;
+    }
+
+    let assemble_one = |s: &TileSpec| -> ((u32, u32), PaddedGpuTileData) {
+        let cols = (s.cpu_tx1 - s.cpu_tx0 + 1) as usize;
+        let rows = (s.cpu_ty1 - s.cpu_ty0 + 1) as usize;
+        let mut local_tiles = Vec::with_capacity(cols * rows);
+        for ty in s.cpu_ty0..=s.cpu_ty1 {
+            for tx in s.cpu_tx0..=s.cpu_tx1 {
+                let idx = cpu_coord_index[&TileCoord::new(tx, ty)];
+                local_tiles.push(cpu_tiles[idx].clone());
+            }
+        }
+        let grid = TileGrid {
+            tx0: s.cpu_tx0,
+            ty0: s.cpu_ty0,
+            cols,
+            tiles: local_tiles,
+        };
+        let rgba8 = assemble_padded_gpu_tile_1to1(&grid, s.x0_lvl, s.y0_lvl, lvl_dim);
+        (
+            (s.gpu_tx, s.gpu_ty),
+            PaddedGpuTileData {
+                content_width: s.content_width,
+                content_height: s.content_height,
+                rgba8,
+            },
+        )
+    };
+
+    let out = if specs.len() >= 2 {
+        specs.par_iter().map(assemble_one).collect()
+    } else {
+        specs.iter().map(assemble_one).collect()
+    };
+    Some(out)
+}
+
 /// Premultiplied-alpha-safe 2×2 box average of 4 Straight RGBA8 samples.
 #[inline]
 pub(crate) fn average_4_straight_rgba(a: [u8; 4], b: [u8; 4], c: [u8; 4], d: [u8; 4]) -> [u8; 4] {

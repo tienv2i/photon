@@ -39,9 +39,9 @@ pub use compositor::{
     CancelToken, CompositeTileKey, CpuCompositeCache, CpuCompositeStats, GPU_TILE_CONTENT_PX,
     GPU_TILE_GUARD_PX, GPU_TILE_SIZE_PX, OVERVIEW_MAX_SIDE_PX, OverviewSubrectData,
     PaddedGpuTileData, build_level_dims, build_padded_gpu_tile_rgba,
-    build_padded_gpu_tile_rgba_snapshot, composite_overview_rgba, composite_overview_rgba_snapshot,
-    composite_overview_subrect_rgba, composite_overview_subrect_rgba_snapshot,
-    compute_overview_size, dirty_tiles_canvas_rect,
+    build_padded_gpu_tile_rgba_snapshot, build_padded_gpu_tiles_batch_snapshot,
+    composite_overview_rgba, composite_overview_rgba_snapshot, composite_overview_subrect_rgba,
+    composite_overview_subrect_rgba_snapshot, compute_overview_size, dirty_tiles_canvas_rect,
 };
 pub use document::{
     CachedLayerThumb, DirtyTileTracker, DocumentRenderSnapshot, EditorDocument,

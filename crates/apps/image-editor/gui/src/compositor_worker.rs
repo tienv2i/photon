@@ -19,13 +19,14 @@ use std::thread::JoinHandle;
 use comp_egui_viewport::{PaddedTileUpload, TileKey, VIEWPORT_TILE_SIZE_PX};
 use editor_core::{
     CancelToken, CpuCompositeCache, OverviewSubrectData, SharedDocumentStore, TileCoord,
-    build_level_dims, build_padded_gpu_tile_rgba_snapshot, composite_overview_rgba_snapshot,
-    composite_overview_subrect_rgba_snapshot, compute_overview_size,
+    build_level_dims, build_padded_gpu_tile_rgba_snapshot, build_padded_gpu_tiles_batch_snapshot,
+    composite_overview_rgba_snapshot, composite_overview_subrect_rgba_snapshot,
+    compute_overview_size,
 };
 use editor_protocol::DocumentId;
 use egui::{ColorImage, Context};
 
-pub const MAX_PENDING_TILE_JOBS: usize = 32;
+pub const MAX_PENDING_TILE_JOBS: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TileJob {
@@ -64,6 +65,14 @@ pub enum CompletedCanvasWork {
         doc_revision: u64,
         key: TileKey,
         upload: PaddedTileUpload,
+    },
+    /// Atomic batch of all visible GPU tiles for a single `(doc_id, doc_revision, lod)` so the UI
+    /// thread swaps every visible tile in the same frame with zero tearing.
+    TileBatch {
+        doc_id: DocumentId,
+        structural_gen: u64,
+        doc_revision: u64,
+        tiles: Vec<(TileKey, PaddedTileUpload)>,
     },
     OverviewFull {
         doc_id: DocumentId,
@@ -105,6 +114,7 @@ struct SharedQueue {
 pub struct CompositorWorker {
     queue: Arc<(Mutex<SharedQueue>, Condvar)>,
     latest_epoch: Arc<AtomicU64>,
+    structural_epoch: Arc<AtomicU64>,
     repaint_ctx: Arc<Mutex<Option<Context>>>,
     telemetry: Arc<Mutex<WorkerTelemetry>>,
     completed_rx: mpsc::Receiver<CompletedCanvasWork>,
@@ -126,12 +136,14 @@ impl CompositorWorker {
             Condvar::new(),
         ));
         let latest_epoch = Arc::new(AtomicU64::new(1));
+        let structural_epoch = Arc::new(AtomicU64::new(1));
         let repaint_ctx: Arc<Mutex<Option<Context>>> = Arc::new(Mutex::new(None));
         let telemetry = Arc::new(Mutex::new(WorkerTelemetry::default()));
         let (completed_tx, completed_rx) = mpsc::channel();
 
         let q_bg = queue.clone();
         let epoch_bg = latest_epoch.clone();
+        let struct_epoch_bg = structural_epoch.clone();
         let ctx_bg = repaint_ctx.clone();
         let tel_bg = telemetry.clone();
 
@@ -143,6 +155,7 @@ impl CompositorWorker {
                     cpu_cache_budget_bytes,
                     q_bg,
                     epoch_bg,
+                    struct_epoch_bg,
                     ctx_bg,
                     tel_bg,
                     completed_tx,
@@ -153,6 +166,7 @@ impl CompositorWorker {
         Self {
             queue,
             latest_epoch,
+            structural_epoch,
             repaint_ctx,
             telemetry,
             completed_rx,
@@ -212,6 +226,7 @@ impl CompositorWorker {
             q.active_doc_revision = doc_revision;
             if switched {
                 self.latest_epoch.fetch_add(1, Ordering::Relaxed);
+                self.structural_epoch.fetch_add(1, Ordering::Relaxed);
                 let mut dropped = q.tile_jobs.len() as u64;
                 q.tile_jobs.clear();
                 if q.overview_job.take().is_some() {
@@ -376,14 +391,17 @@ impl Drop for CompositorWorker {
 
 enum NextWork {
     Overview(OverviewJob),
-    Tile(TileJob),
+    VisibleBatch(Vec<TileJob>),
+    PrefetchTile(TileJob),
 }
 
+#[allow(clippy::too_many_arguments)]
 fn worker_loop(
     doc_store: SharedDocumentStore,
     cpu_cache_budget_bytes: u64,
     queue: Arc<(Mutex<SharedQueue>, Condvar)>,
     latest_epoch: Arc<AtomicU64>,
+    structural_epoch: Arc<AtomicU64>,
     repaint_ctx: Arc<Mutex<Option<Context>>>,
     telemetry: Arc<Mutex<WorkerTelemetry>>,
     completed_tx: mpsc::Sender<CompletedCanvasWork>,
@@ -413,9 +431,9 @@ fn worker_loop(
             let inv = std::mem::take(&mut q.invalidations);
             // Priority order:
             // 1. Initial Full Overview (so a newly opened document appears immediately)
-            // 2. Visible TileJobs (live viewport tiles beat incremental Overview Subrect)
+            // 2. Atomic batch of ALL queued Visible TileJobs for the same (doc, gen, lod)
             // 3. Incremental Overview Subrect
-            // 4. Prefetch TileJobs
+            // 4. Background Prefetch TileJob
             let has_visible_tile = q.tile_jobs.front().is_some_and(|j| j.is_visible);
             let ov_is_full = q
                 .overview_job
@@ -424,11 +442,26 @@ fn worker_loop(
             let work = if ov_is_full {
                 q.overview_job.take().map(NextWork::Overview)
             } else if has_visible_tile {
-                q.tile_jobs.pop_front().map(NextWork::Tile)
+                let first = q.tile_jobs.pop_front().unwrap();
+                let mut batch = vec![first];
+                let mut remaining = VecDeque::with_capacity(q.tile_jobs.len());
+                while let Some(job) = q.tile_jobs.pop_front() {
+                    if job.is_visible
+                        && job.doc_id == first.doc_id
+                        && job.structural_gen == first.structural_gen
+                        && job.lod == first.lod
+                    {
+                        batch.push(job);
+                    } else {
+                        remaining.push_back(job);
+                    }
+                }
+                q.tile_jobs = remaining;
+                Some(NextWork::VisibleBatch(batch))
             } else if let Some(ov) = q.overview_job.take() {
                 Some(NextWork::Overview(ov))
             } else {
-                q.tile_jobs.pop_front().map(NextWork::Tile)
+                q.tile_jobs.pop_front().map(NextWork::PrefetchTile)
             };
             let pending = q.tile_jobs.len() + usize::from(q.overview_job.is_some());
             (work, inv, pending)
@@ -454,7 +487,9 @@ fn worker_loop(
         };
 
         let start_epoch = latest_epoch.load(Ordering::Relaxed);
+        let start_struct_epoch = structural_epoch.load(Ordering::Relaxed);
         let cancel = CancelToken::new(&latest_epoch, start_epoch);
+        let struct_cancel = CancelToken::new(&structural_epoch, start_struct_epoch);
         let mut cancelled_inc = 0u64;
         let mut sent_any = false;
 
@@ -477,7 +512,7 @@ fn worker_loop(
                                     &snap,
                                     &mut cache,
                                     ov_size,
-                                    Some(cancel),
+                                    Some(struct_cancel),
                                 )
                                 .map(|rgba8| CompletedCanvasWork::OverviewFull {
                                     doc_id: job.doc_id,
@@ -492,7 +527,7 @@ fn worker_loop(
                                         &mut cache,
                                         ov_size,
                                         rect,
-                                        Some(cancel),
+                                        Some(struct_cancel),
                                     )
                                     .map(|subrect| {
                                         CompletedCanvasWork::OverviewPartial {
@@ -504,7 +539,7 @@ fn worker_loop(
                                     })
                                 }
                             };
-                        if cancel.is_cancelled() {
+                        if struct_cancel.is_cancelled() {
                             cancelled_inc += 1;
                         } else if let Some(m) = msg {
                             let _ = completed_tx.send(m);
@@ -513,7 +548,75 @@ fn worker_loop(
                     }
                 }
             }
-            NextWork::Tile(job) => {
+            NextWork::VisibleBatch(batch) => {
+                let first = batch[0];
+                let snap = doc_store
+                    .read()
+                    .ok()
+                    .and_then(|store| store.get(first.doc_id).map(|d| d.render_snapshot()));
+                if let Some(snap) = snap {
+                    if snap.structural_generation != first.structural_gen {
+                        cancelled_inc += batch.len() as u64;
+                    } else {
+                        let level_dims = build_level_dims(snap.canvas_width, snap.canvas_height);
+                        let gpu_coords: Vec<(u32, u32)> =
+                            batch.iter().map(|j| (j.tile_x, j.tile_y)).collect();
+                        // Use `struct_cancel` (not `latest_epoch`) so continuous Move/Opacity drags
+                        // never starve or tear: this atomic visible batch completes and swaps all
+                        // visible tiles together, then the worker immediately grabs the latest rev!
+                        if let Some(built) = build_padded_gpu_tiles_batch_snapshot(
+                            &snap,
+                            &mut cache,
+                            &level_dims,
+                            first.lod,
+                            &gpu_coords,
+                            Some(struct_cancel),
+                        ) {
+                            if struct_cancel.is_cancelled() {
+                                cancelled_inc += batch.len() as u64;
+                            } else {
+                                let tiles: Vec<(TileKey, PaddedTileUpload)> = built
+                                    .into_iter()
+                                    .map(|((tx, ty), padded)| {
+                                        let color_img = ColorImage::from_rgba_unmultiplied(
+                                            [
+                                                VIEWPORT_TILE_SIZE_PX as usize,
+                                                VIEWPORT_TILE_SIZE_PX as usize,
+                                            ],
+                                            &padded.rgba8,
+                                        );
+                                        (
+                                            TileKey {
+                                                generation: first.structural_gen,
+                                                level: first.lod,
+                                                tile_x: tx,
+                                                tile_y: ty,
+                                            },
+                                            PaddedTileUpload {
+                                                content_width: padded.content_width,
+                                                content_height: padded.content_height,
+                                                image: color_img,
+                                            },
+                                        )
+                                    })
+                                    .collect();
+                                if !tiles.is_empty() {
+                                    let _ = completed_tx.send(CompletedCanvasWork::TileBatch {
+                                        doc_id: first.doc_id,
+                                        structural_gen: first.structural_gen,
+                                        doc_revision: snap.doc_revision,
+                                        tiles,
+                                    });
+                                    sent_any = true;
+                                }
+                            }
+                        } else if struct_cancel.is_cancelled() {
+                            cancelled_inc += batch.len() as u64;
+                        }
+                    }
+                }
+            }
+            NextWork::PrefetchTile(job) => {
                 let snap = doc_store
                     .read()
                     .ok()
@@ -645,12 +748,23 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(3);
         let mut received_tile = false;
         while Instant::now() < deadline {
-            if let Some(CompletedCanvasWork::Tile { doc_id: d, key, .. }) = worker.try_recv() {
-                assert_eq!(d, doc_id);
-                assert_eq!(key.tile_x, 0);
-                assert_eq!(key.tile_y, 0);
-                received_tile = true;
-                break;
+            match worker.try_recv() {
+                Some(CompletedCanvasWork::Tile { doc_id: d, key, .. }) => {
+                    assert_eq!(d, doc_id);
+                    assert_eq!(key.tile_x, 0);
+                    assert_eq!(key.tile_y, 0);
+                    received_tile = true;
+                    break;
+                }
+                Some(CompletedCanvasWork::TileBatch {
+                    doc_id: d, tiles, ..
+                }) => {
+                    assert_eq!(d, doc_id);
+                    assert!(tiles.iter().any(|(k, _)| k.tile_x == 0 && k.tile_y == 0));
+                    received_tile = true;
+                    break;
+                }
+                _ => {}
             }
             std::thread::sleep(Duration::from_millis(5));
         }

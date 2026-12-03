@@ -62,6 +62,7 @@ pub struct CanvasPipelineState {
     last_structural_gen: u64,
     last_doc_revision: u64,
     last_pixel_revision: u64,
+    last_uploaded_revision: u64,
     in_flight_tiles: HashSet<(DocumentId, u64, u8, u32, u32)>,
     in_flight_overview: bool,
     deferred_overview_dirty_rect: Option<[u32; 4]>,
@@ -88,6 +89,7 @@ impl CanvasPipelineState {
             last_structural_gen: 0,
             last_doc_revision: 0,
             last_pixel_revision: 0,
+            last_uploaded_revision: 0,
             in_flight_tiles: HashSet::new(),
             in_flight_overview: false,
             deferred_overview_dirty_rect: None,
@@ -119,6 +121,7 @@ impl CanvasPipelineState {
             self.last_structural_gen = 0;
             self.last_doc_revision = 0;
             self.last_pixel_revision = 0;
+            self.last_uploaded_revision = 0;
             self.in_flight_tiles.clear();
             self.in_flight_overview = false;
             self.deferred_overview_dirty_rect = None;
@@ -251,6 +254,7 @@ pub fn render_canvas_stage(
             pipeline.last_structural_gen = 0;
             pipeline.last_doc_revision = 0;
             pipeline.last_pixel_revision = 0;
+            pipeline.last_uploaded_revision = 0;
             pipeline.in_flight_tiles.clear();
             pipeline.in_flight_overview = false;
             pipeline.deferred_overview_dirty_rect = None;
@@ -573,6 +577,7 @@ fn sync_and_paint_tiled_canvas(
         pipeline.last_structural_gen = pool_gen;
         pipeline.last_doc_revision = doc_revision;
         pipeline.last_pixel_revision = doc_revision;
+        pipeline.last_uploaded_revision = 0;
         pipeline
             .worker
             .set_active_document(Some(doc_id), structural_gen, doc_revision);
@@ -586,6 +591,7 @@ fn sync_and_paint_tiled_canvas(
     } else if !drained_dirty.is_empty() {
         pipeline.last_doc_revision = doc_revision;
         pipeline.last_pixel_revision = doc_revision;
+        pipeline.last_uploaded_revision = 0;
         if let Some(dirty_rect) =
             dirty_tiles_canvas_rect(&drained_dirty, doc_summary.width, doc_summary.height)
         {
@@ -682,7 +688,7 @@ fn sync_and_paint_tiled_canvas(
                 size,
                 rgba8,
             } => {
-                if d == doc_id && g == structural_gen && rev >= pipeline.last_pixel_revision {
+                if d == doc_id && g == structural_gen && rev >= pipeline.last_uploaded_revision {
                     pipeline.in_flight_overview = false;
                     let bytes = (size[0] as u64) * (size[1] as u64) * 4;
                     pipeline
@@ -691,6 +697,15 @@ fn sync_and_paint_tiled_canvas(
                     pipeline.gpu_uploads_total += 1;
                     pipeline.gpu_uploaded_bytes_total += bytes;
                     total_uploads_this_frame += 1;
+                    if rev < pipeline.last_pixel_revision {
+                        pipeline.worker.enqueue_overview(OverviewJob {
+                            doc_id,
+                            structural_gen,
+                            doc_revision,
+                            kind: OverviewJobKind::Full,
+                        });
+                        pipeline.in_flight_overview = true;
+                    }
                 }
             }
             CompletedCanvasWork::OverviewPartial {
@@ -699,7 +714,7 @@ fn sync_and_paint_tiled_canvas(
                 doc_revision: rev,
                 subrect,
             } => {
-                if d == doc_id && g == structural_gen && rev >= pipeline.last_pixel_revision {
+                if d == doc_id && g == structural_gen && rev >= pipeline.last_uploaded_revision {
                     pipeline.in_flight_overview = false;
                     let bytes = (subrect.size[0] as u64) * (subrect.size[1] as u64) * 4;
                     if pipeline.gpu_pool.update_overview_partial(
@@ -720,6 +735,38 @@ fn sync_and_paint_tiled_canvas(
                             kind: OverviewJobKind::Full,
                         });
                         pipeline.in_flight_overview = true;
+                    }
+                }
+            }
+            CompletedCanvasWork::TileBatch {
+                doc_id: d,
+                structural_gen: g,
+                doc_revision: rev,
+                tiles,
+            } => {
+                for (key, _) in &tiles {
+                    pipeline.in_flight_tiles.remove(&(
+                        d,
+                        key.generation,
+                        key.level,
+                        key.tile_x,
+                        key.tile_y,
+                    ));
+                }
+                // Atomic visible-batch swap: upload EVERY tile in this revision together in the
+                // same frame so no partial/torn regions can ever appear on screen.
+                if d == doc_id && g == structural_gen && rev >= pipeline.last_uploaded_revision {
+                    let keep_stale = rev < pipeline.last_pixel_revision;
+                    pipeline.last_uploaded_revision = rev;
+                    for (mut key, upload) in tiles {
+                        key.generation = pool_gen;
+                        pipeline.gpu_pool.upload_tile_with_options_and_stale(
+                            ctx, key, upload, tile_opts, keep_stale,
+                        );
+                        pipeline.gpu_uploads_total += 1;
+                        pipeline.gpu_uploaded_bytes_total += tile_bytes;
+                        total_uploads_this_frame += 1;
+                        tile_uploads_this_frame += 1;
                     }
                 }
             }

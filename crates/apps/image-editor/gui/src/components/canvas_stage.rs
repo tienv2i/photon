@@ -99,6 +99,13 @@ pub enum SelectionDragState {
         dx: i32,
         dy: i32,
     },
+    /// Holds the visual offset for the 1 frame between mouse release and `OffsetSelection`
+    /// landing in `EditorCore`, eliminating any snap-back flicker to the old position.
+    PendingMoveCommit {
+        dx: i32,
+        dy: i32,
+        base_revision: u64,
+    },
     Lasso {
         points: Vec<[f32; 2]>,
         effective_mode: SelectionMode,
@@ -895,6 +902,13 @@ fn handle_canvas_input(
 ) -> (Vec<EditorUiIntent>, Option<u64>) {
     let mut intents = Vec::new();
 
+    // Clear optimistic selection-move hold as soon as EditorCore commits the new selection revision.
+    if let Some(SelectionDragState::PendingMoveCommit { base_revision, .. }) = *selection_drag
+        && doc.selection.map(|s| s.revision) != Some(base_revision)
+    {
+        *selection_drag = None;
+    }
+
     if *fit_requested {
         *zoom = compute_editor_fit_zoom(canvas_area, doc.width, doc.height, ppp);
         *pan = Vec2::ZERO;
@@ -1279,7 +1293,11 @@ fn handle_canvas_input(
             }
         }
 
-        if let Some(drag) = selection_drag.as_mut() {
+        if matches!(
+            selection_drag,
+            Some(SelectionDragState::Create { .. } | SelectionDragState::MoveSelection { .. })
+        ) && let Some(drag) = selection_drag.as_mut()
+        {
             if let Some(pos) = ui
                 .input(|i| i.pointer.interact_pos())
                 .or_else(|| resp.interact_pointer_pos())
@@ -1353,6 +1371,12 @@ fn handle_canvas_input(
                             dx,
                             dy,
                         }));
+                        *selection_drag = Some(SelectionDragState::PendingMoveCommit {
+                            dx,
+                            dy,
+                            base_revision: doc.selection.map(|s| s.revision).unwrap_or(0),
+                        });
+                        ui.ctx().request_repaint();
                     }
                     _ => {}
                 }
@@ -2590,7 +2614,10 @@ fn paint_selection_marching_ants(
     };
 
     let move_offset = match selection_drag {
-        Some(SelectionDragState::MoveSelection { dx, dy, .. }) => Vec2::new(*dx as f32, *dy as f32),
+        Some(
+            SelectionDragState::MoveSelection { dx, dy, .. }
+            | SelectionDragState::PendingMoveCommit { dx, dy, .. },
+        ) => Vec2::new(*dx as f32, *dy as f32),
         _ => Vec2::ZERO,
     };
 

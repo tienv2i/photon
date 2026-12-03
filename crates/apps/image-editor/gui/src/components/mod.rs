@@ -2,6 +2,7 @@
 
 pub mod canvas_stage;
 pub mod doc_tabs;
+pub mod quick_color;
 pub mod right_panels;
 pub mod settings_dialog;
 pub mod status_bar;
@@ -97,6 +98,8 @@ pub enum EditorUiIntent {
     OpenFeatherSelectionModal,
     OpenExpandSelectionModal,
     OpenContractSelectionModal,
+    OpenSaveSelectionModal,
+    OpenLoadSelectionModal,
     PasteIntoSelectionRequested,
     OpenFileDialog,
     ImportLayerDialog,
@@ -139,6 +142,10 @@ pub enum EditorUiIntent {
     OpenInViewerRequested,
     RevealInManagerRequested,
     OpenColorPicker(ColorPickerTarget),
+    ToggleQuickColorPopover {
+        target: Option<ColorPickerTarget>,
+        anchor: egui::Pos2,
+    },
     StartRenameLayer(LayerId, String),
     QuitApp,
     Notice(String),

@@ -7,11 +7,12 @@ use std::sync::{Arc, RwLock};
 
 use editor_protocol::{
     BlendMode, DocumentId, DocumentSummary, Guide, LayerId, LayerKind, LayerSummary,
+    SavedSelectionSummary,
 };
 
 use crate::blend::composite_rect_layers;
 use crate::history::{DocumentHistory, HistoryOp, HistoryRecord};
-use crate::selection::{ContourCache, FloatingMoveSession, SelectionMask};
+use crate::selection::{ContourCache, FloatingMoveSession, SavedSelection, SelectionMask};
 use crate::tile::{
     CPU_TILE_MASK_BYTES, CPU_TILE_RGBA_BYTES, CPU_TILE_SIZE, CPU_TILE_SIZE_I64, TileCoord,
     TiledMask, TiledSurface,
@@ -238,6 +239,9 @@ pub struct EditorDocument {
     pub selection_revision: u64,
     pub(crate) contour_cache: ContourCache,
     pub(crate) floating_move: Option<FloatingMoveSession>,
+    /// Named selection channels saved on this document (persisted in `.ora`).
+    pub saved_selections: Vec<SavedSelection>,
+    pub(crate) next_saved_selection_id: u64,
     thumb_cache: HashMap<LayerId, CachedLayerThumb>,
 }
 
@@ -291,6 +295,8 @@ impl EditorDocument {
             selection_revision: 0,
             contour_cache: ContourCache::default(),
             floating_move: None,
+            saved_selections: Vec::new(),
+            next_saved_selection_id: 1,
             thumb_cache: HashMap::new(),
         }
     }
@@ -345,6 +351,17 @@ impl EditorDocument {
             doc_revision: self.doc_revision,
             selection: self.selection_summary(),
             can_reselect: self.can_reselect(),
+            saved_selections: self
+                .saved_selections
+                .iter()
+                .filter_map(|s| {
+                    Some(SavedSelectionSummary {
+                        id: s.id,
+                        name: s.name.clone(),
+                        bounds_px: s.mask.bounds_px()?,
+                    })
+                })
+                .collect(),
         }
     }
 

@@ -214,6 +214,11 @@ impl SelectionMask {
         })
     }
 
+    /// Builds a [`SelectionMask`] from an existing [`TiledMask`] (e.g. loaded from `.ora`).
+    pub fn from_tiled_mask(mask: TiledMask, w: u32, h: u32) -> Option<Self> {
+        Self::finish(mask, w, h, None)
+    }
+
     /// Select-All: `default_value = 255`, **0 tiles**.
     pub fn select_all(w: u32, h: u32) -> Option<Self> {
         let canvas = canvas_rect(w, h);
@@ -2044,6 +2049,14 @@ fn extract_selected_surface(layer: &Layer, sel: &SelectionMask, region: [i32; 4]
     TiledSurface::from_tile_buffers(bufs)
 }
 
+/// A named selection channel saved on an [`EditorDocument`] (CoW tile-shared; 0 bytes copied on save).
+#[derive(Debug, Clone)]
+pub struct SavedSelection {
+    pub id: u64,
+    pub name: String,
+    pub mask: SelectionMask,
+}
+
 /// Ephemeral CoW state for an in-progress Move Tool drag with an active selection
 /// (`MoveSelectedPixels` with matching `gesture_id`). Keeps original base surface & selection
 /// so repeated drag updates never leave trails or double-resample feathered edges, and coalesce
@@ -2652,6 +2665,78 @@ impl EditorDocument {
                     ));
                 };
                 self.apply_shape(Some(shape), *mode, "Load Selection");
+            }
+            EditorCommand::SaveSelection {
+                name,
+                overwrite_id,
+                mode,
+            } => {
+                let active = self.require_selection()?.clone();
+                if let Some(target_id) = overwrite_id {
+                    let Some(slot) = self
+                        .saved_selections
+                        .iter_mut()
+                        .find(|s| s.id == *target_id)
+                    else {
+                        return Err((
+                            "saved_selection_not_found",
+                            format!("saved selection {target_id} not found"),
+                        ));
+                    };
+                    let combined = SelectionMask::combine(Some(&slot.mask), active, *mode, w, h)
+                        .ok_or_else(|| {
+                            (
+                                "selection_empty",
+                                "resulting saved selection would be empty".to_owned(),
+                            )
+                        })?;
+                    slot.mask = combined;
+                    let trimmed = name.trim();
+                    if !trimmed.is_empty() {
+                        slot.name = trimmed.to_owned();
+                    }
+                } else {
+                    let id = self.next_saved_selection_id;
+                    self.next_saved_selection_id = self.next_saved_selection_id.saturating_add(1);
+                    let trimmed = name.trim();
+                    let final_name = if trimmed.is_empty() {
+                        format!("Selection {id}")
+                    } else {
+                        trimmed.to_owned()
+                    };
+                    self.saved_selections.push(SavedSelection {
+                        id,
+                        name: final_name,
+                        mask: active,
+                    });
+                }
+                self.doc_revision += 1;
+            }
+            EditorCommand::LoadSavedSelection { id, mode, invert } => {
+                let Some(saved) = self.saved_selections.iter().find(|s| s.id == *id).cloned()
+                else {
+                    return Err((
+                        "saved_selection_not_found",
+                        format!("saved selection {id} not found"),
+                    ));
+                };
+                let shape = if *invert {
+                    saved.mask.inverted(w, h)
+                } else {
+                    Some(saved.mask)
+                };
+                self.apply_shape(shape, *mode, &format!("Load Selection '{}'", saved.name));
+            }
+            EditorCommand::DeleteSavedSelection { id } => {
+                let before = self.saved_selections.len();
+                self.saved_selections.retain(|s| s.id != *id);
+                if self.saved_selections.len() == before {
+                    return Err((
+                        "saved_selection_not_found",
+                        format!("saved selection {id} not found"),
+                    ));
+                }
+                self.doc_revision += 1;
             }
             EditorCommand::FeatherSelection { radius_px } => {
                 let sel = self.require_selection()?;

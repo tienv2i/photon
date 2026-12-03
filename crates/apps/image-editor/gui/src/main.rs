@@ -312,6 +312,15 @@ struct EditorEguiApp {
     expand_radius_input: String,
     contract_modal_open: bool,
     contract_radius_input: String,
+    save_sel_modal_open: bool,
+    save_sel_name: String,
+    save_sel_overwrite_id: Option<u64>,
+    save_sel_mode: editor_protocol::SelectionMode,
+    load_sel_modal_open: bool,
+    /// `Some(id)` = saved selection channel; `None` = Active Layer Transparency.
+    load_sel_saved_id: Option<u64>,
+    load_sel_mode: editor_protocol::SelectionMode,
+    load_sel_invert: bool,
     canvas_size_modal_open: bool,
     canvas_size_width: u32,
     canvas_size_height: u32,
@@ -319,6 +328,7 @@ struct EditorEguiApp {
     color_picker_open: bool,
     color_picker_target: ColorPickerTarget,
     color_picker_rgb: [u8; 3],
+    quick_color: components::quick_color::QuickColorPopoverState,
     status_notice: Option<String>,
     status_is_error: bool,
     last_seen_state_rev: u64,
@@ -677,6 +687,25 @@ impl EditorEguiApp {
                         .is_some_and(|d| d.selection.is_some())
                     {
                         self.contract_modal_open = true;
+                    }
+                }
+                EditorUiIntent::OpenSaveSelectionModal => {
+                    if let Some(doc) = state.active_document()
+                        && doc.selection.is_some()
+                    {
+                        self.save_sel_overwrite_id = None;
+                        self.save_sel_mode = editor_protocol::SelectionMode::Replace;
+                        self.save_sel_name =
+                            format!("Selection {}", doc.saved_selections.len() + 1);
+                        self.save_sel_modal_open = true;
+                    }
+                }
+                EditorUiIntent::OpenLoadSelectionModal => {
+                    if let Some(doc) = state.active_document() {
+                        self.load_sel_saved_id = doc.saved_selections.first().map(|s| s.id);
+                        self.load_sel_mode = editor_protocol::SelectionMode::Replace;
+                        self.load_sel_invert = false;
+                        self.load_sel_modal_open = true;
                     }
                 }
                 EditorUiIntent::OpenCanvasSizeModal => {
@@ -1095,6 +1124,10 @@ impl EditorEguiApp {
                         self.status_is_error = true;
                         self.status_notice = Some(e);
                     }
+                }
+                EditorUiIntent::ToggleQuickColorPopover { target, anchor } => {
+                    self.active_menu = None;
+                    self.quick_color.toggle(target, anchor, state);
                 }
                 EditorUiIntent::OpenColorPicker(target) => {
                     self.color_picker_target = target;
@@ -1550,6 +1583,8 @@ impl EditorEguiApp {
             || self.feather_modal_open
             || self.expand_modal_open
             || self.contract_modal_open
+            || self.save_sel_modal_open
+            || self.load_sel_modal_open
             || self.canvas_size_modal_open
             || self.unsaved_confirm_modal.is_some()
             || self.color_picker_open
@@ -2572,14 +2607,53 @@ impl eframe::App for EditorEguiApp {
                     &mut semantics,
                 );
                 self.cursor_doc_px = stage_out.cursor_doc_px;
-                if let Some((pos, doc_px)) = stage_out.context_menu_click {
-                    self.active_menu = None;
-                    self.canvas_ctx_anchor = pos;
-                    self.canvas_ctx_doc_px = doc_px;
-                    self.canvas_ctx_open = true;
+                if self.quick_color.picking_from_canvas {
+                    ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
+                    if ctx.input(|i| i.key_pressed(Key::Escape)) {
+                        self.quick_color.picking_from_canvas = false;
+                    } else if ctx.input(|i| i.pointer.primary_clicked())
+                        && let Some((cx, cy)) = stage_out.cursor_doc_px
+                        && let Some(doc_id) = state.active_doc_id
+                    {
+                        let mut px = [0u8; 4];
+                        if let Ok(store) = self.doc_store.read()
+                            && let Some(d) = store.get(doc_id)
+                        {
+                            d.composite_rect(cx, cy, 1, 1, &mut px);
+                        }
+                        let rgb = [px[0], px[1], px[2]];
+                        self.quick_color.push_recent(rgb);
+                        self.quick_color.picking_from_canvas = false;
+                        let rgba = [rgb[0], rgb[1], rgb[2], 255];
+                        match self.quick_color.target {
+                            ColorPickerTarget::Background => {
+                                all_intents.push(EditorUiIntent::Command(
+                                    EditorCommand::SetBackgroundColor { rgba },
+                                ));
+                            }
+                            _ => {
+                                all_intents.push(EditorUiIntent::Command(
+                                    EditorCommand::SetForegroundColor { rgba },
+                                ));
+                            }
+                        }
+                    }
+                } else {
+                    if let Some((pos, doc_px)) = stage_out.context_menu_click {
+                        self.active_menu = None;
+                        self.canvas_ctx_anchor = pos;
+                        self.canvas_ctx_doc_px = doc_px;
+                        self.canvas_ctx_open = true;
+                    }
+                    all_intents.extend(stage_out.intents);
                 }
-                all_intents.extend(stage_out.intents);
             });
+
+        all_intents.extend(components::quick_color::render_quick_color_popover(
+            &ctx,
+            &state,
+            &mut self.quick_color,
+        ));
 
         let settings_out =
             render_editor_settings_dialog(&ctx, &mut self.prefs, &mut self.config, &mut semantics);
@@ -3449,6 +3523,269 @@ impl eframe::App for EditorEguiApp {
             }
         }
 
+        if self.save_sel_modal_open {
+            let mut open = true;
+            let mut enter_confirm = false;
+            let saved_list: Vec<(u64, String)> = state
+                .active_document()
+                .map(|d| {
+                    d.saved_selections
+                        .iter()
+                        .map(|s| (s.id, s.name.clone()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if let Some(oid) = self.save_sel_overwrite_id
+                && !saved_list.iter().any(|(id, _)| *id == oid)
+            {
+                self.save_sel_overwrite_id = None;
+            }
+            let can_confirm = state
+                .active_document()
+                .is_some_and(|d| d.selection.is_some());
+            let footer = DialogFooterSpec::custom(
+                Vec::new(),
+                vec![
+                    DialogFooterButton::new(DialogAction::Ok, "Save", ButtonVariant::Primary)
+                        .with_enabled(can_confirm),
+                    DialogFooterButton::new(
+                        DialogAction::Cancel,
+                        "Cancel",
+                        ButtonVariant::Secondary,
+                    ),
+                ],
+            );
+            let out =
+                modal_dialog_with_footer(&ctx, "Save Selection", 380.0, &mut open, &footer, |ui| {
+                    setting_row(ui, "Channel", |ui, ctrl_w| {
+                        let selected_label = self
+                            .save_sel_overwrite_id
+                            .and_then(|oid| {
+                                saved_list
+                                    .iter()
+                                    .find(|(id, _)| *id == oid)
+                                    .map(|(_, n)| n.as_str())
+                            })
+                            .unwrap_or("New");
+                        egui::ComboBox::from_id_salt("save_sel_channel_combo")
+                            .width(ctrl_w)
+                            .selected_text(selected_label)
+                            .show_ui(ui, |ui| {
+                                if ui
+                                    .selectable_value(&mut self.save_sel_overwrite_id, None, "New")
+                                    .clicked()
+                                {
+                                    self.save_sel_mode = editor_protocol::SelectionMode::Replace;
+                                }
+                                for (id, name) in &saved_list {
+                                    if ui
+                                        .selectable_value(
+                                            &mut self.save_sel_overwrite_id,
+                                            Some(*id),
+                                            name.as_str(),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.save_sel_name = name.clone();
+                                    }
+                                }
+                            });
+                    });
+                    setting_row(ui, "Name", |ui, ctrl_w| {
+                        let resp = ui.add_sized(
+                            Vec2::new(ctrl_w, DesignTokens::CONTROL_HEIGHT),
+                            egui::TextEdit::singleline(&mut self.save_sel_name)
+                                .hint_text("Selection name"),
+                        );
+                        if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                            enter_confirm = true;
+                        }
+                    });
+                    let mode_label = match self.save_sel_mode {
+                        editor_protocol::SelectionMode::Replace => "Replace Channel",
+                        editor_protocol::SelectionMode::Add => "Add to Channel",
+                        editor_protocol::SelectionMode::Subtract => "Subtract from Channel",
+                        editor_protocol::SelectionMode::Intersect => "Intersect with Channel",
+                    };
+                    setting_row(ui, "Operation", |ui, ctrl_w| {
+                        ui.add_enabled_ui(self.save_sel_overwrite_id.is_some(), |ui| {
+                            egui::ComboBox::from_id_salt("save_sel_mode_combo")
+                                .width(ctrl_w)
+                                .selected_text(mode_label)
+                                .show_ui(ui, |ui| {
+                                    for (m, lbl) in [
+                                        (
+                                            editor_protocol::SelectionMode::Replace,
+                                            "Replace Channel",
+                                        ),
+                                        (editor_protocol::SelectionMode::Add, "Add to Channel"),
+                                        (
+                                            editor_protocol::SelectionMode::Subtract,
+                                            "Subtract from Channel",
+                                        ),
+                                        (
+                                            editor_protocol::SelectionMode::Intersect,
+                                            "Intersect with Channel",
+                                        ),
+                                    ] {
+                                        ui.selectable_value(&mut self.save_sel_mode, m, lbl);
+                                    }
+                                });
+                        });
+                    });
+                });
+            let act = out
+                .as_ref()
+                .and_then(|o| o.action)
+                .or(if enter_confirm && can_confirm {
+                    Some(DialogAction::Ok)
+                } else {
+                    None
+                });
+            if act == Some(DialogAction::Ok) && can_confirm {
+                all_intents.push(EditorUiIntent::Command(EditorCommand::SaveSelection {
+                    name: self.save_sel_name.clone(),
+                    overwrite_id: self.save_sel_overwrite_id,
+                    mode: self.save_sel_mode,
+                }));
+                self.save_sel_modal_open = false;
+            } else if act == Some(DialogAction::Cancel) || !open {
+                self.save_sel_modal_open = false;
+            }
+        }
+
+        if self.load_sel_modal_open {
+            let mut open = true;
+            let saved_list: Vec<(u64, String)> = state
+                .active_document()
+                .map(|d| {
+                    d.saved_selections
+                        .iter()
+                        .map(|s| (s.id, s.name.clone()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let active_layer_id = state.active_document().and_then(|d| d.active_layer_id);
+            if let Some(sid) = self.load_sel_saved_id
+                && !saved_list.iter().any(|(id, _)| *id == sid)
+            {
+                self.load_sel_saved_id = saved_list.first().map(|(id, _)| *id);
+            }
+            let can_confirm = self.load_sel_saved_id.is_some() || active_layer_id.is_some();
+            let can_delete = self.load_sel_saved_id.is_some();
+            let mut delete_clicked = false;
+            let footer = DialogFooterSpec::custom(
+                if can_delete {
+                    vec![DialogFooterButton::new(
+                        DialogAction::RestoreDefault,
+                        "Delete Channel",
+                        ButtonVariant::Danger,
+                    )]
+                } else {
+                    Vec::new()
+                },
+                vec![
+                    DialogFooterButton::new(DialogAction::Ok, "Load", ButtonVariant::Primary)
+                        .with_enabled(can_confirm),
+                    DialogFooterButton::new(
+                        DialogAction::Cancel,
+                        "Cancel",
+                        ButtonVariant::Secondary,
+                    ),
+                ],
+            );
+            let out =
+                modal_dialog_with_footer(&ctx, "Load Selection", 380.0, &mut open, &footer, |ui| {
+                    setting_row(ui, "Channel", |ui, ctrl_w| {
+                        let selected_label = self
+                            .load_sel_saved_id
+                            .and_then(|sid| {
+                                saved_list
+                                    .iter()
+                                    .find(|(id, _)| *id == sid)
+                                    .map(|(_, n)| n.as_str())
+                            })
+                            .unwrap_or("Active Layer Transparency");
+                        egui::ComboBox::from_id_salt("load_sel_channel_combo")
+                            .width(ctrl_w)
+                            .selected_text(selected_label)
+                            .show_ui(ui, |ui| {
+                                for (id, name) in &saved_list {
+                                    ui.selectable_value(
+                                        &mut self.load_sel_saved_id,
+                                        Some(*id),
+                                        name.as_str(),
+                                    );
+                                }
+                                if active_layer_id.is_some() {
+                                    ui.selectable_value(
+                                        &mut self.load_sel_saved_id,
+                                        None,
+                                        "Active Layer Transparency",
+                                    );
+                                }
+                            });
+                    });
+                    let mode_label = match self.load_sel_mode {
+                        editor_protocol::SelectionMode::Replace => "New Selection",
+                        editor_protocol::SelectionMode::Add => "Add to Selection",
+                        editor_protocol::SelectionMode::Subtract => "Subtract from Selection",
+                        editor_protocol::SelectionMode::Intersect => "Intersect with Selection",
+                    };
+                    setting_row(ui, "Operation", |ui, ctrl_w| {
+                        egui::ComboBox::from_id_salt("load_sel_mode_combo")
+                            .width(ctrl_w)
+                            .selected_text(mode_label)
+                            .show_ui(ui, |ui| {
+                                for (m, lbl) in [
+                                    (editor_protocol::SelectionMode::Replace, "New Selection"),
+                                    (editor_protocol::SelectionMode::Add, "Add to Selection"),
+                                    (
+                                        editor_protocol::SelectionMode::Subtract,
+                                        "Subtract from Selection",
+                                    ),
+                                    (
+                                        editor_protocol::SelectionMode::Intersect,
+                                        "Intersect with Selection",
+                                    ),
+                                ] {
+                                    ui.selectable_value(&mut self.load_sel_mode, m, lbl);
+                                }
+                            });
+                    });
+                    ui.add_enabled_ui(self.load_sel_saved_id.is_some(), |ui| {
+                        setting_toggle_row(ui, "Invert", &mut self.load_sel_invert, "");
+                    });
+                });
+            let act = out.as_ref().and_then(|o| o.action);
+            if act == Some(DialogAction::RestoreDefault) {
+                delete_clicked = true;
+            }
+            if delete_clicked && let Some(sid) = self.load_sel_saved_id {
+                all_intents.push(EditorUiIntent::Command(
+                    EditorCommand::DeleteSavedSelection { id: sid },
+                ));
+            } else if act == Some(DialogAction::Ok) && can_confirm {
+                if let Some(sid) = self.load_sel_saved_id {
+                    all_intents.push(EditorUiIntent::Command(EditorCommand::LoadSavedSelection {
+                        id: sid,
+                        mode: self.load_sel_mode,
+                        invert: self.load_sel_invert,
+                    }));
+                } else if let Some(lid) = active_layer_id {
+                    all_intents.push(EditorUiIntent::Command(
+                        EditorCommand::LoadSelectionFromLayer {
+                            layer_id: lid,
+                            mode: self.load_sel_mode,
+                        },
+                    ));
+                }
+                self.load_sel_modal_open = false;
+            } else if act == Some(DialogAction::Cancel) || !open {
+                self.load_sel_modal_open = false;
+            }
+        }
+
         if self.color_picker_open {
             let cp_out = color_picker_dialog(
                 &ctx,
@@ -4280,6 +4617,14 @@ fn main() -> ExitCode {
                 expand_radius_input: "5".to_owned(),
                 contract_modal_open: false,
                 contract_radius_input: "5".to_owned(),
+                save_sel_modal_open: false,
+                save_sel_name: "Selection 1".to_owned(),
+                save_sel_overwrite_id: None,
+                save_sel_mode: editor_protocol::SelectionMode::Replace,
+                load_sel_modal_open: false,
+                load_sel_saved_id: None,
+                load_sel_mode: editor_protocol::SelectionMode::Replace,
+                load_sel_invert: false,
                 canvas_size_modal_open: false,
                 canvas_size_width: 1920,
                 canvas_size_height: 1080,
@@ -4287,6 +4632,7 @@ fn main() -> ExitCode {
                 color_picker_open: false,
                 color_picker_target: ColorPickerTarget::Foreground,
                 color_picker_rgb: [255, 255, 255],
+                quick_color: components::quick_color::QuickColorPopoverState::default(),
                 status_notice: None,
                 status_is_error: false,
                 last_seen_state_rev: 0,

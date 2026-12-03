@@ -186,6 +186,14 @@ pub struct SelectionSummary {
     pub is_rect: bool,
 }
 
+/// Lightweight (pixel-free) summary of a named selection saved on a document (channel).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SavedSelectionSummary {
+    pub id: u64,
+    pub name: String,
+    pub bounds_px: [i32; 4],
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum GuideOrientation {
@@ -282,6 +290,8 @@ pub struct DocumentSummary {
     pub selection: Option<SelectionSummary>,
     #[serde(default)]
     pub can_reselect: bool,
+    #[serde(default)]
+    pub saved_selections: Vec<SavedSelectionSummary>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -698,6 +708,26 @@ pub enum EditorCommand {
         #[serde(default)]
         mode: SelectionMode,
     },
+    /// Saves the active selection onto the document under a name (or combines into `overwrite_id`).
+    SaveSelection {
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        overwrite_id: Option<u64>,
+        #[serde(default)]
+        mode: SelectionMode,
+    },
+    /// Loads a saved selection into the active selection with boolean combine and optional invert.
+    LoadSavedSelection {
+        id: u64,
+        #[serde(default)]
+        mode: SelectionMode,
+        #[serde(default)]
+        invert: bool,
+    },
+    /// Deletes a saved selection channel from the document.
+    DeleteSavedSelection {
+        id: u64,
+    },
     FeatherSelection {
         radius_px: f32,
     },
@@ -797,6 +827,9 @@ impl ProtocolCommand for EditorCommand {
             Self::OffsetSelection { .. } => "offset_selection",
             Self::MoveSelectedPixels { .. } => "move_selected_pixels",
             Self::LoadSelectionFromLayer { .. } => "load_selection_from_layer",
+            Self::SaveSelection { .. } => "save_selection",
+            Self::LoadSavedSelection { .. } => "load_saved_selection",
+            Self::DeleteSavedSelection { .. } => "delete_saved_selection",
             Self::FeatherSelection { .. } => "feather_selection",
             Self::ClearSelectionPixels => "clear_selection_pixels",
             Self::LayerViaCopy => "layer_via_copy",
@@ -937,6 +970,7 @@ mod tests {
                 doc_revision: 5,
                 selection: None,
                 can_reselect: false,
+                saved_selections: Vec::new(),
             }],
             ..Default::default()
         };

@@ -279,6 +279,7 @@ struct LoadedLayerStack {
     background: Option<[u8; 3]>,
     background_visible: bool,
     layers: Vec<Layer>,
+    saved_selections: Vec<selection::SavedSelection>,
 }
 
 fn parse_hex_rgb_or(hex: &str, fallback: [u8; 3]) -> [u8; 3] {
@@ -510,6 +511,7 @@ impl EditorCore {
                 background: res.background,
                 background_visible: res.background_visible,
                 layers: res.layers,
+                saved_selections: res.saved_selections,
             });
         }
 
@@ -531,6 +533,7 @@ impl EditorCore {
                 background: None,
                 background_visible: true,
                 layers: res.2,
+                saved_selections: Vec::new(),
             });
         }
 
@@ -613,6 +616,7 @@ impl EditorCore {
             background: None,
             background_visible: true,
             layers: vec![layer],
+            saved_selections: Vec::new(),
         })
     }
 
@@ -818,6 +822,14 @@ impl EditorCore {
                 );
                 doc.background = loaded.background;
                 doc.background_visible = loaded.background_visible;
+                doc.next_saved_selection_id = loaded
+                    .saved_selections
+                    .iter()
+                    .map(|s| s.id)
+                    .max()
+                    .unwrap_or(0)
+                    .saturating_add(1);
+                doc.saved_selections = loaded.saved_selections;
                 if doc.effective_background().is_some() {
                     doc.dirty_tiles
                         .mark_all_dirty(doc.canvas_width, doc.canvas_height);
@@ -1840,6 +1852,9 @@ impl EditorCore {
             | EditorCommand::OffsetSelection { .. }
             | EditorCommand::MoveSelectedPixels { .. }
             | EditorCommand::LoadSelectionFromLayer { .. }
+            | EditorCommand::SaveSelection { .. }
+            | EditorCommand::LoadSavedSelection { .. }
+            | EditorCommand::DeleteSavedSelection { .. }
             | EditorCommand::FeatherSelection { .. }
             | EditorCommand::ClearSelectionPixels
             | EditorCommand::FillSelection { .. }

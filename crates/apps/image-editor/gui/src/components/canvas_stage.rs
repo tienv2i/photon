@@ -920,11 +920,20 @@ fn handle_canvas_input(
         }
     }
 
+    // Krita/Photoshop-style universal pan:
+    // - Middle-mouse drag always pans in any tool (even mid-Poly/Magnetic Lasso).
+    // - Space + primary drag pans in every tool EXCEPT while actively dragging a
+    //   Marquee Create rect/ellipse (where Space repositions the in-flight marquee).
+    let space_pan_active =
+        space_down && !matches!(selection_drag, Some(SelectionDragState::Create { .. }));
     let pan_drag = resp.dragged_by(PointerButton::Middle)
         || (resp.dragged_by(PointerButton::Primary)
-            && (state.active_tool == EditorTool::Hand || (space_down && selection_drag.is_none())));
+            && (state.active_tool == EditorTool::Hand || space_pan_active));
     if pan_drag {
         *pan += resp.drag_delta();
+        ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+    } else if resp.hovered() && (state.active_tool == EditorTool::Hand || space_pan_active) {
+        ui.ctx().set_cursor_icon(CursorIcon::Grab);
     }
 
     // Clear stale keyboard focus from sidebar buttons/combos when clicking the canvas
@@ -3147,6 +3156,7 @@ mod tests {
             }],
             selection: None,
             can_reselect: false,
+            saved_selections: Vec::new(),
             doc_revision: 1,
         };
 

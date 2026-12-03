@@ -22,6 +22,7 @@ use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 use crate::document::{EditorDocument, Layer, LayerContent, LayerMetadata};
+use crate::selection::{SavedSelection, SelectionMask, SelectionReader};
 use crate::tile::{CPU_TILE_MASK_BYTES, CPU_TILE_RGBA_BYTES, TiledMask, TiledSurface};
 
 pub const ORA_MIMETYPE: &[u8] = b"image/openraster";
@@ -427,6 +428,44 @@ pub fn encode_ora_bytes(doc: &EditorDocument) -> Result<Vec<u8>, (&'static str, 
     }
 
     xml.end_element(); // </stack>
+
+    // Persist Photon named Saved Selections as compact tight-bounds grayscale PNGs
+    for saved in &doc.saved_selections {
+        let Some([sx0, sy0, sx1, sy1]) = saved.mask.bounds_px() else {
+            continue;
+        };
+        let sw = (sx1 - sx0) as u32;
+        let sh = (sy1 - sy0) as u32;
+        if sw == 0 || sh == 0 {
+            continue;
+        }
+        let ssrc = format!("data/selection_{}.png", saved.id);
+        let mut srgba = vec![0u8; (sw as usize) * (sh as usize) * 4];
+        let mut rd = SelectionReader::new(&saved.mask);
+        for y in 0..sh {
+            let cy = sy0.saturating_add(y as i32);
+            let row_off = (y as usize) * (sw as usize) * 4;
+            for x in 0..sw {
+                let v = rd.get(sx0.saturating_add(x as i32), cy);
+                let off = row_off + (x as usize) * 4;
+                srgba[off] = v;
+                srgba[off + 1] = v;
+                srgba[off + 2] = v;
+                srgba[off + 3] = 255;
+            }
+        }
+        let spng = encode_png_rgba8(sw, sh, &srgba)
+            .map_err(|e| ("ora_encode_failed", format!("selection png encode: {e}")))?;
+        png_entries.push((ssrc.clone(), spng));
+        xml.start_element("photon:saved-selection");
+        xml.write_attribute("id", &saved.id);
+        xml.write_attribute("name", &saved.name);
+        xml.write_attribute("src", &ssrc);
+        xml.write_attribute("x", &sx0);
+        xml.write_attribute("y", &sy0);
+        xml.end_element();
+    }
+
     xml.end_element(); // </image>
     let xml_str = xml.end_document();
 
@@ -677,6 +716,7 @@ pub struct DecodedOraDocument {
     pub background: Option<[u8; 3]>,
     pub background_visible: bool,
     pub layers: Vec<Layer>,
+    pub saved_selections: Vec<SavedSelection>,
 }
 
 /// Read an OpenRaster (`.ora`) file into `(canvas_width, canvas_height, layers)` (bottom-to-top)
@@ -938,12 +978,63 @@ pub fn read_ora_document_full(
         });
     }
 
+    let mut saved_selections: Vec<SavedSelection> = Vec::new();
+    for child in image_node.children().filter(|n| n.is_element()) {
+        if child.tag_name().name() != "saved-selection" {
+            continue;
+        }
+        let Some(src) = child.attribute("src") else {
+            continue;
+        };
+        let sid = child
+            .attribute("id")
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or((saved_selections.len() + 1) as u64);
+        let name = child
+            .attribute("name")
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("Selection {sid}"));
+        let sx = child
+            .attribute("x")
+            .and_then(|v| v.parse::<i32>().ok())
+            .unwrap_or(0);
+        let sy = child
+            .attribute("y")
+            .and_then(|v| v.parse::<i32>().ok())
+            .unwrap_or(0);
+        if let Ok(s_bytes) = read_zip_entry_bounded(&mut archive, src, MAX_ORA_ENTRY_BYTES)
+            && let Ok((sw, sh, srgba)) = decode_png_bytes(&s_bytes)
+        {
+            let mut tm = TiledMask::hide_all();
+            for y in 0..sh {
+                for x in 0..sw {
+                    let v = srgba[((y * sw + x) * 4) as usize];
+                    if v != 0 {
+                        tm.set_alpha(
+                            i64::from(sx) + i64::from(x),
+                            i64::from(sy) + i64::from(y),
+                            v,
+                        );
+                    }
+                }
+            }
+            if let Some(mask) = SelectionMask::from_tiled_mask(tm, canvas_w, canvas_h) {
+                saved_selections.push(SavedSelection {
+                    id: sid,
+                    name,
+                    mask,
+                });
+            }
+        }
+    }
+
     Ok(DecodedOraDocument {
         width: canvas_w,
         height: canvas_h,
         background,
         background_visible,
         layers,
+        saved_selections,
     })
 }
 

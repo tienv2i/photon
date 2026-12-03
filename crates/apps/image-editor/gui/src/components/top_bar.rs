@@ -46,6 +46,7 @@ pub fn quick_action_icon(id: EditorQuickActionId) -> Icon {
         EditorQuickActionId::ToggleGuides => Icon::Guides,
         EditorQuickActionId::ToggleGrid => Icon::Grid,
         EditorQuickActionId::ToggleSnap => Icon::Magnet,
+        EditorQuickActionId::QuickColor => Icon::ColorTune,
     }
 }
 
@@ -67,6 +68,7 @@ fn quick_action_state(id: EditorQuickActionId, state: &EditorState) -> (bool, bo
         EditorQuickActionId::ToggleGuides => (state.show_guides, true),
         EditorQuickActionId::ToggleGrid => (state.show_grid, true),
         EditorQuickActionId::ToggleSnap => (state.snap_enabled, true),
+        EditorQuickActionId::QuickColor => (false, true),
     }
 }
 
@@ -99,6 +101,12 @@ fn trigger_quick_action(id: EditorQuickActionId, intents: &mut Vec<EditorUiInten
         }
         EditorQuickActionId::ToggleSnap => {
             intents.push(EditorUiIntent::Command(EditorCommand::ToggleSnap))
+        }
+        EditorQuickActionId::QuickColor => {
+            intents.push(EditorUiIntent::ToggleQuickColorPopover {
+                target: None,
+                anchor: Pos2::new(360.0, 40.0),
+            });
         }
     }
 }
@@ -250,7 +258,17 @@ pub fn render_top_bar(
                                     TOOLBAR_BTN_SIZE,
                                 );
                                 if resp.clicked() {
-                                    trigger_quick_action(act, &mut intents);
+                                    if act == EditorQuickActionId::QuickColor {
+                                        intents.push(EditorUiIntent::ToggleQuickColorPopover {
+                                            target: None,
+                                            anchor: Pos2::new(
+                                                resp.rect.left(),
+                                                resp.rect.bottom() + 4.0,
+                                            ),
+                                        });
+                                    } else {
+                                        trigger_quick_action(act, &mut intents);
+                                    }
                                 }
                             }
                             need_sep = true;
@@ -1251,6 +1269,27 @@ fn render_desktop_menu(
                 active: false,
                 danger: false,
             }),
+            PopupMenuEntry::Separator,
+            PopupMenuEntry::Item(PopupMenuItem {
+                id: "sel-save",
+                label: "Save Selection…",
+                shortcut: "",
+                icon: Some(Icon::Save),
+                enabled: has_selection,
+                active: false,
+                danger: false,
+            }),
+            PopupMenuEntry::Item(PopupMenuItem {
+                id: "sel-load",
+                label: "Load Selection…",
+                shortcut: "",
+                icon: Some(Icon::OpenFile),
+                enabled: has_doc
+                    && (doc.is_some_and(|d| !d.saved_selections.is_empty())
+                        || active_layer.is_some()),
+                active: false,
+                danger: false,
+            }),
         ],
         EditorMenuKind::View => vec![
             PopupMenuEntry::Item(PopupMenuItem {
@@ -1719,6 +1758,12 @@ fn render_desktop_menu(
                         EditorCommand::AddMaskFromSelection { layer_id: l.id },
                     ));
                 }
+            }
+            "sel-save" => {
+                intents.push(EditorUiIntent::OpenSaveSelectionModal);
+            }
+            "sel-load" => {
+                intents.push(EditorUiIntent::OpenLoadSelectionModal);
             }
             "toggle-fullscreen" => intents.push(EditorUiIntent::ToggleFullscreen),
             "zoom-in" => intents.push(EditorUiIntent::ZoomIn),

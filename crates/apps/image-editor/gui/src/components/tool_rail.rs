@@ -384,21 +384,23 @@ pub fn render_tool_rail(
 
                 let fg_resp = ui.interact(fg_rect, ui.scope_id().with("fg_swatch"), Sense::click());
                 if fg_resp
-                    .on_hover_text("Foreground Color (Click to edit)")
+                    .on_hover_text("Foreground Color (Click for Quick Color)")
                     .clicked()
                 {
-                    intents.push(EditorUiIntent::OpenColorPicker(
-                        ColorPickerTarget::Foreground,
-                    ));
+                    intents.push(EditorUiIntent::ToggleQuickColorPopover {
+                        target: Some(ColorPickerTarget::Foreground),
+                        anchor: Pos2::new(fg_rect.right() + 12.0, fg_rect.top() - 120.0),
+                    });
                 }
                 let bg_resp = ui.interact(bg_rect, ui.scope_id().with("bg_swatch"), Sense::click());
                 if bg_resp
-                    .on_hover_text("Background Color (Click to edit)")
+                    .on_hover_text("Background Color (Click for Quick Color)")
                     .clicked()
                 {
-                    intents.push(EditorUiIntent::OpenColorPicker(
-                        ColorPickerTarget::Background,
-                    ));
+                    intents.push(EditorUiIntent::ToggleQuickColorPopover {
+                        target: Some(ColorPickerTarget::Background),
+                        anchor: Pos2::new(bg_rect.right() + 12.0, bg_rect.top() - 120.0),
+                    });
                 }
 
                 ui.horizontal(|ui| {

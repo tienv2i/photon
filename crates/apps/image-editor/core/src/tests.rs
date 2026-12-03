@@ -4481,4 +4481,149 @@ mod selection_s1 {
             Some("layer_locked")
         );
     }
+
+    #[test]
+    fn save_load_delete_selection_and_ora_roundtrip() {
+        let mut core = EditorCore::new(EditorConfig::default());
+        ok(
+            &mut core,
+            EditorCommand::NewDocument {
+                title: Some("SavedSel".to_owned()),
+                width: 120,
+                height: 100,
+            },
+        );
+        // Select [10, 10, 50, 50] and save as "Box A"
+        ok(
+            &mut core,
+            EditorCommand::SelectRect {
+                rect: [10, 10, 50, 50],
+                mode: SelectionMode::Replace,
+                feather_px: 0.0,
+            },
+        );
+        ok(
+            &mut core,
+            EditorCommand::SaveSelection {
+                name: "Box A".to_owned(),
+                overwrite_id: None,
+                mode: SelectionMode::Replace,
+            },
+        );
+        let saved = core
+            .state()
+            .active_document()
+            .unwrap()
+            .saved_selections
+            .clone();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].name, "Box A");
+        assert_eq!(saved[0].bounds_px, [10, 10, 50, 50]);
+        let ch_id = saved[0].id;
+
+        // Combine [40, 40, 80, 80] into "Box A" via Add
+        ok(
+            &mut core,
+            EditorCommand::SelectRect {
+                rect: [40, 40, 80, 80],
+                mode: SelectionMode::Replace,
+                feather_px: 0.0,
+            },
+        );
+        ok(
+            &mut core,
+            EditorCommand::SaveSelection {
+                name: "Box A+B".to_owned(),
+                overwrite_id: Some(ch_id),
+                mode: SelectionMode::Add,
+            },
+        );
+        let saved2 = core
+            .state()
+            .active_document()
+            .unwrap()
+            .saved_selections
+            .clone();
+        assert_eq!(saved2.len(), 1);
+        assert_eq!(saved2[0].name, "Box A+B");
+        assert_eq!(saved2[0].bounds_px, [10, 10, 80, 80]);
+
+        // Deselect, then LoadSavedSelection with invert=false -> bounds [10, 10, 80, 80]
+        ok(&mut core, EditorCommand::Deselect);
+        assert!(core.state().active_document().unwrap().selection.is_none());
+        ok(
+            &mut core,
+            EditorCommand::LoadSavedSelection {
+                id: ch_id,
+                mode: SelectionMode::Replace,
+                invert: false,
+            },
+        );
+        assert_eq!(
+            core.state()
+                .active_document()
+                .unwrap()
+                .selection
+                .unwrap()
+                .bounds_px,
+            [10, 10, 80, 80]
+        );
+
+        // LoadSavedSelection with invert=true -> covers full canvas [0, 0, 120, 100]
+        ok(
+            &mut core,
+            EditorCommand::LoadSavedSelection {
+                id: ch_id,
+                mode: SelectionMode::Replace,
+                invert: true,
+            },
+        );
+        assert_eq!(
+            core.state()
+                .active_document()
+                .unwrap()
+                .selection
+                .unwrap()
+                .bounds_px,
+            [0, 0, 120, 100]
+        );
+
+        // Save to .ora and reopen -> saved selection survives roundtrip!
+        let ora_path = std::env::temp_dir().join(format!(
+            "photon-saved-sel-roundtrip-{}.ora",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&ora_path);
+        ok(
+            &mut core,
+            EditorCommand::SaveDocument {
+                path: Some(ora_path.to_string_lossy().into_owned()),
+            },
+        );
+        ok(
+            &mut core,
+            EditorCommand::OpenFile {
+                path: ora_path.to_string_lossy().into_owned(),
+            },
+        );
+        let _ = std::fs::remove_file(&ora_path);
+        let reopened = core.state().active_document().unwrap();
+        assert_eq!(reopened.saved_selections.len(), 1);
+        assert_eq!(reopened.saved_selections[0].name, "Box A+B");
+        assert_eq!(reopened.saved_selections[0].bounds_px, [10, 10, 80, 80]);
+
+        // Delete saved selection
+        let reopened_id = reopened.saved_selections[0].id;
+        ok(
+            &mut core,
+            EditorCommand::DeleteSavedSelection { id: reopened_id },
+        );
+        assert!(
+            core.state()
+                .active_document()
+                .unwrap()
+                .saved_selections
+                .is_empty()
+        );
+    }
 }

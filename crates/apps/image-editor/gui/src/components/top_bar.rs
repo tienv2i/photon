@@ -45,6 +45,7 @@ pub fn quick_action_icon(id: EditorQuickActionId) -> Icon {
         EditorQuickActionId::ToggleRulers => Icon::Ruler,
         EditorQuickActionId::ToggleGuides => Icon::Guides,
         EditorQuickActionId::ToggleGrid => Icon::Grid,
+        EditorQuickActionId::ToggleSnap => Icon::Magnet,
     }
 }
 
@@ -65,6 +66,7 @@ fn quick_action_state(id: EditorQuickActionId, state: &EditorState) -> (bool, bo
         EditorQuickActionId::ToggleRulers => (state.show_rulers, true),
         EditorQuickActionId::ToggleGuides => (state.show_guides, true),
         EditorQuickActionId::ToggleGrid => (state.show_grid, true),
+        EditorQuickActionId::ToggleSnap => (state.snap_enabled, true),
     }
 }
 
@@ -95,6 +97,9 @@ fn trigger_quick_action(id: EditorQuickActionId, intents: &mut Vec<EditorUiInten
         EditorQuickActionId::ToggleGrid => {
             intents.push(EditorUiIntent::Command(EditorCommand::ToggleGrid))
         }
+        EditorQuickActionId::ToggleSnap => {
+            intents.push(EditorUiIntent::Command(EditorCommand::ToggleSnap))
+        }
     }
 }
 
@@ -105,7 +110,7 @@ pub fn render_top_bar(
     state: &EditorState,
     prefs: &mut EditorUiPrefs,
     quick_cfg: &EditorQuickActionConfig,
-    is_fullscreen: bool,
+    _is_fullscreen: bool,
     active_menu: &mut Option<EditorMenuKind>,
     menu_anchors: &mut Vec<(EditorMenuKind, Pos2, Rect)>,
     overflow_open: &mut bool,
@@ -169,7 +174,7 @@ pub fn render_top_bar(
                 toolbar_separator_sized(ui, 8.0, 16.0);
 
                 // 2. Responsive Quick Actions with Spring & Pin priority
-                let right_reserve = 96.0;
+                let right_reserve = 56.0;
                 let avail_w = (ui.available_width() - right_reserve).max(0.0);
                 let entries: Vec<ToolbarEntry<EditorQuickActionId>> = quick_cfg
                     .active
@@ -277,7 +282,7 @@ pub fn render_top_bar(
                     *overflow_open = false;
                 }
 
-                // 3. Right utility buttons: Fullscreen & Appearance/Settings
+                // 3. Right utility button: Appearance/Settings
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
 
@@ -309,23 +314,6 @@ pub fn render_top_bar(
                             Some(EditorMenuKind::Appearance)
                         };
                         *overflow_open = false;
-                    }
-
-                    let fs_icon = if is_fullscreen {
-                        Icon::FullscreenExit
-                    } else {
-                        Icon::Fullscreen
-                    };
-                    let fs_resp = toolbar_icon_button(
-                        ui,
-                        fs_icon,
-                        is_fullscreen,
-                        true,
-                        "Toggle Fullscreen (F11)",
-                        TOOLBAR_BTN_SIZE,
-                    );
-                    if fs_resp.clicked() {
-                        intents.push(EditorUiIntent::ToggleFullscreen);
                     }
                 });
             });
@@ -1371,7 +1359,7 @@ fn render_desktop_menu(
                 id: "toggle-snap",
                 label: "Snap",
                 shortcut: "Ctrl+Shift+;",
-                icon: Some(Icon::Move),
+                icon: Some(Icon::Magnet),
                 enabled: true,
                 active: state.snap_enabled,
                 danger: false,

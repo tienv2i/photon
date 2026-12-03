@@ -141,10 +141,11 @@ pub enum EditorQuickActionId {
     ToggleRulers,
     ToggleGuides,
     ToggleGrid,
+    ToggleSnap,
 }
 
 impl EditorQuickActionId {
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 17] = [
         Self::Separator,
         Self::Spring,
         Self::NewDocument,
@@ -161,6 +162,7 @@ impl EditorQuickActionId {
         Self::ToggleRulers,
         Self::ToggleGuides,
         Self::ToggleGrid,
+        Self::ToggleSnap,
     ];
 
     pub const fn label(self) -> &'static str {
@@ -181,6 +183,7 @@ impl EditorQuickActionId {
             Self::ToggleRulers => "Toggle Rulers (Ctrl+R)",
             Self::ToggleGuides => "Toggle Guides (Ctrl+;)",
             Self::ToggleGrid => "Toggle Grid (Ctrl+')",
+            Self::ToggleSnap => "Toggle Snap (Ctrl+Shift+;)",
         }
     }
 
@@ -204,6 +207,7 @@ impl EditorQuickActionId {
             Self::ToggleRulers => "Toggle Rulers",
             Self::ToggleGuides => "Toggle Guides",
             Self::ToggleGrid => "Toggle Grid",
+            Self::ToggleSnap => "Toggle Snap",
         }
     }
 }
@@ -222,6 +226,7 @@ fn default_editor_quick_order() -> Vec<EditorQuickActionId> {
         EditorQuickActionId::ActualSize,
         EditorQuickActionId::ToggleRulers,
         EditorQuickActionId::ToggleGrid,
+        EditorQuickActionId::ToggleSnap,
     ]
 }
 

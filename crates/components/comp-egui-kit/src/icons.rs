@@ -102,6 +102,7 @@ pub enum Icon {
     Edit,
     Print,
     Resize,
+    Magnet,
 }
 
 impl Icon {
@@ -374,6 +375,9 @@ impl Icon {
             }
             Self::Resize => {
                 r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 3 3 21"/><path d="M21 3h-6"/><path d="M21 3v6"/><path d="M3 21h6"/><path d="M3 21v-6"/></svg>"##
+            }
+            Self::Magnet => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 15V5a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1v10a2 2 0 0 0 4 0V5a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1v10a6 6 0 0 1-12 0Z"/><path d="M6 9h4"/><path d="M14 9h4"/></svg>"##
             }
         }
     }
@@ -2044,6 +2048,15 @@ pub fn paint_icon_painter(painter: &Painter, rect: Rect, icon: Icon, color: Colo
             painter.line_segment([lo, Pos2::new(lo.x + aw, lo.y - aw * 0.2)], stroke);
             painter.line_segment([lo, Pos2::new(lo.x + aw * 0.2, lo.y - aw)], stroke);
         }
+        Icon::Magnet => {
+            let lx = r.left() + side * 0.28;
+            let rx = r.right() - side * 0.28;
+            let top = r.top() + side * 0.20;
+            let bot = r.bottom() - side * 0.22;
+            painter.line_segment([Pos2::new(lx, top), Pos2::new(lx, bot)], stroke);
+            painter.line_segment([Pos2::new(rx, top), Pos2::new(rx, bot)], stroke);
+            painter.line_segment([Pos2::new(lx, bot), Pos2::new(rx, bot)], stroke);
+        }
     }
 }
 
@@ -2148,6 +2161,7 @@ mod tests {
             Icon::Edit,
             Icon::Print,
             Icon::Resize,
+            Icon::Magnet,
         ];
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui: &mut Ui| {
             for &ic in &all {

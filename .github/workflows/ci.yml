@@ -16,6 +16,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.0
+          components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - name: Install Linux system dependencies
         run: |
@@ -50,6 +53,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.0
+          components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - name: Check Windows-compatible L3 crates
         run: |

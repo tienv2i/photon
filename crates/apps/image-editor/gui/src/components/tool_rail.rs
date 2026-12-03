@@ -3,6 +3,8 @@
 //! Unimplemented post-Phase 9 tools are explicitly disabled with clear tooltips —
 //! no fake functionality is created.
 
+use std::collections::HashMap;
+
 use comp_egui_kit::{
     Icon, PopupMenuEntry, PopupMenuItem, PopupMenuOptions, active_palette, paint_icon,
     popup_menu_with_options, toolbar_icon_button,
@@ -20,21 +22,35 @@ struct ToolGroup {
     members: &'static [EditorTool],
 }
 
-const TOOL_GROUPS: [ToolGroup; 7] = [
+const TOOL_GROUPS: [ToolGroup; 10] = [
     ToolGroup {
         id: "grp-move",
         primary: EditorTool::Move,
         members: &[EditorTool::Move],
     },
     ToolGroup {
-        id: "grp-nav",
-        primary: EditorTool::Hand,
-        members: &[EditorTool::Hand, EditorTool::Zoom],
+        id: "grp-marquee",
+        primary: EditorTool::SelectRect,
+        members: &[EditorTool::SelectRect, EditorTool::SelectEllipse],
     },
     ToolGroup {
-        id: "grp-select",
-        primary: EditorTool::SelectRect,
-        members: &[EditorTool::SelectRect, EditorTool::Crop],
+        id: "grp-lasso",
+        primary: EditorTool::SelectLasso,
+        members: &[
+            EditorTool::SelectLasso,
+            EditorTool::SelectPolyLasso,
+            EditorTool::SelectMagneticLasso,
+        ],
+    },
+    ToolGroup {
+        id: "grp-wand",
+        primary: EditorTool::SelectMagicWand,
+        members: &[EditorTool::SelectMagicWand],
+    },
+    ToolGroup {
+        id: "grp-crop",
+        primary: EditorTool::Crop,
+        members: &[EditorTool::Crop],
     },
     ToolGroup {
         id: "grp-paint",
@@ -56,6 +72,11 @@ const TOOL_GROUPS: [ToolGroup; 7] = [
         primary: EditorTool::Shape,
         members: &[EditorTool::Shape],
     },
+    ToolGroup {
+        id: "grp-nav",
+        primary: EditorTool::Hand,
+        members: &[EditorTool::Hand, EditorTool::Zoom],
+    },
 ];
 
 pub fn tool_icon(tool: EditorTool) -> Icon {
@@ -63,7 +84,11 @@ pub fn tool_icon(tool: EditorTool) -> Icon {
         EditorTool::Move => Icon::Move,
         EditorTool::Hand => Icon::Hand,
         EditorTool::Zoom => Icon::ZoomIn,
-        EditorTool::SelectRect => Icon::SelectRect,
+        EditorTool::SelectRect | EditorTool::SelectEllipse => Icon::SelectRect,
+        EditorTool::SelectLasso | EditorTool::SelectPolyLasso | EditorTool::SelectMagneticLasso => {
+            Icon::Edit
+        }
+        EditorTool::SelectMagicWand => Icon::Star,
         EditorTool::Crop => Icon::Crop,
         EditorTool::Brush => Icon::Brush,
         EditorTool::Eraser => Icon::Eraser,
@@ -74,16 +99,86 @@ pub fn tool_icon(tool: EditorTool) -> Icon {
     }
 }
 
+const HOLD_FLYOUT_SECS: f64 = 0.25;
+
+/// Shortcut key per group for `Shift+<key>` cycling.
+fn group_key(id: &str) -> Option<egui::Key> {
+    match id {
+        "grp-move" => Some(egui::Key::V),
+        "grp-marquee" => Some(egui::Key::M),
+        "grp-lasso" => Some(egui::Key::L),
+        "grp-wand" => Some(egui::Key::W),
+        "grp-crop" => Some(egui::Key::C),
+        "grp-paint" => Some(egui::Key::B),
+        "grp-sample" => Some(egui::Key::I),
+        "grp-text" => Some(egui::Key::T),
+        "grp-shape" => Some(egui::Key::U),
+        "grp-nav" => Some(egui::Key::H),
+        _ => None,
+    }
+}
+
+/// Rail outer panel width for the 1-column / 2-column layouts.
+pub fn rail_panel_width(two_columns: bool) -> f32 {
+    if two_columns { 76.0 } else { 48.0 }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn render_tool_rail(
     ctx: &Context,
     ui: &mut Ui,
     state: &EditorState,
+    two_columns: &mut bool,
+    last_tool_per_group: &mut HashMap<&'static str, EditorTool>,
     open_flyout_group: &mut Option<&'static str>,
     flyout_anchor: &mut Option<(Pos2, Rect)>,
     semantics: &mut SemanticCollector,
 ) -> Vec<EditorUiIntent> {
     let mut intents = Vec::new();
     let pal = active_palette(ctx);
+    let rail_rect = ui.max_rect();
+
+    for grp in TOOL_GROUPS {
+        if grp.members.contains(&state.active_tool) {
+            last_tool_per_group.insert(grp.id, state.active_tool);
+        }
+    }
+
+    // Shift+<key> cycles the members of a group.
+    if !ctx.egui_wants_keyboard_input() {
+        let (shift, other_mods) = ctx.input(|i| {
+            (
+                i.modifiers.shift,
+                i.modifiers.ctrl || i.modifiers.alt || i.modifiers.command,
+            )
+        });
+        if shift && !other_mods {
+            for grp in TOOL_GROUPS {
+                if grp.members.len() > 1
+                    && let Some(key) = group_key(grp.id)
+                    && ctx.input(|i| i.key_pressed(key))
+                {
+                    let cur = last_tool_per_group
+                        .get(grp.id)
+                        .copied()
+                        .unwrap_or(grp.primary);
+                    let idx = grp.members.iter().position(|&t| t == cur).unwrap_or(0);
+                    let n = grp.members.len();
+                    for step in 1..=n {
+                        let cand = grp.members[(idx + step) % n];
+                        if cand.is_implemented_phase9() {
+                            intents.push(EditorUiIntent::Command(EditorCommand::SetActiveTool {
+                                tool: cand,
+                            }));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let hold_flag_id = egui::Id::unique("tool_rail_hold_opened");
 
     Frame::NONE
         .inner_margin(Margin::symmetric(5, 8))
@@ -92,19 +187,56 @@ pub fn render_tool_rail(
             ui.vertical_centered(|ui| {
                 ui.spacing_mut().item_spacing.y = 4.0;
 
-                for grp in TOOL_GROUPS {
-                    let active_in_group = grp
-                        .members
-                        .iter()
-                        .copied()
-                        .find(|&t| t == state.active_tool)
-                        .unwrap_or(grp.primary);
+                // Compact 1-col / 2-col toggle.
+                let (tog_rect, tog_resp) =
+                    ui.allocate_exact_size(Vec2::new(TOOLBAR_BTN_SIZE, 14.0), Sense::click());
+                let tog_col = if tog_resp.hovered() {
+                    pal.text_primary
+                } else {
+                    pal.text_muted
+                };
+                ui.painter().text(
+                    tog_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    if *two_columns { "\u{00AB}" } else { "\u{00BB}" },
+                    egui::FontId::proportional(14.0),
+                    tog_col,
+                );
+                let tog_resp = tog_resp.on_hover_text(if *two_columns {
+                    "Tools: 1 Column"
+                } else {
+                    "Tools: 2 Columns"
+                });
+                push_semantic(
+                    semantics,
+                    "btn-tool-rail-columns".to_owned(),
+                    "button",
+                    "tool-rail-columns".to_owned(),
+                    tog_rect,
+                    *two_columns,
+                );
+                if tog_resp.clicked() {
+                    *two_columns = !*two_columns;
+                }
+
+                let mut draw_group = |ui: &mut Ui, grp: ToolGroup| {
+                    let active_in_group = if grp.members.contains(&state.active_tool) {
+                        state.active_tool
+                    } else {
+                        last_tool_per_group
+                            .get(grp.id)
+                            .copied()
+                            .unwrap_or(grp.primary)
+                    };
                     let is_selected = grp.members.contains(&state.active_tool);
                     let any_implemented = grp.members.iter().any(|t| t.is_implemented_phase9());
                     let has_flyout = grp.members.len() > 1;
 
                     let tooltip = if has_flyout {
-                        format!("{} (Right-click for group)", active_in_group.label())
+                        format!(
+                            "{} (Right-click or hold for group)",
+                            active_in_group.label()
+                        )
                     } else {
                         active_in_group.label().to_owned()
                     };
@@ -141,22 +273,68 @@ pub fn render_tool_rail(
                         is_selected,
                     );
 
-                    if any_implemented && resp.clicked() && active_in_group.is_implemented_phase9()
-                    {
-                        intents.push(EditorUiIntent::Command(EditorCommand::SetActiveTool {
-                            tool: active_in_group,
-                        }));
+                    let anchor_here = (
+                        Pos2::new(rail_rect.right() + 4.0, resp.rect.top()),
+                        resp.rect,
+                    );
+
+                    // Left-click-and-hold opens the flyout.
+                    if has_flyout && resp.is_pointer_button_down_on() {
+                        let held = ctx.input(|i| {
+                            i.pointer
+                                .press_start_time()
+                                .map(|t| i.time - t)
+                                .unwrap_or(0.0)
+                        });
+                        if held >= HOLD_FLYOUT_SECS {
+                            if *open_flyout_group != Some(grp.id) {
+                                *open_flyout_group = Some(grp.id);
+                                *flyout_anchor = Some(anchor_here);
+                                ctx.data_mut(|d| d.insert_temp(hold_flag_id, true));
+                            }
+                        } else {
+                            ctx.request_repaint_after(std::time::Duration::from_millis(
+                                ((HOLD_FLYOUT_SECS - held) * 1000.0) as u64 + 5,
+                            ));
+                        }
+                    }
+
+                    if resp.clicked() {
+                        let was_hold =
+                            ctx.data_mut(|d| d.get_temp::<bool>(hold_flag_id)) == Some(true);
+                        if was_hold {
+                            ctx.data_mut(|d| d.remove_temp::<bool>(hold_flag_id));
+                        } else if any_implemented && active_in_group.is_implemented_phase9() {
+                            intents.push(EditorUiIntent::Command(EditorCommand::SetActiveTool {
+                                tool: active_in_group,
+                            }));
+                        }
                     }
                     if has_flyout && resp.secondary_clicked() {
                         if *open_flyout_group == Some(grp.id) {
                             *open_flyout_group = None;
                         } else {
                             *open_flyout_group = Some(grp.id);
-                            *flyout_anchor = Some((
-                                Pos2::new(resp.rect.right() + 4.0, resp.rect.top()),
-                                resp.rect,
-                            ));
+                            *flyout_anchor = Some(anchor_here);
                         }
+                    }
+                };
+
+                if *two_columns {
+                    egui::Grid::new("tool_rail_grid")
+                        .num_columns(2)
+                        .spacing(Vec2::new(6.0, 4.0))
+                        .show(ui, |ui| {
+                            for (n, grp) in TOOL_GROUPS.iter().enumerate() {
+                                draw_group(ui, *grp);
+                                if n % 2 == 1 {
+                                    ui.end_row();
+                                }
+                            }
+                        });
+                } else {
+                    for grp in TOOL_GROUPS {
+                        draw_group(ui, grp);
                     }
                 }
 
@@ -298,6 +476,10 @@ pub fn render_tool_rail(
         if !is_open {
             *open_flyout_group = None;
         }
+    }
+
+    if !ctx.input(|i| i.pointer.any_down()) {
+        ctx.data_mut(|d| d.remove_temp::<bool>(hold_flag_id));
     }
 
     intents

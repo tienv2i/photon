@@ -91,6 +91,11 @@ pub enum EditorTool {
     Hand,
     Zoom,
     SelectRect,
+    SelectEllipse,
+    SelectLasso,
+    SelectPolyLasso,
+    SelectMagneticLasso,
+    SelectMagicWand,
     Crop,
     Brush,
     Eraser,
@@ -102,7 +107,10 @@ pub enum EditorTool {
 
 impl EditorTool {
     pub const fn is_implemented_phase9(self) -> bool {
-        matches!(self, Self::Move | Self::Hand | Self::Zoom)
+        matches!(
+            self,
+            Self::Move | Self::Hand | Self::Zoom | Self::SelectRect | Self::SelectEllipse
+        )
     }
 
     pub const fn label(self) -> &'static str {
@@ -110,7 +118,12 @@ impl EditorTool {
             Self::Move => "Move (V)",
             Self::Hand => "Hand / Pan (H)",
             Self::Zoom => "Zoom (Z)",
-            Self::SelectRect => "Rectangular Marquee (M) — Post-Phase 9",
+            Self::SelectRect => "Rectangular Marquee (M)",
+            Self::SelectEllipse => "Elliptical Marquee (M)",
+            Self::SelectLasso => "Lasso (L) — Phase S2",
+            Self::SelectPolyLasso => "Polygonal Lasso (L) — Phase S2",
+            Self::SelectMagneticLasso => "Magnetic Lasso (L) — Phase S2",
+            Self::SelectMagicWand => "Magic Wand (W) — Phase S2",
             Self::Crop => "Crop (C) — Post-Phase 9",
             Self::Brush => "Brush (B) — Post-Phase 9",
             Self::Eraser => "Eraser (E) — Post-Phase 9",
@@ -127,6 +140,11 @@ impl EditorTool {
             Self::Hand => "Hand",
             Self::Zoom => "Zoom",
             Self::SelectRect => "Marquee",
+            Self::SelectEllipse => "Ellipse",
+            Self::SelectLasso => "Lasso",
+            Self::SelectPolyLasso => "Poly Lasso",
+            Self::SelectMagneticLasso => "Magnetic Lasso",
+            Self::SelectMagicWand => "Magic Wand",
             Self::Crop => "Crop",
             Self::Brush => "Brush",
             Self::Eraser => "Eraser",
@@ -136,6 +154,28 @@ impl EditorTool {
             Self::Shape => "Shape",
         }
     }
+}
+
+/// Boolean combine mode when a new selection shape is applied to an existing selection.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SelectionMode {
+    #[default]
+    Replace,
+    Add,
+    Subtract,
+    Intersect,
+}
+
+/// Lightweight (pixel-free) summary of the active document selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SelectionSummary {
+    /// Tight non-zero bounds `[x0, y0, x1_excl, y1_excl]` in canvas pixels.
+    pub bounds_px: [i32; 4],
+    /// Bumped on every selection change (also on Undo/Redo); use as contour cache key.
+    pub revision: u64,
+    /// `true` when the selection is exactly a hard-edged rectangle.
+    pub is_rect: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -226,6 +266,10 @@ pub struct DocumentSummary {
     pub can_redo: bool,
     pub guides: Vec<Guide>,
     pub doc_revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection: Option<SelectionSummary>,
+    #[serde(default)]
+    pub can_reselect: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -307,6 +351,8 @@ pub struct EditorState {
     pub snap_to_layers: bool,
     #[serde(default = "default_snap_tolerance_pt")]
     pub snap_tolerance_pt: u8,
+    #[serde(default = "default_true")]
+    pub show_selection_edges: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<ProtocolError>,
     #[serde(default)]
@@ -337,6 +383,7 @@ impl Default for EditorState {
             snap_to_canvas: true,
             snap_to_layers: true,
             snap_tolerance_pt: default_snap_tolerance_pt(),
+            show_selection_edges: true,
             last_error: None,
             focus_request_seq: 0,
         }
@@ -549,6 +596,61 @@ pub enum EditorCommand {
     FitLayerToCanvas {
         layer_id: LayerId,
     },
+    /// Selects the whole canvas (`0` tiles allocated).
+    SelectAll,
+    Deselect,
+    /// Restores the most recently deselected / replaced selection.
+    Reselect,
+    InvertSelection,
+    ToggleSelectionEdges,
+    /// Rectangular marquee in canvas pixel coordinates `[x0, y0, x1, y1]`.
+    SelectRect {
+        rect: [i32; 4],
+        #[serde(default)]
+        mode: SelectionMode,
+        #[serde(default)]
+        feather_px: f32,
+    },
+    /// Elliptical marquee inscribed in `rect` (canvas pixel coordinates).
+    SelectEllipse {
+        rect: [i32; 4],
+        #[serde(default)]
+        mode: SelectionMode,
+        #[serde(default)]
+        feather_px: f32,
+        #[serde(default = "default_true")]
+        anti_alias: bool,
+    },
+    /// Moves the selection outline (not the pixels) by `(dx, dy)` canvas pixels.
+    OffsetSelection {
+        dx: i32,
+        dy: i32,
+    },
+    /// Builds a selection from the layer's alpha channel (Ctrl+Click layer thumbnail).
+    LoadSelectionFromLayer {
+        layer_id: LayerId,
+        #[serde(default)]
+        mode: SelectionMode,
+    },
+    FeatherSelection {
+        radius_px: f32,
+    },
+    /// Clears pixels inside the selection on the active layer (blocked if locked / hidden).
+    ClearSelectionPixels,
+    /// Fills the selection on the active layer with a straight RGBA color (source-over).
+    FillSelection {
+        rgba: [u8; 4],
+    },
+    /// Copies the selected pixels of the active layer into a new layer (duplicates layer if no selection).
+    LayerViaCopy,
+    /// Moves the selected pixels of the active layer into a new layer.
+    LayerViaCut,
+    /// Crops the canvas to the selection bounds (single atomic Undo step).
+    CropToSelection,
+    /// Converts the current selection into a layer mask on `layer_id`.
+    AddMaskFromSelection {
+        layer_id: LayerId,
+    },
     Undo,
     Redo,
     JumpHistory {
@@ -613,6 +715,22 @@ impl ProtocolCommand for EditorCommand {
             Self::SetCanvasBackground { .. } => "set_canvas_background",
             Self::ResizeCanvas { .. } => "resize_canvas",
             Self::FitLayerToCanvas { .. } => "fit_layer_to_canvas",
+            Self::SelectAll => "select_all",
+            Self::Deselect => "deselect",
+            Self::Reselect => "reselect",
+            Self::InvertSelection => "invert_selection",
+            Self::ToggleSelectionEdges => "toggle_selection_edges",
+            Self::SelectRect { .. } => "select_rect",
+            Self::SelectEllipse { .. } => "select_ellipse",
+            Self::OffsetSelection { .. } => "offset_selection",
+            Self::LoadSelectionFromLayer { .. } => "load_selection_from_layer",
+            Self::FeatherSelection { .. } => "feather_selection",
+            Self::ClearSelectionPixels => "clear_selection_pixels",
+            Self::LayerViaCopy => "layer_via_copy",
+            Self::LayerViaCut => "layer_via_cut",
+            Self::CropToSelection => "crop_to_selection",
+            Self::FillSelection { .. } => "fill_selection",
+            Self::AddMaskFromSelection { .. } => "add_mask_from_selection",
             Self::Undo => "undo",
             Self::Redo => "redo",
             Self::JumpHistory { .. } => "jump_history",
@@ -714,6 +832,12 @@ mod tests {
         assert!(EditorTool::Hand.is_implemented_phase9());
         assert!(EditorTool::Zoom.is_implemented_phase9());
         assert!(!EditorTool::Brush.is_implemented_phase9());
+        assert!(EditorTool::SelectRect.is_implemented_phase9());
+        assert!(EditorTool::SelectEllipse.is_implemented_phase9());
+        assert!(!EditorTool::SelectLasso.is_implemented_phase9());
+        assert!(!EditorTool::SelectPolyLasso.is_implemented_phase9());
+        assert!(!EditorTool::SelectMagneticLasso.is_implemented_phase9());
+        assert!(!EditorTool::SelectMagicWand.is_implemented_phase9());
 
         let state = EditorState {
             revision: 7,
@@ -737,11 +861,48 @@ mod tests {
                 can_redo: false,
                 guides: Vec::new(),
                 doc_revision: 5,
+                selection: None,
+                can_reselect: false,
             }],
             ..Default::default()
         };
         let norm = state.normalized();
         assert_eq!(norm.revision, 0);
         assert_eq!(norm.documents[0].path.as_deref(), Some("<path>/sample.ora"));
+    }
+
+    #[test]
+    fn selection_commands_roundtrip_with_defaults() {
+        let cmd: EditorCommand =
+            serde_json::from_str(r#"{"op":"select_rect","rect":[1,2,30,40]}"#).unwrap();
+        assert_eq!(
+            cmd,
+            EditorCommand::SelectRect {
+                rect: [1, 2, 30, 40],
+                mode: SelectionMode::Replace,
+                feather_px: 0.0,
+            }
+        );
+        assert_eq!(cmd.command_name(), "select_rect");
+        let ell: EditorCommand =
+            serde_json::from_str(r#"{"op":"select_ellipse","rect":[0,0,8,8],"mode":"add"}"#)
+                .unwrap();
+        assert!(matches!(
+            ell,
+            EditorCommand::SelectEllipse {
+                mode: SelectionMode::Add,
+                anti_alias: true,
+                ..
+            }
+        ));
+        assert!(EditorState::default().show_selection_edges);
+        let st: EditorState = serde_json::from_value({
+            let mut v = serde_json::to_value(EditorState::default()).unwrap();
+            v.as_object_mut().unwrap().remove("show_selection_edges");
+            v
+        })
+        .unwrap();
+        assert!(st.show_selection_edges);
+        assert!(EditorCommand::SelectAll.is_replayable());
     }
 }

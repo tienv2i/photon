@@ -9,7 +9,7 @@ pub mod tool_rail;
 pub mod top_bar;
 
 use comp_egui_viewport::SemanticCollector;
-use editor_protocol::{DocumentId, EditorCommand, LayerId};
+use editor_protocol::{DocumentId, EditorCommand, LayerId, SelectionMode};
 use egui::Rect;
 
 pub const TOOLBAR_BTN_SIZE: f32 = 24.0;
@@ -31,6 +31,7 @@ pub enum EditorMenuKind {
     Edit,
     Image,
     Layer,
+    Select,
     View,
     Window,
     Help,
@@ -57,6 +58,23 @@ pub struct PasteOptionsState {
     pub source_label: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct SelectionToolOptions {
+    pub mode: SelectionMode,
+    pub feather_px: f32,
+    pub anti_alias: bool,
+}
+
+impl Default for SelectionToolOptions {
+    fn default() -> Self {
+        Self {
+            mode: SelectionMode::Replace,
+            feather_px: 0.0,
+            anti_alias: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum EditorUiIntent {
     Command(EditorCommand),
@@ -64,6 +82,7 @@ pub enum EditorUiIntent {
     OpenCanvasSizeModal,
     OpenGridOptionsModal,
     OpenNewGuideModal,
+    OpenFeatherSelectionModal,
     OpenFileDialog,
     ImportLayerDialog,
     SaveDialog,

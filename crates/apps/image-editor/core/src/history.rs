@@ -6,6 +6,7 @@ use std::collections::HashSet;
 use editor_protocol::{BlendMode, HistoryEntrySummary, LayerId};
 
 use crate::document::Layer;
+use crate::selection::SelectionMask;
 use crate::tile::{CPU_TILE_MASK_BYTES, CPU_TILE_RGBA_BYTES, TileCoord, TileEntry, TiledMask};
 
 #[derive(Debug, Clone)]
@@ -114,6 +115,25 @@ pub enum HistoryOp {
         new_offset_x: i32,
         new_offset_y: i32,
     },
+    /// Selection change (`None` = no selection). Cheap: masks share CoW tiles.
+    SetSelection {
+        old: Option<SelectionMask>,
+        new: Option<SelectionMask>,
+    },
+    /// Several ops applied/undone as one Undo step (e.g. Layer via Cut).
+    Batch(Vec<HistoryOp>),
+    /// Atomic canvas crop: canvas size, layer/mask offsets (`+shift`), guides and selection.
+    CropDocument {
+        old_width: u32,
+        old_height: u32,
+        new_width: u32,
+        new_height: u32,
+        shift_x: i32,
+        shift_y: i32,
+        old_guides: Vec<editor_protocol::Guide>,
+        new_guides: Vec<editor_protocol::Guide>,
+        old_selection: Option<SelectionMask>,
+    },
 }
 
 impl HistoryOp {
@@ -168,6 +188,25 @@ impl HistoryOp {
                 new_surface,
                 ..
             } => 96 + (old_surface.tile_count() + new_surface.tile_count()) * CPU_TILE_RGBA_BYTES,
+            Self::SetSelection { old, new } => {
+                let n = |m: &Option<SelectionMask>| {
+                    m.as_ref()
+                        .map_or(0, |m| m.tile_count() * CPU_TILE_MASK_BYTES)
+                };
+                96 + n(old) + n(new)
+            }
+            Self::Batch(ops) => 64 + ops.iter().map(Self::approx_bytes).sum::<usize>(),
+            Self::CropDocument {
+                old_selection,
+                old_guides,
+                new_guides,
+                ..
+            } => {
+                160 + (old_guides.len() + new_guides.len()) * 32
+                    + old_selection
+                        .as_ref()
+                        .map_or(0, |m| m.tile_count() * CPU_TILE_MASK_BYTES)
+            }
             _ => 128,
         }
     }
@@ -250,6 +289,36 @@ impl HistoryOp {
                             bytes += CPU_TILE_RGBA_BYTES as u64;
                         }
                     }
+                }
+            }
+            Self::SetSelection { old, new } => {
+                bytes += 96;
+                for m in [old.as_ref(), new.as_ref()].into_iter().flatten() {
+                    let mut tmp = HashSet::new();
+                    m.mask().collect_unique_ptrs(&mut tmp);
+                    for p in tmp {
+                        if seen_mask.insert(p) {
+                            bytes += CPU_TILE_MASK_BYTES as u64;
+                        }
+                    }
+                }
+            }
+            Self::CropDocument { old_selection, .. } => {
+                bytes += 160;
+                if let Some(m) = old_selection {
+                    let mut tmp = HashSet::new();
+                    m.mask().collect_unique_ptrs(&mut tmp);
+                    for p in tmp {
+                        if seen_mask.insert(p) {
+                            bytes += CPU_TILE_MASK_BYTES as u64;
+                        }
+                    }
+                }
+            }
+            Self::Batch(ops) => {
+                bytes += 64;
+                for op in ops {
+                    bytes += op.collect_unique_tile_bytes(seen_rgba, seen_mask);
                 }
             }
             _ => {

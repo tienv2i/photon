@@ -171,6 +171,25 @@ impl TiledSurface {
         rev
     }
 
+    /// Builds a sparse surface from pre-rendered `256×256` RGBA8 tile buffers (all-transparent
+    /// buffers are skipped). Pixel bounds are computed once.
+    pub fn from_tile_buffers(buffers: Vec<(TileCoord, Vec<u8>)>) -> Self {
+        let mut surf = Self::new();
+        for (coord, buf) in buffers {
+            if buf.len() != CPU_TILE_RGBA_BYTES {
+                continue;
+            }
+            let rev = surf.alloc_tile_rev();
+            let entry = TileEntry::from_bytes(buf, rev);
+            if !entry.is_all_transparent() {
+                surf.tiles.insert(coord, entry);
+            }
+        }
+        surf.recompute_pixel_bounds();
+        surf.content_revision += 1;
+        surf
+    }
+
     #[inline]
     pub fn tile_count(&self) -> usize {
         self.tiles.len()
@@ -558,6 +577,35 @@ impl TiledMask {
             next_tile_rev: 1,
             content_revision: 1,
         }
+    }
+
+    /// Empty sparse mask whose unallocated tiles read as `default_value`.
+    pub fn with_default(default_value: u8) -> Self {
+        Self {
+            default_value,
+            tiles: HashMap::new(),
+            next_tile_rev: 1,
+            content_revision: 1,
+        }
+    }
+
+    /// Stores a full `256×256` tile buffer (dropped when every byte equals `default_value`).
+    pub fn set_tile_bytes(&mut self, coord: TileCoord, bytes: Vec<u8>) {
+        debug_assert_eq!(bytes.len(), CPU_TILE_MASK_BYTES);
+        if bytes.iter().all(|&b| b == self.default_value) {
+            self.tiles.remove(&coord);
+        } else {
+            let rev = self.next_tile_rev;
+            self.next_tile_rev += 1;
+            self.tiles.insert(
+                coord,
+                MaskTileEntry {
+                    data: Arc::new(bytes),
+                    revision: rev,
+                },
+            );
+        }
+        self.content_revision += 1;
     }
 
     #[inline]

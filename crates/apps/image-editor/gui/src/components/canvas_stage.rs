@@ -22,13 +22,13 @@ use editor_core::{
 };
 use editor_protocol::{
     CanvasBackgroundMode, DocumentId, DocumentSummary, EditorCommand, EditorConfig, EditorState,
-    EditorTool, GridStyle, GuideOrientation, LayerId,
+    EditorTool, GridStyle, GuideOrientation, LayerId, SelectionMode,
 };
 use egui::{
     Align2, Color32, CursorIcon, FontId, Key, PointerButton, Pos2, Rect, Sense, Stroke, Ui, Vec2,
 };
 
-use super::{EditorUiIntent, push_semantic};
+use super::{EditorUiIntent, SelectionToolOptions, push_semantic};
 use crate::compositor_worker::{
     CompletedCanvasWork, CompositorWorker, OverviewJob, OverviewJobKind, TileJob,
 };
@@ -78,6 +78,65 @@ pub struct GuideDragState {
     pub position_px: f32,
     pub inside_canvas: bool,
     pub active_snap: Option<ActiveSnapLine>,
+}
+
+#[derive(Debug, Clone)]
+pub enum SelectionDragState {
+    Create {
+        tool: EditorTool,
+        anchor_px: Vec2,
+        current_px: Vec2,
+        effective_mode: SelectionMode,
+        feather_px: f32,
+        anti_alias: bool,
+        space_last_px: Option<Vec2>,
+    },
+    MoveSelection {
+        start_px: Vec2,
+        dx: i32,
+        dy: i32,
+    },
+}
+
+impl SelectionDragState {
+    pub fn preview_rect(&self, shift_down: bool, alt_down: bool) -> Option<[i32; 4]> {
+        let Self::Create {
+            anchor_px,
+            current_px,
+            ..
+        } = *self
+        else {
+            return None;
+        };
+        let mut dx = current_px.x - anchor_px.x;
+        let mut dy = current_px.y - anchor_px.y;
+        if shift_down {
+            let side = dx.abs().max(dy.abs());
+            dx = if dx < 0.0 { -side } else { side };
+            dy = if dy < 0.0 { -side } else { side };
+        }
+        let (x0, y0, x1, y1) = if alt_down {
+            (
+                anchor_px.x - dx.abs(),
+                anchor_px.y - dy.abs(),
+                anchor_px.x + dx.abs(),
+                anchor_px.y + dy.abs(),
+            )
+        } else {
+            (
+                anchor_px.x.min(anchor_px.x + dx),
+                anchor_px.y.min(anchor_px.y + dy),
+                anchor_px.x.max(anchor_px.x + dx),
+                anchor_px.y.max(anchor_px.y + dy),
+            )
+        };
+        Some([
+            x0.round() as i32,
+            y0.round() as i32,
+            x1.round() as i32,
+            y1.round() as i32,
+        ])
+    }
 }
 
 pub struct CanvasInteractionOutput {
@@ -256,6 +315,8 @@ pub fn render_canvas_stage(
     fit_requested: &mut bool,
     move_drag: &mut Option<MoveLayerDragState>,
     guide_drag: &mut Option<GuideDragState>,
+    selection_drag: &mut Option<SelectionDragState>,
+    selection_opts: SelectionToolOptions,
     next_gesture_seq: &mut u64,
     semantics: &mut SemanticCollector,
 ) -> CanvasInteractionOutput {
@@ -361,11 +422,14 @@ pub fn render_canvas_stage(
         canvas_area,
         state,
         doc,
+        doc_store,
         zoom,
         pan,
         fit_requested,
         move_drag,
         guide_drag,
+        selection_drag,
+        selection_opts,
         next_gesture_seq,
         ppp,
     );
@@ -401,13 +465,16 @@ pub fn render_canvas_stage(
         .map(|d| d.active_snaps.as_slice())
         .unwrap_or(&[]);
     paint_canvas_overlays(
+        ui.ctx(),
         &painter,
         &stage_painter,
         avail,
         canvas_area,
         state,
         doc,
+        doc_store,
         tf,
+        ppp,
         pal.border_strong,
         pal.accent,
         pal.bg_surface,
@@ -416,6 +483,7 @@ pub fn render_canvas_stage(
         ui.input(|i| i.pointer.hover_pos()),
         hovered_guide_id,
         guide_drag.as_ref(),
+        selection_drag.as_ref(),
         active_snaps,
     );
 
@@ -715,11 +783,14 @@ fn handle_canvas_input(
     canvas_area: Rect,
     state: &EditorState,
     doc: &DocumentSummary,
+    doc_store: &SharedDocumentStore,
     zoom: &mut f32,
     pan: &mut Vec2,
     fit_requested: &mut bool,
     move_drag: &mut Option<MoveLayerDragState>,
     guide_drag: &mut Option<GuideDragState>,
+    selection_drag: &mut Option<SelectionDragState>,
+    selection_opts: SelectionToolOptions,
     next_gesture_seq: &mut u64,
     ppp: f32,
 ) -> (Vec<EditorUiIntent>, Option<u64>) {
@@ -735,6 +806,7 @@ fn handle_canvas_input(
     let space_down = ui.input(|i| i.key_down(Key::Space));
     let ctrl_down = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
     let shift_down = ui.input(|i| i.modifiers.shift);
+    let alt_down = ui.input(|i| i.modifiers.alt);
     if resp.hovered() {
         let (raw_scroll_y, pinch_delta) = ui.input(|i| (raw_wheel_scroll_y(i), i.zoom_delta()));
         if let Some(factor) = compute_scroll_zoom_factor(raw_scroll_y, pinch_delta) {
@@ -751,7 +823,7 @@ fn handle_canvas_input(
 
     let pan_drag = resp.dragged_by(PointerButton::Middle)
         || (resp.dragged_by(PointerButton::Primary)
-            && (state.active_tool == EditorTool::Hand || space_down));
+            && (state.active_tool == EditorTool::Hand || (space_down && selection_drag.is_none())));
     if pan_drag {
         *pan += resp.drag_delta();
     }
@@ -987,6 +1059,180 @@ fn handle_canvas_input(
         } else {
             intents.push(EditorUiIntent::ZoomIn);
         }
+    }
+
+    // Interactive Marquee Selection (SelectRect / SelectEllipse) + Move Selection
+    let is_marquee_tool = matches!(
+        state.active_tool,
+        EditorTool::SelectRect | EditorTool::SelectEllipse
+    );
+    if is_marquee_tool && guide_drag.is_none() {
+        let hit_selection = |img_pt: Vec2| -> bool {
+            if doc.selection.is_none() {
+                return false;
+            }
+            let ix = img_pt.x.floor() as i32;
+            let iy = img_pt.y.floor() as i32;
+            doc_store
+                .read()
+                .ok()
+                .and_then(|s| {
+                    s.get(doc.id)
+                        .and_then(|d| d.selection().map(|m| m.alpha_at(ix, iy) > 0))
+                })
+                .unwrap_or(false)
+        };
+
+        if selection_drag.is_none()
+            && !space_down
+            && let Some(hpos) = ui.input(|i| i.pointer.hover_pos())
+            && canvas_area.contains(hpos)
+        {
+            let img_pt = tf.screen_to_image_px(hpos);
+            let effective_hover_mode = if shift_down && alt_down {
+                SelectionMode::Intersect
+            } else if shift_down {
+                SelectionMode::Add
+            } else if alt_down {
+                SelectionMode::Subtract
+            } else {
+                selection_opts.mode
+            };
+            if effective_hover_mode == SelectionMode::Replace && hit_selection(img_pt) {
+                ui.ctx().set_cursor_icon(CursorIcon::Move);
+            } else {
+                ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
+            }
+        }
+
+        if resp.drag_started_by(PointerButton::Primary)
+            && !space_down
+            && let Some(press_pos) = ui
+                .input(|i| i.pointer.press_origin())
+                .or_else(|| resp.interact_pointer_pos())
+            && canvas_area.contains(press_pos)
+        {
+            let img_pt = tf.screen_to_image_px(press_pos);
+            let effective_mode = if shift_down && alt_down {
+                SelectionMode::Intersect
+            } else if shift_down {
+                SelectionMode::Add
+            } else if alt_down {
+                SelectionMode::Subtract
+            } else {
+                selection_opts.mode
+            };
+            if effective_mode == SelectionMode::Replace && hit_selection(img_pt) {
+                *selection_drag = Some(SelectionDragState::MoveSelection {
+                    start_px: img_pt,
+                    dx: 0,
+                    dy: 0,
+                });
+            } else {
+                *selection_drag = Some(SelectionDragState::Create {
+                    tool: state.active_tool,
+                    anchor_px: img_pt,
+                    current_px: img_pt,
+                    effective_mode,
+                    feather_px: selection_opts.feather_px,
+                    anti_alias: selection_opts.anti_alias,
+                    space_last_px: None,
+                });
+            }
+        }
+
+        if let Some(drag) = selection_drag.as_mut() {
+            if let Some(pos) = ui
+                .input(|i| i.pointer.interact_pos())
+                .or_else(|| resp.interact_pointer_pos())
+            {
+                let img_pt = tf.screen_to_image_px(pos);
+                match drag {
+                    SelectionDragState::Create {
+                        anchor_px,
+                        current_px,
+                        space_last_px,
+                        ..
+                    } => {
+                        if space_down {
+                            if let Some(prev) = *space_last_px {
+                                let delta = img_pt - prev;
+                                *anchor_px += delta;
+                                *current_px += delta;
+                            }
+                            *space_last_px = Some(img_pt);
+                        } else {
+                            *space_last_px = None;
+                            *current_px = img_pt;
+                        }
+                        ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
+                    }
+                    SelectionDragState::MoveSelection { start_px, dx, dy } => {
+                        *dx = (img_pt.x - start_px.x).round() as i32;
+                        *dy = (img_pt.y - start_px.y).round() as i32;
+                        ui.ctx().set_cursor_icon(CursorIcon::Move);
+                    }
+                }
+            }
+            if resp.drag_stopped_by(PointerButton::Primary)
+                || !ui.input(|i| i.pointer.primary_down())
+            {
+                let finished = selection_drag.take().unwrap();
+                match finished {
+                    SelectionDragState::Create {
+                        tool,
+                        effective_mode,
+                        feather_px,
+                        anti_alias,
+                        ..
+                    } => {
+                        if let Some(rect) = finished.preview_rect(shift_down, alt_down) {
+                            if rect[2] > rect[0] && rect[3] > rect[1] {
+                                let cmd = match tool {
+                                    EditorTool::SelectEllipse => EditorCommand::SelectEllipse {
+                                        rect,
+                                        mode: effective_mode,
+                                        feather_px,
+                                        anti_alias,
+                                    },
+                                    _ => EditorCommand::SelectRect {
+                                        rect,
+                                        mode: effective_mode,
+                                        feather_px,
+                                    },
+                                };
+                                intents.push(EditorUiIntent::Command(cmd));
+                            } else if effective_mode == SelectionMode::Replace
+                                && doc.selection.is_some()
+                            {
+                                intents.push(EditorUiIntent::Command(EditorCommand::Deselect));
+                            }
+                        }
+                    }
+                    SelectionDragState::MoveSelection { dx, dy, .. } => {
+                        if dx != 0 || dy != 0 {
+                            intents.push(EditorUiIntent::Command(EditorCommand::OffsetSelection {
+                                dx,
+                                dy,
+                            }));
+                        }
+                    }
+                }
+            }
+        } else if resp.clicked_by(PointerButton::Primary)
+            && !space_down
+            && !shift_down
+            && !alt_down
+            && selection_opts.mode == SelectionMode::Replace
+            && doc.selection.is_some()
+            && resp
+                .interact_pointer_pos()
+                .is_some_and(|p| canvas_area.contains(p))
+        {
+            intents.push(EditorUiIntent::Command(EditorCommand::Deselect));
+        }
+    } else if !ui.input(|i| i.pointer.primary_down()) {
+        *selection_drag = None;
     }
 
     (intents, hovered_guide_id)
@@ -1366,13 +1612,16 @@ fn sync_and_paint_tiled_canvas(
 
 #[allow(clippy::too_many_arguments)]
 fn paint_canvas_overlays(
+    ctx: &egui::Context,
     painter: &egui::Painter,
     stage_painter: &egui::Painter,
     avail: Rect,
     canvas_area: Rect,
     state: &EditorState,
     doc: &DocumentSummary,
+    doc_store: &SharedDocumentStore,
     tf: ViewportTransform,
+    ppp: f32,
     border_strong: Color32,
     accent: Color32,
     ruler_bg: Color32,
@@ -1381,6 +1630,7 @@ fn paint_canvas_overlays(
     hover_pos: Option<Pos2>,
     hovered_guide_id: Option<u64>,
     guide_drag: Option<&GuideDragState>,
+    selection_drag: Option<&SelectionDragState>,
     active_snaps: &[ActiveSnapLine],
 ) {
     let doc_rect = tf.image_rect;
@@ -1407,6 +1657,20 @@ fn paint_canvas_overlays(
             0.0,
             Stroke::new(1.0, accent),
             egui::StrokeKind::Middle,
+        );
+    }
+
+    // Crisp 1px screen-space Marching Ants for active selection + live selection drag preview
+    if state.show_selection_edges && (doc.selection.is_some() || selection_drag.is_some()) {
+        paint_selection_marching_ants(
+            ctx,
+            stage_painter,
+            canvas_area,
+            doc,
+            doc_store,
+            tf,
+            ppp,
+            selection_drag,
         );
     }
 
@@ -1631,6 +1895,118 @@ fn paint_dashed_segment(
         let t1 = (t + dash_pt).min(len);
         painter.line_segment([a + dir * t, a + dir * t1], stroke);
         t += period;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_selection_marching_ants(
+    ctx: &egui::Context,
+    stage_painter: &egui::Painter,
+    canvas_area: Rect,
+    doc: &DocumentSummary,
+    doc_store: &SharedDocumentStore,
+    tf: ViewportTransform,
+    ppp: f32,
+    selection_drag: Option<&SelectionDragState>,
+) {
+    let (time, focused, shift_down, alt_down) =
+        ctx.input(|i| (i.time, i.focused, i.modifiers.shift, i.modifiers.alt));
+
+    // ~8 FPS animated dash phase (0..8 pt period: 4pt white + 4pt black).
+    let phase = ((time * 8.0).floor() as i64).rem_euclid(8) as f32;
+    let stroke_w = 1.0 / ppp.clamp(0.5, 4.0);
+    let clip = canvas_area.expand(4.0);
+    let snap = |v: f32| (v * ppp).round() / ppp + 0.5 / ppp;
+
+    let paint_ant_segment = |p0_img: Vec2, p1_img: Vec2| {
+        let s0 = tf.image_to_screen_pos(p0_img);
+        let s1 = tf.image_to_screen_pos(p1_img);
+        if (s0.x < clip.left() && s1.x < clip.left())
+            || (s0.x > clip.right() && s1.x > clip.right())
+            || (s0.y < clip.top() && s1.y < clip.top())
+            || (s0.y > clip.bottom() && s1.y > clip.bottom())
+        {
+            return;
+        }
+        let a = Pos2::new(snap(s0.x), snap(s0.y));
+        let b = Pos2::new(snap(s1.x), snap(s1.y));
+        let delta = b - a;
+        let len = delta.length();
+        if len < 0.25 {
+            return;
+        }
+        stage_painter.line_segment([a, b], Stroke::new(stroke_w, Color32::BLACK));
+
+        let dir = delta / len;
+        let period = 8.0_f32;
+        let dash = 4.0_f32;
+        let white_stroke = Stroke::new(stroke_w, Color32::WHITE);
+        let mut cursor = -((a.x + a.y - phase).rem_euclid(period));
+        while cursor < len {
+            let t0 = cursor.max(0.0);
+            let t1 = (cursor + dash).min(len);
+            if t1 > t0 {
+                stage_painter.line_segment([a + dir * t0, a + dir * t1], white_stroke);
+            }
+            cursor += period;
+        }
+    };
+
+    let move_offset = match selection_drag {
+        Some(SelectionDragState::MoveSelection { dx, dy, .. }) => Vec2::new(*dx as f32, *dy as f32),
+        _ => Vec2::ZERO,
+    };
+
+    if doc.selection.is_some()
+        && let Some(contours) = doc_store
+            .read()
+            .ok()
+            .and_then(|s| s.get(doc.id).map(|d| d.selection_contours()))
+    {
+        for &(p0, p1) in contours.iter() {
+            paint_ant_segment(
+                Vec2::new(p0[0], p0[1]) + move_offset,
+                Vec2::new(p1[0], p1[1]) + move_offset,
+            );
+        }
+        if focused {
+            ctx.request_repaint_after(std::time::Duration::from_millis(120));
+        }
+    }
+
+    if let Some(drag @ SelectionDragState::Create { tool, .. }) = selection_drag
+        && let Some([x0, y0, x1, y1]) = drag.preview_rect(shift_down, alt_down)
+        && x1 > x0
+        && y1 > y0
+    {
+        let (fx0, fy0, fx1, fy1) = (x0 as f32, y0 as f32, x1 as f32, y1 as f32);
+        match tool {
+            EditorTool::SelectEllipse => {
+                let cx = (fx0 + fx1) * 0.5;
+                let cy = (fy0 + fy1) * 0.5;
+                let rx = (fx1 - fx0) * 0.5;
+                let ry = (fy1 - fy0) * 0.5;
+                const STEPS: usize = 64;
+                for i in 0..STEPS {
+                    let a0 = (i as f32 / STEPS as f32) * std::f32::consts::TAU;
+                    let a1 = ((i + 1) as f32 / STEPS as f32) * std::f32::consts::TAU;
+                    paint_ant_segment(
+                        Vec2::new(cx + rx * a0.cos(), cy + ry * a0.sin()),
+                        Vec2::new(cx + rx * a1.cos(), cy + ry * a1.sin()),
+                    );
+                }
+            }
+            _ => {
+                let tl = Vec2::new(fx0, fy0);
+                let tr = Vec2::new(fx1, fy0);
+                let br = Vec2::new(fx1, fy1);
+                let bl = Vec2::new(fx0, fy1);
+                paint_ant_segment(tl, tr);
+                paint_ant_segment(tr, br);
+                paint_ant_segment(br, bl);
+                paint_ant_segment(bl, tl);
+            }
+        }
     }
 }
 
@@ -2070,6 +2446,8 @@ mod tests {
                 orientation: GuideOrientation::Vertical,
                 position_px: 700.0,
             }],
+            selection: None,
+            can_reselect: false,
             doc_revision: 1,
         };
 

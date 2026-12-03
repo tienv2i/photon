@@ -11,6 +11,7 @@ use editor_protocol::{
 
 use crate::blend::composite_rect_layers;
 use crate::history::{DocumentHistory, HistoryOp, HistoryRecord};
+use crate::selection::{ContourCache, SelectionMask};
 use crate::tile::{
     CPU_TILE_MASK_BYTES, CPU_TILE_RGBA_BYTES, CPU_TILE_SIZE, CPU_TILE_SIZE_I64, TileCoord,
     TiledMask, TiledSurface,
@@ -229,6 +230,13 @@ pub struct EditorDocument {
     pub guides: Vec<Guide>,
     pub dirty_tiles: DirtyTileTracker,
     pub history: DocumentHistory,
+    /// Active selection in canvas pixel coordinates (independent of the active layer).
+    pub selection: Option<SelectionMask>,
+    /// Most recently deselected / replaced selection (for `Reselect`).
+    pub last_selection: Option<SelectionMask>,
+    /// Monotonic counter bumped on every selection change (incl. Undo/Redo).
+    pub selection_revision: u64,
+    pub(crate) contour_cache: ContourCache,
     thumb_cache: HashMap<LayerId, CachedLayerThumb>,
 }
 
@@ -277,6 +285,10 @@ impl EditorDocument {
             guides: Vec::new(),
             dirty_tiles,
             history: DocumentHistory::new(base_history_label, undo_max_steps, undo_max_bytes),
+            selection: None,
+            last_selection: None,
+            selection_revision: 0,
+            contour_cache: ContourCache::default(),
             thumb_cache: HashMap::new(),
         }
     }
@@ -329,6 +341,8 @@ impl EditorDocument {
             can_redo: self.history.can_redo(),
             guides: self.guides.clone(),
             doc_revision: self.doc_revision,
+            selection: self.selection_summary(),
+            can_reselect: self.can_reselect(),
         }
     }
 
@@ -345,6 +359,12 @@ impl EditorDocument {
             if let Some(mask) = &layer.mask {
                 mask.collect_unique_ptrs(mask_ptrs);
             }
+        }
+        for sel in [&self.selection, &self.last_selection]
+            .into_iter()
+            .flatten()
+        {
+            sel.mask().collect_unique_ptrs(mask_ptrs);
         }
     }
 
@@ -665,6 +685,68 @@ impl EditorDocument {
                 for layer in &mut self.layers {
                     layer.thumb_revision += 1;
                 }
+            }
+            HistoryOp::SetSelection { old, new } => {
+                if forward {
+                    if let Some(prev) = old {
+                        self.last_selection = Some(prev.clone());
+                    }
+                    self.install_selection(new.clone());
+                } else {
+                    self.install_selection(old.clone());
+                }
+                // Selection edits are not document edits: leave `doc_revision` untouched.
+                return;
+            }
+            HistoryOp::Batch(ops) => {
+                if forward {
+                    for o in ops {
+                        self.apply_history_op(o, true);
+                    }
+                } else {
+                    for o in ops.iter().rev() {
+                        self.apply_history_op(o, false);
+                    }
+                }
+                return;
+            }
+            HistoryOp::CropDocument {
+                old_width,
+                old_height,
+                new_width,
+                new_height,
+                shift_x,
+                shift_y,
+                old_guides,
+                new_guides,
+                old_selection,
+            } => {
+                let sign = if forward { 1 } else { -1 };
+                let (dx, dy) = (shift_x.saturating_mul(sign), shift_y.saturating_mul(sign));
+                for layer in &mut self.layers {
+                    layer.meta.offset_x = layer.meta.offset_x.saturating_add(dx);
+                    layer.meta.offset_y = layer.meta.offset_y.saturating_add(dy);
+                    layer.meta.mask_offset_x = layer.meta.mask_offset_x.saturating_add(dx);
+                    layer.meta.mask_offset_y = layer.meta.mask_offset_y.saturating_add(dy);
+                    layer.thumb_revision += 1;
+                }
+                if forward {
+                    self.canvas_width = *new_width;
+                    self.canvas_height = *new_height;
+                    self.guides = new_guides.clone();
+                    if let Some(prev) = old_selection {
+                        self.last_selection = Some(prev.clone());
+                    }
+                    self.install_selection(None);
+                } else {
+                    self.canvas_width = *old_width;
+                    self.canvas_height = *old_height;
+                    self.guides = old_guides.clone();
+                    self.install_selection(old_selection.clone());
+                }
+                self.structural_generation += 1;
+                self.dirty_tiles
+                    .mark_all_dirty(self.canvas_width, self.canvas_height);
             }
             HistoryOp::ReplaceLayerSurface {
                 layer_id,

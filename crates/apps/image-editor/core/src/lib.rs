@@ -10,6 +10,7 @@ pub mod document;
 pub mod history;
 pub mod io;
 pub mod pyramid;
+pub mod selection;
 #[cfg(test)]
 mod tests;
 pub mod tile;
@@ -50,6 +51,10 @@ pub use document::{
 };
 pub use history::{DocumentHistory, HistoryOp, HistoryRecord};
 pub use pyramid::{TileMipCache, composite_layers_range_lod_onto, composite_rect_layers_lod};
+pub use selection::{
+    ContourCache, ContourSegments, MaskedPixelWriter, MaskedWriteError, SelectionMask,
+    SelectionReader, apply_masked_write, apply_selection_alpha,
+};
 pub use tile::{
     CPU_TILE_MASK_BYTES, CPU_TILE_PIXELS, CPU_TILE_RGBA_BYTES, CPU_TILE_SIZE, MaskTileEntry,
     TileCoord, TileEntry, TiledMask, TiledSurface, pixel_to_tile,
@@ -118,8 +123,46 @@ pub fn copy_active_layer_to_clipboard(
     let surface = layer
         .raster_surface()
         .ok_or_else(|| "active layer is not a raster layer".to_owned())?;
-    let Some((_, _, width, height, rgba8)) = surface.to_bounded_rgba8() else {
-        return Err("active layer has no non-transparent pixels to copy".to_owned());
+    let (width, height, rgba8) = if let Some(sel) = doc.selection() {
+        let region = sel
+            .bounds_px()
+            .and_then(|b| {
+                let r = [
+                    b[0].max(0),
+                    b[1].max(0),
+                    b[2].min(doc.canvas_width as i32),
+                    b[3].min(doc.canvas_height as i32),
+                ];
+                (r[0] < r[2] && r[1] < r[3]).then_some(r)
+            })
+            .ok_or_else(|| "selection is empty".to_owned())?;
+        let (w, h) = (
+            (region[2] - region[0]) as u32,
+            (region[3] - region[1]) as u32,
+        );
+        let mut out = vec![0u8; (w as usize) * (h as usize) * 4];
+        let (ox, oy) = (
+            i64::from(layer.meta.offset_x),
+            i64::from(layer.meta.offset_y),
+        );
+        for y in region[1]..region[3] {
+            for x in region[0]..region[2] {
+                let px = surface.get_pixel(i64::from(x) - ox, i64::from(y) - oy);
+                let off =
+                    (((y - region[1]) as usize) * (w as usize) + (x - region[0]) as usize) * 4;
+                out[off..off + 4].copy_from_slice(&px);
+            }
+        }
+        apply_selection_alpha(sel, region, &mut out);
+        if out.as_chunks::<4>().0.iter().all(|p| p[3] == 0) {
+            return Err("selection contains no non-transparent pixels to copy".to_owned());
+        }
+        (w, h, out)
+    } else {
+        let Some((_, _, width, height, rgba8)) = surface.to_bounded_rgba8() else {
+            return Err("active layer has no non-transparent pixels to copy".to_owned());
+        };
+        (width, height, rgba8)
     };
     let payload = ClipboardRasterPayload {
         width,
@@ -143,14 +186,37 @@ pub fn copy_merged_document_to_clipboard(
     let doc = guard
         .get(doc_id)
         .ok_or_else(|| "no active document".to_owned())?;
-    let w = doc.canvas_width.max(1);
-    let h = doc.canvas_height.max(1);
+    let mut region = [
+        0,
+        0,
+        doc.canvas_width.max(1) as i32,
+        doc.canvas_height.max(1) as i32,
+    ];
+    if let Some(sel) = doc.selection() {
+        let b = sel
+            .bounds_px()
+            .ok_or_else(|| "selection is empty".to_owned())?;
+        region = [
+            b[0].max(0),
+            b[1].max(0),
+            b[2].min(region[2]),
+            b[3].min(region[3]),
+        ];
+        if region[0] >= region[2] || region[1] >= region[3] {
+            return Err("selection is empty".to_owned());
+        }
+    }
+    let w = (region[2] - region[0]) as u32;
+    let h = (region[3] - region[1]) as u32;
     let byte_len = (w as usize)
         .checked_mul(h as usize)
         .and_then(|px| px.checked_mul(4))
         .ok_or_else(|| "document too large to copy merged".to_owned())?;
     let mut out = vec![0u8; byte_len];
-    doc.composite_rect(0, 0, w, h, &mut out);
+    doc.composite_rect(region[0], region[1], w, h, &mut out);
+    if let Some(sel) = doc.selection() {
+        apply_selection_alpha(sel, region, &mut out);
+    }
     let payload = ClipboardRasterPayload {
         width: w,
         height: h,
@@ -1574,6 +1640,10 @@ impl EditorCore {
                     if doc.canvas_width == new_w && doc.canvas_height == new_h {
                         return Ok(());
                     }
+                    if let Some(sel) = doc.selection.take() {
+                        doc.last_selection = Some(sel);
+                        doc.install_selection(None);
+                    }
                     let op = HistoryOp::ResizeCanvas {
                         old_width: doc.canvas_width,
                         old_height: doc.canvas_height,
@@ -1634,6 +1704,40 @@ impl EditorCore {
                     doc.push_history(HistoryRecord::new(label, op, None));
                     Ok(())
                 });
+                match res {
+                    Ok(()) => self.ok_response(&env),
+                    Err((c, m)) => self.err_response(&env, c, m),
+                }
+            }
+            EditorCommand::ToggleSelectionEdges => {
+                self.state.show_selection_edges = !self.state.show_selection_edges;
+                self.ok_response(&env)
+            }
+            cmd @ (EditorCommand::SelectAll
+            | EditorCommand::Deselect
+            | EditorCommand::Reselect
+            | EditorCommand::InvertSelection
+            | EditorCommand::SelectRect { .. }
+            | EditorCommand::SelectEllipse { .. }
+            | EditorCommand::OffsetSelection { .. }
+            | EditorCommand::LoadSelectionFromLayer { .. }
+            | EditorCommand::FeatherSelection { .. }
+            | EditorCommand::ClearSelectionPixels
+            | EditorCommand::FillSelection { .. }
+            | EditorCommand::LayerViaCopy
+            | EditorCommand::LayerViaCut
+            | EditorCommand::CropToSelection
+            | EditorCommand::AddMaskFromSelection { .. }) => {
+                let new_layer_id = if matches!(
+                    cmd,
+                    EditorCommand::LayerViaCopy | EditorCommand::LayerViaCut
+                ) {
+                    self.alloc_layer_id()
+                } else {
+                    LayerId(0)
+                };
+                let res =
+                    self.with_active_doc_mut(|doc| doc.apply_selection_command(&cmd, new_layer_id));
                 match res {
                     Ok(()) => self.ok_response(&env),
                     Err((c, m)) => self.err_response(&env, c, m),

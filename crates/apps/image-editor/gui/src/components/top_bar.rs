@@ -16,11 +16,12 @@ use egui::{Align, Context, Frame, Layout, Margin, Pos2, Rect, Stroke, Ui, Vec2};
 use super::{ColorPickerTarget, EditorMenuKind, EditorUiIntent, TOOLBAR_BTN_SIZE, push_semantic};
 use crate::ui_prefs::EditorUiPrefs;
 
-const MENU_SPECS: [(EditorMenuKind, &str, &str); 7] = [
+const MENU_SPECS: [(EditorMenuKind, &str, &str); 8] = [
     (EditorMenuKind::File, "menu-file", "File"),
     (EditorMenuKind::Edit, "menu-edit", "Edit"),
     (EditorMenuKind::Image, "menu-image", "Image"),
     (EditorMenuKind::Layer, "menu-layer", "Layer"),
+    (EditorMenuKind::Select, "menu-select", "Select"),
     (EditorMenuKind::View, "menu-view", "View"),
     (EditorMenuKind::Window, "menu-window", "Window"),
     (EditorMenuKind::Help, "menu-help", "Help"),
@@ -697,6 +698,9 @@ fn render_desktop_menu(
         d.active_layer_id
             .and_then(|aid| d.layers.iter().find(|l| l.id == aid))
     });
+    let has_selection = doc.is_some_and(|d| d.selection.is_some());
+    let can_reselect = doc.is_some_and(|d| d.can_reselect);
+    let can_write_layer = active_layer.is_some_and(|l| !l.locked);
 
     let entries: Vec<PopupMenuEntry<'_>> = match kind {
         EditorMenuKind::File => vec![
@@ -879,6 +883,34 @@ fn render_desktop_menu(
             }),
             PopupMenuEntry::Separator,
             PopupMenuEntry::Item(PopupMenuItem {
+                id: "edit-fill-fg",
+                label: "Fill Foreground",
+                shortcut: "Alt+Backspace",
+                icon: Some(Icon::Brush),
+                enabled: has_doc && can_write_layer,
+                active: false,
+                danger: false,
+            }),
+            PopupMenuEntry::Item(PopupMenuItem {
+                id: "edit-fill-bg",
+                label: "Fill Background",
+                shortcut: "Ctrl+Backspace",
+                icon: Some(Icon::Brush),
+                enabled: has_doc && can_write_layer,
+                active: false,
+                danger: false,
+            }),
+            PopupMenuEntry::Item(PopupMenuItem {
+                id: "edit-clear-sel",
+                label: "Clear Selection",
+                shortcut: "Del",
+                icon: Some(Icon::Trash),
+                enabled: has_selection && can_write_layer,
+                active: false,
+                danger: false,
+            }),
+            PopupMenuEntry::Separator,
+            PopupMenuEntry::Item(PopupMenuItem {
                 id: "settings",
                 label: "Preferences…",
                 shortcut: "Ctrl+K",
@@ -983,6 +1015,24 @@ fn render_desktop_menu(
                     shortcut: "Ctrl+J",
                     icon: Some(Icon::Duplicate),
                     enabled: active_layer.is_some(),
+                    active: false,
+                    danger: false,
+                }),
+                PopupMenuEntry::Item(PopupMenuItem {
+                    id: "layer-via-copy",
+                    label: "Layer via Copy",
+                    shortcut: "Ctrl+J",
+                    icon: Some(Icon::Copy),
+                    enabled: has_selection && active_layer.is_some(),
+                    active: false,
+                    danger: false,
+                }),
+                PopupMenuEntry::Item(PopupMenuItem {
+                    id: "layer-via-cut",
+                    label: "Layer via Cut",
+                    shortcut: "Ctrl+Shift+J",
+                    icon: Some(Icon::Crop),
+                    enabled: has_selection && can_write_layer,
                     active: false,
                     danger: false,
                 }),
@@ -1102,6 +1152,82 @@ fn render_desktop_menu(
                 }),
             ]
         }
+        EditorMenuKind::Select => vec![
+            PopupMenuEntry::Item(PopupMenuItem {
+                id: "sel-all",
+                label: "All",
+                shortcut: "Ctrl+A",
+                icon: Some(Icon::SelectRect),
+                enabled: has_doc,
+                active: false,
+                danger: false,
+            }),
+            PopupMenuEntry::Item(PopupMenuItem {
+                id: "sel-deselect",
+                label: "Deselect",
+                shortcut: "Ctrl+D",
+                icon: Some(Icon::Close),
+                enabled: has_selection,
+                active: false,
+                danger: false,
+            }),
+            PopupMenuEntry::Item(PopupMenuItem {
+                id: "sel-reselect",
+                label: "Reselect",
+                shortcut: "Ctrl+Shift+D",
+                icon: Some(Icon::Refresh),
+                enabled: can_reselect,
+                active: false,
+                danger: false,
+            }),
+            PopupMenuEntry::Item(PopupMenuItem {
+                id: "sel-inverse",
+                label: "Inverse",
+                shortcut: "Ctrl+Shift+I",
+                icon: Some(Icon::SwapColors),
+                enabled: has_selection,
+                active: false,
+                danger: false,
+            }),
+            PopupMenuEntry::Separator,
+            PopupMenuEntry::Item(PopupMenuItem {
+                id: "sel-feather",
+                label: "Feather…",
+                shortcut: "Shift+F6",
+                icon: Some(Icon::Sliders),
+                enabled: has_selection,
+                active: false,
+                danger: false,
+            }),
+            PopupMenuEntry::Item(PopupMenuItem {
+                id: "sel-show-edges",
+                label: "Show Selection Edges",
+                shortcut: "Ctrl+H",
+                icon: Some(Icon::Eye),
+                enabled: has_doc,
+                active: state.show_selection_edges,
+                danger: false,
+            }),
+            PopupMenuEntry::Separator,
+            PopupMenuEntry::Item(PopupMenuItem {
+                id: "sel-crop",
+                label: "Crop to Selection",
+                shortcut: "",
+                icon: Some(Icon::Crop),
+                enabled: has_selection,
+                active: false,
+                danger: false,
+            }),
+            PopupMenuEntry::Item(PopupMenuItem {
+                id: "sel-add-mask",
+                label: "Add Layer Mask from Selection",
+                shortcut: "",
+                icon: Some(Icon::Mask),
+                enabled: has_selection && active_layer.is_some(),
+                active: false,
+                danger: false,
+            }),
+        ],
         EditorMenuKind::View => vec![
             PopupMenuEntry::Item(PopupMenuItem {
                 id: "zoom-in",
@@ -1271,6 +1397,15 @@ fn render_desktop_menu(
                 danger: false,
             }),
             PopupMenuEntry::Item(PopupMenuItem {
+                id: "tool-rail-columns",
+                label: "Tools: 2 Columns",
+                shortcut: "",
+                icon: None,
+                enabled: true,
+                active: prefs.tool_rail_two_columns,
+                danger: false,
+            }),
+            PopupMenuEntry::Item(PopupMenuItem {
                 id: "toggle-fullscreen",
                 label: "Fullscreen",
                 shortcut: "F11",
@@ -1314,6 +1449,7 @@ fn render_desktop_menu(
                 kind,
                 EditorMenuKind::Image
                     | EditorMenuKind::Layer
+                    | EditorMenuKind::Select
                     | EditorMenuKind::View
                     | EditorMenuKind::Window
             ),
@@ -1501,6 +1637,55 @@ fn render_desktop_menu(
                     }));
                 }
             }
+            "edit-fill-fg" => {
+                let c = state.fg_color;
+                intents.push(EditorUiIntent::Command(EditorCommand::FillSelection {
+                    rgba: [c[0], c[1], c[2], 255],
+                }));
+            }
+            "edit-fill-bg" => {
+                let c = state.bg_color;
+                intents.push(EditorUiIntent::Command(EditorCommand::FillSelection {
+                    rgba: [c[0], c[1], c[2], 255],
+                }));
+            }
+            "edit-clear-sel" => {
+                intents.push(EditorUiIntent::Command(EditorCommand::ClearSelectionPixels));
+            }
+            "layer-via-copy" => {
+                intents.push(EditorUiIntent::Command(EditorCommand::LayerViaCopy));
+            }
+            "layer-via-cut" => {
+                intents.push(EditorUiIntent::Command(EditorCommand::LayerViaCut));
+            }
+            "sel-all" => {
+                intents.push(EditorUiIntent::Command(EditorCommand::SelectAll));
+            }
+            "sel-deselect" => {
+                intents.push(EditorUiIntent::Command(EditorCommand::Deselect));
+            }
+            "sel-reselect" => {
+                intents.push(EditorUiIntent::Command(EditorCommand::Reselect));
+            }
+            "sel-inverse" => {
+                intents.push(EditorUiIntent::Command(EditorCommand::InvertSelection));
+            }
+            "sel-feather" => {
+                intents.push(EditorUiIntent::OpenFeatherSelectionModal);
+            }
+            "sel-show-edges" => {
+                intents.push(EditorUiIntent::Command(EditorCommand::ToggleSelectionEdges));
+            }
+            "sel-crop" => {
+                intents.push(EditorUiIntent::Command(EditorCommand::CropToSelection));
+            }
+            "sel-add-mask" => {
+                if let Some(l) = active_layer {
+                    intents.push(EditorUiIntent::Command(
+                        EditorCommand::AddMaskFromSelection { layer_id: l.id },
+                    ));
+                }
+            }
             "toggle-fullscreen" => intents.push(EditorUiIntent::ToggleFullscreen),
             "zoom-in" => intents.push(EditorUiIntent::ZoomIn),
             "zoom-out" => intents.push(EditorUiIntent::ZoomOut),
@@ -1550,6 +1735,7 @@ fn render_desktop_menu(
             })),
             "panel-layers" => prefs.show_layers_panel = !prefs.show_layers_panel,
             "panel-history" => prefs.show_history_panel = !prefs.show_history_panel,
+            "tool-rail-columns" => prefs.tool_rail_two_columns = !prefs.tool_rail_two_columns,
             "reset-layout" => intents.push(EditorUiIntent::ResetPanelLayout),
             "about" => intents.push(EditorUiIntent::Notice(format!(
                 "Photon Editor v{}",

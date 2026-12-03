@@ -33,6 +33,8 @@ pub struct EditorUiPrefs {
     pub right_dock: SidebarDockState,
     pub show_settings_dialog: bool,
     pub settings_tab: usize,
+    /// Tool rail uses 2 columns (76pt) instead of 1 (48pt).
+    pub tool_rail_two_columns: bool,
 }
 
 impl Default for EditorUiPrefs {
@@ -52,6 +54,7 @@ impl Default for EditorUiPrefs {
             right_dock: SidebarDockState::new(&["layers", "history"]),
             show_settings_dialog: false,
             settings_tab: 0,
+            tool_rail_two_columns: false,
         }
     }
 }
@@ -68,6 +71,7 @@ pub struct EditorPersistedUiState {
     pub show_history_panel: bool,
     pub active_utility_tab: usize,
     pub right_dock: SidebarDockState,
+    pub tool_rail_two_columns: bool,
 }
 
 impl Default for EditorPersistedUiState {
@@ -81,6 +85,7 @@ impl Default for EditorPersistedUiState {
             show_history_panel: true,
             active_utility_tab: 0,
             right_dock: SidebarDockState::new(&["layers", "history"]),
+            tool_rail_two_columns: false,
         }
     }
 }
@@ -106,6 +111,7 @@ impl EditorUiPrefs {
     pub fn reset_layout(&mut self) {
         self.show_layers_panel = true;
         self.show_history_panel = true;
+        self.tool_rail_two_columns = false;
         self.right_dock = SidebarDockState::new(&["layers", "history"]);
     }
 
@@ -151,6 +157,7 @@ impl EditorUiPrefs {
         self.show_layers_panel = saved.show_layers_panel;
         self.show_history_panel = saved.show_history_panel;
         self.active_utility_tab = saved.active_utility_tab;
+        self.tool_rail_two_columns = saved.tool_rail_two_columns;
         self.right_dock = saved.right_dock.clone();
         // The right dock always starts docked and full-height. Floating stays available as an
         // explicit per-panel header action, but a stale floating layout from an earlier session
@@ -176,6 +183,7 @@ impl EditorUiPrefs {
             show_history_panel: self.show_history_panel,
             active_utility_tab: self.active_utility_tab,
             right_dock: self.right_dock.clone(),
+            tool_rail_two_columns: self.tool_rail_two_columns,
         }
     }
 

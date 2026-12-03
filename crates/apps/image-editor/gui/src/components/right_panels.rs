@@ -9,19 +9,22 @@ use comp_egui_kit::{
     SidebarPanelOutcome, SidebarPanelSpec, SidebarPanelTab, SidebarSide, active_palette,
     floating_panel, floating_panel_tabbed, labeled_scrubber, paint_alpha_checkerboard, paint_icon,
     sidebar_container_side_styled, sidebar_panel, sidebar_panel_tabbed, sidebar_seamless_splitter,
-    sidebar_spring, sidebar_spring_reserving, toolbar_icon_button, truncated_label,
+    sidebar_spring, sidebar_spring_reserving, toggle_switch, toolbar_icon_button, truncated_label,
 };
 use comp_egui_viewport::SemanticCollector;
 use editor_core::{SharedDocumentStore, fetch_layer_thumbnail};
 use editor_protocol::{
     BlendMode, DocumentId, DocumentSummary, EditorCommand, EditorState, EditorTool, LayerId,
+    SelectionMode,
 };
 use egui::{
     ColorImage, ComboBox, CornerRadius, Frame, Margin, Pos2, Rect, Sense, Stroke, TextureHandle,
     TextureOptions, Ui, Vec2,
 };
 
-use super::{EditorUiIntent, PasteOptionsState, TOOLBAR_BTN_SIZE, push_semantic};
+use super::{
+    EditorUiIntent, PasteOptionsState, SelectionToolOptions, TOOLBAR_BTN_SIZE, push_semantic,
+};
 use crate::ui_prefs::EditorUiPrefs;
 
 const RIGHT_IDS: [&str; 2] = ["layers", "history"];
@@ -43,6 +46,7 @@ pub fn render_right_panels(
     prefs: &mut EditorUiPrefs,
     layers_ui: &mut LayersPanelUiState<'_>,
     paste_opts: &mut Option<PasteOptionsState>,
+    selection_opts: &mut SelectionToolOptions,
     default_width: f32,
     top_inset_pt: f32,
     bottom_inset_pt: f32,
@@ -159,6 +163,7 @@ pub fn render_right_panels(
                                         state,
                                         zoom,
                                         paste_opts,
+                                        selection_opts,
                                         &mut intents,
                                         semantics,
                                     );
@@ -308,6 +313,7 @@ pub fn render_right_panels(
                                 state,
                                 zoom,
                                 paste_opts,
+                                selection_opts,
                                 &mut intents,
                                 semantics,
                             );
@@ -410,6 +416,7 @@ fn render_tool_options_body(
     state: &EditorState,
     zoom: f32,
     paste_opts: &mut Option<PasteOptionsState>,
+    selection_opts: &mut SelectionToolOptions,
     intents: &mut Vec<EditorUiIntent>,
     semantics: &mut SemanticCollector,
 ) {
@@ -671,6 +678,126 @@ fn render_tool_options_body(
                 }
             });
         }
+        EditorTool::SelectRect | EditorTool::SelectEllipse => {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let modes = [
+                    (
+                        SelectionMode::Replace,
+                        "sel-mode-replace",
+                        "New",
+                        "New selection",
+                    ),
+                    (
+                        SelectionMode::Add,
+                        "sel-mode-add",
+                        "Add",
+                        "Add to selection (Shift)",
+                    ),
+                    (
+                        SelectionMode::Subtract,
+                        "sel-mode-subtract",
+                        "Sub",
+                        "Subtract from selection (Alt)",
+                    ),
+                    (
+                        SelectionMode::Intersect,
+                        "sel-mode-intersect",
+                        "Int",
+                        "Intersect with selection (Shift+Alt)",
+                    ),
+                ];
+                let btn_w = ((ui.available_width() - 12.0) / 4.0).max(32.0);
+                for (mode, sem_id, label, tip) in modes {
+                    let selected = selection_opts.mode == mode;
+                    let fill = if selected {
+                        pal.bg_selected
+                    } else {
+                        pal.bg_elevated
+                    };
+                    let stroke_col = if selected { pal.accent } else { pal.border };
+                    let text_col = if selected {
+                        pal.accent
+                    } else {
+                        pal.text_secondary
+                    };
+                    let resp = ui
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new(label)
+                                    .size(DesignTokens::TEXT_CAPTION)
+                                    .color(text_col),
+                            )
+                            .fill(fill)
+                            .stroke(Stroke::new(1.0, stroke_col))
+                            .min_size(Vec2::new(btn_w, DesignTokens::CONTROL_HEIGHT)),
+                        )
+                        .on_hover_text(tip);
+                    push_semantic(semantics, sem_id, "button", label, resp.rect, selected);
+                    if resp.clicked() {
+                        selection_opts.mode = mode;
+                    }
+                }
+            });
+
+            let mut feather = selection_opts.feather_px;
+            let f_out = labeled_scrubber(
+                ui,
+                &mut feather,
+                &ScrubberSpec {
+                    id_salt: "editor_sel_feather",
+                    label: "Feather",
+                    min: 0.0,
+                    max: 100.0,
+                    default_value: 0.0,
+                    step: 0.5,
+                    decimals: 1,
+                    suffix: " px",
+                },
+            );
+            if f_out.changed() {
+                selection_opts.feather_px = feather.clamp(0.0, 100.0);
+            }
+
+            if state.active_tool == EditorTool::SelectEllipse {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("Anti-alias")
+                            .size(DesignTokens::TEXT_CAPTION)
+                            .color(pal.text_secondary),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let resp = toggle_switch(ui, &mut selection_opts.anti_alias);
+                        push_semantic(
+                            semantics,
+                            "sel-opt-antialias",
+                            "switch",
+                            "Anti-alias",
+                            resp.rect,
+                            selection_opts.anti_alias,
+                        );
+                    });
+                });
+            }
+
+            if let Some(sel) = state.active_document().and_then(|d| d.selection) {
+                let w = (sel.bounds_px[2] - sel.bounds_px[0]).max(0);
+                let h = (sel.bounds_px[3] - sel.bounds_px[1]).max(0);
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(format!("{w} × {h} px"))
+                            .size(DesignTokens::TEXT_CAPTION)
+                            .color(pal.text_secondary),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Deselect").clicked() {
+                            intents.push(EditorUiIntent::Command(EditorCommand::Deselect));
+                        }
+                    });
+                });
+            }
+        }
         other => {
             ui.label(
                 egui::RichText::new(format!(
@@ -866,6 +993,35 @@ fn render_layers_body(
                             );
                             if thumb_resp.drag_started() {
                                 *layers_ui.drag_reorder_layer = Some(layer.id);
+                            }
+                            let thumb_clicked = thumb_resp
+                                .on_hover_text("Ctrl+Click: Load selection from layer")
+                                .clicked();
+                            if thumb_clicked {
+                                let (ctrl, shift, alt) = ui.input(|i| {
+                                    (
+                                        i.modifiers.ctrl || i.modifiers.command,
+                                        i.modifiers.shift,
+                                        i.modifiers.alt,
+                                    )
+                                });
+                                if ctrl {
+                                    let mode = if shift && alt {
+                                        SelectionMode::Intersect
+                                    } else if shift {
+                                        SelectionMode::Add
+                                    } else if alt {
+                                        SelectionMode::Subtract
+                                    } else {
+                                        SelectionMode::Replace
+                                    };
+                                    intents.push(EditorUiIntent::Command(
+                                        EditorCommand::LoadSelectionFromLayer {
+                                            layer_id: layer.id,
+                                            mode,
+                                        },
+                                    ));
+                                }
                             }
 
                             ui.with_layout(

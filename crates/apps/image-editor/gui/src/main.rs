@@ -65,7 +65,8 @@ use fw_storage::{AppPaths, now_ms, write_bytes_atomically};
 use tokio::sync::{oneshot, watch};
 
 use components::canvas_stage::{
-    CanvasPipelineState, GuideDragState, MoveLayerDragState, render_canvas_stage,
+    CanvasPipelineState, GuideDragState, MoveLayerDragState, SelectionDragState,
+    render_canvas_stage,
 };
 use components::doc_tabs::{DocTabsMenuState, render_doc_tabs};
 use components::right_panels::{LayerThumbTextureMap, LayersPanelUiState, render_right_panels};
@@ -76,12 +77,12 @@ use components::settings_dialog::{
 use components::status_bar::render_status_bar;
 use components::tool_rail::render_tool_rail;
 use components::top_bar::render_top_bar;
-use components::{ColorPickerTarget, EditorMenuKind, EditorUiIntent, PasteOptionsState};
+use components::{
+    ColorPickerTarget, EditorMenuKind, EditorUiIntent, PasteOptionsState, SelectionToolOptions,
+};
 use ui_prefs::{EditorUiPrefs, load_editor_ui_state, save_editor_ui_state};
 
 const MAX_SCREENSHOT_ARTIFACT_BYTES: usize = 32 * 1024 * 1024;
-/// Outer width of the left tool rail panel: 36pt content + 2×5pt frame margin + 2×1pt stroke.
-const RAIL_PANEL_WIDTH: f32 = 48.0;
 
 enum PendingWindowReply {
     Geometry {
@@ -252,6 +253,8 @@ struct EditorEguiApp {
     opacity_gesture_id: Option<String>,
     move_drag: Option<MoveLayerDragState>,
     guide_drag: Option<GuideDragState>,
+    selection_drag: Option<SelectionDragState>,
+    selection_opts: SelectionToolOptions,
     next_gesture_seq: u64,
     open_file_dialog: PendingDialog<Vec<PathBuf>>,
     import_layer_dialog: PendingDialog<Vec<PathBuf>>,
@@ -283,6 +286,7 @@ struct EditorEguiApp {
     overflow_anchor: Option<(Pos2, Rect)>,
     appearance_anchor: Option<(Pos2, Rect)>,
     open_flyout_group: Option<&'static str>,
+    last_tool_per_group: std::collections::HashMap<&'static str, EditorTool>,
     flyout_anchor: Option<(Pos2, Rect)>,
     new_doc_modal_open: bool,
     new_doc_title: String,
@@ -302,6 +306,8 @@ struct EditorEguiApp {
     new_guide_orientation: GuideOrientation,
     new_guide_unit_percent: bool,
     new_guide_position_input: String,
+    feather_modal_open: bool,
+    feather_radius_input: String,
     canvas_size_modal_open: bool,
     canvas_size_width: u32,
     canvas_size_height: u32,
@@ -645,6 +651,14 @@ impl EditorEguiApp {
                     self.new_guide_position_input = "50".to_owned();
                     self.new_guide_modal_open = true;
                 }
+                EditorUiIntent::OpenFeatherSelectionModal => {
+                    if state
+                        .active_document()
+                        .is_some_and(|d| d.selection.is_some())
+                    {
+                        self.feather_modal_open = true;
+                    }
+                }
                 EditorUiIntent::OpenCanvasSizeModal => {
                     if let Some(doc) = state.active_document() {
                         self.canvas_size_width = doc.width.clamp(16, 16_384);
@@ -831,9 +845,17 @@ impl EditorEguiApp {
                                     payload.height,
                                     &payload.rgba8,
                                 );
-                                self.dispatch_cmd(EditorCommand::DeleteLayer { layer_id });
-                                self.status_is_error = false;
-                                self.status_notice = Some(format!("Cut layer '{}'", layer_name));
+                                if doc.selection.is_some() {
+                                    self.dispatch_cmd(EditorCommand::ClearSelectionPixels);
+                                    self.status_is_error = false;
+                                    self.status_notice =
+                                        Some(format!("Cut selection from '{}'", layer_name));
+                                } else {
+                                    self.dispatch_cmd(EditorCommand::DeleteLayer { layer_id });
+                                    self.status_is_error = false;
+                                    self.status_notice =
+                                        Some(format!("Cut layer '{}'", layer_name));
+                                }
                             }
                             Err(e) => {
                                 self.status_is_error = true;
@@ -1190,14 +1212,50 @@ impl EditorEguiApp {
             {
                 intents.push(EditorUiIntent::OpenSettingsDialog);
             }
-            // ── Layer shortcuts (Photoshop standard) ───────────────────────────
-            else if ctrl && !shift && !alt && i.key_pressed(Key::J) {
-                if let Some(doc) = state.active_document()
-                    && let Some(layer_id) = doc.active_layer_id
+            // ── Layer & Selection shortcuts (Photoshop standard) ───────────────
+            else if ctrl && !shift && !alt && i.key_pressed(Key::A) {
+                intents.push(EditorUiIntent::Command(EditorCommand::SelectAll));
+            } else if ctrl && shift && !alt && i.key_pressed(Key::D) {
+                intents.push(EditorUiIntent::Command(EditorCommand::Reselect));
+            } else if ctrl && !shift && !alt && i.key_pressed(Key::D) {
+                intents.push(EditorUiIntent::Command(EditorCommand::Deselect));
+            } else if ctrl && shift && !alt && i.key_pressed(Key::I) {
+                intents.push(EditorUiIntent::Command(EditorCommand::InvertSelection));
+            } else if !ctrl && shift && !alt && i.key_pressed(Key::F6) {
+                if state
+                    .active_document()
+                    .is_some_and(|d| d.selection.is_some())
                 {
-                    intents.push(EditorUiIntent::Command(EditorCommand::DuplicateLayer {
-                        layer_id,
-                    }));
+                    intents.push(EditorUiIntent::OpenFeatherSelectionModal);
+                }
+            } else if ctrl && !shift && !alt && i.key_pressed(Key::H) {
+                intents.push(EditorUiIntent::Command(EditorCommand::ToggleSelectionEdges));
+            } else if !ctrl && !shift && alt && i.key_pressed(Key::Backspace) {
+                let c = state.fg_color;
+                intents.push(EditorUiIntent::Command(EditorCommand::FillSelection {
+                    rgba: [c[0], c[1], c[2], 255],
+                }));
+            } else if ctrl && !shift && !alt && i.key_pressed(Key::Backspace) {
+                let c = state.bg_color;
+                intents.push(EditorUiIntent::Command(EditorCommand::FillSelection {
+                    rgba: [c[0], c[1], c[2], 255],
+                }));
+            } else if ctrl && shift && !alt && i.key_pressed(Key::J) {
+                if state
+                    .active_document()
+                    .is_some_and(|d| d.selection.is_some())
+                {
+                    intents.push(EditorUiIntent::Command(EditorCommand::LayerViaCut));
+                }
+            } else if ctrl && !shift && !alt && i.key_pressed(Key::J) {
+                if let Some(doc) = state.active_document() {
+                    if doc.selection.is_some() {
+                        intents.push(EditorUiIntent::Command(EditorCommand::LayerViaCopy));
+                    } else if let Some(layer_id) = doc.active_layer_id {
+                        intents.push(EditorUiIntent::Command(EditorCommand::DuplicateLayer {
+                            layer_id,
+                        }));
+                    }
                 }
             } else if ctrl && alt && !shift && i.key_pressed(Key::G) {
                 if let Some(doc) = state.active_document()
@@ -1297,7 +1355,6 @@ impl EditorEguiApp {
                 }
             } else if no_mods && (i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace)) {
                 if let Some(doc) = state.active_document()
-                    && doc.layers.len() > 1
                     && let Some(layer_id) = doc.active_layer_id
                     && doc
                         .layers
@@ -1305,9 +1362,13 @@ impl EditorEguiApp {
                         .find(|l| l.id == layer_id)
                         .is_some_and(|l| !l.locked)
                 {
-                    intents.push(EditorUiIntent::Command(EditorCommand::DeleteLayer {
-                        layer_id,
-                    }));
+                    if doc.selection.is_some() {
+                        intents.push(EditorUiIntent::Command(EditorCommand::ClearSelectionPixels));
+                    } else if doc.layers.len() > 1 {
+                        intents.push(EditorUiIntent::Command(EditorCommand::DeleteLayer {
+                            layer_id,
+                        }));
+                    }
                 }
             }
             // ── View / Zoom / Guides (Photoshop standard: Ctrl+0/1/+/- & plain 0/1/+/-) ─
@@ -1357,6 +1418,15 @@ impl EditorEguiApp {
             else if no_mods && i.key_pressed(Key::V) {
                 intents.push(EditorUiIntent::Command(EditorCommand::SetActiveTool {
                     tool: EditorTool::Move,
+                }));
+            } else if no_mods && i.key_pressed(Key::M) {
+                let tool = self
+                    .last_tool_per_group
+                    .get("grp-marquee")
+                    .copied()
+                    .unwrap_or(EditorTool::SelectRect);
+                intents.push(EditorUiIntent::Command(EditorCommand::SetActiveTool {
+                    tool,
                 }));
             } else if no_mods && i.key_pressed(Key::H) {
                 intents.push(EditorUiIntent::Command(EditorCommand::SetActiveTool {
@@ -1409,6 +1479,7 @@ impl EditorEguiApp {
             || self.rename_layer_modal_open
             || self.grid_options_modal_open
             || self.new_guide_modal_open
+            || self.feather_modal_open
             || self.canvas_size_modal_open
             || self.unsaved_confirm_modal.is_some()
             || self.color_picker_open
@@ -1461,6 +1532,10 @@ impl EditorEguiApp {
         if let Some(doc) = state.active_document() {
             let doc_id = doc.id;
             let (ox, oy, center) = if let Some([cx, cy]) = at_doc_pos {
+                (cx - (w as i32) / 2, cy - (h as i32) / 2, false)
+            } else if let Some(sel) = doc.selection {
+                let cx = (sel.bounds_px[0] + sel.bounds_px[2]) / 2;
+                let cy = (sel.bounds_px[1] + sel.bounds_px[3]) / 2;
                 (cx - (w as i32) / 2, cy - (h as i32) / 2, false)
             } else {
                 (0, 0, true)
@@ -2362,12 +2437,16 @@ impl eframe::App for EditorEguiApp {
         egui::Panel::left("editor_tool_rail")
             .frame(egui::Frame::NONE.fill(pal.bg_surface))
             .resizable(false)
-            .exact_size(RAIL_PANEL_WIDTH)
+            .exact_size(components::tool_rail::rail_panel_width(
+                self.prefs.tool_rail_two_columns,
+            ))
             .show(ui, |ui| {
                 let rail_intents = render_tool_rail(
                     &ctx,
                     ui,
                     &state,
+                    &mut self.prefs.tool_rail_two_columns,
+                    &mut self.last_tool_per_group,
                     &mut self.open_flyout_group,
                     &mut self.flyout_anchor,
                     &mut semantics,
@@ -2389,6 +2468,7 @@ impl eframe::App for EditorEguiApp {
                 &mut self.prefs,
                 &mut layers_ui,
                 &mut self.paste_options,
+                &mut self.selection_opts,
                 f32::from(self.config.workspace.right_sidebar_width),
                 0.0,
                 0.0,
@@ -2416,6 +2496,8 @@ impl eframe::App for EditorEguiApp {
                     &mut self.fit_requested,
                     &mut self.move_drag,
                     &mut self.guide_drag,
+                    &mut self.selection_drag,
+                    self.selection_opts,
                     &mut self.next_gesture_seq,
                     &mut semantics,
                 );
@@ -3102,6 +3184,70 @@ impl eframe::App for EditorEguiApp {
                 self.new_guide_modal_open = false;
             } else if act == Some(DialogAction::Cancel) || !open {
                 self.new_guide_modal_open = false;
+            }
+        }
+
+        if self.feather_modal_open {
+            let mut open = true;
+            let mut enter_confirm = false;
+            let parsed_radius = self
+                .feather_radius_input
+                .trim()
+                .parse::<f32>()
+                .ok()
+                .filter(|v| v.is_finite() && *v >= 0.0 && *v <= 100.0);
+            let can_confirm = parsed_radius.is_some()
+                && state
+                    .active_document()
+                    .is_some_and(|d| d.selection.is_some());
+            let footer = DialogFooterSpec::custom(
+                Vec::new(),
+                vec![
+                    DialogFooterButton::new(DialogAction::Ok, "OK", ButtonVariant::Primary)
+                        .with_enabled(can_confirm),
+                    DialogFooterButton::new(
+                        DialogAction::Cancel,
+                        "Cancel",
+                        ButtonVariant::Secondary,
+                    ),
+                ],
+            );
+            let out = modal_dialog_with_footer(
+                &ctx,
+                "Feather Selection",
+                340.0,
+                &mut open,
+                &footer,
+                |ui| {
+                    setting_row(ui, "Feather Radius (px)", |ui, ctrl_w| {
+                        let resp = ui.add_sized(
+                            Vec2::new(ctrl_w, DesignTokens::CONTROL_HEIGHT),
+                            egui::TextEdit::singleline(&mut self.feather_radius_input)
+                                .hint_text("0 – 100"),
+                        );
+                        if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                            enter_confirm = true;
+                        }
+                    });
+                },
+            );
+            let act = out
+                .as_ref()
+                .and_then(|o| o.action)
+                .or(if enter_confirm && can_confirm {
+                    Some(DialogAction::Ok)
+                } else {
+                    None
+                });
+            if act == Some(DialogAction::Ok)
+                && let Some(radius_px) = parsed_radius
+            {
+                all_intents.push(EditorUiIntent::Command(EditorCommand::FeatherSelection {
+                    radius_px,
+                }));
+                self.feather_modal_open = false;
+            } else if act == Some(DialogAction::Cancel) || !open {
+                self.feather_modal_open = false;
             }
         }
 
@@ -3880,6 +4026,8 @@ fn main() -> ExitCode {
                 opacity_gesture_id: None,
                 move_drag: None,
                 guide_drag: None,
+                selection_drag: None,
+                selection_opts: SelectionToolOptions::default(),
                 next_gesture_seq: 0,
                 open_file_dialog: PendingDialog::new(),
                 import_layer_dialog: PendingDialog::new(),
@@ -3908,6 +4056,7 @@ fn main() -> ExitCode {
                 overflow_anchor: None,
                 appearance_anchor: None,
                 open_flyout_group: None,
+                last_tool_per_group: std::collections::HashMap::new(),
                 flyout_anchor: None,
                 new_doc_modal_open: false,
                 new_doc_title: String::new(),
@@ -3927,6 +4076,8 @@ fn main() -> ExitCode {
                 new_guide_orientation: GuideOrientation::Horizontal,
                 new_guide_unit_percent: true,
                 new_guide_position_input: "50".to_owned(),
+                feather_modal_open: false,
+                feather_radius_input: "5".to_owned(),
                 canvas_size_modal_open: false,
                 canvas_size_width: 1920,
                 canvas_size_height: 1080,

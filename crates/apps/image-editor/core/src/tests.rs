@@ -2793,3 +2793,1177 @@ fn duplicate_document_cow_shares_tiles_and_preserves_bg_and_guides() {
     assert_eq!(dup.guides[0].position_px, 300.0);
     assert!(dup.dirty);
 }
+
+// ─────────────────────────── Phase S1: selection engine ───────────────────────────
+
+mod selection_s1 {
+    use std::sync::Arc;
+
+    use editor_protocol::{
+        DocumentId, EditorCommand, EditorConfig, EditorTool, GuideOrientation, LayerId,
+        SelectionMode,
+    };
+
+    use super::env;
+    use crate::{
+        EditorCore, SelectionMask, TileCoord, TiledSurface, apply_masked_write,
+        copy_active_layer_to_clipboard, copy_merged_document_to_clipboard,
+        new_shared_clipboard_slot,
+    };
+
+    const RED: [u8; 4] = [255, 0, 0, 255];
+    const BLUE: [u8; 4] = [0, 0, 255, 255];
+
+    fn run(core: &mut EditorCore, cmd: EditorCommand) -> fw_protocol::CommandResponse {
+        core.dispatch_inner(env("t", cmd))
+    }
+
+    fn ok(core: &mut EditorCore, cmd: EditorCommand) {
+        let r = run(core, cmd.clone());
+        assert!(r.ok, "{cmd:?} failed: {:?}", r.error);
+    }
+
+    fn err_code(core: &mut EditorCore, cmd: EditorCommand) -> String {
+        let r = run(core, cmd);
+        assert!(!r.ok);
+        r.error.unwrap().code
+    }
+
+    /// New `w×h` doc whose single layer is solid red.
+    fn red_doc(w: u32, h: u32) -> (EditorCore, DocumentId, LayerId) {
+        let mut core = EditorCore::new(EditorConfig::default());
+        ok(
+            &mut core,
+            EditorCommand::NewDocument {
+                title: None,
+                width: w,
+                height: h,
+            },
+        );
+        let doc_id = core.state().active_doc_id.unwrap();
+        let lid = core.state().active_document().unwrap().layers[0].id;
+        {
+            let mut store = core.doc_store().write().unwrap();
+            let doc = store.get_mut(doc_id).unwrap();
+            doc.layers[0]
+                .raster_surface_mut()
+                .unwrap()
+                .fill_rect(0, 0, w, h, RED);
+        }
+        (core, doc_id, lid)
+    }
+
+    fn px(core: &EditorCore, doc_id: DocumentId, layer_idx: usize, x: i32, y: i32) -> [u8; 4] {
+        let store = core.doc_store().read().unwrap();
+        let l = &store.get(doc_id).unwrap().layers[layer_idx];
+        l.raster_surface().unwrap().get_pixel(
+            i64::from(x) - i64::from(l.meta.offset_x),
+            i64::from(y) - i64::from(l.meta.offset_y),
+        )
+    }
+
+    fn sel_rect(core: &mut EditorCore, rect: [i32; 4], mode: SelectionMode) {
+        ok(
+            core,
+            EditorCommand::SelectRect {
+                rect,
+                mode,
+                feather_px: 0.0,
+            },
+        );
+    }
+
+    fn with_doc<T>(
+        core: &EditorCore,
+        id: DocumentId,
+        f: impl FnOnce(&crate::EditorDocument) -> T,
+    ) -> T {
+        let store = core.doc_store().read().unwrap();
+        f(store.get(id).unwrap())
+    }
+
+    #[test]
+    fn select_all_and_empty_selection_allocate_zero_tiles() {
+        let (mut core, id, _) = red_doc(16_384, 16_384);
+        assert!(core.state().show_selection_edges);
+        ok(&mut core, EditorCommand::SelectAll);
+        with_doc(&core, id, |d| {
+            let s = d.selection().unwrap();
+            assert_eq!(s.tile_count(), 0);
+            assert_eq!(s.bounds_px(), Some([0, 0, 16_384, 16_384]));
+            assert!(s.is_rect());
+            assert_eq!(s.alpha_at(16_383, 16_383), 255);
+            assert_eq!(s.alpha_at(16_384, 0), 0);
+            assert_eq!(d.selection_contours().len(), 4);
+        });
+        let sum = core.state().active_document().unwrap().selection.unwrap();
+        assert_eq!(sum.bounds_px, [0, 0, 16_384, 16_384]);
+        assert!(sum.is_rect);
+        // Rect completely outside canvas + Replace => deselect
+        sel_rect(
+            &mut core,
+            [20_000, 20_000, 21_000, 21_000],
+            SelectionMode::Replace,
+        );
+        assert!(core.state().active_document().unwrap().selection.is_none());
+        assert!(core.state().active_document().unwrap().can_reselect);
+        with_doc(&core, id, |d| assert!(d.selection_contours().is_empty()));
+        // Inverting a full-canvas selection is empty
+        ok(&mut core, EditorCommand::SelectAll);
+        ok(&mut core, EditorCommand::InvertSelection);
+        assert!(core.state().active_document().unwrap().selection.is_none());
+        let metrics = core.doc_store().read().unwrap().compute_ram_metrics();
+        assert_eq!(metrics.layer_tile_bytes, 16_384u64 * 16_384 * 4);
+    }
+
+    #[test]
+    fn rect_selection_summary_contours_undo_redo_reselect() {
+        let (mut core, id, _) = red_doc(400, 300);
+        sel_rect(&mut core, [10, 20, 110, 70], SelectionMode::Replace);
+        let s1 = core.state().active_document().unwrap().selection.unwrap();
+        assert_eq!(s1.bounds_px, [10, 20, 110, 70]);
+        assert!(s1.is_rect);
+        let contours = with_doc(&core, id, |d| d.selection_contours());
+        assert_eq!(contours.len(), 4);
+        let again = with_doc(&core, id, |d| d.selection_contours());
+        assert!(
+            Arc::ptr_eq(&contours, &again),
+            "contours cached by revision"
+        );
+
+        // reversed corner order is normalized, clipped to canvas
+        sel_rect(&mut core, [500, 400, 350, 250], SelectionMode::Replace);
+        let s2 = core.state().active_document().unwrap().selection.unwrap();
+        assert_eq!(s2.bounds_px, [350, 250, 400, 300]);
+        assert_ne!(s2.revision, s1.revision);
+        let c2 = with_doc(&core, id, |d| d.selection_contours());
+        assert!(!Arc::ptr_eq(&contours, &c2));
+
+        ok(&mut core, EditorCommand::Undo);
+        assert_eq!(
+            core.state()
+                .active_document()
+                .unwrap()
+                .selection
+                .unwrap()
+                .bounds_px,
+            [10, 20, 110, 70]
+        );
+        ok(&mut core, EditorCommand::Redo);
+        assert_eq!(
+            core.state()
+                .active_document()
+                .unwrap()
+                .selection
+                .unwrap()
+                .bounds_px,
+            [350, 250, 400, 300]
+        );
+        ok(&mut core, EditorCommand::Deselect);
+        let d = core.state().active_document().unwrap();
+        assert!(d.selection.is_none() && d.can_reselect);
+        ok(&mut core, EditorCommand::Reselect);
+        assert_eq!(
+            core.state()
+                .active_document()
+                .unwrap()
+                .selection
+                .unwrap()
+                .bounds_px,
+            [350, 250, 400, 300]
+        );
+        ok(&mut core, EditorCommand::Undo);
+        assert!(core.state().active_document().unwrap().selection.is_none());
+        // selection edits never dirty the document
+        assert!(!core.state().active_document().unwrap().dirty);
+    }
+
+    #[test]
+    fn ellipse_antialias_and_hard_edges() {
+        let aa = SelectionMask::from_ellipse([20, 20, 120, 120], 200, 200, 0.0, true).unwrap();
+        let hard = SelectionMask::from_ellipse([20, 20, 120, 120], 200, 200, 0.0, false).unwrap();
+        assert_eq!(aa.bounds_px(), Some([20, 20, 120, 120]));
+        assert!(!aa.is_rect());
+        assert_eq!(aa.alpha_at(70, 70), 255);
+        assert_eq!(aa.alpha_at(21, 21), 0, "corner outside the ellipse");
+        assert_eq!(aa.alpha_at(10, 70), 0);
+        let mut partial = 0;
+        let mut area_aa = 0f64;
+        let mut area_hard = 0f64;
+        for y in 0..200 {
+            for x in 0..200 {
+                let a = aa.alpha_at(x, y);
+                if a != 0 && a != 255 {
+                    partial += 1;
+                }
+                area_aa += f64::from(a) / 255.0;
+                let hv = hard.alpha_at(x, y);
+                assert!(hv == 0 || hv == 255);
+                area_hard += f64::from(hv) / 255.0;
+            }
+        }
+        assert!(
+            partial > 40,
+            "AA ellipse has partial-coverage edge pixels ({partial})"
+        );
+        let exact = std::f64::consts::PI * 50.0 * 50.0;
+        assert!(
+            (area_aa - exact).abs() / exact < 0.01,
+            "aa area {area_aa} vs {exact}"
+        );
+        assert!((area_hard - exact).abs() / exact < 0.02);
+        // 4-fold symmetry
+        assert_eq!(aa.alpha_at(30, 70), aa.alpha_at(109, 70));
+        assert_eq!(aa.alpha_at(70, 30), aa.alpha_at(70, 109));
+        // degenerate
+        assert!(SelectionMask::from_ellipse([5, 5, 5, 50], 100, 100, 0.0, true).is_none());
+    }
+
+    #[test]
+    fn large_ellipse_is_sparse_inside_tiles_and_has_closed_contour() {
+        let sel = SelectionMask::from_ellipse([0, 0, 1000, 1000], 1000, 1000, 0.0, true).unwrap();
+        assert!(sel.tile_count() <= 16);
+        let segs = sel.extract_selection_contours(1000, 1000);
+        assert!(segs.len() > 1500);
+        // Closed loop: every endpoint is shared by exactly two segments.
+        let key = |p: [f32; 2]| {
+            (
+                (p[0] * 1000.0).round() as i64,
+                (p[1] * 1000.0).round() as i64,
+            )
+        };
+        let mut deg = std::collections::HashMap::new();
+        for (a, b) in &segs {
+            *deg.entry(key(*a)).or_insert(0) += 1;
+            *deg.entry(key(*b)).or_insert(0) += 1;
+        }
+        let bad: Vec<_> = deg.iter().filter(|&(_, &n)| n != 2).take(5).collect();
+        assert!(
+            bad.is_empty(),
+            "contour must be a closed loop: {bad:?} of {}",
+            deg.len()
+        );
+        for (a, b) in &segs {
+            for p in [a, b] {
+                assert!(p[0] >= -0.5 && p[0] <= 1000.5 && p[1] >= -0.5 && p[1] <= 1000.5);
+            }
+        }
+    }
+
+    #[test]
+    fn feather_blurs_edge_and_expands_bounds() {
+        let sharp = SelectionMask::from_rect([100, 100, 200, 200], 400, 400, 0.0).unwrap();
+        let f = SelectionMask::from_rect([100, 100, 200, 200], 400, 400, 10.0).unwrap();
+        assert!(!f.is_rect());
+        let [bx0, by0, bx1, by1] = f.bounds_px().unwrap();
+        assert!(bx0 < 100 && by0 < 100 && bx1 > 200 && by1 > 200);
+        assert_eq!(f.alpha_at(150, 150), 255);
+        let inside_edge = f.alpha_at(100, 150);
+        let outside_edge = f.alpha_at(99, 150);
+        assert!(inside_edge > 128 && inside_edge < 255, "{inside_edge}");
+        assert!(outside_edge > 0 && outside_edge < 128, "{outside_edge}");
+        assert_eq!(f.alpha_at(60, 150), 0);
+        // monotonic falloff across the edge
+        let mut prev = 0;
+        for x in 85..120 {
+            let a = f.alpha_at(x, 150);
+            assert!(a >= prev);
+            prev = a;
+        }
+        // feathering preserves total coverage (±2 %)
+        let sum = |s: &SelectionMask| {
+            let mut t = 0u64;
+            for y in 0..400 {
+                for x in 0..400 {
+                    t += u64::from(s.alpha_at(x, y));
+                }
+            }
+            t as f64
+        };
+        let (a, b) = (sum(&sharp), sum(&f));
+        assert!((a - b).abs() / a < 0.02, "{a} vs {b}");
+        // feather at the canvas border keeps the edge solid (edge replicate)
+        let edge = SelectionMask::from_rect([0, 0, 100, 100], 300, 300, 10.0).unwrap();
+        assert_eq!(edge.alpha_at(0, 0), 255);
+        assert_eq!(edge.alpha_at(0, 50), 255);
+        // FeatherSelection command on an existing rect
+        let (mut core, id, _) = red_doc(400, 400);
+        sel_rect(&mut core, [100, 100, 200, 200], SelectionMode::Replace);
+        ok(
+            &mut core,
+            EditorCommand::FeatherSelection { radius_px: 8.0 },
+        );
+        with_doc(&core, id, |d| {
+            let s = d.selection().unwrap();
+            assert!(!s.is_rect());
+            assert!(s.bounds_px().unwrap()[0] < 100);
+        });
+        ok(&mut core, EditorCommand::Undo);
+        with_doc(&core, id, |d| assert!(d.selection().unwrap().is_rect()));
+    }
+
+    #[test]
+    fn boolean_modes() {
+        let (mut core, id, _) = red_doc(300, 300);
+        sel_rect(&mut core, [10, 10, 110, 110], SelectionMode::Replace);
+        sel_rect(&mut core, [60, 60, 160, 160], SelectionMode::Add);
+        with_doc(&core, id, |d| {
+            let s = d.selection().unwrap();
+            assert_eq!(s.bounds_px(), Some([10, 10, 160, 160]));
+            assert!(!s.is_rect());
+            assert_eq!(s.alpha_at(20, 20), 255);
+            assert_eq!(s.alpha_at(140, 140), 255);
+            assert_eq!(s.alpha_at(140, 20), 0);
+        });
+        sel_rect(&mut core, [0, 0, 80, 80], SelectionMode::Subtract);
+        with_doc(&core, id, |d| {
+            let s = d.selection().unwrap();
+            assert_eq!(s.alpha_at(20, 20), 0);
+            assert_eq!(s.alpha_at(79, 79), 0);
+            assert_eq!(s.alpha_at(100, 100), 255);
+            assert_eq!(s.alpha_at(140, 140), 255);
+            assert_eq!(s.alpha_at(100, 20), 255);
+        });
+        sel_rect(&mut core, [90, 90, 130, 400], SelectionMode::Intersect);
+        with_doc(&core, id, |d| {
+            let s = d.selection().unwrap();
+            assert_eq!(s.bounds_px(), Some([90, 90, 130, 160]));
+            assert_eq!(s.alpha_at(100, 100), 255);
+            assert_eq!(s.alpha_at(140, 140), 0);
+            assert_eq!(s.alpha_at(100, 89), 0);
+        });
+        // Intersect of two hard rects stays a hard rect
+        sel_rect(&mut core, [0, 0, 100, 100], SelectionMode::Replace);
+        sel_rect(&mut core, [50, 50, 200, 200], SelectionMode::Intersect);
+        with_doc(&core, id, |d| {
+            let s = d.selection().unwrap();
+            assert!(s.is_rect());
+            assert_eq!(s.bounds_px(), Some([50, 50, 100, 100]));
+        });
+        // Subtract everything => empty => deselected
+        sel_rect(&mut core, [0, 0, 300, 300], SelectionMode::Subtract);
+        assert!(core.state().active_document().unwrap().selection.is_none());
+        // Add onto SelectAll keeps it pristine (0 tiles)
+        ok(&mut core, EditorCommand::SelectAll);
+        sel_rect(&mut core, [5, 5, 50, 50], SelectionMode::Add);
+        with_doc(&core, id, |d| {
+            assert_eq!(d.selection().unwrap().tile_count(), 0)
+        });
+        // Subtract from SelectAll keeps default-255 sparse storage and tight bounds
+        sel_rect(&mut core, [0, 0, 150, 300], SelectionMode::Subtract);
+        with_doc(&core, id, |d| {
+            let s = d.selection().unwrap();
+            assert_eq!(s.bounds_px(), Some([150, 0, 300, 300]));
+            assert_eq!(s.alpha_at(149, 10), 0);
+            assert_eq!(s.alpha_at(150, 10), 255);
+            assert_eq!(s.alpha_at(299, 299), 255);
+            assert_eq!(s.alpha_at(300, 10), 0);
+        });
+        // Ellipse Add in a second mode
+        ok(
+            &mut core,
+            EditorCommand::SelectEllipse {
+                rect: [0, 0, 100, 100],
+                mode: SelectionMode::Replace,
+                feather_px: 0.0,
+                anti_alias: true,
+            },
+        );
+        ok(
+            &mut core,
+            EditorCommand::SelectEllipse {
+                rect: [40, 40, 140, 140],
+                mode: SelectionMode::Intersect,
+                feather_px: 0.0,
+                anti_alias: true,
+            },
+        );
+        with_doc(&core, id, |d| {
+            let s = d.selection().unwrap();
+            assert_eq!(s.alpha_at(70, 70), 255);
+            assert_eq!(s.alpha_at(10, 50), 0);
+            assert_eq!(s.alpha_at(130, 130), 0);
+        });
+    }
+
+    #[test]
+    fn invert_and_offset() {
+        let (mut core, id, _) = red_doc(300, 200);
+        sel_rect(&mut core, [50, 40, 150, 120], SelectionMode::Replace);
+        ok(&mut core, EditorCommand::InvertSelection);
+        with_doc(&core, id, |d| {
+            let s = d.selection().unwrap();
+            assert_eq!(s.bounds_px(), Some([0, 0, 300, 200]));
+            assert_eq!(s.alpha_at(100, 80), 0);
+            assert_eq!(s.alpha_at(10, 10), 255);
+            assert_eq!(s.alpha_at(299, 199), 255);
+            assert_eq!(s.alpha_at(300, 10), 0, "outside canvas stays unselected");
+            assert!(s.tile_count() <= 2);
+            let contours = d.selection_contours();
+            assert!(contours.len() > 8);
+        });
+        ok(&mut core, EditorCommand::InvertSelection);
+        with_doc(&core, id, |d| {
+            let s = d.selection().unwrap();
+            assert_eq!(s.bounds_px(), Some([50, 40, 150, 120]));
+            assert_eq!(s.alpha_at(100, 80), 255);
+            assert_eq!(s.alpha_at(10, 10), 0);
+        });
+        ok(
+            &mut core,
+            EditorCommand::OffsetSelection { dx: 30, dy: -10 },
+        );
+        with_doc(&core, id, |d| {
+            let s = d.selection().unwrap();
+            assert_eq!(s.bounds_px(), Some([80, 30, 180, 110]));
+        });
+        // moves past the canvas edge: clipped
+        ok(&mut core, EditorCommand::OffsetSelection { dx: 200, dy: 0 });
+        with_doc(&core, id, |d| {
+            assert_eq!(
+                d.selection().unwrap().bounds_px(),
+                Some([280, 30, 300, 110])
+            );
+        });
+        // ellipse offset keeps shape
+        ok(
+            &mut core,
+            EditorCommand::SelectEllipse {
+                rect: [10, 10, 90, 70],
+                mode: SelectionMode::Replace,
+                feather_px: 0.0,
+                anti_alias: true,
+            },
+        );
+        let before: Vec<u8> = with_doc(&core, id, |d| {
+            let s = d.selection().unwrap();
+            (10..90)
+                .flat_map(|x| (10..70).map(move |y| (x, y)))
+                .map(|(x, y)| s.alpha_at(x, y))
+                .collect()
+        });
+        ok(
+            &mut core,
+            EditorCommand::OffsetSelection { dx: 137, dy: 55 },
+        );
+        let after: Vec<u8> = with_doc(&core, id, |d| {
+            let s = d.selection().unwrap();
+            (10..90)
+                .flat_map(|x| (10..70).map(move |y| (x + 137, y + 55)))
+                .map(|(x, y)| s.alpha_at(x, y))
+                .collect()
+        });
+        assert_eq!(before, after);
+        // inverting SelectAll-with-hole then offset keeps working
+        ok(&mut core, EditorCommand::SelectAll);
+        sel_rect(&mut core, [0, 0, 100, 200], SelectionMode::Subtract);
+        ok(&mut core, EditorCommand::OffsetSelection { dx: -50, dy: 0 });
+        with_doc(&core, id, |d| {
+            let s = d.selection().unwrap();
+            assert_eq!(s.bounds_px(), Some([50, 0, 250, 200]));
+            assert_eq!(s.alpha_at(49, 5), 0);
+            assert_eq!(s.alpha_at(50, 5), 255);
+            assert_eq!(s.alpha_at(249, 5), 255);
+            assert_eq!(s.alpha_at(250, 5), 0);
+        });
+        // fresh document has nothing to reselect
+        let (mut fresh, _, _) = red_doc(50, 50);
+        assert_eq!(
+            err_code(&mut fresh, EditorCommand::Reselect),
+            "nothing_to_reselect"
+        );
+    }
+
+    #[test]
+    fn fill_only_touches_selection_and_never_detaches_untouched_tiles() {
+        let (mut core, id, lid) = red_doc(768, 768);
+        ok(&mut core, EditorCommand::DuplicateLayer { layer_id: lid });
+        // active = duplicate (top); layer 0 shares every tile with it
+        let ptrs_before: Vec<(TileCoord, usize)> = with_doc(&core, id, |d| {
+            let surf = d.layers[1].raster_surface().unwrap();
+            surf.tiles().iter().map(|(c, e)| (*c, e.ptr_id())).collect()
+        });
+        assert_eq!(ptrs_before.len(), 9);
+        // Selection inside tile (0,0) only
+        sel_rect(&mut core, [10, 10, 50, 50], SelectionMode::Replace);
+        ok(&mut core, EditorCommand::FillSelection { rgba: BLUE });
+        with_doc(&core, id, |d| {
+            let surf = d.layers[1].raster_surface().unwrap();
+            for (c, ptr) in &ptrs_before {
+                let now = surf.get_tile(*c).unwrap().ptr_id();
+                if *c == TileCoord::new(0, 0) {
+                    assert_ne!(now, *ptr, "touched tile detached");
+                } else {
+                    assert_eq!(now, *ptr, "untouched tile {c:?} must stay shared (0 CoW)");
+                }
+            }
+            // layer 0 completely untouched
+            assert_eq!(d.layers[0].raster_surface().unwrap().get_pixel(20, 20), RED);
+        });
+        assert_eq!(px(&core, id, 1, 20, 20), BLUE);
+        assert_eq!(px(&core, id, 1, 9, 20), RED);
+        assert_eq!(px(&core, id, 1, 50, 20), RED);
+        assert_eq!(px(&core, id, 1, 20, 50), RED);
+        assert_eq!(px(&core, id, 1, 49, 49), BLUE);
+        // history: 1 tile delta only
+        let rec_bytes = with_doc(&core, id, |d| {
+            d.history.summaries().last().unwrap().approx_bytes
+        });
+        assert!(rec_bytes < 3 * crate::CPU_TILE_RGBA_BYTES);
+        ok(&mut core, EditorCommand::Undo);
+        assert_eq!(px(&core, id, 1, 20, 20), RED);
+        ok(&mut core, EditorCommand::Redo);
+        assert_eq!(px(&core, id, 1, 20, 20), BLUE);
+
+        // Selection spanning multiple tiles with an ellipse: pixels outside have 0 change
+        ok(
+            &mut core,
+            EditorCommand::SelectEllipse {
+                rect: [100, 100, 600, 500],
+                mode: SelectionMode::Replace,
+                feather_px: 0.0,
+                anti_alias: false,
+            },
+        );
+        ok(
+            &mut core,
+            EditorCommand::FillSelection {
+                rgba: [0, 255, 0, 255],
+            },
+        );
+        let sel = with_doc(&core, id, |d| d.selection().unwrap().clone());
+        for y in (0..768).step_by(7) {
+            for x in (0..768).step_by(5) {
+                let p = px(&core, id, 1, x, y);
+                let s = sel.alpha_at(x, y);
+                if s == 255 {
+                    assert_eq!(p, [0, 255, 0, 255], "inside at {x},{y}");
+                } else if s == 0 {
+                    let expect = if (10..50).contains(&x) && (10..50).contains(&y) {
+                        BLUE
+                    } else {
+                        RED
+                    };
+                    assert_eq!(p, expect, "outside at {x},{y}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn feathered_fill_lerps_and_no_selection_fills_canvas() {
+        let (mut core, id, _) = red_doc(200, 200);
+        ok(
+            &mut core,
+            EditorCommand::SelectRect {
+                rect: [50, 50, 150, 150],
+                mode: SelectionMode::Replace,
+                feather_px: 12.0,
+            },
+        );
+        let sel = with_doc(&core, id, |d| d.selection().unwrap().clone());
+        ok(&mut core, EditorCommand::FillSelection { rgba: BLUE });
+        assert_eq!(px(&core, id, 0, 100, 100), BLUE);
+        assert_eq!(px(&core, id, 0, 2, 2), RED);
+        let (x, y) = (50, 100);
+        let s = sel.alpha_at(x, y);
+        assert!(s > 0 && s < 255);
+        let p = px(&core, id, 0, x, y);
+        let expect_b = (f32::from(s) / 255.0 * 255.0).round() as i32;
+        assert!(
+            (i32::from(p[2]) - expect_b).abs() <= 1,
+            "{p:?} vs {expect_b}"
+        );
+        assert!((i32::from(p[0]) - (255 - expect_b)).abs() <= 1);
+        assert_eq!(p[3], 255);
+
+        ok(&mut core, EditorCommand::Deselect);
+        ok(
+            &mut core,
+            EditorCommand::FillSelection {
+                rgba: [1, 2, 3, 255],
+            },
+        );
+        assert_eq!(px(&core, id, 0, 0, 0), [1, 2, 3, 255]);
+        assert_eq!(px(&core, id, 0, 199, 199), [1, 2, 3, 255]);
+    }
+
+    #[test]
+    fn clear_selection_pixels_trims_tiles() {
+        let (mut core, id, _) = red_doc(512, 512);
+        sel_rect(&mut core, [0, 0, 256, 512], SelectionMode::Replace);
+        ok(&mut core, EditorCommand::ClearSelectionPixels);
+        assert_eq!(px(&core, id, 0, 100, 100)[3], 0);
+        assert_eq!(px(&core, id, 0, 300, 100), RED);
+        with_doc(&core, id, |d| {
+            assert_eq!(d.layers[0].tile_count(), 2, "cleared tiles are removed");
+        });
+        ok(&mut core, EditorCommand::Undo);
+        assert_eq!(px(&core, id, 0, 100, 100), RED);
+        with_doc(&core, id, |d| assert_eq!(d.layers[0].tile_count(), 4));
+    }
+
+    #[test]
+    fn layer_interop_blocks_locked_hidden_alpha_lock_and_selection_survives_layer_ops() {
+        let (mut core, id, lid) = red_doc(200, 200);
+        sel_rect(&mut core, [20, 20, 120, 120], SelectionMode::Replace);
+
+        ok(
+            &mut core,
+            EditorCommand::SetLayerLocked {
+                layer_id: lid,
+                locked: true,
+            },
+        );
+        for cmd in [
+            EditorCommand::FillSelection { rgba: BLUE },
+            EditorCommand::ClearSelectionPixels,
+            EditorCommand::LayerViaCut,
+        ] {
+            assert_eq!(err_code(&mut core, cmd), "layer_locked");
+        }
+        assert_eq!(px(&core, id, 0, 50, 50), RED);
+        ok(
+            &mut core,
+            EditorCommand::SetLayerLocked {
+                layer_id: lid,
+                locked: false,
+            },
+        );
+
+        ok(
+            &mut core,
+            EditorCommand::SetLayerVisibility {
+                layer_id: lid,
+                visible: false,
+            },
+        );
+        for cmd in [
+            EditorCommand::FillSelection { rgba: BLUE },
+            EditorCommand::ClearSelectionPixels,
+            EditorCommand::LayerViaCut,
+        ] {
+            assert_eq!(err_code(&mut core, cmd), "layer_hidden");
+        }
+        ok(
+            &mut core,
+            EditorCommand::SetLayerVisibility {
+                layer_id: lid,
+                visible: true,
+            },
+        );
+
+        // Selection survives active-layer switch / reorder / visibility changes
+        let rev = core
+            .state()
+            .active_document()
+            .unwrap()
+            .selection
+            .unwrap()
+            .revision;
+        ok(&mut core, EditorCommand::AddEmptyLayer { name: None });
+        let top = core.state().active_document().unwrap().layers[1].id;
+        ok(
+            &mut core,
+            EditorCommand::ReorderLayer {
+                layer_id: top,
+                new_index: 0,
+            },
+        );
+        ok(
+            &mut core,
+            EditorCommand::SelectLayers {
+                layer_ids: vec![lid],
+                active_layer_id: Some(lid),
+            },
+        );
+        let s = core.state().active_document().unwrap().selection.unwrap();
+        assert_eq!(s.bounds_px, [20, 20, 120, 120]);
+        assert_eq!(s.revision, rev);
+
+        // Alpha lock: transparent pixels untouched, alpha preserved, clear refused
+        ok(
+            &mut core,
+            EditorCommand::SelectLayers {
+                layer_ids: vec![top],
+                active_layer_id: Some(top),
+            },
+        );
+        {
+            let mut store = core.doc_store().write().unwrap();
+            let doc = store.get_mut(id).unwrap();
+            let l = doc.layers.iter_mut().find(|l| l.meta.id == top).unwrap();
+            l.raster_surface_mut()
+                .unwrap()
+                .set_pixel(30, 30, [10, 20, 30, 128]);
+        }
+        ok(
+            &mut core,
+            EditorCommand::SetLayerAlphaLock {
+                layer_id: top,
+                alpha_lock: true,
+            },
+        );
+        ok(&mut core, EditorCommand::FillSelection { rgba: BLUE });
+        let idx = with_doc(&core, id, |d| {
+            d.layers.iter().position(|l| l.meta.id == top).unwrap()
+        });
+        assert_eq!(
+            px(&core, id, idx, 30, 30),
+            [0, 0, 255, 128],
+            "alpha preserved, color replaced"
+        );
+        assert_eq!(
+            px(&core, id, idx, 31, 30),
+            [0, 0, 0, 0],
+            "transparent pixel untouched"
+        );
+        with_doc(&core, id, |d| assert_eq!(d.layers[idx].tile_count(), 1));
+        assert_eq!(
+            err_code(&mut core, EditorCommand::ClearSelectionPixels),
+            "layer_alpha_locked"
+        );
+    }
+
+    #[test]
+    fn masked_writer_makes_no_change_outside_selection() {
+        let (core, id, _) = red_doc(600, 600);
+        let sel = SelectionMask::from_ellipse([100, 100, 500, 400], 600, 600, 6.0, true).unwrap();
+        let store = core.doc_store().read().unwrap();
+        let layer = &store.get(id).unwrap().layers[0];
+        let op = apply_masked_write(layer, Some(&sel), [0, 0, 600, 600], |_, _, _| BLUE)
+            .unwrap()
+            .unwrap();
+        let crate::HistoryOp::TilePixelDelta { tiles, .. } = &op else {
+            panic!("expected tile delta");
+        };
+        assert!(!tiles.is_empty() && tiles.len() <= 4);
+        let mut checked = 0;
+        for (c, before, after) in tiles {
+            let b = before.as_ref().unwrap();
+            let a = after.as_ref().unwrap();
+            for y in 0..256i32 {
+                for x in 0..256i32 {
+                    let (cx, cy) = (c.tx * 256 + x, c.ty * 256 + y);
+                    if cx >= 600 || cy >= 600 {
+                        continue;
+                    }
+                    let off = ((y * 256 + x) * 4) as usize;
+                    let s = sel.alpha_at(cx, cy);
+                    if s == 0 {
+                        assert_eq!(a.data[off..off + 4], b.data[off..off + 4]);
+                        checked += 1;
+                    } else if s == 255 {
+                        assert_eq!(a.data[off..off + 4], BLUE);
+                    }
+                }
+            }
+        }
+        assert!(checked > 10_000);
+        // empty selection rect => no op at all
+        assert!(
+            apply_masked_write(layer, Some(&sel), [0, 0, 50, 50], |_, _, _| BLUE)
+                .unwrap()
+                .is_none()
+        );
+        // offset layer maps canvas -> local coordinates
+        drop(store);
+        let mut core = core;
+        ok(
+            &mut core,
+            EditorCommand::MoveLayer {
+                layer_id: LayerId(1),
+                offset_x: 40,
+                offset_y: 30,
+                gesture_id: None,
+            },
+        );
+        sel_rect(&mut core, [100, 100, 110, 110], SelectionMode::Replace);
+        ok(&mut core, EditorCommand::FillSelection { rgba: BLUE });
+        assert_eq!(px(&core, id, 0, 105, 105), BLUE);
+        assert_eq!(px(&core, id, 0, 99, 105), RED);
+        with_doc(&core, id, |d| {
+            let s = d.layers[0].raster_surface().unwrap();
+            assert_eq!(s.get_pixel(65, 75), BLUE);
+            assert_eq!(s.get_pixel(59, 75), RED);
+        });
+    }
+
+    #[test]
+    fn copy_and_copy_merged_respect_selection() {
+        let (mut core, id, _) = red_doc(300, 200);
+        let slot = new_shared_clipboard_slot();
+        let store = core.doc_store().clone();
+        // no selection => full-layer copy
+        let (full, _) = copy_active_layer_to_clipboard(&store, &slot, id).unwrap();
+        assert_eq!((full.width, full.height), (300, 200));
+
+        ok(
+            &mut core,
+            EditorCommand::SelectEllipse {
+                rect: [50, 40, 150, 140],
+                mode: SelectionMode::Replace,
+                feather_px: 0.0,
+                anti_alias: true,
+            },
+        );
+        let (clip, _) = copy_active_layer_to_clipboard(&store, &slot, id).unwrap();
+        assert_eq!((clip.width, clip.height), (100, 100));
+        let at = |x: usize, y: usize| clip.rgba8[(y * 100 + x) * 4..(y * 100 + x) * 4 + 4].to_vec();
+        assert_eq!(at(50, 50), vec![255, 0, 0, 255]);
+        assert_eq!(at(1, 1)[3], 0, "outside the ellipse alpha is 0");
+        let edge_partial = (0..100).any(|i| {
+            let a = at(i, 10)[3];
+            a != 0 && a != 255
+        });
+        assert!(edge_partial);
+        let merged = copy_merged_document_to_clipboard(&store, &slot, id).unwrap();
+        assert_eq!((merged.width, merged.height), (100, 100));
+        assert_eq!(
+            &merged.rgba8[(50 * 100 + 50) * 4..(50 * 100 + 50) * 4 + 4],
+            &[255, 0, 0, 255]
+        );
+        assert_eq!(merged.rgba8[3], 0);
+        // after the selection is gone both copy the full image again
+        ok(&mut core, EditorCommand::Deselect);
+        let full = copy_merged_document_to_clipboard(&store, &slot, id).unwrap();
+        assert_eq!((full.width, full.height), (300, 200));
+    }
+
+    #[test]
+    fn layer_via_copy_and_cut() {
+        let (mut core, id, lid) = red_doc(400, 300);
+        // no selection: duplicate
+        ok(&mut core, EditorCommand::LayerViaCopy);
+        assert_eq!(core.state().active_document().unwrap().layers.len(), 2);
+        ok(&mut core, EditorCommand::Undo);
+        assert_eq!(core.state().active_document().unwrap().layers.len(), 1);
+        assert_eq!(
+            err_code(&mut core, EditorCommand::LayerViaCut),
+            "no_selection"
+        );
+
+        sel_rect(&mut core, [100, 50, 300, 250], SelectionMode::Replace);
+        ok(&mut core, EditorCommand::LayerViaCopy);
+        {
+            let d = core.state().active_document().unwrap();
+            assert_eq!(d.layers.len(), 2);
+            let nl = &d.layers[1];
+            assert_eq!((nl.offset_x, nl.offset_y), (100, 50));
+            assert_eq!(nl.bounds_px, Some([100, 50, 300, 250]));
+            assert_eq!(d.active_layer_id, Some(nl.id));
+            assert!(d.selection.is_some());
+        }
+        assert_eq!(px(&core, id, 1, 150, 100), RED);
+        assert_eq!(px(&core, id, 1, 99, 100)[3], 0);
+        assert_eq!(px(&core, id, 0, 150, 100), RED, "source untouched by copy");
+        ok(&mut core, EditorCommand::Undo);
+        assert_eq!(core.state().active_document().unwrap().layers.len(), 1);
+
+        ok(&mut core, EditorCommand::LayerViaCut);
+        let cursor_after = core.state().active_document().unwrap().history_cursor;
+        {
+            let d = core.state().active_document().unwrap();
+            assert_eq!(d.layers.len(), 2);
+            assert_eq!(d.layers[1].bounds_px, Some([100, 50, 300, 250]));
+            assert_eq!(d.active_layer_id, Some(d.layers[1].id));
+        }
+        assert_eq!(px(&core, id, 0, 150, 100)[3], 0, "source cleared");
+        assert_eq!(px(&core, id, 0, 50, 100), RED);
+        assert_eq!(px(&core, id, 1, 150, 100), RED);
+        // single atomic undo step
+        ok(&mut core, EditorCommand::Undo);
+        let d = core.state().active_document().unwrap();
+        assert_eq!(d.history_cursor, cursor_after - 1);
+        assert_eq!(d.layers.len(), 1);
+        assert_eq!(d.active_layer_id, Some(lid));
+        assert_eq!(px(&core, id, 0, 150, 100), RED);
+        ok(&mut core, EditorCommand::Redo);
+        assert_eq!(core.state().active_document().unwrap().layers.len(), 2);
+        assert_eq!(px(&core, id, 0, 150, 100)[3], 0);
+
+        // Empty region => nothing_to_copy
+        ok(
+            &mut core,
+            EditorCommand::SelectLayers {
+                layer_ids: vec![lid],
+                active_layer_id: Some(lid),
+            },
+        );
+        sel_rect(&mut core, [120, 70, 200, 200], SelectionMode::Replace);
+        assert_eq!(
+            err_code(&mut core, EditorCommand::LayerViaCopy),
+            "nothing_to_copy"
+        );
+    }
+
+    #[test]
+    fn crop_to_selection_is_atomic_and_shifts_everything() {
+        let (mut core, id, lid) = red_doc(400, 300);
+        ok(
+            &mut core,
+            EditorCommand::AddGuide {
+                orientation: GuideOrientation::Vertical,
+                position_px: 150.0,
+            },
+        );
+        ok(
+            &mut core,
+            EditorCommand::AddGuide {
+                orientation: GuideOrientation::Horizontal,
+                position_px: 90.0,
+            },
+        );
+        ok(&mut core, EditorCommand::AddEmptyLayer { name: None });
+        let top = core.state().active_document().unwrap().layers[1].id;
+        {
+            let mut store = core.doc_store().write().unwrap();
+            let doc = store.get_mut(id).unwrap();
+            doc.layers[1]
+                .raster_surface_mut()
+                .unwrap()
+                .fill_rect(120, 70, 10, 10, BLUE);
+        }
+        let composite = |core: &EditorCore, x0: i32, y0: i32| {
+            with_doc(core, id, |d| {
+                let mut out = vec![0u8; 4];
+                d.composite_rect(x0, y0, 1, 1, &mut out);
+                out
+            })
+        };
+        let before = composite(&core, 125, 75);
+        assert_eq!(before, BLUE.to_vec());
+        sel_rect(&mut core, [100, 60, 300, 260], SelectionMode::Replace);
+        let cursor = core.state().active_document().unwrap().history_cursor;
+        ok(&mut core, EditorCommand::CropToSelection);
+        {
+            let d = core.state().active_document().unwrap();
+            assert_eq!((d.width, d.height), (200, 200));
+            assert!(d.selection.is_none());
+            assert_eq!(d.history_cursor, cursor + 1);
+            assert_eq!(d.layers[0].offset_x, -100);
+            assert_eq!(d.layers[0].offset_y, -60);
+            assert_eq!(d.layers[1].offset_x, -100);
+            let g: Vec<f32> = d.guides.iter().map(|g| g.position_px).collect();
+            assert_eq!(g, vec![50.0, 30.0]);
+        }
+        assert_eq!(composite(&core, 25, 15), before);
+        ok(&mut core, EditorCommand::Undo);
+        {
+            let d = core.state().active_document().unwrap();
+            assert_eq!((d.width, d.height), (400, 300));
+            assert_eq!(d.history_cursor, cursor);
+            assert_eq!(d.layers[0].offset_x, 0);
+            assert_eq!(d.layers[1].offset_y, 0);
+            assert_eq!(d.selection.unwrap().bounds_px, [100, 60, 300, 260]);
+            let g: Vec<f32> = d.guides.iter().map(|g| g.position_px).collect();
+            assert_eq!(g, vec![150.0, 90.0]);
+        }
+        assert_eq!(composite(&core, 125, 75), before);
+        ok(&mut core, EditorCommand::Redo);
+        assert_eq!(core.state().active_document().unwrap().width, 200);
+        // no selection => error, full-canvas selection => no-op
+        ok(&mut core, EditorCommand::Undo);
+        ok(&mut core, EditorCommand::Deselect);
+        assert_eq!(
+            err_code(&mut core, EditorCommand::CropToSelection),
+            "no_selection"
+        );
+        ok(&mut core, EditorCommand::SelectAll);
+        let c = core.state().active_document().unwrap().history_cursor;
+        ok(&mut core, EditorCommand::CropToSelection);
+        assert_eq!(core.state().active_document().unwrap().history_cursor, c);
+        let _ = (lid, top);
+    }
+
+    #[test]
+    fn add_mask_from_selection_with_undo_redo() {
+        let (mut core, id, lid) = red_doc(200, 200);
+        assert_eq!(
+            err_code(
+                &mut core,
+                EditorCommand::AddMaskFromSelection { layer_id: lid }
+            ),
+            "no_selection"
+        );
+        ok(
+            &mut core,
+            EditorCommand::SelectEllipse {
+                rect: [50, 50, 150, 150],
+                mode: SelectionMode::Replace,
+                feather_px: 0.0,
+                anti_alias: true,
+            },
+        );
+        ok(
+            &mut core,
+            EditorCommand::AddMaskFromSelection { layer_id: lid },
+        );
+        let composite = |core: &EditorCore, x: i32, y: i32| {
+            with_doc(core, id, |d| {
+                let mut out = vec![0u8; 4];
+                d.composite_rect(x, y, 1, 1, &mut out);
+                out
+            })
+        };
+        assert!(core.state().active_document().unwrap().layers[0].has_mask);
+        assert_eq!(composite(&core, 100, 100), RED.to_vec());
+        assert_eq!(
+            composite(&core, 5, 5)[3],
+            0,
+            "outside selection hidden by mask"
+        );
+        assert_eq!(
+            err_code(
+                &mut core,
+                EditorCommand::AddMaskFromSelection { layer_id: lid }
+            ),
+            "layer_has_mask"
+        );
+        ok(&mut core, EditorCommand::Undo);
+        assert!(!core.state().active_document().unwrap().layers[0].has_mask);
+        assert_eq!(composite(&core, 5, 5), RED.to_vec());
+        ok(&mut core, EditorCommand::Redo);
+        assert_eq!(composite(&core, 5, 5)[3], 0);
+        // Select All => reveal-all mask with 0 tiles
+        ok(&mut core, EditorCommand::RemoveLayerMask { layer_id: lid });
+        ok(&mut core, EditorCommand::SelectAll);
+        ok(
+            &mut core,
+            EditorCommand::AddMaskFromSelection { layer_id: lid },
+        );
+        with_doc(&core, id, |d| {
+            assert_eq!(d.layers[0].mask.as_ref().unwrap().tile_count(), 0);
+        });
+        assert_eq!(composite(&core, 5, 5), RED.to_vec());
+    }
+
+    #[test]
+    fn mask_respects_moved_layer_mask_offset() {
+        let (mut core, id, lid) = red_doc(200, 200);
+        ok(
+            &mut core,
+            EditorCommand::MoveLayer {
+                layer_id: lid,
+                offset_x: 30,
+                offset_y: 0,
+                gesture_id: None,
+            },
+        );
+        sel_rect(&mut core, [80, 80, 120, 120], SelectionMode::Replace);
+        ok(
+            &mut core,
+            EditorCommand::AddMaskFromSelection { layer_id: lid },
+        );
+        with_doc(&core, id, |d| {
+            let mut inside = vec![0u8; 4];
+            let mut outside = vec![0u8; 4];
+            d.composite_rect(100, 100, 1, 1, &mut inside);
+            d.composite_rect(130, 100, 1, 1, &mut outside);
+            assert_eq!(inside, RED.to_vec());
+            assert_eq!(outside[3], 0);
+        });
+    }
+
+    #[test]
+    fn load_selection_from_layer_modes() {
+        let (mut core, id, lid) = red_doc(300, 300);
+        {
+            let mut store = core.doc_store().write().unwrap();
+            let doc = store.get_mut(id).unwrap();
+            let surf = doc.layers[0].raster_surface_mut().unwrap();
+            *surf = TiledSurface::new();
+            surf.fill_rect(40, 50, 60, 70, RED);
+            surf.set_pixel(200, 200, [1, 2, 3, 128]);
+        }
+        ok(
+            &mut core,
+            EditorCommand::LoadSelectionFromLayer {
+                layer_id: lid,
+                mode: SelectionMode::Replace,
+            },
+        );
+        with_doc(&core, id, |d| {
+            let s = d.selection().unwrap();
+            assert_eq!(s.bounds_px(), Some([40, 50, 201, 201]));
+            assert_eq!(s.alpha_at(50, 60), 255);
+            assert_eq!(s.alpha_at(200, 200), 128);
+            assert_eq!(s.alpha_at(150, 150), 0);
+        });
+        sel_rect(&mut core, [0, 0, 70, 300], SelectionMode::Intersect);
+        with_doc(&core, id, |d| {
+            let s = d.selection().unwrap();
+            assert_eq!(s.bounds_px(), Some([40, 50, 70, 120]));
+        });
+        // transparent layer => selection_empty
+        ok(&mut core, EditorCommand::AddEmptyLayer { name: None });
+        let top = core.state().active_document().unwrap().layers[1].id;
+        assert_eq!(
+            err_code(
+                &mut core,
+                EditorCommand::LoadSelectionFromLayer {
+                    layer_id: top,
+                    mode: SelectionMode::Replace
+                }
+            ),
+            "selection_empty"
+        );
+    }
+
+    #[test]
+    fn tool_gating_and_toggle_edges() {
+        let mut core = EditorCore::new(EditorConfig::default());
+        ok(
+            &mut core,
+            EditorCommand::SetActiveTool {
+                tool: EditorTool::SelectRect,
+            },
+        );
+        ok(
+            &mut core,
+            EditorCommand::SetActiveTool {
+                tool: EditorTool::SelectEllipse,
+            },
+        );
+        assert_eq!(core.state().active_tool, EditorTool::SelectEllipse);
+        for t in [
+            EditorTool::SelectLasso,
+            EditorTool::SelectPolyLasso,
+            EditorTool::SelectMagneticLasso,
+            EditorTool::SelectMagicWand,
+        ] {
+            let r = run(&mut core, EditorCommand::SetActiveTool { tool: t });
+            assert!(!r.ok, "{t:?} must stay disabled until Phase S2");
+        }
+        assert!(core.state().show_selection_edges);
+        ok(&mut core, EditorCommand::ToggleSelectionEdges);
+        assert!(!core.state().show_selection_edges);
+        // no document => selection commands fail cleanly
+        assert_eq!(
+            err_code(&mut core, EditorCommand::SelectAll),
+            "no_active_document"
+        );
+    }
+
+    #[test]
+    fn selection_history_budget_counts_masks_once() {
+        let (mut core, id, _) = red_doc(1024, 1024);
+        for i in 0..5 {
+            ok(
+                &mut core,
+                EditorCommand::SelectEllipse {
+                    rect: [10 + i, 10, 900, 900],
+                    mode: SelectionMode::Replace,
+                    feather_px: 0.0,
+                    anti_alias: true,
+                },
+            );
+        }
+        with_doc(&core, id, |d| {
+            assert!(d.history.can_undo());
+            assert!(d.history.summaries().len() >= 6);
+        });
+        let metrics = core.doc_store().read().unwrap().compute_ram_metrics();
+        assert!(metrics.undo_bytes > 0);
+    }
+}

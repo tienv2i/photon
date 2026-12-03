@@ -225,6 +225,9 @@ impl CompositorWorker {
             q.active_structural_gen = structural_gen;
             q.active_doc_revision = doc_revision;
             if switched {
+                if let Some(id) = doc_id {
+                    q.invalidations.push(InvalidateOp::EvictDocument(id));
+                }
                 self.latest_epoch.fetch_add(1, Ordering::Relaxed);
                 self.structural_epoch.fetch_add(1, Ordering::Relaxed);
                 let mut dropped = q.tile_jobs.len() as u64;

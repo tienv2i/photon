@@ -160,6 +160,7 @@ pub fn render_right_panels(
                                         zoom,
                                         paste_opts,
                                         &mut intents,
+                                        semantics,
                                     );
                                 } else {
                                     render_history_body(ui, state, &mut intents, semantics);
@@ -302,7 +303,14 @@ pub fn render_right_panels(
                     &mut collapsed,
                     |ui, tab| {
                         if tab == 0 {
-                            render_tool_options_body(ui, state, zoom, paste_opts, &mut intents);
+                            render_tool_options_body(
+                                ui,
+                                state,
+                                zoom,
+                                paste_opts,
+                                &mut intents,
+                                semantics,
+                            );
                         } else {
                             render_history_body(ui, state, &mut intents, semantics);
                         }
@@ -403,6 +411,7 @@ fn render_tool_options_body(
     zoom: f32,
     paste_opts: &mut Option<PasteOptionsState>,
     intents: &mut Vec<EditorUiIntent>,
+    semantics: &mut SemanticCollector,
 ) {
     let pal = active_palette(ui.ctx());
     ui.spacing_mut().item_spacing.y = 6.0;
@@ -464,13 +473,19 @@ fn render_tool_options_body(
             .spacing(Vec2::new(gap, 4.0))
             .show(ui, |ui| {
                 // Row 1: Position
-                if ui
-                    .add_enabled(
-                        !layer_locked,
-                        egui::Button::new("Center").min_size(btn_size),
-                    )
-                    .clicked()
-                {
+                let center_resp = ui.add_enabled(
+                    !layer_locked,
+                    egui::Button::new("Center").min_size(btn_size),
+                );
+                push_semantic(
+                    semantics,
+                    "btn-paste-center",
+                    "button",
+                    "Center",
+                    center_resp.rect,
+                    false,
+                );
+                if center_resp.clicked() {
                     intents.push(EditorUiIntent::Command(EditorCommand::MoveLayer {
                         layer_id: po.layer_id,
                         offset_x: (doc.width as i32 - cur_w as i32) / 2,
@@ -478,13 +493,19 @@ fn render_tool_options_body(
                         gesture_id: None,
                     }));
                 }
-                if ui
-                    .add_enabled(
-                        !layer_locked,
-                        egui::Button::new("Origin (0, 0)").min_size(btn_size),
-                    )
-                    .clicked()
-                {
+                let origin_resp = ui.add_enabled(
+                    !layer_locked,
+                    egui::Button::new("Origin (0, 0)").min_size(btn_size),
+                );
+                push_semantic(
+                    semantics,
+                    "btn-paste-origin",
+                    "button",
+                    "Origin (0, 0)",
+                    origin_resp.rect,
+                    false,
+                );
+                if origin_resp.clicked() {
                     intents.push(EditorUiIntent::Command(EditorCommand::MoveLayer {
                         layer_id: po.layer_id,
                         offset_x: 0,
@@ -495,24 +516,36 @@ fn render_tool_options_body(
                 ui.end_row();
 
                 // Row 2: Sizing
-                if ui
-                    .add_enabled(
-                        !layer_locked,
-                        egui::Button::new("Fit to Canvas").min_size(btn_size),
-                    )
-                    .clicked()
-                {
+                let fit_resp = ui.add_enabled(
+                    !layer_locked,
+                    egui::Button::new("Fit to Canvas").min_size(btn_size),
+                );
+                push_semantic(
+                    semantics,
+                    "btn-paste-fit-canvas",
+                    "button",
+                    "Fit to Canvas",
+                    fit_resp.rect,
+                    false,
+                );
+                if fit_resp.clicked() {
                     intents.push(EditorUiIntent::Command(EditorCommand::FitLayerToCanvas {
                         layer_id: po.layer_id,
                     }));
                 }
-                if ui
-                    .add_enabled(
-                        can_expand,
-                        egui::Button::new("Expand Canvas").min_size(btn_size),
-                    )
-                    .clicked()
-                {
+                let expand_resp = ui.add_enabled(
+                    can_expand,
+                    egui::Button::new("Expand Canvas").min_size(btn_size),
+                );
+                push_semantic(
+                    semantics,
+                    "btn-paste-expand-canvas",
+                    "button",
+                    "Expand Canvas",
+                    expand_resp.rect,
+                    false,
+                );
+                if expand_resp.clicked() {
                     intents.push(EditorUiIntent::ExpandCanvasToFitLayer {
                         layer_id: po.layer_id,
                     });

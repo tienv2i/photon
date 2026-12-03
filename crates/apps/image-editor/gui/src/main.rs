@@ -161,6 +161,8 @@ struct PendingFlattenModal {
 
 struct PendingPasteMeta {
     doc_id: DocumentId,
+    prev_doc_revision: u64,
+    prev_active_layer_id: Option<LayerId>,
     layer_name: String,
     width: u32,
     height: u32,
@@ -1456,7 +1458,8 @@ impl EditorEguiApp {
         source_label: Option<String>,
         at_doc_pos: Option<[i32; 2]>,
     ) {
-        if let Some(doc_id) = state.active_doc_id {
+        if let Some(doc) = state.active_document() {
+            let doc_id = doc.id;
             let (ox, oy, center) = if let Some([cx, cy]) = at_doc_pos {
                 (cx - (w as i32) / 2, cy - (h as i32) / 2, false)
             } else {
@@ -1464,6 +1467,8 @@ impl EditorEguiApp {
             };
             self.pending_paste_meta = Some(PendingPasteMeta {
                 doc_id,
+                prev_doc_revision: doc.doc_revision,
+                prev_active_layer_id: doc.active_layer_id,
                 layer_name: layer_name.clone(),
                 width: w,
                 height: h,
@@ -1716,6 +1721,8 @@ impl EditorEguiApp {
                 } else if req.action == "zoom_100" {
                     self.zoom = 1.0;
                     self.pan = Vec2::ZERO;
+                } else if req.action == "ctrl_v" {
+                    self.injected_events.push(egui::Event::Paste(String::new()));
                 } else if req.action == "click" || req.action == "double_click" {
                     if let Some(rect) = self
                         .last_nodes
@@ -2182,9 +2189,11 @@ impl eframe::App for EditorEguiApp {
         }
 
         if let Some((layer_name, w, h, source_label)) = self.pending_paste_after_new_doc.take() {
-            if let Some(doc_id) = state.active_doc_id {
+            if let Some(doc) = state.active_document() {
                 self.pending_paste_meta = Some(PendingPasteMeta {
-                    doc_id,
+                    doc_id: doc.id,
+                    prev_doc_revision: doc.doc_revision,
+                    prev_active_layer_id: doc.active_layer_id,
                     layer_name: layer_name.clone(),
                     width: w,
                     height: h,
@@ -2204,8 +2213,13 @@ impl eframe::App for EditorEguiApp {
         if let Some(meta) = self.pending_paste_meta.take() {
             if let Some(doc) = state.active_document()
                 && doc.id == meta.doc_id
+                && doc.doc_revision > meta.prev_doc_revision
                 && let Some(layer_id) = doc.active_layer_id
-                && doc.layers.iter().any(|l| l.id == layer_id)
+                && Some(layer_id) != meta.prev_active_layer_id
+                && doc
+                    .layers
+                    .iter()
+                    .any(|l| l.id == layer_id && l.pixel_tile_count > 0)
             {
                 self.paste_options = Some(PasteOptionsState {
                     doc_id: meta.doc_id,
@@ -3748,7 +3762,7 @@ fn main() -> ExitCode {
             mode: "gui".to_owned(),
             config_path: cli.config.clone(),
             initial_target: cli.target.clone(),
-            create_default_doc: !cli.no_default_doc,
+            create_default_doc: false,
             with_stderr_log: !cli.quiet_stderr,
             doc_store: new_shared_document_store(),
             clipboard_slot: new_shared_clipboard_slot(),

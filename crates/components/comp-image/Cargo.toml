@@ -23,4 +23,5 @@ usvg = { workspace = true, optional = true }
 zip = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
+image = { workspace = true, features = ["avif-native"] }
 libc = { workspace = true }

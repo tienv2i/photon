@@ -2057,19 +2057,23 @@ pub struct SavedSelection {
     pub mask: SelectionMask,
 }
 
-/// Ephemeral CoW state for an in-progress Move Tool drag with an active selection
-/// (`MoveSelectedPixels` with matching `gesture_id`). Keeps original base surface & selection
-/// so repeated drag updates never leave trails or double-resample feathered edges, and coalesce
-/// into a single Undo step.
+/// Persistent CoW floating session for Move Tool pixel moves (`MoveSelectedPixels`).
+/// Stays alive across multiple drags and arrow-key nudges on the same layer until the user
+/// deselects, changes selection/layer, undoes, or performs another edit — matching Photoshop:
+/// - Intermediate drop positions never carve holes into the underlying background.
+/// - Moving partially or fully past the canvas edge and back never crops the floating pixels
+///   or selection mask.
 #[derive(Debug, Clone)]
 pub struct FloatingMoveSession {
-    pub gesture_id: String,
+    pub gesture_id: Option<String>,
     pub layer_id: LayerId,
     pub base_surface: TiledSurface,
     pub base_selection: SelectionMask,
     pub floating_surface: TiledSurface,
     pub base_region: [i32; 4],
     pub cleared_surface: TiledSurface,
+    pub gesture_start_surface: TiledSurface,
+    pub gesture_start_selection: Option<SelectionMask>,
     pub total_dx: i32,
     pub total_dy: i32,
 }
@@ -2384,19 +2388,19 @@ impl EditorDocument {
         let idx = self.writable_active_layer_index()?;
         let layer_id = self.layers[idx].meta.id;
         let (w, h) = (self.canvas_width, self.canvas_height);
+        let continuing_session = self
+            .floating_move
+            .as_ref()
+            .is_some_and(|s| s.layer_id == layer_id);
+
         if dx == 0 && dy == 0 {
-            self.require_selection()?;
+            if !continuing_session {
+                self.require_selection()?;
+            }
             return Ok(());
         }
 
-        // Continue an active floating move session when gesture_id & layer_id match.
-        let reusing = gesture_id.is_some_and(|gid| {
-            self.floating_move
-                .as_ref()
-                .is_some_and(|s| s.gesture_id == gid && s.layer_id == layer_id)
-        });
-
-        if !reusing {
+        if !continuing_session {
             self.floating_move = None;
             let sel = self.require_selection()?.clone();
             let canvas = canvas_rect(w, h);
@@ -2421,8 +2425,10 @@ impl EditorDocument {
                 }
             }
             self.floating_move = Some(FloatingMoveSession {
-                gesture_id: gesture_id.unwrap_or_default().to_owned(),
+                gesture_id: gesture_id.map(str::to_owned),
                 layer_id,
+                gesture_start_surface: base_surface.clone(),
+                gesture_start_selection: Some(sel.clone()),
                 base_surface,
                 base_selection: sel,
                 floating_surface,
@@ -2431,6 +2437,25 @@ impl EditorDocument {
                 total_dx: 0,
                 total_dy: 0,
             });
+        } else {
+            let same_gesture = gesture_id.is_some()
+                && self
+                    .floating_move
+                    .as_ref()
+                    .and_then(|s| s.gesture_id.as_deref())
+                    == gesture_id;
+            if !same_gesture {
+                let current_surface = self.layers[idx]
+                    .raster_surface()
+                    .cloned()
+                    .ok_or(("unsupported_layer_kind", "not a raster layer".to_owned()))?;
+                let current_sel = self.selection.clone();
+                if let Some(session) = self.floating_move.as_mut() {
+                    session.gesture_id = gesture_id.map(str::to_owned);
+                    session.gesture_start_surface = current_surface;
+                    session.gesture_start_selection = current_sel;
+                }
+            }
         }
 
         let (ox, oy) = (
@@ -2460,10 +2485,11 @@ impl EditorDocument {
                 ],
             )
         };
-        let delta_op = diff_surfaces_to_delta(layer_id, &session.base_surface, &new_surface);
+        let delta_op =
+            diff_surfaces_to_delta(layer_id, &session.gesture_start_surface, &new_surface);
         let new_sel = session.base_selection.offset(new_dx, new_dy, w, h);
         let sel_op = HistoryOp::SetSelection {
-            old: Some(session.base_selection.clone()),
+            old: session.gesture_start_selection.clone(),
             new: new_sel.clone(),
         };
         session.total_dx = new_dx;
@@ -2486,10 +2512,11 @@ impl EditorDocument {
             None => sel_op,
         };
         let gkey = gesture_id.map(str::to_owned);
-        self.push_history(HistoryRecord::new("Move Selection Pixels", full_op, gkey));
-        if gesture_id.is_none() {
-            self.floating_move = None;
-        }
+        self.push_history_keeping_floating(HistoryRecord::new(
+            "Move Selection Pixels",
+            full_op,
+            gkey,
+        ));
         Ok(())
     }
 

@@ -1213,12 +1213,20 @@ fn handle_canvas_input(
         }
     }
 
-    // Interactive Marquee Selection (SelectRect / SelectEllipse) + Move Selection
-    let is_marquee_tool = matches!(
+    // Universal Photoshop-style Move Selection Outline (drag inside active selection in Replace mode)
+    // shared across ALL Selection Tools (Marquee, Lasso, PolyLasso, MagneticLasso, Magic Wand).
+    let is_selection_tool = matches!(
         state.active_tool,
-        EditorTool::SelectRect | EditorTool::SelectEllipse
+        EditorTool::SelectRect
+            | EditorTool::SelectEllipse
+            | EditorTool::SelectLasso
+            | EditorTool::SelectPolyLasso
+            | EditorTool::SelectMagneticLasso
+            | EditorTool::SelectMagicWand
     );
-    if is_marquee_tool && guide_drag.is_none() {
+    let mut handling_move_selection = false;
+    let mut hovering_move_selection = false;
+    if is_selection_tool && guide_drag.is_none() {
         let hit_selection = |img_pt: Vec2| -> bool {
             if doc.selection.is_none() {
                 return false;
@@ -1234,27 +1242,98 @@ fn handle_canvas_input(
                 })
                 .unwrap_or(false)
         };
+        let effective_sel_mode = if shift_down && alt_down {
+            SelectionMode::Intersect
+        } else if shift_down {
+            SelectionMode::Add
+        } else if alt_down {
+            SelectionMode::Subtract
+        } else {
+            selection_opts.mode
+        };
+        let idle_for_move = matches!(
+            selection_drag,
+            None | Some(SelectionDragState::PendingMoveCommit { .. })
+        );
 
+        if idle_for_move
+            && !space_down
+            && effective_sel_mode == SelectionMode::Replace
+            && let Some(hpos) = ui.input(|i| i.pointer.hover_pos())
+            && canvas_area.contains(hpos)
+            && hit_selection(tf.screen_to_image_px(hpos))
+        {
+            hovering_move_selection = true;
+            ui.ctx().set_cursor_icon(CursorIcon::Move);
+        }
+
+        if idle_for_move
+            && resp.drag_started_by(PointerButton::Primary)
+            && !space_down
+            && effective_sel_mode == SelectionMode::Replace
+            && let Some(press_pos) = ui
+                .input(|i| i.pointer.press_origin())
+                .or_else(|| resp.interact_pointer_pos())
+            && canvas_area.contains(press_pos)
+        {
+            let img_pt = tf.screen_to_image_px(press_pos);
+            if hit_selection(img_pt) {
+                *selection_drag = Some(SelectionDragState::MoveSelection {
+                    start_px: img_pt,
+                    dx: 0,
+                    dy: 0,
+                });
+            }
+        }
+
+        if let Some(SelectionDragState::MoveSelection { start_px, dx, dy }) =
+            selection_drag.as_mut()
+        {
+            handling_move_selection = true;
+            if let Some(pos) = ui
+                .input(|i| i.pointer.interact_pos())
+                .or_else(|| resp.interact_pointer_pos())
+            {
+                let img_pt = tf.screen_to_image_px(pos);
+                *dx = (img_pt.x - start_px.x).round() as i32;
+                *dy = (img_pt.y - start_px.y).round() as i32;
+            }
+            ui.ctx().set_cursor_icon(CursorIcon::Move);
+            if resp.drag_stopped_by(PointerButton::Primary)
+                || !ui.input(|i| i.pointer.primary_down())
+            {
+                let (fdx, fdy) = (*dx, *dy);
+                if fdx != 0 || fdy != 0 {
+                    intents.push(EditorUiIntent::Command(EditorCommand::OffsetSelection {
+                        dx: fdx,
+                        dy: fdy,
+                    }));
+                    *selection_drag = Some(SelectionDragState::PendingMoveCommit {
+                        dx: fdx,
+                        dy: fdy,
+                        base_revision: doc.selection.map(|s| s.revision).unwrap_or(0),
+                    });
+                    ui.ctx().request_repaint();
+                } else {
+                    *selection_drag = None;
+                }
+            }
+        }
+    }
+
+    // Interactive Marquee Selection (SelectRect / SelectEllipse)
+    let is_marquee_tool = matches!(
+        state.active_tool,
+        EditorTool::SelectRect | EditorTool::SelectEllipse
+    );
+    if !handling_move_selection && is_marquee_tool && guide_drag.is_none() {
         if selection_drag.is_none()
             && !space_down
+            && !hovering_move_selection
             && let Some(hpos) = ui.input(|i| i.pointer.hover_pos())
             && canvas_area.contains(hpos)
         {
-            let img_pt = tf.screen_to_image_px(hpos);
-            let effective_hover_mode = if shift_down && alt_down {
-                SelectionMode::Intersect
-            } else if shift_down {
-                SelectionMode::Add
-            } else if alt_down {
-                SelectionMode::Subtract
-            } else {
-                selection_opts.mode
-            };
-            if effective_hover_mode == SelectionMode::Replace && hit_selection(img_pt) {
-                ui.ctx().set_cursor_icon(CursorIcon::Move);
-            } else {
-                ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
-            }
+            ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
         }
 
         if resp.drag_started_by(PointerButton::Primary)
@@ -1274,23 +1353,15 @@ fn handle_canvas_input(
             } else {
                 selection_opts.mode
             };
-            if effective_mode == SelectionMode::Replace && hit_selection(img_pt) {
-                *selection_drag = Some(SelectionDragState::MoveSelection {
-                    start_px: img_pt,
-                    dx: 0,
-                    dy: 0,
-                });
-            } else {
-                *selection_drag = Some(SelectionDragState::Create {
-                    tool: state.active_tool,
-                    anchor_px: img_pt,
-                    current_px: img_pt,
-                    effective_mode,
-                    feather_px: selection_opts.feather_px,
-                    anti_alias: selection_opts.anti_alias,
-                    space_last_px: None,
-                });
-            }
+            *selection_drag = Some(SelectionDragState::Create {
+                tool: state.active_tool,
+                anchor_px: img_pt,
+                current_px: img_pt,
+                effective_mode,
+                feather_px: selection_opts.feather_px,
+                anti_alias: selection_opts.anti_alias,
+                space_last_px: None,
+            });
         }
 
         if matches!(
@@ -1393,15 +1464,21 @@ fn handle_canvas_input(
         {
             intents.push(EditorUiIntent::Command(EditorCommand::Deselect));
         }
-    } else if state.active_tool == EditorTool::SelectLasso && guide_drag.is_none() {
+    } else if !handling_move_selection
+        && state.active_tool == EditorTool::SelectLasso
+        && guide_drag.is_none()
+    {
         // Drop any incompatible drag state from another tool
         if !matches!(
             selection_drag,
-            None | Some(SelectionDragState::Lasso { .. })
+            None | Some(
+                SelectionDragState::Lasso { .. } | SelectionDragState::PendingMoveCommit { .. }
+            )
         ) {
             *selection_drag = None;
         }
         if !space_down
+            && !hovering_move_selection
             && ui
                 .input(|i| i.pointer.hover_pos())
                 .is_some_and(|p| canvas_area.contains(p))
@@ -1484,15 +1561,23 @@ fn handle_canvas_input(
         {
             intents.push(EditorUiIntent::Command(EditorCommand::Deselect));
         }
-    } else if state.active_tool == EditorTool::SelectPolyLasso && guide_drag.is_none() {
+    } else if !handling_move_selection
+        && state.active_tool == EditorTool::SelectPolyLasso
+        && guide_drag.is_none()
+    {
         if !matches!(
             selection_drag,
-            None | Some(SelectionDragState::PolyLasso { .. })
+            None | Some(
+                SelectionDragState::PolyLasso { .. } | SelectionDragState::PendingMoveCommit { .. }
+            )
         ) {
             *selection_drag = None;
         }
         let hover_pos = ui.input(|i| i.pointer.hover_pos());
-        if !space_down && hover_pos.is_some_and(|p| canvas_area.contains(p)) {
+        if !space_down
+            && !hovering_move_selection
+            && hover_pos.is_some_and(|p| canvas_area.contains(p))
+        {
             ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
         }
         let now = ui.input(|i| i.time);
@@ -1602,15 +1687,24 @@ fn handle_canvas_input(
                 }
             }
         }
-    } else if state.active_tool == EditorTool::SelectMagneticLasso && guide_drag.is_none() {
+    } else if !handling_move_selection
+        && state.active_tool == EditorTool::SelectMagneticLasso
+        && guide_drag.is_none()
+    {
         if !matches!(
             selection_drag,
-            None | Some(SelectionDragState::MagneticLasso { .. })
+            None | Some(
+                SelectionDragState::MagneticLasso { .. }
+                    | SelectionDragState::PendingMoveCommit { .. }
+            )
         ) {
             *selection_drag = None;
         }
         let hover_pos = ui.input(|i| i.pointer.hover_pos());
-        if !space_down && hover_pos.is_some_and(|p| canvas_area.contains(p)) {
+        if !space_down
+            && !hovering_move_selection
+            && hover_pos.is_some_and(|p| canvas_area.contains(p))
+        {
             ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
         }
         let now = ui.input(|i| i.time);
@@ -1802,9 +1896,18 @@ fn handle_canvas_input(
                 }
             }
         }
-    } else if state.active_tool == EditorTool::SelectMagicWand && guide_drag.is_none() {
-        *selection_drag = None;
+    } else if !handling_move_selection
+        && state.active_tool == EditorTool::SelectMagicWand
+        && guide_drag.is_none()
+    {
+        if !matches!(
+            selection_drag,
+            None | Some(SelectionDragState::PendingMoveCommit { .. })
+        ) {
+            *selection_drag = None;
+        }
         if !space_down
+            && !hovering_move_selection
             && ui
                 .input(|i| i.pointer.hover_pos())
                 .is_some_and(|p| canvas_area.contains(p))

@@ -424,12 +424,14 @@ impl EditorDocument {
     }
 
     /// Push a committed history record using current live pointer sets for RAM deduplication.
+    /// Clears any active `floating_move` session (which is only kept alive across consecutive
+    /// `MoveSelectedPixels` calls via [`Self::push_history_keeping_floating`]).
     pub fn push_history(&mut self, record: HistoryRecord) {
-        if let Some(ref fm) = self.floating_move
-            && record.gesture_key.as_deref() != Some(fm.gesture_id.as_str())
-        {
-            self.floating_move = None;
-        }
+        self.floating_move = None;
+        self.push_history_keeping_floating(record);
+    }
+
+    pub(crate) fn push_history_keeping_floating(&mut self, record: HistoryRecord) {
         let mut live_rgba = HashSet::new();
         let mut live_mask = HashSet::new();
         self.collect_live_tile_ptrs(&mut live_rgba, &mut live_mask);

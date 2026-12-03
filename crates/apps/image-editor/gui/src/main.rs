@@ -1570,6 +1570,42 @@ impl EditorEguiApp {
                     }
                 }
             }
+            // ── Arrow key selection outline nudge (any Selection tool: 1px, Shift+Arrow: 10px) ──
+            else if !ctrl
+                && !alt
+                && matches!(
+                    state.active_tool,
+                    EditorTool::SelectRect
+                        | EditorTool::SelectEllipse
+                        | EditorTool::SelectLasso
+                        | EditorTool::SelectPolyLasso
+                        | EditorTool::SelectMagneticLasso
+                        | EditorTool::SelectMagicWand
+                )
+            {
+                let step = if shift { 10 } else { 1 };
+                let (dx, dy) = if i.key_pressed(Key::ArrowLeft) {
+                    (-step, 0)
+                } else if i.key_pressed(Key::ArrowRight) {
+                    (step, 0)
+                } else if i.key_pressed(Key::ArrowUp) {
+                    (0, -step)
+                } else if i.key_pressed(Key::ArrowDown) {
+                    (0, step)
+                } else {
+                    (0, 0)
+                };
+                if (dx != 0 || dy != 0)
+                    && state
+                        .active_document()
+                        .is_some_and(|d| d.selection.is_some())
+                {
+                    intents.push(EditorUiIntent::Command(EditorCommand::OffsetSelection {
+                        dx,
+                        dy,
+                    }));
+                }
+            }
         });
         self.handle_intents(ctx, frame, state, intents);
     }

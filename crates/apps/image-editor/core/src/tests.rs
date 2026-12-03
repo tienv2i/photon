@@ -4626,4 +4626,123 @@ mod selection_s1 {
                 .is_empty()
         );
     }
+
+    #[test]
+    fn floating_move_persists_across_drags_and_edge_excursions_until_deselect() {
+        let mut core = EditorCore::new(EditorConfig::default());
+        ok(
+            &mut core,
+            EditorCommand::NewDocument {
+                title: Some("PersistFloat".to_owned()),
+                width: 100,
+                height: 100,
+            },
+        );
+        let id = core.state().active_doc_id.unwrap();
+        // Fill entire canvas red
+        ok(&mut core, EditorCommand::SelectAll);
+        ok(
+            &mut core,
+            EditorCommand::FillSelection {
+                rgba: [200, 40, 40, 255],
+            },
+        );
+        // Select [20..40, 20..40] and fill blue
+        ok(
+            &mut core,
+            EditorCommand::SelectRect {
+                rect: [20, 20, 40, 40],
+                mode: SelectionMode::Replace,
+                feather_px: 0.0,
+            },
+        );
+        ok(
+            &mut core,
+            EditorCommand::FillSelection {
+                rgba: [30, 80, 240, 255],
+            },
+        );
+
+        // Drag 1: (+30, 0) -> [50..70, 20..40]
+        ok(
+            &mut core,
+            EditorCommand::MoveSelectedPixels {
+                dx: 30,
+                dy: 0,
+                gesture_id: Some("drag-1".to_owned()),
+            },
+        );
+        // Drag 2 (new gesture after mouse release): (+20, +20) -> [70..90, 40..60]
+        ok(
+            &mut core,
+            EditorCommand::MoveSelectedPixels {
+                dx: 20,
+                dy: 20,
+                gesture_id: Some("drag-2".to_owned()),
+            },
+        );
+        with_doc(&core, id, |d| {
+            let surf = d.layers[0].raster_surface().unwrap();
+            // Intermediate stop (60, 30) must STILL be red (not carved out!)
+            assert_eq!(surf.get_pixel(60, 30), [200, 40, 40, 255]);
+            // Original lifted hole (30, 30) is transparent
+            assert_eq!(surf.get_pixel(30, 30)[3], 0);
+            // Current destination (80, 50) is blue
+            assert_eq!(surf.get_pixel(80, 50), [30, 80, 240, 255]);
+        });
+
+        // Drag 3: push past right canvas edge (+25, 0) -> [95..115, 40..60] (clipped to 95..100)
+        ok(
+            &mut core,
+            EditorCommand::MoveSelectedPixels {
+                dx: 25,
+                dy: 0,
+                gesture_id: Some("drag-3".to_owned()),
+            },
+        );
+        assert_eq!(
+            core.state()
+                .active_document()
+                .unwrap()
+                .selection
+                .unwrap()
+                .bounds_px,
+            [95, 40, 100, 60]
+        );
+
+        // Drag 4: pull back inside (-45, 0) -> [50..70, 40..60] must NOT be cropped!
+        ok(
+            &mut core,
+            EditorCommand::MoveSelectedPixels {
+                dx: -45,
+                dy: 0,
+                gesture_id: Some("drag-4".to_owned()),
+            },
+        );
+        assert_eq!(
+            core.state()
+                .active_document()
+                .unwrap()
+                .selection
+                .unwrap()
+                .bounds_px,
+            [50, 40, 70, 60]
+        );
+        with_doc(&core, id, |d| {
+            let surf = d.layers[0].raster_surface().unwrap();
+            // Right half of the floating block (which went off-canvas in Drag 3) is intact!
+            assert_eq!(surf.get_pixel(68, 50), [30, 80, 240, 255]);
+            // Previous intermediate stop (80, 50) is restored to red!
+            assert_eq!(surf.get_pixel(80, 50), [200, 40, 40, 255]);
+        });
+
+        // Deselect commits permanently
+        ok(&mut core, EditorCommand::Deselect);
+        with_doc(&core, id, |d| {
+            let surf = d.layers[0].raster_surface().unwrap();
+            assert_eq!(surf.get_pixel(68, 50), [30, 80, 240, 255]);
+            assert_eq!(surf.get_pixel(80, 50), [200, 40, 40, 255]);
+            assert_eq!(surf.get_pixel(30, 30)[3], 0);
+        });
+    }
 }

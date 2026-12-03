@@ -1443,10 +1443,14 @@ impl EditorCore {
                         .into_iter()
                         .filter(|id| doc.layers.iter().any(|l| l.meta.id == *id))
                         .collect();
+                    let prev_active = doc.active_layer_id;
                     doc.selected_layer_ids = valid;
                     doc.active_layer_id = active_layer_id
                         .filter(|id| doc.layers.iter().any(|l| l.meta.id == *id))
                         .or_else(|| doc.selected_layer_ids.last().copied());
+                    if doc.active_layer_id != prev_active {
+                        doc.floating_move = None;
+                    }
                     Ok(())
                 });
                 match res {

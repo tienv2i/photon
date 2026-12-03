@@ -211,6 +211,17 @@ pub fn encode_ora_bytes(doc: &EditorDocument) -> Result<Vec<u8>, (&'static str, 
     xml.write_attribute("w", &doc.canvas_width);
     xml.write_attribute("h", &doc.canvas_height);
     xml.write_attribute("xmlns:photon", PHOTON_ORA_NS);
+    if let Some([r, g, b]) = doc.background {
+        xml.write_attribute("photon:canvas-bg", &format!("#{r:02X}{g:02X}{b:02X}"));
+        xml.write_attribute(
+            "photon:canvas-bg-visible",
+            if doc.background_visible {
+                "true"
+            } else {
+                "false"
+            },
+        );
+    }
     xml.start_element("stack");
 
     let mut png_entries: Vec<(String, Vec<u8>)> = Vec::new();
@@ -659,6 +670,15 @@ fn read_zip_entry_bounded(
     Ok(out)
 }
 
+/// Decoded OpenRaster document payload including optional pinned canvas background metadata.
+pub struct DecodedOraDocument {
+    pub width: u32,
+    pub height: u32,
+    pub background: Option<[u8; 3]>,
+    pub background_visible: bool,
+    pub layers: Vec<Layer>,
+}
+
 /// Read an OpenRaster (`.ora`) file into `(canvas_width, canvas_height, layers)` (bottom-to-top)
 /// while enforcing `ram_budget_bytes` without silent downscaling.
 pub fn read_ora_document(
@@ -666,6 +686,16 @@ pub fn read_ora_document(
     ram_budget_bytes: u64,
     alloc_layer_id: &mut dyn FnMut() -> LayerId,
 ) -> Result<(u32, u32, Vec<Layer>), (&'static str, String)> {
+    let decoded = read_ora_document_full(path, ram_budget_bytes, alloc_layer_id)?;
+    Ok((decoded.width, decoded.height, decoded.layers))
+}
+
+/// Same as [`read_ora_document`], also returning `photon:canvas-bg` and `photon:canvas-bg-visible`.
+pub fn read_ora_document_full(
+    path: &Path,
+    ram_budget_bytes: u64,
+    alloc_layer_id: &mut dyn FnMut() -> LayerId,
+) -> Result<DecodedOraDocument, (&'static str, String)> {
     let file = File::open(path).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             (
@@ -719,6 +749,16 @@ pub fn read_ora_document(
             format!("ORA dimensions {canvas_w}x{canvas_h} outside 1..=16384"),
         ));
     }
+
+    let background = image_node
+        .attribute((PHOTON_ORA_NS, "canvas-bg"))
+        .or_else(|| image_node.attribute("photon:canvas-bg"))
+        .and_then(parse_ora_hex_rgb);
+    let background_visible = image_node
+        .attribute((PHOTON_ORA_NS, "canvas-bg-visible"))
+        .or_else(|| image_node.attribute("photon:canvas-bg-visible"))
+        .map(|v| !v.eq_ignore_ascii_case("false") && v != "0")
+        .unwrap_or(true);
 
     let mut top_to_bottom = Vec::new();
     for child in image_node.children().filter(|n| n.is_element()) {
@@ -898,7 +938,24 @@ pub fn read_ora_document(
         });
     }
 
-    Ok((canvas_w, canvas_h, layers))
+    Ok(DecodedOraDocument {
+        width: canvas_w,
+        height: canvas_h,
+        background,
+        background_visible,
+        layers,
+    })
+}
+
+fn parse_ora_hex_rgb(raw: &str) -> Option<[u8; 3]> {
+    let h = raw.trim().strip_prefix('#').unwrap_or(raw.trim());
+    if h.len() != 6 {
+        return None;
+    }
+    let r = u8::from_str_radix(&h[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&h[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&h[4..6], 16).ok()?;
+    Some([r, g, b])
 }
 
 /// Decode a multi-layer `.psd` file via `comp_image::decode_psd_stack`, enforcing `ram_budget_bytes`.

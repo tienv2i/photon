@@ -1,6 +1,7 @@
 //! Standalone GUI host (`photon-image-editor`) built directly on `eframe` 0.37 (`Glow`),
 //! `comp-egui-kit`, `comp-egui-viewport`, and `editor-core` / `editor-host`.
 
+mod clipboard_import;
 mod components;
 mod compositor_worker;
 mod ui_prefs;
@@ -9,7 +10,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use clap::Parser;
@@ -22,7 +23,7 @@ use comp_egui_kit::{
     apply_anti_aliasing, build_plugin_context_menu_sections, color_picker_dialog,
     launch_companion_app_with_activation, modal_dialog_with_footer, owned_popup_menu_with_options,
     paint_drop_overlay, poll_file_drop, render_modal_lock_scrim_with_rect, set_use_svg_icons,
-    setting_dimensions_row, setting_row,
+    setting_dimensions_row, setting_row, setting_toggle_row,
 };
 use comp_egui_viewport::{
     SemanticCollector, ViewportSemanticNode, WindowCommandController, WindowCommandOutcome,
@@ -161,6 +162,20 @@ struct PendingPasteMeta {
     width: u32,
     height: u32,
     cursor_offset: Option<[i32; 2]>,
+    source_label: Option<String>,
+}
+
+enum PendingUrlFetchTarget {
+    PasteIntoActiveDoc {
+        at_doc_pos: Option<[i32; 2]>,
+    },
+    NewDocFromImage {
+        title: Option<String>,
+        width: Option<u32>,
+        height: Option<u32>,
+        background: Option<[u8; 3]>,
+    },
+    ProbeNewDocModal,
 }
 
 struct EditorEguiApp {
@@ -203,7 +218,12 @@ struct EditorEguiApp {
     pending_companion_role: Option<EditorCompanionRole>,
     paste_options: Option<PasteOptionsState>,
     pending_paste_meta: Option<PendingPasteMeta>,
-    pending_paste_after_new_doc: Option<(String, u32, u32)>,
+    pending_paste_after_new_doc: Option<(String, u32, u32, Option<String>)>,
+    pending_new_doc_bg: Option<[u8; 3]>,
+    pending_url_fetch: Option<(
+        PendingUrlFetchTarget,
+        mpsc::Receiver<Result<clipboard_import::DecodedExternalImage, String>>,
+    )>,
     canvas_ctx_open: bool,
     canvas_ctx_anchor: Pos2,
     canvas_ctx_doc_px: Option<[i32; 2]>,
@@ -220,6 +240,11 @@ struct EditorEguiApp {
     new_doc_title: String,
     new_doc_width: u32,
     new_doc_height: u32,
+    new_doc_bg: Option<[u8; 3]>,
+    new_doc_paste_clipboard: bool,
+    new_doc_source_input: String,
+    new_doc_clipboard_dims: Option<(u32, u32)>,
+    new_doc_clipboard_label: Option<String>,
     rename_layer_modal_open: bool,
     rename_layer_id: Option<LayerId>,
     rename_layer_input: String,
@@ -439,6 +464,10 @@ impl EditorEguiApp {
                     self.new_doc_width = self.config.workspace.default_doc_width.clamp(16, 16_384);
                     self.new_doc_height =
                         self.config.workspace.default_doc_height.clamp(16, 16_384);
+                    self.new_doc_bg = None;
+                    self.new_doc_paste_clipboard = false;
+                    self.new_doc_source_input.clear();
+                    self.probe_clipboard_for_new_doc();
                     self.new_doc_modal_open = true;
                 }
                 EditorUiIntent::OpenFileDialog => {
@@ -594,54 +623,141 @@ impl EditorEguiApp {
                     }
                 }
                 EditorUiIntent::PasteClipboardRequested { at_doc_pos } => {
-                    let Some((w, h)) = self.sync_os_clipboard_into_slot() else {
-                        self.status_is_error = true;
-                        self.status_notice = Some("Clipboard does not contain an image".to_owned());
-                        continue;
-                    };
-                    let layer_name = "Pasted Layer".to_owned();
-                    if let Some(doc_id) = state.active_doc_id {
-                        let (ox, oy, center) = if let Some([cx, cy]) = at_doc_pos {
-                            (cx - (w as i32) / 2, cy - (h as i32) / 2, false)
-                        } else {
-                            (0, 0, true)
-                        };
-                        self.pending_paste_meta = Some(PendingPasteMeta {
-                            doc_id,
-                            layer_name: layer_name.clone(),
-                            width: w,
-                            height: h,
-                            cursor_offset: at_doc_pos,
-                        });
-                        self.dispatch_cmd(EditorCommand::PasteClipboardLayer {
-                            name: Some(layer_name),
-                            offset_x: ox,
-                            offset_y: oy,
-                            center_in_canvas: center,
-                        });
-                    } else {
-                        self.pending_paste_after_new_doc = Some((layer_name, w, h));
-                        self.dispatch_cmd(EditorCommand::NewDocument {
-                            title: Some("Clipboard".to_owned()),
-                            width: w.clamp(16, 16_384),
-                            height: h.clamp(16, 16_384),
-                        });
-                        self.fit_requested = true;
+                    match clipboard_import::probe_clipboard_source(
+                        &mut self.clipboard,
+                        &self.clipboard_slot,
+                    ) {
+                        Some(clipboard_import::ClipboardProbe::Ready(img)) => {
+                            if set_shared_clipboard_rgba8(
+                                &self.clipboard_slot,
+                                img.width,
+                                img.height,
+                                img.rgba8,
+                            ) {
+                                self.paste_from_slot_into_doc_or_new(
+                                    state,
+                                    img.label,
+                                    img.width,
+                                    img.height,
+                                    Some(img.source_label),
+                                    at_doc_pos,
+                                );
+                            }
+                        }
+                        Some(clipboard_import::ClipboardProbe::RemoteUrl(url)) => {
+                            self.status_is_error = false;
+                            self.status_notice = Some("Fetching image from URL…".to_owned());
+                            let rx = clipboard_import::spawn_url_image_fetch(url, ctx.clone());
+                            self.pending_url_fetch = Some((
+                                PendingUrlFetchTarget::PasteIntoActiveDoc { at_doc_pos },
+                                rx,
+                            ));
+                        }
+                        Some(clipboard_import::ClipboardProbe::InternalSlot { width, height }) => {
+                            self.paste_from_slot_into_doc_or_new(
+                                state,
+                                "Pasted Layer".to_owned(),
+                                width,
+                                height,
+                                Some("Clipboard".to_owned()),
+                                at_doc_pos,
+                            );
+                        }
+                        None => {
+                            self.status_is_error = true;
+                            self.status_notice = Some(
+                                "Clipboard does not contain an image, file:/// path, or URL"
+                                    .to_owned(),
+                            );
+                        }
                     }
                 }
                 EditorUiIntent::NewDocumentFromClipboardRequested => {
-                    let Some((w, h)) = self.sync_os_clipboard_into_slot() else {
-                        self.status_is_error = true;
-                        self.status_notice = Some("Clipboard does not contain an image".to_owned());
-                        continue;
-                    };
-                    self.pending_paste_after_new_doc = Some(("Pasted Layer".to_owned(), w, h));
-                    self.dispatch_cmd(EditorCommand::NewDocument {
-                        title: Some("Clipboard".to_owned()),
-                        width: w.clamp(16, 16_384),
-                        height: h.clamp(16, 16_384),
-                    });
-                    self.fit_requested = true;
+                    match clipboard_import::probe_clipboard_source(
+                        &mut self.clipboard,
+                        &self.clipboard_slot,
+                    ) {
+                        Some(clipboard_import::ClipboardProbe::Ready(img)) => {
+                            if set_shared_clipboard_rgba8(
+                                &self.clipboard_slot,
+                                img.width,
+                                img.height,
+                                img.rgba8,
+                            ) {
+                                self.pending_paste_after_new_doc = Some((
+                                    img.label,
+                                    img.width,
+                                    img.height,
+                                    Some(img.source_label),
+                                ));
+                                self.dispatch_cmd(EditorCommand::NewDocument {
+                                    title: Some("Clipboard".to_owned()),
+                                    width: img.width.clamp(16, 16_384),
+                                    height: img.height.clamp(16, 16_384),
+                                });
+                                self.fit_requested = true;
+                            }
+                        }
+                        Some(clipboard_import::ClipboardProbe::RemoteUrl(url)) => {
+                            self.status_is_error = false;
+                            self.status_notice = Some("Fetching image from URL…".to_owned());
+                            let rx = clipboard_import::spawn_url_image_fetch(url, ctx.clone());
+                            self.pending_url_fetch = Some((
+                                PendingUrlFetchTarget::NewDocFromImage {
+                                    title: Some("Clipboard".to_owned()),
+                                    width: None,
+                                    height: None,
+                                    background: None,
+                                },
+                                rx,
+                            ));
+                        }
+                        Some(clipboard_import::ClipboardProbe::InternalSlot { width, height }) => {
+                            self.pending_paste_after_new_doc = Some((
+                                "Pasted Layer".to_owned(),
+                                width,
+                                height,
+                                Some("Clipboard".to_owned()),
+                            ));
+                            self.dispatch_cmd(EditorCommand::NewDocument {
+                                title: Some("Clipboard".to_owned()),
+                                width: width.clamp(16, 16_384),
+                                height: height.clamp(16, 16_384),
+                            });
+                            self.fit_requested = true;
+                        }
+                        None => {
+                            self.status_is_error = true;
+                            self.status_notice = Some(
+                                "Clipboard does not contain an image, file:/// path, or URL"
+                                    .to_owned(),
+                            );
+                        }
+                    }
+                }
+                EditorUiIntent::ExpandCanvasToFitLayer { layer_id } => {
+                    if let Some(doc) = state.active_document()
+                        && let Some(layer) = doc.layers.iter().find(|l| l.id == layer_id)
+                        && let Some([bx0, by0, bx1, by1]) = layer.bounds_px
+                    {
+                        let lw = (bx1 - bx0).max(1) as u32;
+                        let lh = (by1 - by0).max(1) as u32;
+                        let new_w = doc.width.max(lw).clamp(16, 16_384);
+                        let new_h = doc.height.max(lh).clamp(16, 16_384);
+                        self.dispatch_cmd(EditorCommand::ResizeCanvas {
+                            width: new_w,
+                            height: new_h,
+                        });
+                        if !layer.locked {
+                            self.dispatch_cmd(EditorCommand::MoveLayer {
+                                layer_id,
+                                offset_x: (new_w as i32 - lw as i32) / 2,
+                                offset_y: (new_h as i32 - lh as i32) / 2,
+                                gesture_id: None,
+                            });
+                        }
+                        self.fit_requested = true;
+                    }
                 }
                 EditorUiIntent::DismissPasteOptions => {
                     self.paste_options = None;
@@ -692,6 +808,13 @@ impl EditorEguiApp {
                         }
                         ColorPickerTarget::Background => {
                             [state.bg_color[0], state.bg_color[1], state.bg_color[2]]
+                        }
+                        ColorPickerTarget::CanvasBackground => state
+                            .active_document()
+                            .and_then(|d| d.canvas_background)
+                            .unwrap_or([255, 255, 255]),
+                        ColorPickerTarget::NewDocBackground => {
+                            self.new_doc_bg.unwrap_or([255, 255, 255])
                         }
                     };
                     self.color_picker_open = true;
@@ -821,16 +944,71 @@ impl EditorEguiApp {
             || self.install_plugin_dialog.is_open()
     }
 
-    fn sync_os_clipboard_into_slot(&mut self) -> Option<(u32, u32)> {
-        if let Ok((w, h, rgba8)) = self.clipboard.read_rgba_image()
-            && set_shared_clipboard_rgba8(&self.clipboard_slot, w, h, rgba8)
-        {
-            return Some((w, h));
+    fn probe_clipboard_for_new_doc(&mut self) {
+        self.new_doc_clipboard_dims = None;
+        self.new_doc_clipboard_label = None;
+        match clipboard_import::probe_clipboard_source(&mut self.clipboard, &self.clipboard_slot) {
+            Some(clipboard_import::ClipboardProbe::Ready(img)) => {
+                if set_shared_clipboard_rgba8(
+                    &self.clipboard_slot,
+                    img.width,
+                    img.height,
+                    img.rgba8,
+                ) {
+                    self.new_doc_clipboard_dims = Some((img.width, img.height));
+                    self.new_doc_clipboard_label = Some(img.source_label);
+                }
+            }
+            Some(clipboard_import::ClipboardProbe::RemoteUrl(url)) => {
+                self.new_doc_source_input = url;
+                self.new_doc_clipboard_label = Some("Clipboard URL".to_owned());
+            }
+            Some(clipboard_import::ClipboardProbe::InternalSlot { width, height }) => {
+                self.new_doc_clipboard_dims = Some((width, height));
+                self.new_doc_clipboard_label = Some("Clipboard".to_owned());
+            }
+            None => {}
         }
-        self.clipboard_slot
-            .read()
-            .ok()
-            .and_then(|g| g.as_ref().map(|p| (p.width, p.height)))
+    }
+
+    fn paste_from_slot_into_doc_or_new(
+        &mut self,
+        state: &EditorState,
+        layer_name: String,
+        w: u32,
+        h: u32,
+        source_label: Option<String>,
+        at_doc_pos: Option<[i32; 2]>,
+    ) {
+        if let Some(doc_id) = state.active_doc_id {
+            let (ox, oy, center) = if let Some([cx, cy]) = at_doc_pos {
+                (cx - (w as i32) / 2, cy - (h as i32) / 2, false)
+            } else {
+                (0, 0, true)
+            };
+            self.pending_paste_meta = Some(PendingPasteMeta {
+                doc_id,
+                layer_name: layer_name.clone(),
+                width: w,
+                height: h,
+                cursor_offset: at_doc_pos,
+                source_label,
+            });
+            self.dispatch_cmd(EditorCommand::PasteClipboardLayer {
+                name: Some(layer_name),
+                offset_x: ox,
+                offset_y: oy,
+                center_in_canvas: center,
+            });
+        } else {
+            self.pending_paste_after_new_doc = Some((layer_name, w, h, source_label));
+            self.dispatch_cmd(EditorCommand::NewDocument {
+                title: Some("Clipboard".to_owned()),
+                width: w.clamp(16, 16_384),
+                height: h.clamp(16, 16_384),
+            });
+            self.fit_requested = true;
+        }
     }
 
     fn drain_debug_commands(&mut self, ctx: &egui::Context) {
@@ -1409,7 +1587,94 @@ impl eframe::App for EditorEguiApp {
             }
         }
 
-        if let Some((layer_name, w, h)) = self.pending_paste_after_new_doc.take() {
+        // Poll async remote URL image fetch (non-blocking paste / New Document from URL)
+        if let Some((target, rx)) = self.pending_url_fetch.take() {
+            match rx.try_recv() {
+                Ok(Ok(img)) => {
+                    if set_shared_clipboard_rgba8(
+                        &self.clipboard_slot,
+                        img.width,
+                        img.height,
+                        img.rgba8,
+                    ) {
+                        match target {
+                            PendingUrlFetchTarget::PasteIntoActiveDoc { at_doc_pos } => {
+                                self.paste_from_slot_into_doc_or_new(
+                                    &state,
+                                    img.label,
+                                    img.width,
+                                    img.height,
+                                    Some(img.source_label),
+                                    at_doc_pos,
+                                );
+                                self.status_is_error = false;
+                                self.status_notice = Some("Pasted image from URL".to_owned());
+                            }
+                            PendingUrlFetchTarget::NewDocFromImage {
+                                title,
+                                width,
+                                height,
+                                background,
+                            } => {
+                                let w = width.unwrap_or(img.width).clamp(16, 16_384);
+                                let h = height.unwrap_or(img.height).clamp(16, 16_384);
+                                self.pending_new_doc_bg = background;
+                                self.pending_paste_after_new_doc = Some((
+                                    img.label,
+                                    img.width,
+                                    img.height,
+                                    Some(img.source_label),
+                                ));
+                                self.dispatch_cmd(EditorCommand::NewDocument {
+                                    title: title.or_else(|| Some("URL Image".to_owned())),
+                                    width: w,
+                                    height: h,
+                                });
+                                self.fit_requested = true;
+                                self.status_is_error = false;
+                                self.status_notice = Some("Created document from URL".to_owned());
+                            }
+                            PendingUrlFetchTarget::ProbeNewDocModal => {
+                                self.new_doc_clipboard_dims = Some((img.width, img.height));
+                                self.new_doc_clipboard_label = Some(img.source_label);
+                                self.new_doc_width = img.width.clamp(16, 16_384);
+                                self.new_doc_height = img.height.clamp(16, 16_384);
+                                self.new_doc_paste_clipboard = true;
+                                self.status_is_error = false;
+                                self.status_notice = Some(format!(
+                                    "Loaded URL image ({} × {} px)",
+                                    img.width, img.height
+                                ));
+                            }
+                        }
+                    }
+                }
+                Ok(Err(err)) => {
+                    self.status_is_error = true;
+                    self.status_notice = Some(err);
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    self.pending_url_fetch = Some((target, rx));
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.status_is_error = true;
+                    self.status_notice = Some("URL image fetch cancelled".to_owned());
+                }
+            }
+        }
+
+        if let Some(bg_rgb) = self.pending_new_doc_bg.take() {
+            if state.active_doc_id.is_some() {
+                self.dispatch_cmd(EditorCommand::SetCanvasBackground {
+                    color: Some(bg_rgb),
+                    visible: true,
+                });
+            } else {
+                self.pending_new_doc_bg = Some(bg_rgb);
+            }
+        }
+
+        if let Some((layer_name, w, h, source_label)) = self.pending_paste_after_new_doc.take() {
             if let Some(doc_id) = state.active_doc_id {
                 self.pending_paste_meta = Some(PendingPasteMeta {
                     doc_id,
@@ -1417,6 +1682,7 @@ impl eframe::App for EditorEguiApp {
                     width: w,
                     height: h,
                     cursor_offset: None,
+                    source_label,
                 });
                 self.dispatch_cmd(EditorCommand::PasteClipboardLayer {
                     name: Some(layer_name),
@@ -1425,7 +1691,7 @@ impl eframe::App for EditorEguiApp {
                     center_in_canvas: true,
                 });
             } else {
-                self.pending_paste_after_new_doc = Some((layer_name, w, h));
+                self.pending_paste_after_new_doc = Some((layer_name, w, h, source_label));
             }
         }
         if let Some(meta) = self.pending_paste_meta.take() {
@@ -1441,6 +1707,7 @@ impl eframe::App for EditorEguiApp {
                     width: meta.width,
                     height: meta.height,
                     paste_cursor_offset: meta.cursor_offset,
+                    source_label: meta.source_label,
                 });
                 self.prefs.show_history_panel = true;
                 self.prefs.active_utility_tab = 0;
@@ -1670,6 +1937,8 @@ impl eframe::App for EditorEguiApp {
 
         if self.new_doc_modal_open {
             let mut open = true;
+            let mut want_refresh_clipboard = false;
+            let mut want_load_source_url: Option<String> = None;
             let footer = DialogFooterSpec::custom(
                 vec![DialogFooterButton::new(
                     DialogAction::RestoreDefault,
@@ -1686,7 +1955,7 @@ impl eframe::App for EditorEguiApp {
                 ],
             );
             let out =
-                modal_dialog_with_footer(&ctx, "New Document", 360.0, &mut open, &footer, |ui| {
+                modal_dialog_with_footer(&ctx, "New Document", 430.0, &mut open, &footer, |ui| {
                     setting_row(ui, "Title", |ui, w| {
                         ui.add_sized(
                             Vec2::new(w, DesignTokens::CONTROL_HEIGHT),
@@ -1702,12 +1971,164 @@ impl eframe::App for EditorEguiApp {
                         16..=16_384,
                         "px",
                     );
+                    setting_row(ui, "Background", |ui, w| {
+                        let bg_label = match self.new_doc_bg {
+                            None => "Transparent".to_owned(),
+                            Some([255, 255, 255]) => "White".to_owned(),
+                            Some([0, 0, 0]) => "Black".to_owned(),
+                            Some([r, g, b]) => format!("Custom #{r:02X}{g:02X}{b:02X}"),
+                        };
+                        egui::ComboBox::from_id_salt("new-doc-bg-combo")
+                            .width(w)
+                            .selected_text(bg_label)
+                            .show_ui(ui, |ui| {
+                                if ui
+                                    .selectable_label(self.new_doc_bg.is_none(), "Transparent")
+                                    .clicked()
+                                {
+                                    self.new_doc_bg = None;
+                                }
+                                if ui
+                                    .selectable_label(
+                                        self.new_doc_bg == Some([255, 255, 255]),
+                                        "White",
+                                    )
+                                    .clicked()
+                                {
+                                    self.new_doc_bg = Some([255, 255, 255]);
+                                }
+                                if ui
+                                    .selectable_label(self.new_doc_bg == Some([0, 0, 0]), "Black")
+                                    .clicked()
+                                {
+                                    self.new_doc_bg = Some([0, 0, 0]);
+                                }
+                                if ui.selectable_label(false, "Custom…").clicked() {
+                                    all_intents.push(EditorUiIntent::OpenColorPicker(
+                                        ColorPickerTarget::NewDocBackground,
+                                    ));
+                                }
+                            });
+                    });
+                    setting_row(ui, "Clipboard", |ui, w| {
+                        ui.horizontal(|ui| {
+                            let btn_label = if let Some((cw, ch)) = self.new_doc_clipboard_dims {
+                                format!("Use Size ({cw} × {ch})")
+                            } else {
+                                "No Image".to_owned()
+                            };
+                            let btn_w = (w - 68.0).max(80.0);
+                            if ui
+                                .add_enabled(
+                                    self.new_doc_clipboard_dims.is_some(),
+                                    egui::Button::new(btn_label)
+                                        .min_size(Vec2::new(btn_w, DesignTokens::CONTROL_HEIGHT)),
+                                )
+                                .clicked()
+                                && let Some((cw, ch)) = self.new_doc_clipboard_dims
+                            {
+                                self.new_doc_width = cw.clamp(16, 16_384);
+                                self.new_doc_height = ch.clamp(16, 16_384);
+                                self.new_doc_paste_clipboard = true;
+                            }
+                            if ui
+                                .add(
+                                    egui::Button::new("Refresh")
+                                        .min_size(Vec2::new(60.0, DesignTokens::CONTROL_HEIGHT)),
+                                )
+                                .clicked()
+                            {
+                                want_refresh_clipboard = true;
+                            }
+                        });
+                    });
+                    setting_row(ui, "Image URL / File", |ui, w| {
+                        ui.horizontal(|ui| {
+                            let ed_w = (w - 58.0).max(80.0);
+                            ui.add_sized(
+                                Vec2::new(ed_w, DesignTokens::CONTROL_HEIGHT),
+                                TextEdit::singleline(&mut self.new_doc_source_input)
+                                    .hint_text("https://… or file:///…"),
+                            );
+                            let has_src = !self.new_doc_source_input.trim().is_empty();
+                            if ui
+                                .add_enabled(
+                                    has_src,
+                                    egui::Button::new("Load")
+                                        .min_size(Vec2::new(50.0, DesignTokens::CONTROL_HEIGHT)),
+                                )
+                                .clicked()
+                            {
+                                want_load_source_url =
+                                    Some(self.new_doc_source_input.trim().to_owned());
+                            }
+                        });
+                    });
+                    setting_toggle_row(
+                        ui,
+                        "Paste Image",
+                        &mut self.new_doc_paste_clipboard,
+                        "Insert clipboard / URL image as Layer 1",
+                    );
                 });
+
+            if want_refresh_clipboard {
+                self.probe_clipboard_for_new_doc();
+            }
+            if let Some(raw_src) = want_load_source_url {
+                match clipboard_import::parse_external_image_source(&raw_src) {
+                    Some(clipboard_import::ExternalImageSource::LocalFile(path)) => {
+                        match clipboard_import::decode_local_image_file(&path) {
+                            Ok(img) => {
+                                if set_shared_clipboard_rgba8(
+                                    &self.clipboard_slot,
+                                    img.width,
+                                    img.height,
+                                    img.rgba8,
+                                ) {
+                                    self.new_doc_clipboard_dims = Some((img.width, img.height));
+                                    self.new_doc_clipboard_label = Some(img.source_label);
+                                    self.new_doc_width = img.width.clamp(16, 16_384);
+                                    self.new_doc_height = img.height.clamp(16, 16_384);
+                                    self.new_doc_paste_clipboard = true;
+                                    self.status_is_error = false;
+                                    self.status_notice = Some(format!(
+                                        "Loaded {} ({} × {} px)",
+                                        path.display(),
+                                        img.width,
+                                        img.height
+                                    ));
+                                }
+                            }
+                            Err(e) => {
+                                self.status_is_error = true;
+                                self.status_notice = Some(e);
+                            }
+                        }
+                    }
+                    Some(clipboard_import::ExternalImageSource::RemoteUrl(url)) => {
+                        self.status_is_error = false;
+                        self.status_notice = Some("Fetching image from URL…".to_owned());
+                        let rx = clipboard_import::spawn_url_image_fetch(url, ctx.clone());
+                        self.pending_url_fetch =
+                            Some((PendingUrlFetchTarget::ProbeNewDocModal, rx));
+                    }
+                    None => {
+                        self.status_is_error = true;
+                        self.status_notice =
+                            Some("Enter a valid http(s):// URL or file:/// path".to_owned());
+                    }
+                }
+            }
+
             match out.as_ref().and_then(|o| o.action) {
                 Some(DialogAction::RestoreDefault) => {
                     self.new_doc_title.clear();
                     self.new_doc_width = self.config.workspace.default_doc_width;
                     self.new_doc_height = self.config.workspace.default_doc_height;
+                    self.new_doc_bg = None;
+                    self.new_doc_paste_clipboard = false;
+                    self.new_doc_source_input.clear();
                 }
                 Some(DialogAction::Ok) => {
                     let title = if self.new_doc_title.trim().is_empty() {
@@ -1715,12 +2136,66 @@ impl eframe::App for EditorEguiApp {
                     } else {
                         Some(self.new_doc_title.trim().to_owned())
                     };
-                    all_intents.push(EditorUiIntent::Command(EditorCommand::NewDocument {
-                        title,
-                        width: self.new_doc_width,
-                        height: self.new_doc_height,
-                    }));
-                    self.fit_requested = true;
+                    let raw_src = self.new_doc_source_input.trim().to_owned();
+                    let pasted_via_url = if self.new_doc_paste_clipboard && !raw_src.is_empty() {
+                        match clipboard_import::parse_external_image_source(&raw_src) {
+                            Some(clipboard_import::ExternalImageSource::RemoteUrl(url))
+                                if self.new_doc_clipboard_dims.is_none() =>
+                            {
+                                self.status_is_error = false;
+                                self.status_notice = Some("Fetching image from URL…".to_owned());
+                                let rx = clipboard_import::spawn_url_image_fetch(url, ctx.clone());
+                                self.pending_url_fetch = Some((
+                                    PendingUrlFetchTarget::NewDocFromImage {
+                                        title: title.clone(),
+                                        width: Some(self.new_doc_width),
+                                        height: Some(self.new_doc_height),
+                                        background: self.new_doc_bg,
+                                    },
+                                    rx,
+                                ));
+                                true
+                            }
+                            Some(clipboard_import::ExternalImageSource::LocalFile(path))
+                                if self.new_doc_clipboard_dims.is_none() =>
+                            {
+                                if let Ok(img) = clipboard_import::decode_local_image_file(&path)
+                                    && set_shared_clipboard_rgba8(
+                                        &self.clipboard_slot,
+                                        img.width,
+                                        img.height,
+                                        img.rgba8,
+                                    )
+                                {
+                                    self.new_doc_clipboard_dims = Some((img.width, img.height));
+                                    self.new_doc_clipboard_label = Some(img.source_label);
+                                }
+                                false
+                            }
+                            _ => false,
+                        }
+                    } else {
+                        false
+                    };
+                    if !pasted_via_url {
+                        self.pending_new_doc_bg = self.new_doc_bg;
+                        if self.new_doc_paste_clipboard
+                            && let Some((cw, ch)) = self.new_doc_clipboard_dims
+                        {
+                            self.pending_paste_after_new_doc = Some((
+                                "Pasted Layer".to_owned(),
+                                cw,
+                                ch,
+                                self.new_doc_clipboard_label.clone(),
+                            ));
+                        }
+                        all_intents.push(EditorUiIntent::Command(EditorCommand::NewDocument {
+                            title,
+                            width: self.new_doc_width,
+                            height: self.new_doc_height,
+                        }));
+                        self.fit_requested = true;
+                    }
                     self.new_doc_modal_open = false;
                 }
                 Some(DialogAction::Cancel) => {
@@ -1785,6 +2260,17 @@ impl eframe::App for EditorEguiApp {
                                 rgba: [r, g, b, 255],
                             },
                         ));
+                    }
+                    ColorPickerTarget::CanvasBackground => {
+                        all_intents.push(EditorUiIntent::Command(
+                            EditorCommand::SetCanvasBackground {
+                                color: Some([r, g, b]),
+                                visible: true,
+                            },
+                        ));
+                    }
+                    ColorPickerTarget::NewDocBackground => {
+                        self.new_doc_bg = Some([r, g, b]);
                     }
                 }
             }
@@ -2412,6 +2898,8 @@ fn main() -> ExitCode {
                 paste_options: None,
                 pending_paste_meta: None,
                 pending_paste_after_new_doc: None,
+                pending_new_doc_bg: None,
+                pending_url_fetch: None,
                 canvas_ctx_open: false,
                 canvas_ctx_anchor: Pos2::ZERO,
                 canvas_ctx_doc_px: None,
@@ -2428,6 +2916,11 @@ fn main() -> ExitCode {
                 new_doc_title: String::new(),
                 new_doc_width: 1920,
                 new_doc_height: 1080,
+                new_doc_bg: None,
+                new_doc_paste_clipboard: false,
+                new_doc_source_input: String::new(),
+                new_doc_clipboard_dims: None,
+                new_doc_clipboard_label: None,
                 rename_layer_modal_open: false,
                 rename_layer_id: None,
                 rename_layer_input: String::new(),

@@ -181,6 +181,10 @@ pub struct HistoryEntrySummary {
     pub is_current: bool,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct DocumentSummary {
     pub id: DocumentId,
@@ -191,6 +195,10 @@ pub struct DocumentSummary {
     pub save_path: Option<String>,
     pub width: u32,
     pub height: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canvas_background: Option<[u8; 3]>,
+    #[serde(default = "default_true")]
+    pub canvas_background_visible: bool,
     pub dirty: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_layer_id: Option<LayerId>,
@@ -446,6 +454,23 @@ pub enum EditorCommand {
         layer_id: LayerId,
         clipped: bool,
     },
+    /// Sets the pinned bottom canvas background fill (`None` = transparent, `Some([r, g, b])` = solid)
+    /// and its visibility toggle (`0` tile RAM).
+    SetCanvasBackground {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        color: Option<[u8; 3]>,
+        #[serde(default = "default_true")]
+        visible: bool,
+    },
+    /// Resizes the document canvas dimensions (e.g. expanding canvas to fit a pasted image).
+    ResizeCanvas {
+        width: u32,
+        height: u32,
+    },
+    /// Scales a raster layer proportionally to fit within the document canvas and centers it.
+    FitLayerToCanvas {
+        layer_id: LayerId,
+    },
     Undo,
     Redo,
     JumpHistory {
@@ -501,6 +526,9 @@ impl ProtocolCommand for EditorCommand {
             Self::RemoveLayerMask { .. } => "remove_layer_mask",
             Self::SetLayerMaskEnabled { .. } => "set_layer_mask_enabled",
             Self::SetLayerClipped { .. } => "set_layer_clipped",
+            Self::SetCanvasBackground { .. } => "set_canvas_background",
+            Self::ResizeCanvas { .. } => "resize_canvas",
+            Self::FitLayerToCanvas { .. } => "fit_layer_to_canvas",
             Self::Undo => "undo",
             Self::Redo => "redo",
             Self::JumpHistory { .. } => "jump_history",
@@ -613,6 +641,8 @@ mod tests {
                 save_path: Some("/tmp/demo/sample.ora".to_owned()),
                 width: 1920,
                 height: 1080,
+                canvas_background: None,
+                canvas_background_visible: true,
                 dirty: false,
                 active_layer_id: None,
                 selected_layer_ids: Vec::new(),

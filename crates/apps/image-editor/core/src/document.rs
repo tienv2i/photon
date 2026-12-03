@@ -219,6 +219,7 @@ pub struct EditorDocument {
     pub canvas_width: u32,
     pub canvas_height: u32,
     pub background: Option<[u8; 3]>,
+    pub background_visible: bool,
     pub structural_generation: u64,
     pub doc_revision: u64,
     pub saved_revision: Option<u64>,
@@ -266,6 +267,7 @@ impl EditorDocument {
             canvas_width,
             canvas_height,
             background: None,
+            background_visible: true,
             structural_generation: 1,
             doc_revision: 1,
             saved_revision: Some(1),
@@ -276,6 +278,15 @@ impl EditorDocument {
             dirty_tiles,
             history: DocumentHistory::new(base_history_label, undo_max_steps, undo_max_bytes),
             thumb_cache: HashMap::new(),
+        }
+    }
+
+    #[inline]
+    pub fn effective_background(&self) -> Option<[u8; 3]> {
+        if self.background_visible {
+            self.background
+        } else {
+            None
         }
     }
 
@@ -306,6 +317,8 @@ impl EditorDocument {
                 .map(|p| p.to_string_lossy().into_owned()),
             width: self.canvas_width,
             height: self.canvas_height,
+            canvas_background: self.background,
+            canvas_background_visible: self.background_visible,
             dirty: self.is_dirty(),
             active_layer_id: self.active_layer_id,
             selected_layer_ids: self.selected_layer_ids.clone(),
@@ -617,6 +630,66 @@ impl EditorDocument {
                     self.invalidate_layer_region(pos, prev_bounds);
                 }
             }
+            HistoryOp::SetCanvasBackground {
+                old_color,
+                old_visible,
+                new_color,
+                new_visible,
+            } => {
+                if forward {
+                    self.background = *new_color;
+                    self.background_visible = *new_visible;
+                } else {
+                    self.background = *old_color;
+                    self.background_visible = *old_visible;
+                }
+                self.dirty_tiles
+                    .mark_all_dirty(self.canvas_width, self.canvas_height);
+            }
+            HistoryOp::ResizeCanvas {
+                old_width,
+                old_height,
+                new_width,
+                new_height,
+            } => {
+                if forward {
+                    self.canvas_width = *new_width;
+                    self.canvas_height = *new_height;
+                } else {
+                    self.canvas_width = *old_width;
+                    self.canvas_height = *old_height;
+                }
+                self.structural_generation += 1;
+                self.dirty_tiles
+                    .mark_all_dirty(self.canvas_width, self.canvas_height);
+                for layer in &mut self.layers {
+                    layer.thumb_revision += 1;
+                }
+            }
+            HistoryOp::ReplaceLayerSurface {
+                layer_id,
+                old_surface,
+                old_offset_x,
+                old_offset_y,
+                new_surface,
+                new_offset_x,
+                new_offset_y,
+            } => {
+                if let Some(pos) = self.layers.iter().position(|l| l.meta.id == *layer_id) {
+                    let prev_bounds = self.layers[pos].canvas_bounds_px();
+                    if forward {
+                        self.layers[pos].content = LayerContent::Raster(new_surface.clone());
+                        self.layers[pos].meta.offset_x = *new_offset_x;
+                        self.layers[pos].meta.offset_y = *new_offset_y;
+                    } else {
+                        self.layers[pos].content = LayerContent::Raster(old_surface.clone());
+                        self.layers[pos].meta.offset_x = *old_offset_x;
+                        self.layers[pos].meta.offset_y = *old_offset_y;
+                    }
+                    self.layers[pos].thumb_revision += 1;
+                    self.invalidate_layer_region(pos, prev_bounds);
+                }
+            }
         }
         self.doc_revision += 1;
     }
@@ -651,7 +724,15 @@ impl EditorDocument {
 
     /// Composites a canvas sub-rect `[x0..x0+w, y0..y0+h]` using the deterministic CPU reference compositor.
     pub fn composite_rect(&self, x0: i32, y0: i32, w: u32, h: u32, out_rgba: &mut [u8]) {
-        composite_rect_layers(&self.layers, self.background, x0, y0, w, h, out_rgba);
+        composite_rect_layers(
+            &self.layers,
+            self.effective_background(),
+            x0,
+            y0,
+            w,
+            h,
+            out_rgba,
+        );
     }
 
     /// Creates a lightweight immutable snapshot for off-thread rendering.
@@ -661,7 +742,7 @@ impl EditorDocument {
             id: self.id,
             canvas_width: self.canvas_width,
             canvas_height: self.canvas_height,
-            background: self.background,
+            background: self.effective_background(),
             structural_generation: self.structural_generation,
             doc_revision: self.doc_revision,
             active_layer_id: self.active_layer_id,

@@ -209,6 +209,8 @@ struct LoadedLayerStack {
     path: PathBuf,
     width: u32,
     height: u32,
+    background: Option<[u8; 3]>,
+    background_visible: bool,
     layers: Vec<Layer>,
 }
 
@@ -404,13 +406,15 @@ impl EditorCore {
                 next_id += 1;
                 id
             };
-            let res = io::read_ora_document(&resolved, remaining_budget, &mut alloc)?;
+            let res = io::read_ora_document_full(&resolved, remaining_budget, &mut alloc)?;
             self.next_layer_id = next_id;
             return Ok(LoadedLayerStack {
                 path: resolved,
-                width: res.0,
-                height: res.1,
-                layers: res.2,
+                width: res.width,
+                height: res.height,
+                background: res.background,
+                background_visible: res.background_visible,
+                layers: res.layers,
             });
         }
 
@@ -429,6 +433,8 @@ impl EditorCore {
                 path: resolved,
                 width: res.0,
                 height: res.1,
+                background: None,
+                background_visible: true,
                 layers: res.2,
             });
         }
@@ -509,6 +515,8 @@ impl EditorCore {
             path: resolved,
             width: decoded.width,
             height: decoded.height,
+            background: None,
+            background_visible: true,
             layers: vec![layer],
         })
     }
@@ -624,7 +632,7 @@ impl EditorCore {
                 let doc_id = self.alloc_doc_id();
                 let title = file_name_or_untitled(&loaded.path);
                 let (max_steps, max_bytes) = self.undo_budgets();
-                let doc = EditorDocument::new(
+                let mut doc = EditorDocument::new(
                     doc_id,
                     title.clone(),
                     Some(loaded.path),
@@ -635,6 +643,12 @@ impl EditorCore {
                     max_steps,
                     max_bytes,
                 );
+                doc.background = loaded.background;
+                doc.background_visible = loaded.background_visible;
+                if doc.effective_background().is_some() {
+                    doc.dirty_tiles
+                        .mark_all_dirty(doc.canvas_width, doc.canvas_height);
+                }
                 if let Ok(mut store) = self.doc_store.write() {
                     store.documents.push(doc);
                 }
@@ -1365,6 +1379,104 @@ impl EditorCore {
                     Err((c, m)) => self.err_response(&env, c, m),
                 }
             }
+            EditorCommand::SetCanvasBackground { color, visible } => {
+                let res = self.with_active_doc_mut(|doc| {
+                    if doc.background == color && doc.background_visible == visible {
+                        return Ok(());
+                    }
+                    let label = match (color, visible) {
+                        (_, false) | (None, true) => "Set Background Transparent".to_owned(),
+                        (Some([r, g, b]), true) => {
+                            format!("Set Background #{r:02X}{g:02X}{b:02X}")
+                        }
+                    };
+                    let op = HistoryOp::SetCanvasBackground {
+                        old_color: doc.background,
+                        old_visible: doc.background_visible,
+                        new_color: color,
+                        new_visible: visible,
+                    };
+                    doc.apply_history_op(&op, true);
+                    doc.push_history(HistoryRecord::new(label, op, None));
+                    Ok(())
+                });
+                match res {
+                    Ok(()) => self.ok_response(&env),
+                    Err((c, m)) => self.err_response(&env, c, m),
+                }
+            }
+            EditorCommand::ResizeCanvas { width, height } => {
+                let new_w = width.clamp(16, 16_384);
+                let new_h = height.clamp(16, 16_384);
+                let res = self.with_active_doc_mut(|doc| {
+                    if doc.canvas_width == new_w && doc.canvas_height == new_h {
+                        return Ok(());
+                    }
+                    let op = HistoryOp::ResizeCanvas {
+                        old_width: doc.canvas_width,
+                        old_height: doc.canvas_height,
+                        new_width: new_w,
+                        new_height: new_h,
+                    };
+                    doc.apply_history_op(&op, true);
+                    doc.push_history(HistoryRecord::new(
+                        format!("Resize Canvas {new_w}×{new_h}"),
+                        op,
+                        None,
+                    ));
+                    Ok(())
+                });
+                match res {
+                    Ok(()) => self.ok_response(&env),
+                    Err((c, m)) => self.err_response(&env, c, m),
+                }
+            }
+            EditorCommand::FitLayerToCanvas { layer_id } => {
+                let res = self.with_active_doc_mut(|doc| {
+                    let Some(layer) = doc.layers.iter().find(|l| l.meta.id == layer_id) else {
+                        return Err(("layer_not_found", "layer not found".to_owned()));
+                    };
+                    if layer.meta.locked {
+                        return Err(("layer_locked", "layer is locked".to_owned()));
+                    }
+                    let Some(surf) = layer.raster_surface() else {
+                        return Err(("unsupported_layer_kind", "not a raster layer".to_owned()));
+                    };
+                    let Some((_bx0, _by0, src_w, src_h, src_rgba)) = surf.to_bounded_rgba8() else {
+                        return Ok(());
+                    };
+                    let cw = doc.canvas_width.max(1);
+                    let ch = doc.canvas_height.max(1);
+                    let scale =
+                        (f64::from(cw) / f64::from(src_w)).min(f64::from(ch) / f64::from(src_h));
+                    let dst_w = ((f64::from(src_w) * scale).round() as u32).clamp(1, cw);
+                    let dst_h = ((f64::from(src_h) * scale).round() as u32).clamp(1, ch);
+                    let resized = resize_rgba8_bilinear(&src_rgba, src_w, src_h, dst_w, dst_h);
+                    let new_surface = TiledSurface::from_rgba8(dst_w, dst_h, &resized);
+                    let new_offset_x = (cw as i32 - dst_w as i32) / 2;
+                    let new_offset_y = (ch as i32 - dst_h as i32) / 2;
+                    let old_surface = surf.clone();
+                    let old_offset_x = layer.meta.offset_x;
+                    let old_offset_y = layer.meta.offset_y;
+                    let label = format!("Fit '{}' to Canvas", layer.meta.name);
+                    let op = HistoryOp::ReplaceLayerSurface {
+                        layer_id,
+                        old_surface,
+                        old_offset_x,
+                        old_offset_y,
+                        new_surface,
+                        new_offset_x,
+                        new_offset_y,
+                    };
+                    doc.apply_history_op(&op, true);
+                    doc.push_history(HistoryRecord::new(label, op, None));
+                    Ok(())
+                });
+                match res {
+                    Ok(()) => self.ok_response(&env),
+                    Err((c, m)) => self.err_response(&env, c, m),
+                }
+            }
             EditorCommand::Undo => {
                 let res = self.with_active_doc_mut(|doc| {
                     let Some(rec) = doc.history.step_undo() else {
@@ -1526,4 +1638,69 @@ impl AppCore for EditorCore {
     }
 
     fn handle_custom(&mut self, _msg: Self::Custom, _ctx: &RuntimeContext<Self>) {}
+}
+
+/// Premultiplied-alpha-safe bilinear resize for straight RGBA8 buffers (used by `FitLayerToCanvas`).
+fn resize_rgba8_bilinear(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Vec<u8> {
+    if src_w == dst_w && src_h == dst_h {
+        return src.to_vec();
+    }
+    let sw = src_w.max(1) as usize;
+    let sh = src_h.max(1) as usize;
+    let dw = dst_w.max(1) as usize;
+    let dh = dst_h.max(1) as usize;
+    let mut out = vec![0u8; dw * dh * 4];
+
+    let scale_x = (sw as f64) / (dw as f64);
+    let scale_y = (sh as f64) / (dh as f64);
+    let max_sx = (sw - 1) as f64;
+    let max_sy = (sh - 1) as f64;
+
+    for y in 0..dh {
+        let fy = (((y as f64) + 0.5) * scale_y - 0.5).clamp(0.0, max_sy);
+        let y0 = fy.floor() as usize;
+        let y1 = (y0 + 1).min(sh - 1);
+        let wy = (fy - (y0 as f64)) as f32;
+        let iwy = 1.0 - wy;
+
+        for x in 0..dw {
+            let fx = (((x as f64) + 0.5) * scale_x - 0.5).clamp(0.0, max_sx);
+            let x0 = fx.floor() as usize;
+            let x1 = (x0 + 1).min(sw - 1);
+            let wx = (fx - (x0 as f64)) as f32;
+            let iwx = 1.0 - wx;
+
+            let w00 = iwx * iwy;
+            let w10 = wx * iwy;
+            let w01 = iwx * wy;
+            let w11 = wx * wy;
+
+            let i00 = (y0 * sw + x0) * 4;
+            let i10 = (y0 * sw + x1) * 4;
+            let i01 = (y1 * sw + x0) * 4;
+            let i11 = (y1 * sw + x1) * 4;
+
+            let a00 = f32::from(src[i00 + 3]) * w00;
+            let a10 = f32::from(src[i10 + 3]) * w10;
+            let a01 = f32::from(src[i01 + 3]) * w01;
+            let a11 = f32::from(src[i11 + 3]) * w11;
+            let a_sum = a00 + a10 + a01 + a11;
+
+            let dst = (y * dw + x) * 4;
+            if a_sum <= 1e-4 {
+                continue;
+            }
+            let inv_a = 1.0 / a_sum;
+            for c in 0..3 {
+                let v = (f32::from(src[i00 + c]) * a00
+                    + f32::from(src[i10 + c]) * a10
+                    + f32::from(src[i01 + c]) * a01
+                    + f32::from(src[i11 + c]) * a11)
+                    * inv_a;
+                out[dst + c] = v.round().clamp(0.0, 255.0) as u8;
+            }
+            out[dst + 3] = a_sum.round().clamp(0.0, 255.0) as u8;
+        }
+    }
+    out
 }

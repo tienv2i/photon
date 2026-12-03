@@ -93,6 +93,27 @@ pub enum HistoryOp {
         layer_id: LayerId,
         tiles: Vec<(TileCoord, Option<TileEntry>, Option<TileEntry>)>,
     },
+    SetCanvasBackground {
+        old_color: Option<[u8; 3]>,
+        old_visible: bool,
+        new_color: Option<[u8; 3]>,
+        new_visible: bool,
+    },
+    ResizeCanvas {
+        old_width: u32,
+        old_height: u32,
+        new_width: u32,
+        new_height: u32,
+    },
+    ReplaceLayerSurface {
+        layer_id: LayerId,
+        old_surface: crate::tile::TiledSurface,
+        old_offset_x: i32,
+        old_offset_y: i32,
+        new_surface: crate::tile::TiledSurface,
+        new_offset_x: i32,
+        new_offset_y: i32,
+    },
 }
 
 impl HistoryOp {
@@ -142,6 +163,11 @@ impl HistoryOp {
                 }
                 total
             }
+            Self::ReplaceLayerSurface {
+                old_surface,
+                new_surface,
+                ..
+            } => 96 + (old_surface.tile_count() + new_surface.tile_count()) * CPU_TILE_RGBA_BYTES,
             _ => 128,
         }
     }
@@ -207,6 +233,19 @@ impl HistoryOp {
             Self::TilePixelDelta { tiles, .. } => {
                 for (_, before, after) in tiles {
                     for e in [before.as_ref(), after.as_ref()].into_iter().flatten() {
+                        if seen_rgba.insert(e.ptr_id()) {
+                            bytes += CPU_TILE_RGBA_BYTES as u64;
+                        }
+                    }
+                }
+            }
+            Self::ReplaceLayerSurface {
+                old_surface,
+                new_surface,
+                ..
+            } => {
+                for surf in [old_surface, new_surface] {
+                    for e in surf.tiles().values() {
                         if seen_rgba.insert(e.ptr_id()) {
                             bytes += CPU_TILE_RGBA_BYTES as u64;
                         }

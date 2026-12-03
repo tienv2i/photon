@@ -40,6 +40,8 @@ pub enum EditorMenuKind {
 pub enum ColorPickerTarget {
     Foreground,
     Background,
+    CanvasBackground,
+    NewDocBackground,
 }
 
 #[derive(Debug, Clone)]
@@ -50,6 +52,7 @@ pub struct PasteOptionsState {
     pub width: u32,
     pub height: u32,
     pub paste_cursor_offset: Option<[i32; 2]>,
+    pub source_label: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -73,6 +76,7 @@ pub enum EditorUiIntent {
     CutLayerRequested,
     PasteClipboardRequested { at_doc_pos: Option<[i32; 2]> },
     NewDocumentFromClipboardRequested,
+    ExpandCanvasToFitLayer { layer_id: LayerId },
     DismissPasteOptions,
     OpenInViewerRequested,
     RevealInManagerRequested,

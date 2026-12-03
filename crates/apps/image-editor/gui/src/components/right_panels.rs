@@ -451,9 +451,14 @@ fn render_tool_options_body(
                         }
                     });
                 });
+                let src_suffix = po
+                    .source_label
+                    .as_deref()
+                    .map(|s| format!(" · {s}"))
+                    .unwrap_or_default();
                 ui.label(
                     egui::RichText::new(format!(
-                        "{} · {} × {} px",
+                        "{} · {} × {} px{src_suffix}",
                         po.layer_name, po.width, po.height
                     ))
                     .size(DesignTokens::TEXT_CAPTION)
@@ -493,6 +498,23 @@ fn render_tool_options_body(
                             offset_y: cy - (po.height as i32) / 2,
                             gesture_id: None,
                         }));
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add_enabled(!layer_locked, egui::Button::new("Fit to Canvas"))
+                        .clicked()
+                    {
+                        intents.push(EditorUiIntent::Command(EditorCommand::FitLayerToCanvas {
+                            layer_id: po.layer_id,
+                        }));
+                    }
+                    if (po.width > doc.width || po.height > doc.height)
+                        && ui.button("Expand Canvas").clicked()
+                    {
+                        intents.push(EditorUiIntent::ExpandCanvasToFitLayer {
+                            layer_id: po.layer_id,
+                        });
                     }
                 });
                 ui.horizontal_wrapped(|ui| {
@@ -606,12 +628,11 @@ fn render_tool_options_body(
     sidebar_spring(ui);
 }
 
-/// Height of the trailing divider + control row so the spring can leave exactly that much room
-/// and pin the controls to the bottom of the panel without changing the controls themselves.
+/// Height of the pinned Canvas Background row + trailing divider + control row so the spring
+/// leaves exact room and keeps both the Background row and bottom controls pinned cleanly.
 fn layer_controls_reserve(ui: &Ui) -> f32 {
-    // 3 item spacings + gap(6) + separator(6) + gap(4) + control row + 4pt DPI/frame cushion
-    // so `controls.bottom() <= panel.bottom() - 8.0` holds cleanly at 1.25x DPI.
-    6.0 + 6.0 + 4.0 + 4.0 + 3.0 * ui.spacing().item_spacing.y + TOOLBAR_BTN_SIZE
+    // Background row (34pt) + divider (10pt) + control row (TOOLBAR_BTN_SIZE) + spacers + 4pt DPI cushion
+    34.0 + 10.0 + 6.0 + 6.0 + 4.0 + 4.0 + 4.0 * ui.spacing().item_spacing.y + TOOLBAR_BTN_SIZE
 }
 
 fn render_layers_body(
@@ -924,9 +945,129 @@ fn render_layers_body(
         }));
     }
 
-    // Slack between the layer list and the control row: the list keeps its size, the controls
-    // stay pinned to the bottom of the docked panel, and only this gap stretches.
+    // Slack between the layer list and the pinned Canvas Background + control row.
     sidebar_spring_reserving(ui, layer_controls_reserve(ui));
+
+    ui.add_space(4.0);
+    ui.separator();
+    ui.add_space(4.0);
+
+    // Pinned Canvas Background row (fixed at bottom of Layers panel; 0 tile RAM, non-reorderable)
+    Frame::NONE
+        .fill(pal.bg_elevated)
+        .corner_radius(CornerRadius::same(DesignTokens::RADIUS_SM))
+        .stroke(Stroke::new(1.0, pal.border))
+        .inner_margin(Margin::symmetric(6, 4))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let bg_vis = doc.canvas_background_visible;
+                let bg_color = doc.canvas_background;
+                let eye_icon = if bg_vis { Icon::Eye } else { Icon::EyeOff };
+                let (vr, vresp) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::click());
+                paint_icon(
+                    ui.painter(),
+                    vr,
+                    eye_icon,
+                    if bg_vis {
+                        pal.text_primary
+                    } else {
+                        pal.text_muted
+                    },
+                );
+                if vresp
+                    .on_hover_text("Toggle background visibility")
+                    .clicked()
+                {
+                    intents.push(EditorUiIntent::Command(
+                        EditorCommand::SetCanvasBackground {
+                            color: bg_color,
+                            visible: !bg_vis,
+                        },
+                    ));
+                }
+
+                // 24×24 preview swatch (checkerboard when transparent or hidden; solid RGB when active)
+                let (swatch_r, _) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
+                paint_alpha_checkerboard(ui.painter(), swatch_r, 4.0);
+                if bg_vis && let Some([r, g, b]) = bg_color {
+                    ui.painter().rect_filled(
+                        swatch_r,
+                        CornerRadius::same(2),
+                        egui::Color32::from_rgb(r, g, b),
+                    );
+                }
+                ui.painter().rect_stroke(
+                    swatch_r,
+                    CornerRadius::same(2),
+                    Stroke::new(1.0, pal.border_strong),
+                    egui::StrokeKind::Middle,
+                );
+
+                ui.label(
+                    egui::RichText::new("Background")
+                        .size(DesignTokens::TEXT_CONTROL)
+                        .color(if bg_vis {
+                            pal.text_primary
+                        } else {
+                            pal.text_muted
+                        }),
+                );
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let selected_label = match bg_color {
+                        None => "Transparent".to_owned(),
+                        Some([255, 255, 255]) => "White".to_owned(),
+                        Some([0, 0, 0]) => "Black".to_owned(),
+                        Some([r, g, b]) => format!("#{r:02X}{g:02X}{b:02X}"),
+                    };
+                    egui::ComboBox::from_id_salt(("canvas-bg-combo", doc.id.0))
+                        .width(96.0)
+                        .selected_text(selected_label)
+                        .show_ui(ui, |ui| {
+                            if ui
+                                .selectable_label(bg_color.is_none(), "Transparent")
+                                .clicked()
+                            {
+                                intents.push(EditorUiIntent::Command(
+                                    EditorCommand::SetCanvasBackground {
+                                        color: None,
+                                        visible: true,
+                                    },
+                                ));
+                            }
+                            if ui
+                                .selectable_label(bg_color == Some([255, 255, 255]), "White")
+                                .clicked()
+                            {
+                                intents.push(EditorUiIntent::Command(
+                                    EditorCommand::SetCanvasBackground {
+                                        color: Some([255, 255, 255]),
+                                        visible: true,
+                                    },
+                                ));
+                            }
+                            if ui
+                                .selectable_label(bg_color == Some([0, 0, 0]), "Black")
+                                .clicked()
+                            {
+                                intents.push(EditorUiIntent::Command(
+                                    EditorCommand::SetCanvasBackground {
+                                        color: Some([0, 0, 0]),
+                                        visible: true,
+                                    },
+                                ));
+                            }
+                            if ui.selectable_label(false, "Custom…").clicked() {
+                                intents.push(EditorUiIntent::OpenColorPicker(
+                                    super::ColorPickerTarget::CanvasBackground,
+                                ));
+                            }
+                        });
+                });
+            });
+        });
 
     ui.add_space(6.0);
     ui.separator();

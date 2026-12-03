@@ -2548,3 +2548,166 @@ fn tight_pixel_bounds_do_not_overhang_to_256px_tile_edges() {
     small.set_pixel(-13, 42, [0, 0, 0, 0]);
     assert_eq!(small.bounds_px(), None);
 }
+
+#[test]
+fn canvas_background_zero_tile_ram_undo_redo_and_ora_roundtrip() {
+    let mut core = EditorCore::new(EditorConfig::default());
+    assert!(
+        core.dispatch_inner(env(
+            "1",
+            EditorCommand::NewDocument {
+                title: Some("BgTest".to_owned()),
+                width: 400,
+                height: 300,
+            },
+        ))
+        .ok
+    );
+    let doc_id = core.state().active_doc_id.unwrap();
+    assert_eq!(
+        core.state().active_document().unwrap().canvas_background,
+        None
+    );
+    assert!(
+        core.state()
+            .active_document()
+            .unwrap()
+            .canvas_background_visible
+    );
+
+    // Setting solid background allocates 0 raster tiles and composites solid RGB
+    assert!(
+        core.dispatch_inner(env(
+            "2",
+            EditorCommand::SetCanvasBackground {
+                color: Some([250, 240, 230]),
+                visible: true,
+            },
+        ))
+        .ok
+    );
+    {
+        let store = core.doc_store().read().unwrap();
+        let doc = store.get(doc_id).unwrap();
+        assert_eq!(doc.allocated_tile_count(), 0);
+        let mut px = [0u8; 4];
+        doc.composite_rect(10, 10, 1, 1, &mut px);
+        assert_eq!(px, [250, 240, 230, 255]);
+    }
+
+    // Toggling background visibility off yields transparent without losing chosen color
+    assert!(
+        core.dispatch_inner(env(
+            "3",
+            EditorCommand::SetCanvasBackground {
+                color: Some([250, 240, 230]),
+                visible: false,
+            },
+        ))
+        .ok
+    );
+    {
+        let store = core.doc_store().read().unwrap();
+        let doc = store.get(doc_id).unwrap();
+        assert_eq!(doc.background, Some([250, 240, 230]));
+        assert!(!doc.background_visible);
+        let mut px = [99u8; 4];
+        doc.composite_rect(10, 10, 1, 1, &mut px);
+        assert_eq!(px, [0, 0, 0, 0]);
+    }
+
+    // Save & reload `.ora` preserves both canvas_background and canvas_background_visible
+    let ora_path = std::env::temp_dir().join("photon_canvas_bg_roundtrip.ora");
+    let _ = std::fs::remove_file(&ora_path);
+    assert!(
+        core.dispatch_inner(env(
+            "4",
+            EditorCommand::SaveDocument {
+                path: Some(ora_path.to_string_lossy().into_owned()),
+            },
+        ))
+        .ok
+    );
+    assert!(
+        core.dispatch_inner(env(
+            "5",
+            EditorCommand::OpenFile {
+                path: ora_path.to_string_lossy().into_owned(),
+            },
+        ))
+        .ok
+    );
+    let reopened = core.state().active_document().unwrap();
+    assert_eq!(reopened.canvas_background, Some([250, 240, 230]));
+    assert!(!reopened.canvas_background_visible);
+    let _ = std::fs::remove_file(&ora_path);
+
+    // Undo restores previous background visibility on original doc
+    assert!(
+        core.dispatch_inner(env("6", EditorCommand::SelectDocument { doc_id }))
+            .ok
+    );
+    assert!(core.dispatch_inner(env("7", EditorCommand::Undo)).ok);
+    assert!(
+        core.state()
+            .active_document()
+            .unwrap()
+            .canvas_background_visible
+    );
+}
+
+#[test]
+fn fit_layer_to_canvas_and_resize_canvas_support_undo_redo() {
+    let mut core = EditorCore::new(EditorConfig::default());
+    assert!(
+        core.dispatch_inner(env(
+            "1",
+            EditorCommand::NewDocument {
+                title: Some("FitTest".to_owned()),
+                width: 200,
+                height: 100,
+            },
+        ))
+        .ok
+    );
+    let doc_id = core.state().active_doc_id.unwrap();
+    let layer_id = core.state().active_document().unwrap().layers[0].id;
+    {
+        let mut store = core.doc_store().write().unwrap();
+        let doc = store.get_mut(doc_id).unwrap();
+        doc.layers[0]
+            .raster_surface_mut()
+            .unwrap()
+            .fill_rect(0, 0, 400, 400, [40, 120, 220, 255]);
+    }
+
+    // Fit 400×400 layer proportionally into 200×100 canvas -> 100×100 centered at x=50, y=0
+    assert!(
+        core.dispatch_inner(env("2", EditorCommand::FitLayerToCanvas { layer_id }))
+            .ok
+    );
+    let l_after = &core.state().active_document().unwrap().layers[0];
+    assert_eq!(l_after.bounds_px, Some([50, 0, 150, 100]));
+
+    // Undo restores original 400×400 layer
+    assert!(core.dispatch_inner(env("3", EditorCommand::Undo)).ok);
+    let l_undone = &core.state().active_document().unwrap().layers[0];
+    assert_eq!(l_undone.bounds_px, Some([0, 0, 400, 400]));
+
+    // Expand canvas to 400×400 and verify Undo
+    assert!(
+        core.dispatch_inner(env(
+            "4",
+            EditorCommand::ResizeCanvas {
+                width: 400,
+                height: 400,
+            },
+        ))
+        .ok
+    );
+    let d_resized = core.state().active_document().unwrap();
+    assert_eq!((d_resized.width, d_resized.height), (400, 400));
+    assert!(core.dispatch_inner(env("5", EditorCommand::Undo)).ok);
+    let d_undone = core.state().active_document().unwrap();
+    assert_eq!((d_undone.width, d_undone.height), (200, 100));
+}

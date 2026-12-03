@@ -3792,6 +3792,7 @@ mod tests {
                     width: 100,
                     height: 50,
                     resample: ViewerResample::Nearest,
+                    pad_rgba: None,
                 }],
                 include_view_transform: true,
                 include_color_adjust: true,

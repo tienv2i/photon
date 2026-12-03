@@ -85,6 +85,13 @@ pub enum EditTransform {
         height: u32,
         resample: EditResample,
     },
+    /// Aspect-preserving resize centered inside `width × height` with `fill_rgba` margin fill.
+    ResizePad {
+        width: u32,
+        height: u32,
+        resample: EditResample,
+        fill_rgba: [u8; 4],
+    },
 }
 
 impl EditTransform {
@@ -106,6 +113,21 @@ impl EditTransform {
                 resample,
             } => format!(
                 "resize:{width}x{height}@{}",
+                match resample {
+                    EditResample::Nearest => "nearest",
+                    EditResample::Triangle => "bilinear",
+                    EditResample::CatmullRom => "bicubic",
+                    EditResample::Gaussian => "gaussian",
+                    EditResample::Lanczos3 => "lanczos",
+                }
+            ),
+            Self::ResizePad {
+                width,
+                height,
+                resample,
+                fill_rgba: [r, g, b, a],
+            } => format!(
+                "resize_pad:{width}x{height}@{}#{r:02x}{g:02x}{b:02x}{a:02x}",
                 match resample {
                     EditResample::Nearest => "nearest",
                     EditResample::Triangle => "bilinear",
@@ -139,6 +161,7 @@ impl EditTransform {
                 height * 100.0
             ),
             Self::Resize { width, height, .. } => format!("Resize {width}×{height}"),
+            Self::ResizePad { width, height, .. } => format!("Resize Pad {width}×{height}"),
         }
     }
 
@@ -198,6 +221,21 @@ impl EditTransform {
                     width,
                     height,
                     resample,
+                })
+            }
+            Self::ResizePad {
+                width,
+                height,
+                resample,
+                fill_rgba,
+            } => {
+                let width = width.clamp(MIN_RESIZE_EDGE_PX, MAX_RESIZE_EDGE_PX);
+                let height = height.clamp(MIN_RESIZE_EDGE_PX, MAX_RESIZE_EDGE_PX);
+                Some(Self::ResizePad {
+                    width,
+                    height,
+                    resample,
+                    fill_rgba,
                 })
             }
         }
@@ -265,6 +303,12 @@ pub fn apply_edits(
                 height,
                 resample,
             } => resize_rgba8(&image, width, height, resample),
+            EditTransform::ResizePad {
+                width,
+                height,
+                resample,
+                fill_rgba,
+            } => resize_rgba8_pad(&image, width, height, resample, fill_rgba),
         };
     }
 
@@ -336,6 +380,321 @@ pub fn resize_rgba8(
     let width = width.clamp(MIN_RESIZE_EDGE_PX, MAX_RESIZE_EDGE_PX);
     let height = height.clamp(MIN_RESIZE_EDGE_PX, MAX_RESIZE_EDGE_PX);
     imageops::resize(image, width, height, resample.filter())
+}
+
+/// 9-point anchor used for anchor-based cropping.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CropAnchor {
+    TopLeft,
+    TopCenter,
+    TopRight,
+    MiddleLeft,
+    #[default]
+    Center,
+    MiddleRight,
+    BottomLeft,
+    BottomCenter,
+    BottomRight,
+}
+
+impl CropAnchor {
+    pub const ALL: [Self; 9] = [
+        Self::TopLeft,
+        Self::TopCenter,
+        Self::TopRight,
+        Self::MiddleLeft,
+        Self::Center,
+        Self::MiddleRight,
+        Self::BottomLeft,
+        Self::BottomCenter,
+        Self::BottomRight,
+    ];
+
+    /// Resolve top-left pixel origin `(x, y)` for cropping a `crop_w × crop_h` box out of
+    /// `src_w × src_h`.
+    pub fn resolve_origin(self, src_w: u32, src_h: u32, crop_w: u32, crop_h: u32) -> (u32, u32) {
+        let cw = crop_w.min(src_w);
+        let ch = crop_h.min(src_h);
+        let max_x = src_w.saturating_sub(cw);
+        let max_y = src_h.saturating_sub(ch);
+        let x = match self {
+            Self::TopLeft | Self::MiddleLeft | Self::BottomLeft => 0,
+            Self::TopCenter | Self::Center | Self::BottomCenter => max_x / 2,
+            Self::TopRight | Self::MiddleRight | Self::BottomRight => max_x,
+        };
+        let y = match self {
+            Self::TopLeft | Self::TopCenter | Self::TopRight => 0,
+            Self::MiddleLeft | Self::Center | Self::MiddleRight => max_y / 2,
+            Self::BottomLeft | Self::BottomCenter | Self::BottomRight => max_y,
+        };
+        (x, y)
+    }
+}
+
+/// Crop an explicit pixel rectangle `(x, y, width, height)` out of `image`.
+///
+/// Returns `Err` when `(x, y)` lies outside `image` or when `width`/`height` is zero.
+pub fn crop_rgba8_pixels(
+    image: &RgbaImage,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+) -> Result<RgbaImage, String> {
+    let (src_w, src_h) = (image.width(), image.height());
+    if width == 0 || height == 0 {
+        return Err("crop dimensions must be >= 1 px".to_owned());
+    }
+    if x >= src_w || y >= src_h {
+        return Err(format!(
+            "crop origin ({x}, {y}) is outside image bounds ({src_w}×{src_h})"
+        ));
+    }
+    let cw = width.min(src_w.saturating_sub(x)).max(MIN_EDIT_EDGE_PX);
+    let ch = height.min(src_h.saturating_sub(y)).max(MIN_EDIT_EDGE_PX);
+    Ok(imageops::crop_imm(image, x, y, cw, ch).to_image())
+}
+
+/// Crop `width × height` pixels positioned by a 9-point [`CropAnchor`] inside `image`.
+pub fn crop_rgba8_anchor(
+    image: &RgbaImage,
+    anchor: CropAnchor,
+    width: u32,
+    height: u32,
+) -> Result<RgbaImage, String> {
+    if width == 0 || height == 0 {
+        return Err("crop dimensions must be >= 1 px".to_owned());
+    }
+    let (src_w, src_h) = (image.width(), image.height());
+    let cw = width.min(src_w).max(MIN_EDIT_EDGE_PX);
+    let ch = height.min(src_h).max(MIN_EDIT_EDGE_PX);
+    let (x, y) = anchor.resolve_origin(src_w, src_h, cw, ch);
+    Ok(imageops::crop_imm(image, x, y, cw, ch).to_image())
+}
+
+fn rgba8_buf_to_image(rgba8: &[u8], width: u32, height: u32) -> Result<RgbaImage, String> {
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| "image dimensions overflow usize".to_owned())?;
+    if rgba8.len() != expected {
+        return Err(format!(
+            "rgba8 buffer is {} bytes but {width}x{height} needs {expected}",
+            rgba8.len()
+        ));
+    }
+    RgbaImage::from_raw(width.max(1), height.max(1), rgba8.to_vec())
+        .ok_or_else(|| "rgba8 buffer does not match its dimensions".to_owned())
+}
+
+pub fn crop_rgba8_pixels_buffer(
+    rgba8: &[u8],
+    src_width: u32,
+    src_height: u32,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+) -> Result<EditedRgba8, String> {
+    let img = rgba8_buf_to_image(rgba8, src_width, src_height)?;
+    let out = crop_rgba8_pixels(&img, x, y, width, height)?;
+    let (w, h) = out.dimensions();
+    Ok(EditedRgba8 {
+        width: w,
+        height: h,
+        rgba8: out.into_raw(),
+    })
+}
+
+pub fn crop_rgba8_anchor_buffer(
+    rgba8: &[u8],
+    src_width: u32,
+    src_height: u32,
+    anchor: CropAnchor,
+    width: u32,
+    height: u32,
+) -> Result<EditedRgba8, String> {
+    let img = rgba8_buf_to_image(rgba8, src_width, src_height)?;
+    let out = crop_rgba8_anchor(&img, anchor, width, height)?;
+    let (w, h) = out.dimensions();
+    Ok(EditedRgba8 {
+        width: w,
+        height: h,
+        rgba8: out.into_raw(),
+    })
+}
+
+pub fn resize_rgba8_fit_buffer(
+    rgba8: &[u8],
+    src_width: u32,
+    src_height: u32,
+    max_width: u32,
+    max_height: u32,
+    resample: EditResample,
+) -> Result<EditedRgba8, String> {
+    let img = rgba8_buf_to_image(rgba8, src_width, src_height)?;
+    let out = resize_rgba8_fit(&img, max_width, max_height, resample);
+    let (w, h) = out.dimensions();
+    Ok(EditedRgba8 {
+        width: w,
+        height: h,
+        rgba8: out.into_raw(),
+    })
+}
+
+pub fn resize_rgba8_pad_buffer(
+    rgba8: &[u8],
+    src_width: u32,
+    src_height: u32,
+    target_width: u32,
+    target_height: u32,
+    resample: EditResample,
+    fill_rgba: [u8; 4],
+) -> Result<EditedRgba8, String> {
+    let img = rgba8_buf_to_image(rgba8, src_width, src_height)?;
+    let out = resize_rgba8_pad(&img, target_width, target_height, resample, fill_rgba);
+    let (w, h) = out.dimensions();
+    Ok(EditedRgba8 {
+        width: w,
+        height: h,
+        rgba8: out.into_raw(),
+    })
+}
+
+/// Scale `image` uniformly to fit inside `max_width × max_height` while preserving aspect ratio.
+pub fn resize_rgba8_fit(
+    image: &RgbaImage,
+    max_width: u32,
+    max_height: u32,
+    resample: EditResample,
+) -> RgbaImage {
+    let max_w = max_width.clamp(MIN_RESIZE_EDGE_PX, MAX_RESIZE_EDGE_PX);
+    let max_h = max_height.clamp(MIN_RESIZE_EDGE_PX, MAX_RESIZE_EDGE_PX);
+    let (src_w, src_h) = (image.width().max(1), image.height().max(1));
+    let scale = (max_w as f64 / src_w as f64).min(max_h as f64 / src_h as f64);
+    let out_w = ((src_w as f64 * scale).round() as u32).clamp(1, max_w);
+    let out_h = ((src_h as f64 * scale).round() as u32).clamp(1, max_h);
+    imageops::resize(image, out_w, out_h, resample.filter())
+}
+
+/// Scale `image` uniformly to fit inside `target_width × target_height` **without distorting
+/// aspect ratio**, center it on an exact `target_width × target_height` canvas, and fill any
+/// remaining margins with `fill_rgba` (alpha-compositing semi-transparent edges cleanly).
+pub fn resize_rgba8_pad(
+    image: &RgbaImage,
+    target_width: u32,
+    target_height: u32,
+    resample: EditResample,
+    fill_rgba: [u8; 4],
+) -> RgbaImage {
+    let tw = target_width.clamp(MIN_RESIZE_EDGE_PX, MAX_RESIZE_EDGE_PX);
+    let th = target_height.clamp(MIN_RESIZE_EDGE_PX, MAX_RESIZE_EDGE_PX);
+    let fitted = resize_rgba8_fit(image, tw, th, resample);
+    let (fw, fh) = (fitted.width(), fitted.height());
+    let mut canvas = RgbaImage::from_pixel(tw, th, image::Rgba(fill_rgba));
+    let ox = ((tw.saturating_sub(fw)) / 2) as i64;
+    let oy = ((th.saturating_sub(fh)) / 2) as i64;
+    if fill_rgba[3] == 0 {
+        imageops::replace(&mut canvas, &fitted, ox, oy);
+    } else {
+        imageops::overlay(&mut canvas, &fitted, ox, oy);
+    }
+    canvas
+}
+
+/// Raster formats supported for safe decode → transform → re-encode batch write-back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WritableRasterFormat {
+    Png,
+    Jpeg,
+    Webp,
+    Bmp,
+    Tiff,
+    Tga,
+    Qoi,
+    Ico,
+    Pnm,
+    Hdr,
+    Exr,
+    Farbfeld,
+}
+
+impl WritableRasterFormat {
+    /// Canonical extension string accepted by [`crate::encode_image_rgba8_with_options`].
+    pub const fn encoder_ext(self) -> &'static str {
+        match self {
+            Self::Png => "png",
+            Self::Jpeg => "jpg",
+            Self::Webp => "webp",
+            Self::Bmp => "bmp",
+            Self::Tiff => "tiff",
+            Self::Tga => "tga",
+            Self::Qoi => "qoi",
+            Self::Ico => "ico",
+            Self::Pnm => "ppm",
+            Self::Hdr => "hdr",
+            Self::Exr => "exr",
+            Self::Farbfeld => "ff",
+        }
+    }
+
+    pub const fn supports_alpha(self) -> bool {
+        matches!(
+            self,
+            Self::Png
+                | Self::Webp
+                | Self::Tiff
+                | Self::Tga
+                | Self::Qoi
+                | Self::Ico
+                | Self::Exr
+                | Self::Farbfeld
+        )
+    }
+}
+
+/// Detect whether `path`'s extension is a writable raster format eligible for pixel batch ops.
+///
+/// Rejects containers (`.cbz`, `.zip`, `.pdf`), vector/layered/read-only formats (`.svg`, `.psd`,
+/// `.ora`, Camera RAW, `.heic`, `.avif`, `.jxl`), and `.gif` (animated/palette format).
+pub fn detect_writable_raster_format(path: &std::path::Path) -> Option<WritableRasterFormat> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => Some(WritableRasterFormat::Png),
+        "jpg" | "jpeg" | "jpe" => Some(WritableRasterFormat::Jpeg),
+        "webp" => Some(WritableRasterFormat::Webp),
+        "bmp" | "dib" => Some(WritableRasterFormat::Bmp),
+        "tif" | "tiff" => Some(WritableRasterFormat::Tiff),
+        "tga" => Some(WritableRasterFormat::Tga),
+        "qoi" => Some(WritableRasterFormat::Qoi),
+        "ico" => Some(WritableRasterFormat::Ico),
+        "pnm" | "ppm" | "pgm" | "pbm" | "pam" => Some(WritableRasterFormat::Pnm),
+        "hdr" => Some(WritableRasterFormat::Hdr),
+        "exr" => Some(WritableRasterFormat::Exr),
+        "ff" | "farbfeld" => Some(WritableRasterFormat::Farbfeld),
+        _ => None,
+    }
+}
+
+/// Fast header sniff to detect animated multi-frame WebP (`ANIM` chunk inside `RIFF....WEBP`).
+pub fn is_animated_webp_file(path: &std::path::Path) -> bool {
+    use std::io::Read;
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut buf = [0u8; 64];
+    let Ok(n) = f.read(&mut buf) else {
+        return false;
+    };
+    let slice = &buf[..n];
+    if slice.len() < 12 || &slice[0..4] != b"RIFF" || &slice[8..12] != b"WEBP" {
+        return false;
+    }
+    // Check VP8X animation flag (bit 1 of byte 20) or explicit `ANIM` chunk header.
+    if slice.len() >= 21 && &slice[12..16] == b"VP8X" && (slice[20] & 0x02) != 0 {
+        return true;
+    }
+    slice.windows(4).any(|w| w == b"ANIM")
 }
 
 impl EditTransform {
@@ -781,5 +1140,60 @@ mod tests {
         let (_, _, _, _, dw2, dh2) = PdfPageLayout::A4.resolve(500, 4000);
         assert!(dh2 <= ph);
         assert!((dw2 / dh2 - 500.0 / 4000.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn crop_pixels_and_all_nine_anchors_extract_exact_regions() {
+        let mut img = RgbaImage::new(10, 8);
+        for y in 0..8 {
+            for x in 0..10 {
+                img.put_pixel(x, y, image::Rgba([x as u8, y as u8, 0, 255]));
+            }
+        }
+        let px = crop_rgba8_pixels(&img, 3, 2, 4, 3).unwrap();
+        assert_eq!(px.dimensions(), (4, 3));
+        assert_eq!(px.get_pixel(0, 0).0, [3, 2, 0, 255]);
+        assert!(crop_rgba8_pixels(&img, 10, 0, 2, 2).is_err());
+
+        let tl = crop_rgba8_anchor(&img, CropAnchor::TopLeft, 4, 4).unwrap();
+        assert_eq!(tl.get_pixel(0, 0).0, [0, 0, 0, 255]);
+        let ctr = crop_rgba8_anchor(&img, CropAnchor::Center, 4, 4).unwrap();
+        assert_eq!(ctr.get_pixel(0, 0).0, [3, 2, 0, 255]);
+        let br = crop_rgba8_anchor(&img, CropAnchor::BottomRight, 4, 4).unwrap();
+        assert_eq!(br.get_pixel(0, 0).0, [6, 4, 0, 255]);
+    }
+
+    #[test]
+    fn resize_pad_preserves_aspect_and_fills_margins() {
+        let src = RgbaImage::from_pixel(20, 10, image::Rgba([200, 50, 20, 255]));
+        let padded = resize_rgba8_pad(&src, 20, 20, EditResample::Nearest, [10, 20, 30, 255]);
+        assert_eq!(padded.dimensions(), (20, 20));
+        // Top & bottom 5px bars are fill color; middle 10px band is source color.
+        assert_eq!(padded.get_pixel(10, 0).0, [10, 20, 30, 255]);
+        assert_eq!(padded.get_pixel(10, 19).0, [10, 20, 30, 255]);
+        assert_eq!(padded.get_pixel(10, 10).0, [200, 50, 20, 255]);
+    }
+
+    #[test]
+    fn writable_raster_format_filters_supported_vs_readonly() {
+        use std::path::Path;
+        assert_eq!(
+            detect_writable_raster_format(Path::new("a.png")),
+            Some(WritableRasterFormat::Png)
+        );
+        assert_eq!(
+            detect_writable_raster_format(Path::new("a.JPG")),
+            Some(WritableRasterFormat::Jpeg)
+        );
+        assert_eq!(
+            detect_writable_raster_format(Path::new("a.webp")),
+            Some(WritableRasterFormat::Webp)
+        );
+        assert_eq!(detect_writable_raster_format(Path::new("a.svg")), None);
+        assert_eq!(detect_writable_raster_format(Path::new("a.pdf")), None);
+        assert_eq!(detect_writable_raster_format(Path::new("a.cbz")), None);
+        assert_eq!(detect_writable_raster_format(Path::new("a.psd")), None);
+        assert_eq!(detect_writable_raster_format(Path::new("a.gif")), None);
+        assert_eq!(detect_writable_raster_format(Path::new("a.heic")), None);
     }
 }

@@ -16,8 +16,9 @@
 use comp_egui_kit::size_binding::SizeBindingNode;
 use comp_egui_kit::size_presets::{RATIO_PRESETS, fit_ratio_to_grid, lora_presets_for};
 use comp_egui_kit::{
-    ButtonVariant, DesignTokens, Icon, SegmentOption, SizeBinding, active_palette, button,
-    icon_button, section_heading, segmented_control_sized, width_height_ratio,
+    ButtonVariant, ColorPresetOption, DesignTokens, Icon, SegmentOption, SizeBinding,
+    active_palette, button, color_picker_dialog, icon_button, preset_color_dropdown,
+    section_heading, segmented_control_sized, width_height_ratio,
 };
 use comp_egui_viewport::{SemanticCollector, ViewportSemanticNode};
 use egui::{Align, RichText, Ui, Vec2};
@@ -115,6 +116,16 @@ impl CropDraft {
     }
 }
 
+/// Pad color preset choice for Viewer Quick Edit Resize (`Pad Fill` mode).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ResizePadColor {
+    Transparent,
+    White,
+    #[default]
+    Black,
+    Custom,
+}
+
 /// Staged resize values.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResizeDraft {
@@ -122,6 +133,11 @@ pub struct ResizeDraft {
     pub resample: ViewerResample,
     /// Which LoRA bucket table the preset strip is showing (`768` or `1024`).
     pub tier: u32,
+    /// When `true`, preserve aspect ratio inside target W×H and fill margins with `pad_color`.
+    pub pad_fill: bool,
+    pub pad_color: ResizePadColor,
+    pub pad_custom_rgb: [u8; 3],
+    pub pad_picker_open: bool,
 }
 
 impl Default for ResizeDraft {
@@ -130,17 +146,36 @@ impl Default for ResizeDraft {
             binding: SizeBinding::new(1, 1),
             resample: ViewerResample::Bicubic,
             tier: 1024,
+            pad_fill: false,
+            pad_color: ResizePadColor::Black,
+            pad_custom_rgb: [37, 99, 235],
+            pad_picker_open: false,
         }
     }
 }
 
 impl ResizeDraft {
+    pub fn effective_pad_rgba(&self) -> [u8; 4] {
+        match self.pad_color {
+            ResizePadColor::Transparent => [0, 0, 0, 0],
+            ResizePadColor::White => [255, 255, 255, 255],
+            ResizePadColor::Black => [0, 0, 0, 255],
+            ResizePadColor::Custom => [
+                self.pad_custom_rgb[0],
+                self.pad_custom_rgb[1],
+                self.pad_custom_rgb[2],
+                255,
+            ],
+        }
+    }
+
     fn op(&self, source: [u32; 2]) -> Option<ViewerEditOp> {
         let [w, h] = self.binding.pixel_size();
         ([w, h] != source).then_some(ViewerEditOp::Resize {
             width: w,
             height: h,
             resample: self.resample,
+            pad_rgba: self.pad_fill.then(|| self.effective_pad_rgba()),
         })
     }
 }
@@ -657,6 +692,111 @@ pub fn render_quick_edit_panel(
                 Some(cur_label.to_owned()),
             );
         });
+
+        ui.add_space(2.0);
+        quick_edit_row(ui, "Mode", |ui, ctrl_w| {
+            let mode_opts = [
+                SegmentOption {
+                    id: "exact",
+                    label: "Exact",
+                    icon: None,
+                    tooltip: "Resize directly to target W×H",
+                },
+                SegmentOption {
+                    id: "pad_fill",
+                    label: "Pad Fill",
+                    icon: None,
+                    tooltip: "Keep aspect ratio inside W×H and fill margins with color",
+                },
+            ];
+            let cur = usize::from(draft.resize.pad_fill);
+            let out =
+                segmented_control_sized(ui, &mode_opts, cur, ctrl_w, DesignTokens::CONTROL_HEIGHT);
+            if let Some(sel) = out.clicked_index {
+                draft.resize.pad_fill = sel == 1;
+            }
+            semantics.record_response(
+                "seg-qe-resize-mode",
+                "radiogroup",
+                "Resize Mode",
+                &out.response,
+                false,
+                Some(if draft.resize.pad_fill {
+                    "pad_fill".to_owned()
+                } else {
+                    "exact".to_owned()
+                }),
+            );
+        });
+
+        if draft.resize.pad_fill {
+            ui.add_space(2.0);
+            let presets = [
+                ColorPresetOption {
+                    label: "Transparent",
+                    swatch_rgb: None,
+                    is_checkerboard: true,
+                    is_custom: false,
+                },
+                ColorPresetOption {
+                    label: "White",
+                    swatch_rgb: Some([255, 255, 255]),
+                    is_checkerboard: false,
+                    is_custom: false,
+                },
+                ColorPresetOption {
+                    label: "Black",
+                    swatch_rgb: Some([0, 0, 0]),
+                    is_checkerboard: false,
+                    is_custom: false,
+                },
+                ColorPresetOption {
+                    label: "Custom…",
+                    swatch_rgb: Some(draft.resize.pad_custom_rgb),
+                    is_checkerboard: false,
+                    is_custom: true,
+                },
+            ];
+            let sel_idx = match draft.resize.pad_color {
+                ResizePadColor::Transparent => 0,
+                ResizePadColor::White => 1,
+                ResizePadColor::Black => 2,
+                ResizePadColor::Custom => 3,
+            };
+            quick_edit_row(ui, "Pad Color", |ui, ctrl_w| {
+                let dd = preset_color_dropdown(
+                    ui,
+                    "qe_resize_pad_color",
+                    &presets,
+                    sel_idx,
+                    draft.resize.pad_custom_rgb,
+                    ctrl_w,
+                );
+                if dd.open_custom_picker {
+                    draft.resize.pad_picker_open = true;
+                }
+                if let Some(new_idx) = dd.selected_index {
+                    draft.resize.pad_color = match new_idx {
+                        0 => ResizePadColor::Transparent,
+                        1 => ResizePadColor::White,
+                        2 => ResizePadColor::Black,
+                        _ => ResizePadColor::Custom,
+                    };
+                }
+            });
+        }
+
+        if draft.resize.pad_picker_open {
+            let picker = color_picker_dialog(
+                ui.ctx(),
+                "qe_resize_pad_color_picker",
+                &mut draft.resize.pad_picker_open,
+                &mut draft.resize.pad_custom_rgb,
+            );
+            if picker.applied {
+                draft.resize.pad_color = ResizePadColor::Custom;
+            }
+        }
 
         let resize_ops = draft.ops_for(EditTool::Resize, source);
         ui.horizontal(|ui| {

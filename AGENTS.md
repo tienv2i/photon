@@ -15,7 +15,7 @@
    - Lệnh CLI (`*ctl`) & MCP tools: [`docs/CLI.md`](docs/CLI.md)
    - Cấu hình, đường dẫn, biến môi trường: [`docs/CONFIG.md`](docs/CONFIG.md)
    - Lệnh wrapper, automation, quy trình kiểm chứng: [`README.dev.md`](README.dev.md)
-   - Kế hoạch / backlog: [`docs/plans/technical-debt-and-remaining-work.md`](docs/plans/technical-debt-and-remaining-work.md), [`docs/plans/architecture-settings-and-ux-polish-plan.md`](docs/plans/architecture-settings-and-ux-polish-plan.md) (kế hoạch cũ đã lưu ở `docs/archive/plans/`)
+   - Kế hoạch / backlog: [`docs/plans/technical-debt-and-remaining-work.md`](docs/plans/technical-debt-and-remaining-work.md) (các kế hoạch đã hoàn tất lưu tại `docs/archive/plans/`)
    - Lịch sử / trạng thái / benchmark: [`docs/STATE.md`](docs/STATE.md), [`docs/TEST-REPORT.md`](docs/TEST-REPORT.md), [`docs/WALKTHROUGH.md`](docs/WALKTHROUGH.md)
    - API L2 shared components: [`docs/COMPONENTS.md`](docs/COMPONENTS.md)
    - Quy tắc L1/L2: [`crates/framework/AGENTS.md`](crates/framework/AGENTS.md), [`crates/components/AGENTS.md`](crates/components/AGENTS.md)

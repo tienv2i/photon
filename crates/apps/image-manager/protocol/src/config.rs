@@ -3,7 +3,9 @@
 //! and separate from session-only GUI panel visibility.
 
 use fw_protocol::{CompanionAppMode, CompanionAppSpec, QuickSlotKind, sanitize_quick_actions};
-pub use fw_protocol::{ConfigAntiAliasingMode, ConfigFontChoice, ConfigThemeMode, IoModeSetting};
+pub use fw_protocol::{
+    ConfigAntiAliasingMode, ConfigFontChoice, ConfigThemeMode, IoModeSetting, StartupWindowMode,
+};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -264,6 +266,8 @@ pub struct ManagerBehaviorConfig {
     pub startup_folder_mode: StartupFolderMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_startup_folder: Option<String>,
+    #[serde(default)]
+    pub startup_sizing: StartupWindowMode,
     #[serde(default = "default_true")]
     pub remember_ui_state: bool,
     pub remember_last_folder: bool,
@@ -288,6 +292,7 @@ impl Default for ManagerBehaviorConfig {
             show_hidden: false,
             startup_folder_mode: StartupFolderMode::LastFolder,
             custom_startup_folder: None,
+            startup_sizing: StartupWindowMode::LastState,
             remember_ui_state: true,
             remember_last_folder: true,
             last_folder: None,

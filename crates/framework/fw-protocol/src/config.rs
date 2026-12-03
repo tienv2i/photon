@@ -57,6 +57,17 @@ pub enum ConfigAntiAliasingMode {
     HighQuality,
 }
 
+/// Startup window sizing behavior for workspace apps (Manager, Editor).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum StartupWindowMode {
+    /// Restore last window size and maximized state from `ui_state.json`.
+    #[default]
+    LastState,
+    /// Always open the window maximized.
+    Maximize,
+}
+
 /// Adaptive volume I/O policy mode shared by Viewer & Manager storage pipelines.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]

@@ -233,12 +233,14 @@ pub fn render_preview(job: &PreviewJob) -> Result<PreviewSlot, String> {
                 width,
                 height,
                 resample,
+                pad_rgba,
             } if width.max(height) > PREVIEW_MAX_EDGE => {
                 let scale = PREVIEW_MAX_EDGE as f32 / width.max(height) as f32;
                 ViewerEditOp::Resize {
                     width: ((width as f32 * scale).round() as u32).max(1),
                     height: ((height as f32 * scale).round() as u32).max(1),
                     resample,
+                    pad_rgba,
                 }
             }
             other => other,

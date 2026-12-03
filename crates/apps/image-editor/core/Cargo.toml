@@ -12,6 +12,7 @@ editor-protocol = { workspace = true }
 fw-protocol = { workspace = true }
 fw-runtime = { workspace = true }
 fw-storage = { workspace = true }
+rayon = { workspace = true }
 roxmltree = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

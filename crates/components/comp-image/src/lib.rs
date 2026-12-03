@@ -32,9 +32,12 @@ use thiserror::Error;
 pub use color_adjust::{ColorAdjustLut, ColorAdjustParams};
 pub use container::enumerate_container_entries;
 pub use edit::{
-    EditResample, EditTransform, EditedRgba8, MAX_PDF_EDGE_PX, MAX_RESIZE_EDGE_PX,
-    MIN_EDIT_EDGE_PX, MIN_RESIZE_EDGE_PX, PdfPage, PdfPageLayout, apply_edits,
-    crop_rgba8_normalized, encode_rgba8_pdf, resize_rgba8, resize_rgba8_buffer,
+    CropAnchor, EditResample, EditTransform, EditedRgba8, MAX_PDF_EDGE_PX, MAX_RESIZE_EDGE_PX,
+    MIN_EDIT_EDGE_PX, MIN_RESIZE_EDGE_PX, PdfPage, PdfPageLayout, WritableRasterFormat,
+    apply_edits, crop_rgba8_anchor, crop_rgba8_anchor_buffer, crop_rgba8_normalized,
+    crop_rgba8_pixels, crop_rgba8_pixels_buffer, detect_writable_raster_format, encode_rgba8_pdf,
+    is_animated_webp_file, resize_rgba8, resize_rgba8_buffer, resize_rgba8_fit,
+    resize_rgba8_fit_buffer, resize_rgba8_pad, resize_rgba8_pad_buffer,
 };
 pub use extended::{PsdLayerData, PsdStackData, decode_psd_stack, decode_psd_stack_bytes};
 pub use orientation::{

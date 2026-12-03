@@ -96,6 +96,18 @@ pub fn edit_op_to_l2(op: &ViewerEditOp) -> EditTransform {
             width,
             height,
             resample,
+            pad_rgba: Some(fill_rgba),
+        } => EditTransform::ResizePad {
+            width,
+            height,
+            resample: resample_to_l2(resample),
+            fill_rgba,
+        },
+        ViewerEditOp::Resize {
+            width,
+            height,
+            resample,
+            pad_rgba: None,
         } => EditTransform::Resize {
             width,
             height,
@@ -726,6 +738,7 @@ mod tests {
                     width: 64,
                     height: 48,
                     resample: ViewerResample::Bilinear,
+                    pad_rgba: None,
                 },
             ],
             include_view_transform: false,

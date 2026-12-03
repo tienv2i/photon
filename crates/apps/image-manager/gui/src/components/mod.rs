@@ -1,6 +1,8 @@
 //! App-local UI components specific to `photon-image-manager`.
 
+pub mod batch_dialogs;
 pub mod nav_and_filter_bar;
+pub mod plugin_action_dialog;
 pub mod settings_dialog;
 pub mod sidebars;
 pub mod status_bar;
@@ -8,13 +10,14 @@ pub mod top_bar;
 pub mod views;
 
 use egui::Pos2;
-use manager_protocol::ManagerCommand;
+use manager_protocol::{BatchActionKind, ManagerCommand};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ManagerMenuKind {
     File,
     Edit,
     View,
+    Actions,
     Window,
     Help,
     Sort,
@@ -44,6 +47,8 @@ pub enum ManagerUiIntent {
     DuplicateRequested(Vec<String>),
     TrashRequested(Vec<String>),
     DeletePermanentlyPrompt(Vec<String>),
+    OpenBatchDialog(BatchActionKind, Vec<String>),
+    PluginActionsMenuClicked(String),
     OpenInViewerRequested(String),
     EditInEditorRequested(String),
     OpenExternallyRequested(String),

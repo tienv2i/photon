@@ -18,7 +18,7 @@ use comp_dir_scan::browser::{ThumbSize, list_subdirectories, step_thumb_size};
 use comp_egui_kit::{
     ActiveFontInfo, ButtonVariant, ClipboardService, CompanionAppLaunchSpec, CompanionLaunchMode,
     DesignTokens, DialogAction, DialogFooterButton, DialogFooterSpec, DpiController,
-    FileFilterSpec, FontManager, FontSourcePolicy, Icon, OwnedPopupMenuEntry,
+    FileFilterSpec, FontManager, FontSourcePolicy, Icon, OwnedPopupMenuEntry, OwnedPopupMenuItem,
     PendingActivationTokenSlot, PendingDialog, PluginContextMenuEntryView,
     PluginContextMenuPlacement, PopupMenuEntry, PopupMenuItem, PopupMenuOptions, ScaleState,
     ThemeController, WindowFocusHelper, active_palette, build_plugin_context_menu_sections,
@@ -33,6 +33,7 @@ use comp_egui_viewport::{
 };
 use comp_image::{DecodeLimits, ThumbnailDiskCache, decode_rgba8_with_options, encode_png_rgba8};
 use comp_open::decode_uri_or_path;
+use components::batch_dialogs::{BatchDialogState, EligibilityStats, render_batch_dialog};
 use eframe::egui;
 use egui::{CornerRadius, Key, Margin, PointerButton, Pos2, Stroke, TextEdit};
 use fw_observe::{
@@ -63,6 +64,9 @@ use ui_prefs::{ManagerUiPrefs, load_manager_ui_state, save_manager_ui_state};
 use components::{
     ManagerMenuKind, ManagerUiIntent,
     nav_and_filter_bar::render_nav_and_filter_bar,
+    plugin_action_dialog::{
+        PluginActionDialogState, eligible_raster_paths, render_plugin_action_dialog,
+    },
     settings_dialog::{
         ManagerCompanionRole, apply_picked_companion_command_to_draft,
         apply_picked_custom_font_to_draft, apply_picked_plugin_install,
@@ -70,7 +74,7 @@ use components::{
     },
     sidebars::{render_left_sidebar, render_right_sidebar},
     status_bar::render_status_bar,
-    top_bar::render_top_bar,
+    top_bar::{PluginActionsMenuEntry, render_top_bar},
     views::{filter_entries, render_manager_stage, to_scan_thumb_size},
 };
 
@@ -210,6 +214,7 @@ struct ManagerEguiApp {
     last_show_hidden: bool,
     last_window_width: u16,
     last_window_height: u16,
+    last_window_maximized: bool,
     path_editing: bool,
     folder_input: String,
     request_path_focus: bool,
@@ -234,6 +239,10 @@ struct ManagerEguiApp {
     new_folder_focus_next: bool,
     delete_confirm_open: bool,
     delete_confirm_paths: Vec<String>,
+    batch_dialog: BatchDialogState,
+    plugin_action_dialog: PluginActionDialogState,
+    batch_output_folder_dialog: PendingDialog<Option<PathBuf>>,
+    last_seen_batch_job_id: u64,
     shortcuts_modal_open: bool,
     status_notice: Option<String>,
     last_nodes: Vec<ViewportSemanticNode>,
@@ -393,6 +402,38 @@ impl ManagerEguiApp {
     }
 
     fn poll_native_dialogs(&mut self, ui: &egui::Ui, ctx: &egui::Context, state: &ManagerState) {
+        if let Some(Some(folder)) = self.batch_output_folder_dialog.poll() {
+            self.batch_dialog.output_folder = folder.to_string_lossy().into_owned();
+        }
+        if let Some(ref active) = state.active_batch
+            && active.running
+        {
+            self.status_notice = Some(format!(
+                "{}: {}/{} ({} ok, {} skipped, {} failed)…",
+                active.action.label(),
+                active.processed,
+                active.eligible,
+                active.succeeded,
+                active.skipped,
+                active.failed
+            ));
+        }
+        if let Some(ref summary) = state.last_batch_summary
+            && summary.job_id > self.last_seen_batch_job_id
+        {
+            self.last_seen_batch_job_id = summary.job_id;
+            for p in &summary.modified_paths {
+                self.thumb_pool.invalidate_path(Path::new(p));
+                self.thumb_coord.invalidate_path(Path::new(p));
+            }
+            self.status_notice = Some(format!(
+                "{}: {} succeeded, {} skipped, {} failed",
+                summary.action.label(),
+                summary.succeeded,
+                summary.skipped,
+                summary.failed
+            ));
+        }
         if let Some(Some(folder)) = self.open_folder_dialog.poll() {
             self.dispatch_cmd(ManagerCommand::OpenFolder {
                 path: folder.to_string_lossy().into_owned(),
@@ -793,6 +834,76 @@ impl ManagerEguiApp {
                     self.delete_confirm_paths = paths;
                     self.delete_confirm_open = !self.delete_confirm_paths.is_empty();
                 }
+                ManagerUiIntent::OpenBatchDialog(kind, paths) => {
+                    self.batch_dialog.open_for(kind, paths);
+                }
+                ManagerUiIntent::PluginActionsMenuClicked(unique_id) => {
+                    let item = self
+                        .plugin_bridge
+                        .ensure_discovered(false)
+                        .find_options_menu(&unique_id)
+                        .cloned();
+                    if let Some(item) = item {
+                        match item.spec.kind {
+                            fw_protocol::plugin::PluginOptionsMenuKind::OpenActionDialog {
+                                action_id,
+                                title,
+                                confirm_label,
+                                param_keys,
+                                hook,
+                            } => {
+                                let rows = self
+                                    .plugin_bridge
+                                    .plugin_param_rows(&item.plugin_id, &param_keys);
+                                self.plugin_action_dialog.open_for(
+                                    item.plugin_id,
+                                    action_id,
+                                    hook,
+                                    title.unwrap_or(item.plugin_name),
+                                    confirm_label.unwrap_or_else(|| "Run".to_owned()),
+                                    state.selection.clone(),
+                                    rows,
+                                );
+                            }
+                            fw_protocol::plugin::PluginOptionsMenuKind::RunAction {
+                                action_id,
+                                hook,
+                            } => {
+                                let eligible = eligible_raster_paths(&state.selection);
+                                if !eligible.is_empty() {
+                                    let repaint_ctx = ctx.clone();
+                                    let context = fw_protocol::plugin::PluginActionContext {
+                                        file_paths: eligible.iter().map(PathBuf::from).collect(),
+                                        selection_count: eligible.len(),
+                                        ..Default::default()
+                                    };
+                                    match self.plugin_bridge.invoke_action_with_params(
+                                        &item.plugin_id,
+                                        action_id,
+                                        hook,
+                                        std::collections::BTreeMap::new(),
+                                        context,
+                                        Arc::new(move || repaint_ctx.request_repaint()),
+                                    ) {
+                                        Ok(_) => {
+                                            self.status_notice =
+                                                Some("Running plugin action…".to_owned());
+                                        }
+                                        Err(err) => {
+                                            self.status_notice =
+                                                Some(format!("Plugin error: {err}"));
+                                        }
+                                    }
+                                }
+                            }
+                            fw_protocol::plugin::PluginOptionsMenuKind::OpenPluginSettings => {
+                                self.prefs.settings_tab = 4;
+                                self.prefs.show_settings_dialog = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
                 ManagerUiIntent::OpenInViewerRequested(path) => {
                     let token = self.mint_activation_token(
                         ctx,
@@ -1061,6 +1172,10 @@ impl ManagerEguiApp {
                 }
                 fw_shell::plugin::PluginActionEvent::Finished { outcome, .. } => match outcome {
                     fw_shell::plugin::PluginActionOutcome::ActionResult(res) => {
+                        for p in &res.open_paths {
+                            self.thumb_pool.invalidate_path(p);
+                            self.thumb_coord.invalidate_path(p);
+                        }
                         if let Some(notice) = res.notice {
                             self.status_notice = Some(notice.message);
                         }
@@ -1472,12 +1587,31 @@ impl eframe::App for ManagerEguiApp {
         let mut intents = Vec::new();
 
         // Docked Top Menu Bar + Quick Actions (`Panel::top` when windowed, auto-hide overlay in fullscreen)
+        let plugin_busy_bar = self.plugin_bridge.is_busy();
+        let plugin_actions: Vec<PluginActionsMenuEntry> = {
+            let catalog = self.plugin_bridge.ensure_discovered(false);
+            catalog
+                .options_menus_for_surface(&fw_protocol::plugin::PluginOptionsSurface::ActionsMenu)
+                .into_iter()
+                .map(|it| PluginActionsMenuEntry {
+                    id: it.unique_id.clone(),
+                    label: it.spec.label.clone(),
+                    icon: it
+                        .spec
+                        .icon
+                        .as_deref()
+                        .and_then(comp_egui_kit::Icon::from_token),
+                    enabled: !plugin_busy_bar,
+                })
+                .collect()
+        };
         let mut bar_intents = render_top_bar(
             ui,
             &ctx,
             &state,
             &self.prefs,
             &self.config.quick_actions,
+            &plugin_actions,
             self.filter_bar_open,
             self.is_fullscreen,
             &mut self.active_menu,
@@ -1943,6 +2077,43 @@ impl eframe::App for ManagerEguiApp {
                 .into_iter()
                 .map(OwnedPopupMenuEntry::from)
                 .collect();
+
+            // Separated Transform submenu (enabled only when >= 1 selected file is a writable raster image).
+            let batch_stats = EligibilityStats::from_paths(&sel_paths);
+            let batch_busy = state.active_batch.as_ref().is_some_and(|b| b.running);
+            if batch_stats.eligible > 0 {
+                let batch_enabled = !batch_busy;
+                let batch_sub = OwnedPopupMenuEntry::submenu(
+                    "ctx-batch-menu",
+                    "Transform",
+                    Some(Icon::Edit),
+                    batch_enabled,
+                    vec![
+                        OwnedPopupMenuEntry::item(
+                            OwnedPopupMenuItem::new("ctx-batch-rotate", "Rotate…")
+                                .with_icon(Some(Icon::RotateRight))
+                                .with_enabled(batch_enabled),
+                        ),
+                        OwnedPopupMenuEntry::item(
+                            OwnedPopupMenuItem::new("ctx-batch-flip", "Flip…")
+                                .with_icon(Some(Icon::FlipHorizontal))
+                                .with_enabled(batch_enabled),
+                        ),
+                        OwnedPopupMenuEntry::item(
+                            OwnedPopupMenuItem::new("ctx-batch-resize", "Resize…")
+                                .with_icon(Some(Icon::Sliders))
+                                .with_enabled(batch_enabled),
+                        ),
+                        OwnedPopupMenuEntry::item(
+                            OwnedPopupMenuItem::new("ctx-batch-crop", "Crop…")
+                                .with_icon(Some(Icon::Crop))
+                                .with_enabled(batch_enabled),
+                        ),
+                    ],
+                );
+                owned_entries.push(OwnedPopupMenuEntry::Separator);
+                owned_entries.push(batch_sub);
+            }
             let plugin_busy = self.plugin_bridge.is_busy();
             let plugin_ctx_ids: Vec<String> = {
                 let catalog = self.plugin_bridge.ensure_discovered(false);
@@ -1994,22 +2165,51 @@ impl eframe::App for ManagerEguiApp {
             if let Some(id) = clicked {
                 self.entry_context_menu = None;
                 if plugin_ctx_ids.iter().any(|pid| pid == &id) {
-                    let repaint_ctx = ctx.clone();
-                    let context = fw_protocol::plugin::PluginActionContext {
-                        file_paths: sel_paths.iter().map(PathBuf::from).collect(),
-                        selection_count: sel_paths.len(),
-                        ..Default::default()
-                    };
-                    match self.plugin_bridge.invoke_context_menu_action(
-                        &id,
-                        context,
-                        Arc::new(move || repaint_ctx.request_repaint()),
-                    ) {
-                        Ok(_) => {
-                            self.status_notice = Some("Running plugin action…".to_owned());
-                        }
-                        Err(err) => {
-                            self.status_notice = Some(format!("Plugin error: {err}"));
+                    let ctx_item = self
+                        .plugin_bridge
+                        .ensure_discovered(false)
+                        .find_context_menu(&id)
+                        .cloned();
+                    if let Some(item) = ctx_item
+                        && let fw_protocol::plugin::PluginActionTrigger::OpenActionDialog {
+                            action_id,
+                            title,
+                            confirm_label,
+                            param_keys,
+                            hook,
+                        } = item.spec.trigger
+                    {
+                        let rows = self
+                            .plugin_bridge
+                            .plugin_param_rows(&item.plugin_id, &param_keys);
+                        self.plugin_action_dialog.open_for(
+                            item.plugin_id,
+                            action_id,
+                            hook,
+                            title.unwrap_or(item.plugin_name),
+                            confirm_label.unwrap_or_else(|| "Run".to_owned()),
+                            sel_paths,
+                            rows,
+                        );
+                    } else {
+                        let repaint_ctx = ctx.clone();
+                        let eligible = eligible_raster_paths(&sel_paths);
+                        let context = fw_protocol::plugin::PluginActionContext {
+                            file_paths: eligible.iter().map(PathBuf::from).collect(),
+                            selection_count: eligible.len(),
+                            ..Default::default()
+                        };
+                        match self.plugin_bridge.invoke_context_menu_action(
+                            &id,
+                            context,
+                            Arc::new(move || repaint_ctx.request_repaint()),
+                        ) {
+                            Ok(_) => {
+                                self.status_notice = Some("Running plugin action…".to_owned());
+                            }
+                            Err(err) => {
+                                self.status_notice = Some(format!("Plugin error: {err}"));
+                            }
                         }
                     }
                 } else {
@@ -2069,6 +2269,30 @@ impl eframe::App for ManagerEguiApp {
                         "ctx-trash" => intents.push(ManagerUiIntent::TrashRequested(sel_paths)),
                         "ctx-delete" => {
                             intents.push(ManagerUiIntent::DeletePermanentlyPrompt(sel_paths));
+                        }
+                        "ctx-batch-rotate" => {
+                            intents.push(ManagerUiIntent::OpenBatchDialog(
+                                manager_protocol::BatchActionKind::Rotate,
+                                sel_paths,
+                            ));
+                        }
+                        "ctx-batch-flip" => {
+                            intents.push(ManagerUiIntent::OpenBatchDialog(
+                                manager_protocol::BatchActionKind::Flip,
+                                sel_paths,
+                            ));
+                        }
+                        "ctx-batch-resize" => {
+                            intents.push(ManagerUiIntent::OpenBatchDialog(
+                                manager_protocol::BatchActionKind::Resize,
+                                sel_paths,
+                            ));
+                        }
+                        "ctx-batch-crop" => {
+                            intents.push(ManagerUiIntent::OpenBatchDialog(
+                                manager_protocol::BatchActionKind::Crop,
+                                sel_paths,
+                            ));
                         }
                         _ => {}
                     }
@@ -2176,10 +2400,79 @@ impl eframe::App for ManagerEguiApp {
             || self.custom_startup_folder_dialog.is_open()
             || self.companion_app_dialog.is_open()
             || self.custom_font_dialog.is_open()
-            || self.install_plugin_dialog.is_open();
+            || self.install_plugin_dialog.is_open()
+            || self.batch_output_folder_dialog.is_open();
         if sys_open {
             render_modal_lock_scrim_with_rect(&ctx, "Waiting for OS file dialog...");
         } else {
+            if self.batch_dialog.open {
+                let bout = render_batch_dialog(&ctx, &mut self.batch_dialog);
+                if let Some(rect) = bout.dialog_rect {
+                    semantics.push(ViewportSemanticNode {
+                        id: format!("batch-dialog-{:?}", self.batch_dialog.kind)
+                            .to_ascii_lowercase(),
+                        role: "dialog".to_owned(),
+                        label: self.batch_dialog.kind.label().to_owned(),
+                        rect: Some(rect),
+                        enabled: true,
+                        selected: false,
+                        visible: true,
+                        value: None,
+                    });
+                }
+                if bout.pick_output_folder {
+                    let start = (!self.batch_dialog.output_folder.trim().is_empty())
+                        .then(|| PathBuf::from(self.batch_dialog.output_folder.trim()))
+                        .or_else(|| state.current_folder.as_deref().map(PathBuf::from));
+                    self.batch_output_folder_dialog.pick_folder(
+                        &ctx,
+                        "Select Batch Output Folder",
+                        start,
+                    );
+                }
+                if let Some(cmd) = bout.command {
+                    self.dispatch_cmd(cmd);
+                }
+            }
+            if self.plugin_action_dialog.open {
+                let pout = render_plugin_action_dialog(&ctx, &mut self.plugin_action_dialog);
+                if let Some(rect) = pout.dialog_rect {
+                    semantics.push(ViewportSemanticNode {
+                        id: "plugin-action-dialog".to_owned(),
+                        role: "dialog".to_owned(),
+                        label: self.plugin_action_dialog.title.clone(),
+                        rect: Some(rect),
+                        enabled: true,
+                        selected: false,
+                        visible: true,
+                        value: None,
+                    });
+                }
+                if let Some(sub) = pout.submission {
+                    let repaint_ctx = ctx.clone();
+                    let context = fw_protocol::plugin::PluginActionContext {
+                        file_paths: sub.paths.iter().map(PathBuf::from).collect(),
+                        selection_count: sub.paths.len(),
+                        ..Default::default()
+                    };
+                    match self.plugin_bridge.invoke_action_with_params(
+                        &sub.plugin_id,
+                        sub.action_id,
+                        sub.hook,
+                        sub.params,
+                        context,
+                        Arc::new(move || repaint_ctx.request_repaint()),
+                    ) {
+                        Ok(_) => {
+                            self.status_notice =
+                                Some(format!("Running {}…", self.plugin_action_dialog.title));
+                        }
+                        Err(err) => {
+                            self.status_notice = Some(format!("Plugin error: {err}"));
+                        }
+                    }
+                }
+            }
             if self.prefs.show_settings_dialog {
                 let out = render_manager_settings_dialog(
                     &ctx,
@@ -2438,9 +2731,13 @@ impl eframe::App for ManagerEguiApp {
         self.process_intents(&ctx, frame, &state, &filtered, intents);
 
         // Keep window geometry tracked cleanly for optional ui_state persistence
-        let sz = content_rect.size();
-        self.last_window_width = sz.x.round().clamp(480.0, 4096.0) as u16;
-        self.last_window_height = sz.y.round().clamp(360.0, 4096.0) as u16;
+        let is_maximized = ctx.input(|i| i.viewport().maximized).unwrap_or(false);
+        self.last_window_maximized = is_maximized;
+        if !is_maximized {
+            let sz = content_rect.size();
+            self.last_window_width = sz.x.round().clamp(480.0, 4096.0) as u16;
+            self.last_window_height = sz.y.round().clamp(360.0, 4096.0) as u16;
+        }
 
         let _ = visible_indices;
         self.last_nodes = semantics.nodes().to_vec();
@@ -2456,6 +2753,7 @@ impl eframe::App for ManagerEguiApp {
                 &self.config,
                 self.last_window_width,
                 self.last_window_height,
+                self.last_window_maximized,
             );
             let _ = save_manager_ui_state(&ui_st, &self.ui_state_file_path);
         }
@@ -2738,6 +3036,12 @@ fn main() -> ExitCode {
         .clamp(min_win_h, 4096);
     let init_w = f32::from(init_win_w);
     let init_h = f32::from(init_win_h);
+    let init_maximized = match manager_cfg.manager.startup_sizing {
+        manager_protocol::StartupWindowMode::LastState => {
+            saved_ui.as_ref().is_some_and(|s| s.window_maximized)
+        }
+        manager_protocol::StartupWindowMode::Maximize => true,
+    };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(format!(
@@ -2746,7 +3050,8 @@ fn main() -> ExitCode {
             ))
             .with_app_id(host.identity.app_id.clone())
             .with_min_inner_size([f32::from(min_win_w), f32::from(min_win_h)])
-            .with_inner_size([init_w, init_h]),
+            .with_inner_size([init_w, init_h])
+            .with_maximized(init_maximized),
         multisampling: if manager_cfg.appearance.anti_aliasing
             == manager_protocol::ConfigAntiAliasingMode::HighQuality
         {
@@ -2837,6 +3142,7 @@ fn main() -> ExitCode {
                 last_show_hidden: false,
                 last_window_width: init_win_w,
                 last_window_height: init_win_h,
+                last_window_maximized: init_maximized,
                 path_editing: false,
                 folder_input: String::new(),
                 request_path_focus: false,
@@ -2861,6 +3167,10 @@ fn main() -> ExitCode {
                 new_folder_focus_next: false,
                 delete_confirm_open: false,
                 delete_confirm_paths: Vec::new(),
+                batch_dialog: BatchDialogState::default(),
+                plugin_action_dialog: PluginActionDialogState::default(),
+                batch_output_folder_dialog: PendingDialog::new(),
+                last_seen_batch_job_id: 0,
                 shortcuts_modal_open: false,
                 status_notice: None,
                 last_nodes: Vec::new(),

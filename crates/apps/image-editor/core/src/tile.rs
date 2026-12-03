@@ -478,6 +478,16 @@ impl TiledMask {
         self.content_revision
     }
 
+    #[inline]
+    pub fn tiles(&self) -> &HashMap<TileCoord, MaskTileEntry> {
+        &self.tiles
+    }
+
+    #[inline]
+    pub fn get_tile(&self, coord: TileCoord) -> Option<&MaskTileEntry> {
+        self.tiles.get(&coord)
+    }
+
     /// Tile-aligned local bounding box `[min_x, min_y, max_x_excl, max_y_excl]`, or `None` if no allocated tiles.
     pub fn bounds_px(&self) -> Option<[i32; 4]> {
         let mut iter = self.tiles.keys();

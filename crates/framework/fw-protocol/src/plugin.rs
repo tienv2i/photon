@@ -503,6 +503,18 @@ pub enum PluginActionTrigger {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         hook: Option<String>,
     },
+    OpenActionDialog {
+        #[serde(default)]
+        action_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        confirm_label: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        param_keys: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hook: Option<String>,
+    },
     OpenSettings,
 }
 
@@ -648,6 +660,7 @@ pub struct PluginContextMenuSpec {
 pub enum PluginOptionsSurface {
     WorkspaceMenu,
     ReaderOptions,
+    ActionsMenu,
     PanelOptions { panel_id: String },
 }
 
@@ -667,6 +680,17 @@ pub enum PluginOptionsMenuKind {
     },
     RunAction {
         action_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hook: Option<String>,
+    },
+    OpenActionDialog {
+        action_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        confirm_label: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        param_keys: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         hook: Option<String>,
     },

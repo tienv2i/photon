@@ -3,6 +3,7 @@
 //!
 //! Zero runtime, image decoder, or GUI dependencies.
 
+pub mod batch;
 pub mod config;
 
 use std::path::Path;
@@ -11,11 +12,18 @@ use fw_protocol::{ProtocolCommand, ProtocolError};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+pub use batch::{
+    BatchActionKind, BatchCropAnchor, BatchCropCoordMode, BatchCropUnit, BatchFlipAxis,
+    BatchItemOutcome, BatchItemStatus, BatchJobStatus, BatchJobSummary, BatchOutputMode,
+    BatchOutputOptions, BatchResample, BatchResizeMode, BatchRotateAngle,
+};
+
 pub use config::{
     AppearanceConfig, ConfigAntiAliasingMode, ConfigFontChoice, ConfigThemeMode, IoModeSetting,
     MANAGER_CONFIG_VERSION, ManagerBehaviorConfig, ManagerCacheConfig, ManagerCompanionAppsConfig,
     ManagerConfig, ManagerQuickActionConfig, ManagerQuickActionId, ManagerSortField,
-    ManagerSortOrder, ManagerThumbSize, ManagerViewMode, StartupFolderMode, ThumbDiagnostics,
+    ManagerSortOrder, ManagerThumbSize, ManagerViewMode, StartupFolderMode, StartupWindowMode,
+    ThumbDiagnostics,
 };
 
 pub const MANAGER_APP_SLUG: &str = "photon-image-manager";
@@ -81,6 +89,10 @@ pub struct ManagerState {
     pub focus_request_seq: u64,
     #[serde(default)]
     pub reveal_seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_batch: Option<BatchJobStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_batch_summary: Option<BatchJobSummary>,
 }
 
 impl Default for ManagerState {
@@ -104,6 +116,8 @@ impl Default for ManagerState {
             last_error: None,
             focus_request_seq: 0,
             reveal_seq: 0,
+            active_batch: None,
+            last_batch_summary: None,
         }
     }
 }
@@ -116,6 +130,8 @@ impl ManagerState {
         copy.focus_request_seq = 0;
         copy.reveal_seq = 0;
         copy.scan_in_progress = false;
+        copy.active_batch = None;
+        copy.last_batch_summary = None;
         copy.current_folder = copy.current_folder.as_deref().map(normalize_path_str);
         copy.root_folder = copy.root_folder.as_deref().map(normalize_path_str);
         for c in &mut copy.breadcrumbs {
@@ -210,6 +226,52 @@ pub enum ManagerCommand {
     DeletePermanently {
         paths: Vec<String>,
     },
+    /// Separated batch rotate on eligible raster images in `paths`.
+    BatchRotate {
+        paths: Vec<String>,
+        angle: BatchRotateAngle,
+        #[serde(default)]
+        output: BatchOutputOptions,
+    },
+    /// Separated batch flip on eligible raster images in `paths`.
+    BatchFlip {
+        paths: Vec<String>,
+        axis: BatchFlipAxis,
+        #[serde(default)]
+        output: BatchOutputOptions,
+    },
+    /// Separated batch resize (Fit / Fill & Pad with color / Stretch) on eligible raster images.
+    BatchResize {
+        paths: Vec<String>,
+        mode: BatchResizeMode,
+        width: u32,
+        height: u32,
+        #[serde(default)]
+        resample: BatchResample,
+        #[serde(default = "default_pad_color_rgba")]
+        pad_color_rgba: [u8; 4],
+        #[serde(default)]
+        output: BatchOutputOptions,
+    },
+    /// Separated batch crop (X/Y or 9-point Anchor) on eligible raster images.
+    BatchCrop {
+        paths: Vec<String>,
+        coord_mode: BatchCropCoordMode,
+        #[serde(default)]
+        unit: BatchCropUnit,
+        #[serde(default)]
+        x: u32,
+        #[serde(default)]
+        y: u32,
+        #[serde(default)]
+        anchor: BatchCropAnchor,
+        width: u32,
+        height: u32,
+        #[serde(default)]
+        output: BatchOutputOptions,
+    },
+    /// Cancel any currently running background batch job.
+    CancelBatchJob,
     SetIoMode {
         mode: IoModeSetting,
     },
@@ -248,6 +310,11 @@ impl ProtocolCommand for ManagerCommand {
             Self::MoveTo { .. } => "move_to",
             Self::Trash { .. } => "trash",
             Self::DeletePermanently { .. } => "delete_permanently",
+            Self::BatchRotate { .. } => "batch_rotate",
+            Self::BatchFlip { .. } => "batch_flip",
+            Self::BatchResize { .. } => "batch_resize",
+            Self::BatchCrop { .. } => "batch_crop",
+            Self::CancelBatchJob => "cancel_batch_job",
             Self::SetIoMode { .. } => "set_io_mode",
             Self::FocusWindow => "focus_window",
             Self::ActivateWindow { .. } => "activate_window",
@@ -291,6 +358,18 @@ pub enum ManagerEvent {
         revision: u64,
         error: ProtocolError,
     },
+    BatchProgress {
+        revision: u64,
+        status: BatchJobStatus,
+    },
+    BatchCompleted {
+        revision: u64,
+        summary: BatchJobSummary,
+    },
+}
+
+fn default_pad_color_rgba() -> [u8; 4] {
+    [0, 0, 0, 255]
 }
 
 pub fn protocol_schemas() -> serde_json::Value {

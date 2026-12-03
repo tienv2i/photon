@@ -18,9 +18,9 @@ use std::thread::JoinHandle;
 
 use comp_egui_viewport::{PaddedTileUpload, TileKey, VIEWPORT_TILE_SIZE_PX};
 use editor_core::{
-    CpuCompositeCache, OverviewSubrectData, SharedDocumentStore, TileCoord, build_level_dims,
-    build_padded_gpu_tile_rgba, composite_overview_rgba, composite_overview_subrect_rgba,
-    compute_overview_size,
+    CancelToken, CpuCompositeCache, OverviewSubrectData, SharedDocumentStore, TileCoord,
+    build_level_dims, build_padded_gpu_tile_rgba_snapshot, composite_overview_rgba_snapshot,
+    composite_overview_subrect_rgba_snapshot, compute_overview_size,
 };
 use editor_protocol::DocumentId;
 use egui::{ColorImage, Context};
@@ -411,7 +411,21 @@ fn worker_loop(
                 return;
             }
             let inv = std::mem::take(&mut q.invalidations);
-            let work = if let Some(ov) = q.overview_job.take() {
+            // Priority order:
+            // 1. Initial Full Overview (so a newly opened document appears immediately)
+            // 2. Visible TileJobs (live viewport tiles beat incremental Overview Subrect)
+            // 3. Incremental Overview Subrect
+            // 4. Prefetch TileJobs
+            let has_visible_tile = q.tile_jobs.front().is_some_and(|j| j.is_visible);
+            let ov_is_full = q
+                .overview_job
+                .as_ref()
+                .is_some_and(|ov| matches!(ov.kind, OverviewJobKind::Full));
+            let work = if ov_is_full {
+                q.overview_job.take().map(NextWork::Overview)
+            } else if has_visible_tile {
+                q.tile_jobs.pop_front().map(NextWork::Tile)
+            } else if let Some(ov) = q.overview_job.take() {
                 Some(NextWork::Overview(ov))
             } else {
                 q.tile_jobs.pop_front().map(NextWork::Tile)
@@ -440,40 +454,57 @@ fn worker_loop(
         };
 
         let start_epoch = latest_epoch.load(Ordering::Relaxed);
+        let cancel = CancelToken::new(&latest_epoch, start_epoch);
         let mut cancelled_inc = 0u64;
         let mut sent_any = false;
 
         match work {
             NextWork::Overview(job) => {
-                if let Ok(store) = doc_store.read()
-                    && let Some(doc) = store.get(job.doc_id)
-                {
-                    if doc.structural_generation != job.structural_gen {
+                // Hold `doc_store.read()` only for `< 0.1 ms` to clone Arc-shared tile maps,
+                // then release immediately so the UI thread is never blocked during compositing.
+                let snap = doc_store
+                    .read()
+                    .ok()
+                    .and_then(|store| store.get(job.doc_id).map(|d| d.render_snapshot()));
+                if let Some(snap) = snap {
+                    if snap.structural_generation != job.structural_gen {
                         cancelled_inc += 1;
                     } else {
-                        let ov_size = compute_overview_size(doc.canvas_width, doc.canvas_height);
-                        let msg = match job.kind {
-                            OverviewJobKind::Full => {
-                                let rgba8 = composite_overview_rgba(doc, &mut cache, ov_size);
-                                Some(CompletedCanvasWork::OverviewFull {
+                        let ov_size = compute_overview_size(snap.canvas_width, snap.canvas_height);
+                        let msg =
+                            match job.kind {
+                                OverviewJobKind::Full => composite_overview_rgba_snapshot(
+                                    &snap,
+                                    &mut cache,
+                                    ov_size,
+                                    Some(cancel),
+                                )
+                                .map(|rgba8| CompletedCanvasWork::OverviewFull {
                                     doc_id: job.doc_id,
                                     structural_gen: job.structural_gen,
-                                    doc_revision: doc.doc_revision,
+                                    doc_revision: snap.doc_revision,
                                     size: ov_size,
                                     rgba8,
-                                })
-                            }
-                            OverviewJobKind::Subrect(rect) => composite_overview_subrect_rgba(
-                                doc, &mut cache, ov_size, rect,
-                            )
-                            .map(|subrect| CompletedCanvasWork::OverviewPartial {
-                                doc_id: job.doc_id,
-                                structural_gen: job.structural_gen,
-                                doc_revision: doc.doc_revision,
-                                subrect,
-                            }),
-                        };
-                        if latest_epoch.load(Ordering::Relaxed) != start_epoch {
+                                }),
+                                OverviewJobKind::Subrect(rect) => {
+                                    composite_overview_subrect_rgba_snapshot(
+                                        &snap,
+                                        &mut cache,
+                                        ov_size,
+                                        rect,
+                                        Some(cancel),
+                                    )
+                                    .map(|subrect| {
+                                        CompletedCanvasWork::OverviewPartial {
+                                            doc_id: job.doc_id,
+                                            structural_gen: job.structural_gen,
+                                            doc_revision: snap.doc_revision,
+                                            subrect,
+                                        }
+                                    })
+                                }
+                            };
+                        if cancel.is_cancelled() {
                             cancelled_inc += 1;
                         } else if let Some(m) = msg {
                             let _ = completed_tx.send(m);
@@ -483,22 +514,25 @@ fn worker_loop(
                 }
             }
             NextWork::Tile(job) => {
-                if let Ok(store) = doc_store.read()
-                    && let Some(doc) = store.get(job.doc_id)
-                {
-                    if doc.structural_generation != job.structural_gen {
+                let snap = doc_store
+                    .read()
+                    .ok()
+                    .and_then(|store| store.get(job.doc_id).map(|d| d.render_snapshot()));
+                if let Some(snap) = snap {
+                    if snap.structural_generation != job.structural_gen {
                         cancelled_inc += 1;
                     } else {
-                        let level_dims = build_level_dims(doc.canvas_width, doc.canvas_height);
-                        if let Some(padded) = build_padded_gpu_tile_rgba(
-                            doc,
+                        let level_dims = build_level_dims(snap.canvas_width, snap.canvas_height);
+                        if let Some(padded) = build_padded_gpu_tile_rgba_snapshot(
+                            &snap,
                             &mut cache,
                             &level_dims,
                             job.lod,
                             job.tile_x,
                             job.tile_y,
+                            Some(cancel),
                         ) {
-                            if latest_epoch.load(Ordering::Relaxed) != start_epoch {
+                            if cancel.is_cancelled() {
                                 cancelled_inc += 1;
                             } else {
                                 let color_img = ColorImage::from_rgba_unmultiplied(
@@ -510,7 +544,7 @@ fn worker_loop(
                                 );
                                 let _ = completed_tx.send(CompletedCanvasWork::Tile {
                                     doc_id: job.doc_id,
-                                    doc_revision: doc.doc_revision,
+                                    doc_revision: snap.doc_revision,
                                     key: TileKey {
                                         generation: job.structural_gen,
                                         level: job.lod,
@@ -525,6 +559,8 @@ fn worker_loop(
                                 });
                                 sent_any = true;
                             }
+                        } else if cancel.is_cancelled() {
+                            cancelled_inc += 1;
                         }
                     }
                 }

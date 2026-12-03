@@ -73,6 +73,8 @@ struct CachedGpuTile {
     content_width: u32,
     content_height: u32,
     magnification: TextureFilter,
+    stale: bool,
+    last_used_tick: u64,
 }
 
 /// Draw context for [`TiledViewportPool::paint_mutable_tiled_canvas`] (non-destructive editor canvas).
@@ -105,6 +107,9 @@ pub struct MutableTiledRenderReport {
     /// Resident visible tiles whose `magnification` filter does not match the desired filter for
     /// `effective_pixel_scale` (e.g. crossing the `4.0x` Nearest/Linear threshold).
     pub filter_mismatch_tiles: Vec<(u32, u32)>,
+    /// Resident visible tiles that were marked stale by an edit; still painted on screen to prevent
+    /// blank/blurry flashes, and scheduled for in-place recomposite + `glTexSubImage2D` replacement.
+    pub stale_visible_tiles: Vec<(u32, u32)>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -143,7 +148,8 @@ pub struct TiledPaintCtx<'a> {
 pub struct TiledViewportPool {
     overview: Option<(u64, TextureHandle)>,
     tiles: HashMap<TileKey, CachedGpuTile>,
-    lru_order: VecDeque<TileKey>,
+    lru_order: VecDeque<(TileKey, u64)>,
+    lru_tick: u64,
     recycled_handles: Vec<TextureHandle>,
     max_slots: usize,
     budget_bytes: usize,
@@ -162,6 +168,7 @@ impl TiledViewportPool {
             overview: None,
             tiles: HashMap::new(),
             lru_order: VecDeque::new(),
+            lru_tick: 0,
             recycled_handles: Vec::new(),
             max_slots,
             budget_bytes: max_slots * tile_bytes,
@@ -254,17 +261,62 @@ impl TiledViewportPool {
     /// Evict a single GPU tile and push its `TextureHandle` to `recycled_handles` for reuse.
     pub fn invalidate_tile(&mut self, key: TileKey) -> bool {
         if let Some(removed) = self.tiles.remove(&key) {
-            if let Some(pos) = self.lru_order.iter().position(|k| *k == key) {
-                self.lru_order.remove(pos);
-            }
             if self.recycled_handles.len() < self.max_slots {
                 self.recycled_handles.push(removed.texture);
             }
             self.tiles_evicted_total += 1;
+            self.maybe_compact_lru();
             true
         } else {
             false
         }
+    }
+
+    /// Mark intersecting GPU tiles as `stale` WITHOUT evicting them so the canvas keeps showing
+    /// the previous tile content until the recomposited replacement arrives (0 flash / 0 blurry
+    /// fallback to overview during live edits). Returns the number of tiles marked stale.
+    pub fn mark_canvas_rect_stale(
+        &mut self,
+        structural_generation: u64,
+        rect_px: [u32; 4],
+        level_dims: &[[u32; 2]],
+    ) -> usize {
+        let [rx0, ry0, rx1, ry1] = rect_px;
+        if rx0 >= rx1 || ry0 >= ry1 {
+            return 0;
+        }
+        let max_w = level_dims.first().map(|d| d[0]).unwrap_or(u32::MAX);
+        let max_h = level_dims.first().map(|d| d[1]).unwrap_or(u32::MAX);
+        let mut marked = 0usize;
+        for (k, tile) in &mut self.tiles {
+            if k.generation != structural_generation {
+                continue;
+            }
+            let scale = 1u32.checked_shl(u32::from(k.level)).unwrap_or(u32::MAX);
+            let tx0 = k
+                .tile_x
+                .saturating_mul(VIEWPORT_TILE_CONTENT_PX)
+                .saturating_mul(scale);
+            let ty0 = k
+                .tile_y
+                .saturating_mul(VIEWPORT_TILE_CONTENT_PX)
+                .saturating_mul(scale);
+            let pad = scale;
+            let gx0 = tx0.saturating_sub(pad);
+            let gy0 = ty0.saturating_sub(pad);
+            let tile_span = VIEWPORT_TILE_CONTENT_PX.saturating_mul(scale);
+            let gx1 = tx0.saturating_add(tile_span).saturating_add(pad).min(max_w);
+            let gy1 = ty0.saturating_add(tile_span).saturating_add(pad).min(max_h);
+            if gx0 < rx1 && gx1 > rx0 && gy0 < ry1 && gy1 > ry0 {
+                tile.stale = true;
+                marked += 1;
+            }
+        }
+        marked
+    }
+
+    pub fn is_tile_stale(&self, key: &TileKey) -> bool {
+        self.tiles.get(key).is_some_and(|t| t.stale)
     }
 
     /// Evict only GPU tiles belonging to `structural_generation` across all LOD levels whose canvas
@@ -386,6 +438,7 @@ impl TiledViewportPool {
             existing.content_width = upload.content_width;
             existing.content_height = upload.content_height;
             existing.magnification = options.magnification;
+            existing.stale = false;
             self.gl_sub_image_reuses += 1;
             self.tiles_uploaded_total += 1;
             self.touch_lru(key);
@@ -407,6 +460,8 @@ impl TiledViewportPool {
             ctx.load_texture(name, upload.image, options)
         };
 
+        self.lru_tick = self.lru_tick.wrapping_add(1);
+        let tick = self.lru_tick;
         self.tiles.insert(
             key,
             CachedGpuTile {
@@ -414,22 +469,41 @@ impl TiledViewportPool {
                 content_width: upload.content_width,
                 content_height: upload.content_height,
                 magnification: options.magnification,
+                stale: false,
+                last_used_tick: tick,
             },
         );
-        self.touch_lru(key);
+        self.lru_order.push_back((key, tick));
+        self.maybe_compact_lru();
         self.tiles_uploaded_total += 1;
     }
 
     fn touch_lru(&mut self, key: TileKey) {
-        if let Some(pos) = self.lru_order.iter().position(|k| *k == key) {
-            self.lru_order.remove(pos);
+        if let Some(tile) = self.tiles.get_mut(&key) {
+            self.lru_tick = self.lru_tick.wrapping_add(1);
+            tile.last_used_tick = self.lru_tick;
+            self.lru_order.push_back((key, self.lru_tick));
+            self.maybe_compact_lru();
         }
-        self.lru_order.push_back(key);
+    }
+
+    fn maybe_compact_lru(&mut self) {
+        let cap = (self.max_slots * 4).max(128);
+        if self.lru_order.len() > cap {
+            let tiles = &self.tiles;
+            self.lru_order
+                .retain(|(k, ts)| tiles.get(k).is_some_and(|t| t.last_used_tick == *ts));
+        }
     }
 
     fn evict_one_for_reuse(&mut self) -> Option<TextureHandle> {
-        while let Some(oldest) = self.lru_order.pop_front() {
-            if let Some(removed) = self.tiles.remove(&oldest) {
+        while let Some((oldest, ts)) = self.lru_order.pop_front() {
+            if self
+                .tiles
+                .get(&oldest)
+                .is_some_and(|t| t.last_used_tick == ts)
+                && let Some(removed) = self.tiles.remove(&oldest)
+            {
                 self.tiles_evicted_total += 1;
                 return Some(removed.texture);
             }
@@ -453,6 +527,8 @@ impl TiledViewportPool {
             ctx.load_texture(name, upload.image, TILE_TEXTURE_OPTIONS)
         };
 
+        self.lru_tick = self.lru_tick.wrapping_add(1);
+        let tick = self.lru_tick;
         self.tiles.insert(
             key,
             CachedGpuTile {
@@ -460,9 +536,12 @@ impl TiledViewportPool {
                 content_width: upload.content_width,
                 content_height: upload.content_height,
                 magnification: TILE_TEXTURE_OPTIONS.magnification,
+                stale: false,
+                last_used_tick: tick,
             },
         );
-        self.touch_lru(key);
+        self.lru_order.push_back((key, tick));
+        self.maybe_compact_lru();
         self.tiles_uploaded_total += 1;
     }
 
@@ -872,6 +951,7 @@ impl TiledViewportPool {
         let mut gpu_cache_misses = 0u64;
         let mut missing_visible_tiles = Vec::new();
         let mut filter_mismatch_tiles = Vec::new();
+        let mut stale_visible_tiles = Vec::new();
         let mut keys_to_touch = Vec::new();
 
         for &(_, tx, ty) in &visible_keys {
@@ -913,7 +993,9 @@ impl TiledViewportPool {
                 ready_count += 1;
                 gpu_cache_hits += 1;
                 keys_to_touch.push(key);
-                if tile.magnification != desired_filter {
+                if tile.stale {
+                    stale_visible_tiles.push((tx, ty));
+                } else if tile.magnification != desired_filter {
                     filter_mismatch_tiles.push((tx, ty));
                 }
                 let uv = Rect::from_min_max(
@@ -974,7 +1056,7 @@ impl TiledViewportPool {
                         tile_x: tx,
                         tile_y: ty,
                     };
-                    if !self.tiles.contains_key(&key) {
+                    if self.tiles.get(&key).is_none_or(|t| t.stale) {
                         let dist = (tx as f32 - center_x).hypot(ty as f32 - center_y);
                         ring_keys.push((dist, tx, ty));
                     }
@@ -993,6 +1075,7 @@ impl TiledViewportPool {
             missing_visible_tiles,
             missing_prefetch_tiles,
             filter_mismatch_tiles,
+            stale_visible_tiles,
         }
     }
 }
@@ -1189,5 +1272,68 @@ mod tests {
         pool.ensure_generation(gen_b);
         assert!(!pool.has_overview_generation(gen_a));
         assert_eq!(pool.cached_count(), 0);
+    }
+
+    #[test]
+    fn mark_canvas_rect_stale_keeps_tile_visible_and_updates_in_place() {
+        use egui::Vec2;
+
+        let ctx = Context::default();
+        let mut pool = TiledViewportPool::new(16 * 1024 * 1024);
+        let level_dims = [[1024, 1024], [512, 512]];
+        let doc_gen = 55u64;
+        let key = TileKey {
+            generation: doc_gen,
+            level: 0,
+            tile_x: 0,
+            tile_y: 0,
+        };
+        let make_upload = || PaddedTileUpload {
+            content_width: VIEWPORT_TILE_CONTENT_PX,
+            content_height: VIEWPORT_TILE_CONTENT_PX,
+            image: ColorImage::new(
+                [
+                    VIEWPORT_TILE_SIZE_PX as usize,
+                    VIEWPORT_TILE_SIZE_PX as usize,
+                ],
+                vec![
+                    Color32::from_rgba_unmultiplied(100, 150, 200, 255);
+                    (VIEWPORT_TILE_SIZE_PX * VIEWPORT_TILE_SIZE_PX) as usize
+                ],
+            ),
+        };
+
+        pool.upload_tile_with_options(&ctx, key, make_upload(), TILE_TEXTURE_OPTIONS);
+        assert!(pool.has_tile(&key));
+        assert!(!pool.is_tile_stale(&key));
+
+        // Marking stale keeps tile resident so canvas never flashes blank/overview
+        let marked = pool.mark_canvas_rect_stale(doc_gen, [10, 10, 100, 100], &level_dims);
+        assert_eq!(marked, 1);
+        assert!(pool.has_tile(&key));
+        assert!(pool.is_tile_stale(&key));
+
+        let canvas = Rect::from_min_size(Pos2::ZERO, Vec2::new(600.0, 600.0));
+        let mut report = None;
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            report = Some(pool.paint_mutable_tiled_canvas(MutableTiledPaintCtx {
+                painter: ui.painter(),
+                canvas_rect: canvas,
+                image_rect: Rect::from_min_size(Pos2::ZERO, Vec2::new(1024.0, 1024.0)),
+                structural_generation: doc_gen,
+                level_dims: &level_dims,
+                effective_pixel_scale: 1.0,
+            }));
+        })
+        .drop_without_applying_deltas();
+        let report = report.unwrap();
+        assert!(!report.missing_visible_tiles.contains(&(0, 0)));
+        assert!(report.stale_visible_tiles.contains(&(0, 0)));
+
+        // Re-uploading updates in-place via glTexSubImage2D and clears stale flag
+        let reuses_before = pool.gl_sub_image_reuses();
+        pool.upload_tile_with_options(&ctx, key, make_upload(), TILE_TEXTURE_OPTIONS);
+        assert_eq!(pool.gl_sub_image_reuses(), reuses_before + 1);
+        assert!(!pool.is_tile_stale(&key));
     }
 }

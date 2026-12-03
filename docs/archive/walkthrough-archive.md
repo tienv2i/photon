@@ -185,3 +185,24 @@ Lưu trữ chi tiết các giai đoạn trước của dự án.
 
 ---
 
+## Phase 10.6 — Tối ưu Render Editor Canvas (8K–16K+ P1/P2/P3), Standalone Plugins & Dọn dẹp Tài liệu (`0.1.7-dev`)
+
+- **Ngày**: 2026-12-03 · **Nhánh**: `main`
+- **Mục tiêu**: Triển khai toàn bộ kế hoạch tối ưu render & live preview cho Editor Canvas trên ảnh cỡ lớn (`8K–16K+`, nhiều layer), đồng bộ tài liệu và lưu trữ (archive) các kế hoạch/walkthrough đã hoàn tất.
+- **Kết quả chính**:
+  1. **P1 — Xoá UI Stall, Chống nháy & Tăng tốc CPU (`editor-core`, `comp-egui-viewport`, `editor-gui`)**:
+     - Thêm `DocumentRenderSnapshot` (clone refcount `Arc`, nhả `doc_store.read()` trong `< 0.1 ms`), UI thread kiểm tra `read()` trước khi lấy `write()` để drain dirty tiles.
+     - Thêm `CancelToken` cooperative cancellation trước mỗi `256×256` tile.
+     - Viết lại `blend.rs` theo tile-aligned scanline blitting (0 `HashMap` lookup trong vòng lặp pixel + fast-path `BlendMode::Normal`) và `assemble_padded_gpu_tile_1to1` copy theo scanline.
+     - Chuyển LRU ở `CpuCompositeCache` và `TiledViewportPool` sang lazy-delete O(1); thêm `mark_canvas_rect_stale` + `stale_visible_tiles` giữ tile GPU cũ tới khi tile mới sẵn sàng (`glTexSubImage2D` in-place, 0 flash); ưu tiên visible `TileJob` trước `OverviewJobKind::Subrect`; upload GPU theo time-budget (`<= 3 ms`, tối đa `12` tiles/frame).
+  2. **P2 — Mipmap Tile Pyramid, LOD-Native Compositing & `rayon` (`pyramid.rs`, `compositor.rs`, `canvas_stage.rs`)**:
+     - Thêm `TileMipCache` content-addressed (`(ptr_id, revision)`) lười & cục bộ cho cả `TiledSurface` và `TiledMask` (`MoveLayer`/`Opacity`/`BlendMode` tái sử dụng 100% mipmap, `0` rebuild).
+     - Composite song song bằng `rayon` trực tiếp tại `LOD k` (Overview 16K chỉ blend `<= 16` tiles tại `ov_lod` thay vì `4096`).
+     - Thêm 2-phase interactive/idle scheduling trong `canvas_stage.rs` (trì hoãn prefetch ring và off-LOD overview trong lúc kéo `MoveLayer`).
+  3. **P3 — 3-Tier Layer Stack Projection Cache (`compositor.rs`)**:
+     - Tự động tách `Below` (`0..group_start`) + `Active Clip-Group` + `Above` (khi tầng trên toàn `BlendMode::Normal`) trên tài liệu `>= 3` layer.
+  4. **Dọn dẹp & Archive**: Di chuyển 6 bản kế hoạch đã hoàn tất sang `docs/archive/plans/` (chỉ giữ backlog hiện hành `docs/plans/technical-debt-and-remaining-work.md`), cập nhật đồng bộ `README.md`, `AGENTS.md`, `docs/{ARCHITECTURE,COMPONENTS,STATE,HANDOFF,WALKTHROUGH}.md` và xoay vòng `WALKTHROUGH.md` bằng `scripts/archive_walkthrough.py`.
+- **Kiểm chứng**: `[auto]` — `just check` **PASS 4/4** (`check_deps.py`, `fmt --check`, `clippy -D warnings`, **54 suites / 316 passed / 0 failed**), `just build editor --with-headless && python3 scripts/verify_phase9_editor.py` **PASS** (`0` idle GPU uploads, `0` pan/zoom recomposites, `0` journal divergences, `open_4k_ms = 26.07 ms`).
+
+---
+

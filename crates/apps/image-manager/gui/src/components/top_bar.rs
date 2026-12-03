@@ -38,10 +38,11 @@ pub enum QuickAction {
     Refresh,
 }
 
-const MENU_SPECS: [(ManagerMenuKind, &str, &str); 5] = [
+const MENU_SPECS: [(ManagerMenuKind, &str, &str); 6] = [
     (ManagerMenuKind::File, "menu-file", "File"),
     (ManagerMenuKind::Edit, "menu-edit", "Edit"),
     (ManagerMenuKind::View, "menu-view", "View"),
+    (ManagerMenuKind::Actions, "menu-actions", "Actions"),
     (ManagerMenuKind::Window, "menu-window", "Window"),
     (ManagerMenuKind::Help, "menu-help", "Help"),
 ];
@@ -405,6 +406,15 @@ fn render_top_bar_inner(
     }
 }
 
+/// Plugin item registered for Manager's top-level `Actions` menu.
+#[derive(Debug, Clone)]
+pub struct PluginActionsMenuEntry {
+    pub id: String,
+    pub label: String,
+    pub icon: Option<Icon>,
+    pub enabled: bool,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn render_top_bar(
     ui: &mut Ui,
@@ -412,6 +422,7 @@ pub fn render_top_bar(
     state: &ManagerState,
     prefs: &ManagerUiPrefs,
     quick_cfg: &ManagerQuickActionConfig,
+    plugin_actions: &[PluginActionsMenuEntry],
     filter_bar_open: bool,
     fullscreen: bool,
     active_menu: &mut Option<ManagerMenuKind>,
@@ -510,7 +521,14 @@ pub fn render_top_bar(
         && let Some((anchor, trig_rect)) = menu_anchor
     {
         let menu_triggered_in_bar = *active_menu != prev_menu_before_bar;
-        let entries = build_menubar_popup_entries(kind, state, prefs, filter_bar_open, fullscreen);
+        let entries = build_menubar_popup_entries(
+            kind,
+            state,
+            prefs,
+            plugin_actions,
+            filter_bar_open,
+            fullscreen,
+        );
         let mut open = true;
         let popup_id = format!("manager_menubar_popup_{kind:?}");
         let mb_out = popup_menu_with_options(
@@ -525,6 +543,23 @@ pub fn render_top_bar(
                 stay_open_ids: &[],
             },
         );
+        for (id, rect) in &mb_out.item_rects {
+            if let Some(PopupMenuEntry::Item(it)) = entries
+                .iter()
+                .find(|e| matches!(e, PopupMenuEntry::Item(it) if it.id == id))
+            {
+                semantics.push(ViewportSemanticNode {
+                    id: id.clone(),
+                    role: "menuitem".to_owned(),
+                    label: it.label.to_owned(),
+                    rect: Some(*rect),
+                    enabled: it.enabled,
+                    selected: it.active,
+                    visible: true,
+                    value: it.active.then(|| "checked".to_owned()),
+                });
+            }
+        }
         if let Some(clicked_id) = mb_out.clicked_id {
             dispatch_menubar_popup_id(&clicked_id, state, &mut intents);
         }
@@ -886,13 +921,14 @@ pub fn render_top_bar(
     intents
 }
 
-fn build_menubar_popup_entries(
+fn build_menubar_popup_entries<'a>(
     kind: ManagerMenuKind,
     state: &ManagerState,
     prefs: &ManagerUiPrefs,
+    plugin_actions: &'a [PluginActionsMenuEntry],
     filter_bar_open: bool,
     fullscreen: bool,
-) -> Vec<PopupMenuEntry<'static>> {
+) -> Vec<PopupMenuEntry<'a>> {
     let has_folder = state.current_folder.is_some();
     let has_sel = !state.selection.is_empty();
     let single_sel = state.selection.len() == 1;
@@ -1155,6 +1191,64 @@ fn build_menubar_popup_entries(
                 active: false,
             }),
         ],
+        ManagerMenuKind::Actions => {
+            let can_transform =
+                super::batch_dialogs::EligibilityStats::from_paths(&state.selection).eligible > 0
+                    && !state.active_batch.as_ref().is_some_and(|b| b.running);
+            let mut items = vec![
+                PopupMenuEntry::Item(PopupMenuItem {
+                    id: "m-action-rotate",
+                    label: "Rotate…",
+                    shortcut: "",
+                    icon: Some(Icon::RotateRight),
+                    enabled: can_transform,
+                    danger: false,
+                    active: false,
+                }),
+                PopupMenuEntry::Item(PopupMenuItem {
+                    id: "m-action-flip",
+                    label: "Flip…",
+                    shortcut: "",
+                    icon: Some(Icon::FlipHorizontal),
+                    enabled: can_transform,
+                    danger: false,
+                    active: false,
+                }),
+                PopupMenuEntry::Item(PopupMenuItem {
+                    id: "m-action-resize",
+                    label: "Resize…",
+                    shortcut: "",
+                    icon: Some(Icon::Sliders),
+                    enabled: can_transform,
+                    danger: false,
+                    active: false,
+                }),
+                PopupMenuEntry::Item(PopupMenuItem {
+                    id: "m-action-crop",
+                    label: "Crop…",
+                    shortcut: "",
+                    icon: Some(Icon::Crop),
+                    enabled: can_transform,
+                    danger: false,
+                    active: false,
+                }),
+            ];
+            if !plugin_actions.is_empty() {
+                items.push(PopupMenuEntry::Separator);
+                for pa in plugin_actions {
+                    items.push(PopupMenuEntry::Item(PopupMenuItem {
+                        id: pa.id.as_str(),
+                        label: pa.label.as_str(),
+                        shortcut: "",
+                        icon: pa.icon,
+                        enabled: pa.enabled && can_transform,
+                        danger: false,
+                        active: false,
+                    }));
+                }
+            }
+            items
+        }
         ManagerMenuKind::Window => vec![
             PopupMenuEntry::Item(PopupMenuItem {
                 id: "m-win-quick-access",
@@ -1327,6 +1421,38 @@ fn dispatch_menubar_popup_id(id: &str, state: &ManagerState, intents: &mut Vec<M
             }
         }
         "m-view-refresh" => intents.push(ManagerUiIntent::Domain(ManagerCommand::Refresh)),
+        "m-action-rotate" => {
+            if !sel.is_empty() {
+                intents.push(ManagerUiIntent::OpenBatchDialog(
+                    manager_protocol::BatchActionKind::Rotate,
+                    sel,
+                ));
+            }
+        }
+        "m-action-flip" => {
+            if !sel.is_empty() {
+                intents.push(ManagerUiIntent::OpenBatchDialog(
+                    manager_protocol::BatchActionKind::Flip,
+                    sel,
+                ));
+            }
+        }
+        "m-action-resize" => {
+            if !sel.is_empty() {
+                intents.push(ManagerUiIntent::OpenBatchDialog(
+                    manager_protocol::BatchActionKind::Resize,
+                    sel,
+                ));
+            }
+        }
+        "m-action-crop" => {
+            if !sel.is_empty() {
+                intents.push(ManagerUiIntent::OpenBatchDialog(
+                    manager_protocol::BatchActionKind::Crop,
+                    sel,
+                ));
+            }
+        }
         "m-win-quick-access" => intents.push(ManagerUiIntent::ToggleQuickAccessPanel),
         "m-win-explorer" => intents.push(ManagerUiIntent::ToggleExplorerPanel),
         "m-win-preview" => intents.push(ManagerUiIntent::TogglePreviewPanel),
@@ -1334,7 +1460,11 @@ fn dispatch_menubar_popup_id(id: &str, state: &ManagerState, intents: &mut Vec<M
         "m-win-fullscreen" => intents.push(ManagerUiIntent::ToggleFullscreen),
         "m-win-reset-layout" => intents.push(ManagerUiIntent::ResetLayoutRequested),
         "m-help-shortcuts" => intents.push(ManagerUiIntent::OpenShortcuts),
-        _ => {}
+        other => {
+            if !other.starts_with("m-") {
+                intents.push(ManagerUiIntent::PluginActionsMenuClicked(other.to_owned()));
+            }
+        }
     }
 }
 

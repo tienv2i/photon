@@ -320,7 +320,10 @@ pub fn collect_plugin_toolbar_items(
                             is_open,
                         )
                     }
-                    PluginActionTrigger::RunAction { action_id, hook } => (
+                    PluginActionTrigger::RunAction { action_id, hook }
+                    | PluginActionTrigger::OpenActionDialog {
+                        action_id, hook, ..
+                    } => (
                         None,
                         if action_id.is_empty() {
                             qa.id.clone()

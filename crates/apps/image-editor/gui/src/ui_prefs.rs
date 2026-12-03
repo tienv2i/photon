@@ -61,6 +61,8 @@ impl Default for EditorUiPrefs {
 pub struct EditorPersistedUiState {
     pub window_width: u16,
     pub window_height: u16,
+    #[serde(default)]
+    pub window_maximized: bool,
     pub right_sidebar_width: u16,
     pub show_layers_panel: bool,
     pub show_history_panel: bool,
@@ -73,6 +75,7 @@ impl Default for EditorPersistedUiState {
         Self {
             window_width: 1360,
             window_height: 860,
+            window_maximized: false,
             right_sidebar_width: 288,
             show_layers_panel: true,
             show_history_panel: true,
@@ -162,10 +165,12 @@ impl EditorUiPrefs {
         cfg: &EditorConfig,
         window_width: u16,
         window_height: u16,
+        window_maximized: bool,
     ) -> EditorPersistedUiState {
         EditorPersistedUiState {
             window_width: window_width.clamp(720, 4096),
             window_height: window_height.clamp(480, 4096),
+            window_maximized,
             right_sidebar_width: cfg.workspace.right_sidebar_width.clamp(220, 560),
             show_layers_panel: self.show_layers_panel,
             show_history_panel: self.show_history_panel,

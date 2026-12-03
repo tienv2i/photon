@@ -26,7 +26,7 @@ use fw_protocol::plugin::{
 use fw_shell::plugin::{ModelDownloadProgress, PluginSettingsHost};
 use manager_protocol::{
     IoModeSetting, ManagerConfig, ManagerQuickActionId, ManagerSortField, ManagerSortOrder,
-    ManagerThumbSize, ManagerViewMode, StartupFolderMode,
+    ManagerThumbSize, ManagerViewMode, StartupFolderMode, StartupWindowMode,
 };
 
 use crate::ui_prefs::ManagerUiPrefs;
@@ -623,6 +623,37 @@ pub fn render_manager_settings_dialog(
                         }
                     }
 
+                    setting_row(ui, "Startup Sizing", |ui, ctrl_w| {
+                        let modes = [StartupWindowMode::LastState, StartupWindowMode::Maximize];
+                        let segs = [
+                            SegmentOption {
+                                id: "mgr-fit-last",
+                                label: "Last State",
+                                icon: None,
+                                tooltip: "Restore last window size and maximized state",
+                            },
+                            SegmentOption {
+                                id: "mgr-fit-max",
+                                label: "Maximize",
+                                icon: None,
+                                tooltip: "Always open window maximized",
+                            },
+                        ];
+                        let sel = modes
+                            .iter()
+                            .position(|&m| m == config.manager.startup_sizing)
+                            .unwrap_or(0);
+                        let out = segmented_control_sized(
+                            ui,
+                            &segs,
+                            sel,
+                            ctrl_w,
+                            DesignTokens::CONTROL_HEIGHT,
+                        );
+                        if let Some(idx) = out.clicked_index {
+                            config.manager.startup_sizing = modes[idx];
+                        }
+                    });
                     setting_toggle_row(
                         ui,
                         "Session State",

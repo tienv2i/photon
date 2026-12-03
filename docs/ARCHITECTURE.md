@@ -150,21 +150,25 @@ Với định dạng nén khối phức tạp (WebP/AVIF/JXL/EXR) vượt budget
 - 7 chế độ hoà trộn W3C Straight-RGBA8: Normal, Multiply, Screen, Overlay, Darken, Lighten, Difference.
 - Undo/redo dùng `TilePixelDelta` + `gesture_id` để gộp thao tác kéo liên tục thành một bước.
 
-### 4.6 Compositor ngoài luồng
+### 4.6 Compositor ngoài luồng & Tối ưu Ảnh Lớn (8K–16K+)
 
 ```text
-UI thread  ──(dirty tiles, generation)──►  CompositorWorker
-   ▲                                            │
-   │                                            ├─ CpuCompositeCache (chỉ tile bẩn)
-   └──(result, repaint)─────────────────────────┘
-                                               │
-                                          GPU 512×512 tiles
-                                          (510 + 1 px guard border)
+UI thread  ──(read-first dirty probe, stale GPU mark)──►  CompositorWorker
+   ▲                                                           │
+   │                                                           ├─ DocumentRenderSnapshot (< 0.1 ms read lock, 0 pixel copy)
+   │                                                           ├─ TileMipCache (lazy incremental LOD 1..7, rayon par_iter)
+   │                                                           ├─ CpuCompositeCache (O(1) LRU, 3-Tier Below/Active/Above)
+   └──(time-budgeted upload <= 3ms / <= 12 tiles, repaint)─────┘
+                                                               │
+                                                          GPU 512×512 tiles
+                                                          (510 + 1 px guard border, stale-until-ready)
 ```
 
-- Huỷ ngay job cũ khi đổi document/revision/generation (`cancelled_jobs`).
-- Chỉ gọi repaint khi có kết quả → **0 idle GPU upload**.
-- Lọc `Linear` < 4.0×, `Nearest` ≥ 4.0×; không bao giờ cộng dồn alpha giữa overview và tile chi tiết.
+- **Lock-free snapshot & cooperative cancel**: `CompositorWorker` chỉ giữ `doc_store.read()` `< 0.1 ms` để clone refcount `Arc` (`DocumentRenderSnapshot`), sau đó nhả lock ngay và kiểm tra `CancelToken` (`latest_epoch`) trước mỗi tile `256×256`.
+- **Tile-aligned blitting & LOD-native compositing**: `blend.rs` blit trực tiếp theo scanline (0 `HashMap` lookup trong vòng lặp pixel, fast-path `BlendMode::Normal`); `pyramid.rs` (`TileMipCache`) dựng mipmap lười/cục bộ theo content-address `(ptr_id, revision)` và composite song song (`rayon`) trực tiếp tại `LOD k` (Overview 16K chỉ blend `<= 16` tiles thay vì `4096`).
+- **3-Tier Layer Projection Cache**: với tài liệu `>= 3` layer, cache sẵn tầng `Below` (`0..group_start`) và `Above` (khi toàn bộ tầng trên là `BlendMode::Normal`) tôn trọng biên clipping chain.
+- **Chống nháy & 2-phase scheduling**: `TiledViewportPool::mark_canvas_rect_stale` giữ tile GPU cũ tới khi tile mới ghi đè in-place (`glTexSubImage2D`); trong pha tương tác (`MoveLayer`) chỉ ưu tiên visible tiles tại `active_lod` và trì hoãn prefetch ring / off-LOD overview tới khi thả chuột.
+- Chỉ gọi repaint khi có kết quả hoặc chạm ngưỡng upload → **0 idle GPU upload**. Lọc `Linear` < 4.0×, `Nearest` ≥ 4.0×; không cộng dồn alpha giữa overview và tile chi tiết.
 
 ### 4.7 Persistence an toàn
 

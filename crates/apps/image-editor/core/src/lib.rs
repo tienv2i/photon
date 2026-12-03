@@ -9,6 +9,7 @@ pub mod compositor;
 pub mod document;
 pub mod history;
 pub mod io;
+pub mod pyramid;
 #[cfg(test)]
 mod tests;
 pub mod tile;
@@ -30,19 +31,25 @@ use fw_protocol::{CommandResponse, CommandStatus, Envelope, ProtocolError};
 use fw_runtime::{AppCore, RuntimeContext};
 use serde_json::json;
 
-pub use blend::{blend_channel, composite_pixel_straight, composite_rect_layers};
+pub use blend::{
+    blend_channel, composite_layers_range_onto, composite_pixel_straight, composite_rect_layers,
+    composite_single_layer_onto,
+};
 pub use compositor::{
-    CompositeTileKey, CpuCompositeCache, CpuCompositeStats, GPU_TILE_CONTENT_PX, GPU_TILE_GUARD_PX,
-    GPU_TILE_SIZE_PX, OVERVIEW_MAX_SIDE_PX, OverviewSubrectData, PaddedGpuTileData,
-    build_level_dims, build_padded_gpu_tile_rgba, composite_overview_rgba,
-    composite_overview_subrect_rgba, compute_overview_size, dirty_tiles_canvas_rect,
+    CancelToken, CompositeTileKey, CpuCompositeCache, CpuCompositeStats, GPU_TILE_CONTENT_PX,
+    GPU_TILE_GUARD_PX, GPU_TILE_SIZE_PX, OVERVIEW_MAX_SIDE_PX, OverviewSubrectData,
+    PaddedGpuTileData, build_level_dims, build_padded_gpu_tile_rgba,
+    build_padded_gpu_tile_rgba_snapshot, composite_overview_rgba, composite_overview_rgba_snapshot,
+    composite_overview_subrect_rgba, composite_overview_subrect_rgba_snapshot,
+    compute_overview_size, dirty_tiles_canvas_rect,
 };
 pub use document::{
-    CachedLayerThumb, DirtyTileTracker, EditorDocument, EditorDocumentStore, LAYER_THUMB_SIZE_PX,
-    Layer, LayerContent, LayerMetadata, SharedDocumentStore, StoreRamMetrics,
-    fetch_layer_thumbnail, new_shared_document_store,
+    CachedLayerThumb, DirtyTileTracker, DocumentRenderSnapshot, EditorDocument,
+    EditorDocumentStore, LAYER_THUMB_SIZE_PX, Layer, LayerContent, LayerMetadata,
+    SharedDocumentStore, StoreRamMetrics, fetch_layer_thumbnail, new_shared_document_store,
 };
 pub use history::{DocumentHistory, HistoryOp, HistoryRecord};
+pub use pyramid::{TileMipCache, composite_layers_range_lod_onto, composite_rect_layers_lod};
 pub use tile::{
     CPU_TILE_MASK_BYTES, CPU_TILE_PIXELS, CPU_TILE_RGBA_BYTES, CPU_TILE_SIZE, MaskTileEntry,
     TileCoord, TileEntry, TiledMask, TiledSurface, pixel_to_tile,

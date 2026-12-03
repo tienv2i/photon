@@ -799,6 +799,7 @@ dependencies = [
  "fw-protocol",
  "fw-runtime",
  "fw-storage",
+ "rayon",
  "roxmltree 0.20.0",
  "serde",
  "serde_json",

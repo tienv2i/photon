@@ -161,9 +161,9 @@ Bất biến kiểm bằng test rect:
 
 ### 2.2 `tiled`
 
-`TiledViewportPool` + `TiledPaintCtx` (gồm `defer_tile_uploads`, `rotation_quarters`, `flip_h`, `flip_v`).
-Tile `512×512` + viền guard 1 px, upload qua `glTexSubImage2D` chỉ cho tile trong vùng nhìn,
-trì hoãn upload khi đang kéo resize.
+`TiledViewportPool` + `TiledPaintCtx` (gồm `defer_tile_uploads`, `rotation_quarters`, `flip_h`, `flip_v`) và `MutableTiledPaintCtx` (Editor).
+Tile `512×512` + viền guard 1 px, LRU lazy-delete O(1), upload qua `glTexSubImage2D` chỉ cho tile trong vùng nhìn,
+trì hoãn upload khi đang kéo resize; `mark_canvas_rect_stale` giữ nguyên tile cũ đang hiển thị và báo `stale_visible_tiles` để cập nhật in-place không nháy chớp.
 
 ### 2.3 `thumb_pool`
 

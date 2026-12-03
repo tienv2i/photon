@@ -11,17 +11,22 @@
 | Mục | Giá trị (2026-12-03) |
 |---|---|
 | Repository | `/mnt/sdd-data/Projects/photon` (symlink `~/Projects/photon`), `origin = git@github.com:tienv2i/photon` |
-| Nhánh làm việc | `main` (chuyển hoá OCR & Translate thành standalone plugin `plugins/ocr-translate`) |
+| Nhánh làm việc | `main` (hoàn tất tối ưu Editor Canvas 8K–16K+ P1/P2/P3 & dọn dẹp tài liệu) |
 | Phiên bản | `0.1.7-dev` · Rust edition 2024 · Toolchain `1.100.0` (MSRV 1.95) · resolver 2 |
 | Nhánh khác | `origin/feat/viewer-plugin-engine` (`179af1b`, đã gộp vào `main`), `legacy` (`8422969`, mã `iced`/`wgpu` cũ), `wip-legacy` (`db98bf6`, dirty edits cũ) |
 | L1/L2 | **in-repo** `crates/framework/*` + `crates/components/*`, nối bằng `path =`. `Cargo.lock` **không** tham chiếu `photon-framework` |
 | Sibling repo | `~/Projects/photon-framework` tồn tại song song nhưng **không** được `photon` dùng; `.cargo/config.toml` của repo này chỉ cấu hình `clang` + `lld` |
-| Working tree | Đang chốt tài liệu `T21` sau khi hoàn tất `T1–T5`, `T12`, `T14–T23` (các task `T6–T11` đã tạm ngưng theo yêu cầu) |
+| Working tree | Sẵn sàng commit & push sau khi hoàn tất tối ưu Editor Canvas (P1/P2/P3), cập nhật docs & archive các plan/walkthrough cũ |
 
 ---
 
 ## 2. Việc đã hoàn thành (mốc gần nhất — 2026-12-03)
 
+- **Tối ưu Render & Live Preview Editor Canvas cho Ảnh Cỡ Lớn 8K–16K+ (P1 + P2 + P3)**:
+  - **P1 (Lock-free & CPU 10×–20×)**: `DocumentRenderSnapshot` (nhả `doc_store.read()` trong `< 0.1 ms`, 0 pixel copy; UI thread đọc trước rồi mới `write()` khi có dirty tiles), `CancelToken` cooperative cancellation, tile-aligned scanline blitting (`blend.rs`, 0 `HashMap` lookup trong vòng lặp pixel + fast-path `Normal`), copy theo hàng trong `build_padded_gpu_tile_rgba_snapshot`, O(1) lazy-delete LRU cho cả `CpuCompositeCache` và `TiledViewportPool`, `mark_canvas_rect_stale` (giữ tile GPU cũ tới khi tile mới ghi đè in-place -> 0 flash), ưu tiên visible `TileJob` trước `OverviewJobKind::Subrect`, và time-budgeted GPU upload (`<= 3 ms` / tối đa `12` tiles/frame).
+  - **P2 (Krita-style Instant Preview)**: `crates/apps/image-editor/core/src/pyramid.rs` (`TileMipCache` content-addressed lazy/incremental cho `TiledSurface` + `TiledMask`), LOD-native compositing (Overview 16K chỉ blend `<= 16` tiles tại `ov_lod` thay vì `4096`), song song hoá `rayon` cho mipmap + composite batch, và 2-phase interactive/idle scheduling trong `canvas_stage.rs`.
+  - **P3 (Multi-Layer Projection Cache)**: 3-Tier Layer Stack Projection Cache (`Below` + `Active Clip-Group` + `Above` cho Normal layers) trong `CpuCompositeCache`.
+  - **Kiểm chứng**: `just check` **PASS 4/4** (**54 suites / 316 tests passed / 0 failed**), `just build editor --with-headless` + `python3 scripts/verify_phase9_editor.py` **PASS** (`0` idle GPU uploads, `0` pan/zoom recomposites, `0` journal divergences, `open_4k_ms = 26.07 ms`).
 - **Hoàn thiện plugin `plugins/dewatermark` (Gemini Reverse Alpha Blending) & `plugins/rembg` (Remove Background + Fill nền) + Viewer In-Place Backup/Reload**:
   - `plugins/dewatermark`: Port chuẩn thuật toán **Reverse Alpha Blending** (`assets/bg_48.png` + `assets/bg_96.png`, phát hiện đa tiêu chí + `Force Remove`), tách điều kiện hiển thị `Gemini` / `General`.
   - `plugins/rembg`: Thêm tuỳ chọn `Fill` (`Transparent` / `White` / `Black` / `Custom Color` kèm color picker cho `PluginParamKind::Color` ở `comp-egui-kit`).
@@ -96,7 +101,7 @@ just build all --with-headless                    # 3 app, 0% crate GUI ở prot
 python3 scripts/verify_<vùng>.py                  # 9/9 PASS với verify_window_guard.py
 ```
 
-- Kết quả mới nhất (`eefe01e`, 2026-12-01): `just check` **4/4 PASS** (**54 suites / 299 passed / 0 failed**), `9/9` script `verify_*.py` **PASS** trên KDE Plasma Wayland (`1.25×`).
+- Kết quả mới nhất (`2026-12-03`): `just check` **4/4 PASS** (**54 suites / 316 passed / 0 failed**), `verify_phase9_editor.py` **PASS** trên KDE Plasma Wayland (`1.25×`).
 - Trên VM có cửa sổ bị WM ép nhỏ, `verify_window_guard.py` (`T12`) chạy `debug resize` trước hoặc tự chuyển `[manual]` skip nếu WM từ chối resize theo `AGENTS.md §2.1`.
 
 ---

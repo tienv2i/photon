@@ -3,7 +3,9 @@
 //! and separate from session-only GUI panel geometry (`ui_state.json`).
 
 use fw_protocol::{CompanionAppSpec, QuickSlotKind, sanitize_quick_actions};
-pub use fw_protocol::{ConfigAntiAliasingMode, ConfigFontChoice, ConfigThemeMode};
+pub use fw_protocol::{
+    ConfigAntiAliasingMode, ConfigFontChoice, ConfigThemeMode, StartupWindowMode,
+};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -241,6 +243,8 @@ pub struct EditorWorkspaceConfig {
     pub show_guides: bool,
     pub show_grid: bool,
     pub grid_spacing_px: u32,
+    #[serde(default)]
+    pub startup_sizing: StartupWindowMode,
     pub remember_ui_state: bool,
     #[serde(default = "default_true")]
     pub backup_on_save: bool,
@@ -258,6 +262,7 @@ impl Default for EditorWorkspaceConfig {
             show_guides: true,
             show_grid: false,
             grid_spacing_px: 32,
+            startup_sizing: StartupWindowMode::LastState,
             remember_ui_state: true,
             backup_on_save: true,
             min_width_pt: 960,

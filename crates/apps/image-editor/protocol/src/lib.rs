@@ -15,6 +15,7 @@ pub use config::{
     AppearanceConfig, CanvasBackgroundMode, ConfigAntiAliasingMode, ConfigFontChoice,
     ConfigThemeMode, EDITOR_CONFIG_VERSION, EditorCompanionAppsConfig, EditorConfig,
     EditorPerformanceConfig, EditorQuickActionConfig, EditorQuickActionId, EditorWorkspaceConfig,
+    StartupWindowMode,
 };
 
 pub const EDITOR_APP_SLUG: &str = "photon-image-editor";

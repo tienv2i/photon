@@ -8,10 +8,13 @@
 //!   `DeletePermanently`) powered by `comp-dir-scan::fs_ops`
 //! - Quick Access bookmark management & window focus hooks (`ActivateWindow`).
 
+pub mod batch;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
+use batch::{BatchSpec, execute_batch_job};
 use comp_dir_scan::browser::{
     BrowserSortField as ScanSortField, SortOrder as ScanSortOrder, list_subdirectories,
     probe_entry_metadata, scan_browser_dir,
@@ -28,8 +31,9 @@ use comp_open::{
 use fw_protocol::{CommandResponse, CommandStatus, Envelope, ProtocolError};
 use fw_runtime::{AppCore, RuntimeContext};
 use manager_protocol::{
-    Crumb, ManagerCommand, ManagerConfig, ManagerEntry, ManagerEvent, ManagerQuery,
-    ManagerSortField, ManagerSortOrder, ManagerState, SelectionInfo, ThumbDiagnostics,
+    BatchJobStatus, BatchJobSummary, BatchOutputMode, BatchOutputOptions, Crumb, ManagerCommand,
+    ManagerConfig, ManagerEntry, ManagerEvent, ManagerQuery, ManagerSortField, ManagerSortOrder,
+    ManagerState, SelectionInfo, ThumbDiagnostics,
 };
 use serde_json::json;
 
@@ -41,6 +45,16 @@ pub type FavoritesPersistHook = Arc<dyn Fn(&[String]) + Send + Sync>;
 #[derive(Debug, Clone)]
 pub enum ManagerCoreCustom {
     UiActionComplete,
+    BatchProgress(BatchJobStatus),
+    BatchCompleted(BatchJobSummary),
+}
+
+struct PendingBatchJob {
+    job_id: u64,
+    spec: BatchSpec,
+    paths: Vec<String>,
+    output: BatchOutputOptions,
+    cancel: Arc<AtomicBool>,
 }
 
 #[derive(Clone)]
@@ -73,6 +87,9 @@ pub struct ManagerCore {
     favorites_hook: Option<FavoritesPersistHook>,
     cancel_scan: Arc<AtomicBool>,
     next_seq: u64,
+    next_batch_job_id: u64,
+    batch_cancel: Option<Arc<AtomicBool>>,
+    pending_batch: Option<PendingBatchJob>,
 }
 
 impl ManagerCore {
@@ -96,6 +113,9 @@ impl ManagerCore {
             favorites_hook: opts.favorites_hook,
             cancel_scan: Arc::new(AtomicBool::new(false)),
             next_seq: 1,
+            next_batch_job_id: 1,
+            batch_cancel: None,
+            pending_batch: None,
         }
     }
 
@@ -111,7 +131,88 @@ impl ManagerCore {
     }
 
     pub fn apply_sync_for_replay(&mut self, env: Envelope<ManagerCommand>) -> CommandResponse {
-        self.dispatch(env)
+        let resp = self.dispatch(env);
+        if let Some(job) = self.pending_batch.take() {
+            let summary = execute_batch_job(
+                job.job_id,
+                &job.spec,
+                &job.paths,
+                &job.output,
+                &job.cancel,
+                |_| {},
+            );
+            self.finish_batch_summary(summary);
+        }
+        resp
+    }
+
+    fn queue_batch_job(
+        &mut self,
+        spec: BatchSpec,
+        paths: Vec<String>,
+        output: BatchOutputOptions,
+    ) -> Result<u64, ProtocolError> {
+        if self.state.active_batch.as_ref().is_some_and(|b| b.running) {
+            return Err(ProtocolError::new(
+                "batch_busy",
+                "another batch operation is already running",
+            ));
+        }
+        if paths.is_empty() {
+            return Err(ProtocolError::new(
+                "empty_selection",
+                "no files provided for batch operation",
+            ));
+        }
+        if output.mode == BatchOutputMode::OutputFolder
+            && output
+                .output_folder
+                .as_deref()
+                .map(str::trim)
+                .is_none_or(str::is_empty)
+        {
+            return Err(ProtocolError::new(
+                "missing_output_folder",
+                "output_folder is required when output mode is output_folder",
+            ));
+        }
+        let job_id = self.next_batch_job_id;
+        self.next_batch_job_id += 1;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.batch_cancel = Some(cancel.clone());
+        let total = paths.len();
+        self.state.active_batch = Some(BatchJobStatus {
+            job_id,
+            action: spec.kind(),
+            total,
+            eligible: total,
+            processed: 0,
+            succeeded: 0,
+            skipped: 0,
+            failed: 0,
+            current_file: None,
+            running: true,
+            cancelled: false,
+        });
+        self.pending_batch = Some(PendingBatchJob {
+            job_id,
+            spec,
+            paths,
+            output,
+            cancel,
+        });
+        Ok(job_id)
+    }
+
+    fn finish_batch_summary(&mut self, summary: BatchJobSummary) {
+        self.batch_cancel = None;
+        self.state.active_batch = None;
+        self.state.last_batch_summary = Some(summary);
+        let _ = self.refresh_current();
+        self.state.revision = self.state.revision.saturating_add(1);
+        if let Some(hook) = &self.repaint_hook {
+            hook();
+        }
     }
 
     fn resolve_target_path(&self, raw: &str) -> PathBuf {
@@ -573,6 +674,99 @@ impl AppCore for ManagerCore {
                 }
                 err_res
             }
+            ManagerCommand::BatchRotate {
+                paths,
+                angle,
+                output,
+            } => self
+                .queue_batch_job(
+                    BatchSpec::Rotate { angle: *angle },
+                    paths.clone(),
+                    output.clone(),
+                )
+                .map(|_| ()),
+            ManagerCommand::BatchFlip {
+                paths,
+                axis,
+                output,
+            } => self
+                .queue_batch_job(
+                    BatchSpec::Flip { axis: *axis },
+                    paths.clone(),
+                    output.clone(),
+                )
+                .map(|_| ()),
+            ManagerCommand::BatchResize {
+                paths,
+                mode,
+                width,
+                height,
+                resample,
+                pad_color_rgba,
+                output,
+            } => {
+                if *width == 0 || *height == 0 {
+                    Err(ProtocolError::new(
+                        "invalid_dimensions",
+                        "width and height must be >= 1",
+                    ))
+                } else {
+                    self.queue_batch_job(
+                        BatchSpec::Resize {
+                            mode: *mode,
+                            width: *width,
+                            height: *height,
+                            resample: *resample,
+                            pad_color_rgba: *pad_color_rgba,
+                        },
+                        paths.clone(),
+                        output.clone(),
+                    )
+                    .map(|_| ())
+                }
+            }
+            ManagerCommand::BatchCrop {
+                paths,
+                coord_mode,
+                unit,
+                x,
+                y,
+                anchor,
+                width,
+                height,
+                output,
+            } => {
+                if *width == 0 || *height == 0 {
+                    Err(ProtocolError::new(
+                        "invalid_dimensions",
+                        "crop width and height must be >= 1",
+                    ))
+                } else {
+                    self.queue_batch_job(
+                        BatchSpec::Crop {
+                            coord_mode: *coord_mode,
+                            unit: *unit,
+                            x: *x,
+                            y: *y,
+                            anchor: *anchor,
+                            width: *width,
+                            height: *height,
+                        },
+                        paths.clone(),
+                        output.clone(),
+                    )
+                    .map(|_| ())
+                }
+            }
+            ManagerCommand::CancelBatchJob => {
+                if let Some(flag) = &self.batch_cancel {
+                    flag.store(true, Ordering::Relaxed);
+                }
+                if let Some(active) = self.state.active_batch.as_mut() {
+                    active.cancelled = true;
+                }
+                Ok(())
+            }
             ManagerCommand::SetIoMode { mode } => {
                 self.config.cache.io_mode = *mode;
                 Ok(())
@@ -691,6 +885,22 @@ impl AppCore for ManagerCore {
             });
             let _ = seq;
         }
+        if let Some(job) = self.pending_batch.take() {
+            let sender = ctx.custom_sender();
+            tokio::task::spawn_blocking(move || {
+                let summary = execute_batch_job(
+                    job.job_id,
+                    &job.spec,
+                    &job.paths,
+                    &job.output,
+                    &job.cancel,
+                    |status| {
+                        let _ = sender.blocking_send(ManagerCoreCustom::BatchProgress(status));
+                    },
+                );
+                let _ = sender.blocking_send(ManagerCoreCustom::BatchCompleted(summary));
+            });
+        }
         if response.ok {
             let seq = self.next_seq;
             self.next_seq += 1;
@@ -707,7 +917,33 @@ impl AppCore for ManagerCore {
         }
     }
 
-    fn handle_custom(&mut self, _msg: Self::Custom, _ctx: &RuntimeContext<Self>) {}
+    fn handle_custom(&mut self, msg: Self::Custom, ctx: &RuntimeContext<Self>) {
+        match msg {
+            ManagerCoreCustom::UiActionComplete => {}
+            ManagerCoreCustom::BatchProgress(status) => {
+                self.state.active_batch = Some(status.clone());
+                self.state.revision = self.state.revision.saturating_add(1);
+                if let Some(hook) = &self.repaint_hook {
+                    hook();
+                }
+                ctx.emit_event(ManagerEvent::BatchProgress {
+                    revision: self.state.revision,
+                    status,
+                });
+            }
+            ManagerCoreCustom::BatchCompleted(summary) => {
+                self.finish_batch_summary(summary.clone());
+                ctx.emit_event(ManagerEvent::BatchCompleted {
+                    revision: self.state.revision,
+                    summary,
+                });
+                ctx.emit_event(ManagerEvent::StateChanged {
+                    revision: self.state.revision,
+                    listing_epoch: self.state.listing_epoch,
+                });
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -791,6 +1027,196 @@ mod tests {
         assert_eq!(
             core.state().selection,
             vec![root.join("a.png").to_string_lossy().into_owned()]
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn batch_operations_filter_formats_and_transform_accurately() {
+        use comp_image::{EncodeImageOptions, encode_image_rgba8_with_options};
+        use manager_protocol::{
+            BatchCropAnchor, BatchCropCoordMode, BatchCropUnit, BatchFlipAxis, BatchResample,
+            BatchResizeMode, BatchRotateAngle,
+        };
+
+        let root = std::env::temp_dir().join(format!(
+            "manager-batch-test-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("subdir")).unwrap();
+
+        // Create a 20x10 solid red PNG + a 10x20 solid green JPG + incompatible SVG + folder.
+        let red_rgba = [220u8, 40, 30, 255].repeat(20 * 10);
+        let red_png = encode_image_rgba8_with_options(
+            &red_rgba,
+            20,
+            10,
+            "png",
+            &EncodeImageOptions::default(),
+        )
+        .unwrap();
+        let png_path = root.join("wide.png");
+        std::fs::write(&png_path, &red_png).unwrap();
+
+        let green_rgba = [30u8, 200, 50, 255].repeat(10 * 20);
+        let green_jpg = encode_image_rgba8_with_options(
+            &green_rgba,
+            10,
+            20,
+            "jpg",
+            &EncodeImageOptions::default(),
+        )
+        .unwrap();
+        let jpg_path = root.join("tall.jpg");
+        std::fs::write(&jpg_path, &green_jpg).unwrap();
+
+        let svg_path = root.join("vector.svg");
+        std::fs::write(&svg_path, b"<svg xmlns='http://www.w3.org/2000/svg'/>").unwrap();
+
+        let mixed = vec![
+            png_path.to_string_lossy().into_owned(),
+            jpg_path.to_string_lossy().into_owned(),
+            svg_path.to_string_lossy().into_owned(),
+            root.join("subdir").to_string_lossy().into_owned(),
+        ];
+
+        let mut core = ManagerCore::new(ManagerConfig::default());
+        core.apply_sync_for_replay(Envelope::new(
+            "open",
+            ClientKind::Cli,
+            ManagerCommand::OpenFolder {
+                path: root.to_string_lossy().into_owned(),
+            },
+        ));
+
+        // 1. Batch Rotate 90° CW (OverwriteWithBackup): 2 eligible, 2 skipped (.svg + dir).
+        let r_rot = core.apply_sync_for_replay(Envelope::new(
+            "rot",
+            ClientKind::Cli,
+            ManagerCommand::BatchRotate {
+                paths: mixed.clone(),
+                angle: BatchRotateAngle::Cw90,
+                output: BatchOutputOptions {
+                    mode: BatchOutputMode::OverwriteWithBackup,
+                    ..Default::default()
+                },
+            },
+        ));
+        assert!(r_rot.ok);
+        let sum = core.state().last_batch_summary.as_ref().unwrap();
+        assert_eq!((sum.succeeded, sum.skipped, sum.failed), (2, 2, 0));
+        assert!(root.join("wide.png.bak").is_file());
+        assert_eq!(
+            probe_oriented_dimensions(&png_path, &DecodeLimits::default(), true).unwrap(),
+            [10, 20]
+        );
+        assert_eq!(
+            probe_oriented_dimensions(&jpg_path, &DecodeLimits::default(), true).unwrap(),
+            [20, 10]
+        );
+
+        // 2. Batch Flip Horizontal (SaveAlongside)
+        let r_flip = core.apply_sync_for_replay(Envelope::new(
+            "flip",
+            ClientKind::Cli,
+            ManagerCommand::BatchFlip {
+                paths: vec![png_path.to_string_lossy().into_owned()],
+                axis: BatchFlipAxis::Horizontal,
+                output: BatchOutputOptions {
+                    mode: BatchOutputMode::SaveAlongside,
+                    ..Default::default()
+                },
+            },
+        ));
+        assert!(r_flip.ok);
+        assert!(root.join("wide_flipped.png").is_file());
+
+        // 3. Batch Resize PadKeepAspect (20x20 with blue #1020FF fill) -> OutputFolder
+        let out_dir = root.join("padded_out");
+        let r_res = core.apply_sync_for_replay(Envelope::new(
+            "res",
+            ClientKind::Cli,
+            ManagerCommand::BatchResize {
+                paths: vec![png_path.to_string_lossy().into_owned()],
+                mode: BatchResizeMode::PadKeepAspect,
+                width: 20,
+                height: 20,
+                resample: BatchResample::Nearest,
+                pad_color_rgba: [0x10, 0x20, 0xFF, 0xFF],
+                output: BatchOutputOptions {
+                    mode: BatchOutputMode::OutputFolder,
+                    output_folder: Some(out_dir.to_string_lossy().into_owned()),
+                    jpeg_quality: 94,
+                },
+            },
+        ));
+        assert!(r_res.ok);
+        let padded_file = out_dir.join("wide.png");
+        assert_eq!(
+            probe_oriented_dimensions(&padded_file, &DecodeLimits::default(), true).unwrap(),
+            [20, 20]
+        );
+
+        // 4. Batch Crop (Anchor Center 6x6 + X/Y 2,2 4x4)
+        let r_crop_anchor = core.apply_sync_for_replay(Envelope::new(
+            "crop-a",
+            ClientKind::Cli,
+            ManagerCommand::BatchCrop {
+                paths: vec![padded_file.to_string_lossy().into_owned()],
+                coord_mode: BatchCropCoordMode::Anchor,
+                unit: BatchCropUnit::Pixels,
+                x: 0,
+                y: 0,
+                anchor: BatchCropAnchor::Center,
+                width: 6,
+                height: 6,
+                output: BatchOutputOptions {
+                    mode: BatchOutputMode::SaveAlongside,
+                    ..Default::default()
+                },
+            },
+        ));
+        assert!(r_crop_anchor.ok);
+        assert_eq!(
+            probe_oriented_dimensions(
+                &out_dir.join("wide_cropped.png"),
+                &DecodeLimits::default(),
+                true
+            )
+            .unwrap(),
+            [6, 6]
+        );
+
+        let r_crop_xy = core.apply_sync_for_replay(Envelope::new(
+            "crop-xy",
+            ClientKind::Cli,
+            ManagerCommand::BatchCrop {
+                paths: vec![padded_file.to_string_lossy().into_owned()],
+                coord_mode: BatchCropCoordMode::Xy,
+                unit: BatchCropUnit::Pixels,
+                x: 2,
+                y: 2,
+                anchor: BatchCropAnchor::TopLeft,
+                width: 4,
+                height: 4,
+                output: BatchOutputOptions {
+                    mode: BatchOutputMode::SaveAlongside,
+                    ..Default::default()
+                },
+            },
+        ));
+        assert!(r_crop_xy.ok);
+        assert_eq!(
+            probe_oriented_dimensions(
+                &out_dir.join("wide_cropped_1.png"),
+                &DecodeLimits::default(),
+                true
+            )
+            .unwrap(),
+            [4, 4]
         );
 
         let _ = std::fs::remove_dir_all(&root);

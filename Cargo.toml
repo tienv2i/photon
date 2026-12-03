@@ -98,6 +98,7 @@ libc = "0.2"
 png = "0.17.16"
 psd = "0.3"
 raw-window-handle = { version = "0.6", default-features = false, features = ["std"] }
+rayon = "1.12"
 regex-automata = "0.4"
 resvg = "0.45"
 rfd = "0.18"

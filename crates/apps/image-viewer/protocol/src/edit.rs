@@ -31,6 +31,9 @@ pub enum ViewerEditOp {
         height: u32,
         #[serde(default)]
         resample: ViewerResample,
+        /// When `Some`, preserve aspect ratio inside `width × height` and fill margins with RGBA.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pad_rgba: Option<[u8; 4]>,
     },
 }
 
@@ -87,10 +90,12 @@ impl ViewerEditOp {
                 width,
                 height,
                 resample,
+                pad_rgba,
             } => Some(Self::Resize {
                 width: width.clamp(1, 32_768),
                 height: height.clamp(1, 32_768),
                 resample,
+                pad_rgba,
             }),
         }
     }
@@ -132,7 +137,14 @@ impl ViewerEditOp {
                 width,
                 height,
                 resample,
-            } => format!("resize:{width}x{height}@{}", resample.slug()),
+                pad_rgba,
+            } => match pad_rgba {
+                Some([r, g, b, a]) => format!(
+                    "resize:{width}x{height}@{}#pad:{r:02x}{g:02x}{b:02x}{a:02x}",
+                    resample.slug()
+                ),
+                None => format!("resize:{width}x{height}@{}", resample.slug()),
+            },
         }
     }
 
@@ -150,7 +162,18 @@ impl ViewerEditOp {
             Self::Crop { width, height, .. } => {
                 format!("Crop {:.0}×{:.0}%", width * 100.0, height * 100.0)
             }
-            Self::Resize { width, height, .. } => format!("Resize {width}×{height}"),
+            Self::Resize {
+                width,
+                height,
+                pad_rgba,
+                ..
+            } => {
+                if pad_rgba.is_some() {
+                    format!("Resize Pad {width}×{height}")
+                } else {
+                    format!("Resize {width}×{height}")
+                }
+            }
         }
     }
 }
@@ -1038,7 +1061,8 @@ mod tests {
             ViewerEditOp::Resize {
                 width: 800,
                 height: 600,
-                resample: ViewerResample::Lanczos
+                resample: ViewerResample::Lanczos,
+                pad_rgba: None,
             }
             .slug(),
             "resize:800x600@lanczos".to_owned()

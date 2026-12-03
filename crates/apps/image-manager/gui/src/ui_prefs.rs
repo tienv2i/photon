@@ -69,6 +69,8 @@ impl Default for ManagerUiPrefs {
 pub struct ManagerPersistedUiState {
     pub window_width: u16,
     pub window_height: u16,
+    #[serde(default)]
+    pub window_maximized: bool,
     pub left_sidebar_width: u16,
     pub right_sidebar_width: u16,
     pub show_quick_access: bool,
@@ -90,6 +92,7 @@ impl Default for ManagerPersistedUiState {
         Self {
             window_width: 1280,
             window_height: 840,
+            window_maximized: false,
             left_sidebar_width: 268,
             right_sidebar_width: 280,
             show_quick_access: true,
@@ -191,10 +194,12 @@ impl ManagerUiPrefs {
         cfg: &ManagerConfig,
         window_width: u16,
         window_height: u16,
+        window_maximized: bool,
     ) -> ManagerPersistedUiState {
         ManagerPersistedUiState {
             window_width: window_width.clamp(720, 4096),
             window_height: window_height.clamp(480, 4096),
+            window_maximized,
             left_sidebar_width: cfg.manager.left_sidebar_width.clamp(170, 520),
             right_sidebar_width: cfg.manager.right_sidebar_width.clamp(210, 560),
             show_quick_access: self.show_quick_access,

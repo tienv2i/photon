@@ -1,10 +1,10 @@
 # Trạng thái Dự án — Photon Image Suite (`STATE.md`)
 
-- **Phiên bản**: `0.1.7-dev` (`main` @ `eefe01e`, 2026-12-01)
+- **Phiên bản**: `0.1.7-dev` (`main`, 2026-12-03)
 - **Mô hình repo**: monorepo 3 tầng trong **một** workspace — L1 `crates/framework/fw-*` (8 crate),
   L2 `crates/components/comp-*` (5 crate), L3 `crates/apps/image-{viewer,manager,editor}` (18 crate).
   L1/L2 nối bằng `path` dependency; việc tách sang repo `photon-framework` **chưa thực hiện**.
-- **Nguồn sự thật cho số liệu**: `just check` **PASS (4/4 cổng)** — `check_deps.py` PASS, `cargo fmt --all -- --check` PASS (`rust-toolchain.toml` `1.100.0` + `rustfmt.toml`), `cargo clippy --workspace --all-targets -- -D warnings` 0 cảnh báo, `cargo test --workspace` → **54 suites, 299 passed / 0 failed**; cả **9/9 script `verify_*.py`** PASS trên bản `dev` (`2026-12-01`).
+- **Nguồn sự thật cho số liệu**: `just check` **PASS (4/4 cổng)** — `check_deps.py` PASS, `cargo fmt --all -- --check` PASS (`rust-toolchain.toml` `1.100.0` + `rustfmt.toml`), `cargo clippy --workspace --all-targets -- -D warnings` 0 cảnh báo, `cargo test --workspace` → **54 suites, 316 passed / 0 failed**; `verify_phase9_editor.py` PASS trên bản `dev` (`2026-12-03`, `0` idle GPU uploads, `0` pan/zoom recomposites, `0` journal divergences).
 
 ---
 
@@ -53,7 +53,7 @@
 | 7 chế độ hoà trộn W3C Straight-RGBA8 | ✅ Verified (pixel-exact) |
 | Mask liên kết / ngắt liên kết, clipping chain | ✅ Verified |
 | Undo/Redo `TilePixelDelta` + `gesture_id` | ✅ Verified |
-| `CompositorWorker` + `CpuCompositeCache` + GPU tile 512×512 guard 1 px, `0` idle upload | ✅ Verified |
+| `CompositorWorker` + `CpuCompositeCache` + `TileMipCache` (`pyramid.rs`) + 3-Tier Projection Cache + `stale`-until-ready GPU tiles 512×512, `rayon` parallel, `0` idle upload | ✅ Verified (P1+P2+P3 — 2026-12-03) |
 | `.ora` round-trip đầy đủ, `.psd` layer-stack import | ✅ Verified |
 | Save / Save As / Export an toàn (`.tmp` + `.bak`, chặn silent flatten & ghi đè nguồn) | ✅ Verified |
 | Clipboard: Copy Layer / Copy Merged / Cut / Paste + context menu + `Paste Options` | ✅ Verified |

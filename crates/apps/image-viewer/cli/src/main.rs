@@ -314,6 +314,7 @@ impl QuickEditArgs {
                 width,
                 height,
                 resample: self.resample.unwrap_or(CliResample::Bilinear).into(),
+                pad_rgba: None,
             });
         }
         Ok(ViewerEditRequest {
@@ -1711,6 +1712,7 @@ async fn run(
                             width,
                             height,
                             resample: resample.unwrap_or(CliResample::Bilinear).into(),
+                            pad_rgba: None,
                         },
                     }
                 }
@@ -2315,6 +2317,7 @@ async fn run_mcp_bridge(socket: PathBuf, timeout_ms: u64) -> Result<(), String> 
                                         "lanczos" => ViewerResample::Lanczos,
                                         _ => ViewerResample::Bilinear,
                                     },
+                                    pad_rgba: None,
                                 },
                             }
                         }

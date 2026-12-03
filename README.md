@@ -336,7 +336,7 @@ photon-image-editor-dev                # tài liệu trống mặc định
 ### 4.1 Khả năng hiện có
 
 - **Đa tài liệu** dạng tab.
-- **Canvas lớn** (tới 16 384 × 16 384) dùng tile thưa — layer trống tốn **0 byte**.
+- **Canvas lớn** (tới 16 384 × 16 384) dùng tile thưa `256×256` CoW (layer trống tốn **0 byte**), mipmap tile pyramid LOD-native + song song hoá `rayon`, 3-tier projection cache (`Below`/`Active`/`Above`), và giữ GPU tile cũ tới khi tile mới sẵn sàng (chống nháy khi thao tác live).
 - **Layer** — thêm, nhân bản, đổi tên, đổi thứ tự, ẩn/hiện, khoá, alpha-lock, move.
 - **Mask** — gắn/ngắt liên kết, bật/tắt, **clipping mask**.
 - **7 chế độ hoà trộn** — Normal, Multiply, Screen, Overlay, Darken, Lighten, Difference.

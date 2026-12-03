@@ -547,7 +547,7 @@ fn render_body(
             if !cups_available {
                 inline_notice_banner(
                     ui,
-                    "CUPS client tools (lp/lpstat) were not found. Use Export File → PDF to save a PDF.",
+                    "CUPS client tools (lp/lpstat) were not found. Use Export File > PDF to save a PDF.",
                     InlineNoticeTone::Warning,
                 );
                 ui.add_space(4.0);
@@ -564,7 +564,7 @@ fn render_body(
                     Some([]) => {
                         inline_notice_banner(
                             ui,
-                            "No CUPS queues found. Install/enable CUPS or use Export File → PDF.",
+                            "No CUPS queues found. Install/enable CUPS or use Export File > PDF.",
                             InlineNoticeTone::Warning,
                         );
                         ui.add_space(4.0);

@@ -184,7 +184,8 @@ pub fn collect_plugin_options_menus(
                     let puid = plugin_contrib_id(&plugin.id, panel_id);
                     (open_panels.iter().any(|open| open == &puid), true)
                 }
-                PluginOptionsMenuKind::RunAction { .. } => (
+                PluginOptionsMenuKind::RunAction { .. }
+                | PluginOptionsMenuKind::OpenActionDialog { .. } => (
                     false,
                     plugin_target_satisfied(state, PluginActionTargetRequirement::ActiveFile),
                 ),
@@ -211,18 +212,19 @@ pub fn trigger_to_intent(
         PluginActionTrigger::TogglePanel { panel_id } => {
             ViewerUiIntent::TogglePluginPanel(plugin_contrib_id(plugin_id, panel_id))
         }
-        PluginActionTrigger::RunAction { action_id, hook } => {
-            ViewerUiIntent::InvokePluginQuickAction {
-                plugin_id: plugin_id.to_owned(),
-                action_id: if action_id.is_empty() {
-                    default_action_id.to_owned()
-                } else {
-                    action_id.clone()
-                },
-                hook: hook.clone(),
-                panel_id: None,
-            }
-        }
+        PluginActionTrigger::RunAction { action_id, hook }
+        | PluginActionTrigger::OpenActionDialog {
+            action_id, hook, ..
+        } => ViewerUiIntent::InvokePluginQuickAction {
+            plugin_id: plugin_id.to_owned(),
+            action_id: if action_id.is_empty() {
+                default_action_id.to_owned()
+            } else {
+                action_id.clone()
+            },
+            hook: hook.clone(),
+            panel_id: None,
+        },
         PluginActionTrigger::OpenSettings => {
             ViewerUiIntent::OpenPluginSettings(Some(plugin_id.to_owned()))
         }
@@ -264,14 +266,15 @@ pub fn options_item_to_intent(
         PluginOptionsMenuKind::TogglePanel { panel_id } => Some(ViewerUiIntent::TogglePluginPanel(
             plugin_contrib_id(&item.plugin_id, panel_id),
         )),
-        PluginOptionsMenuKind::RunAction { action_id, hook } => {
-            Some(ViewerUiIntent::InvokePluginQuickAction {
-                plugin_id: item.plugin_id.clone(),
-                action_id: action_id.clone(),
-                hook: hook.clone(),
-                panel_id: None,
-            })
-        }
+        PluginOptionsMenuKind::RunAction { action_id, hook }
+        | PluginOptionsMenuKind::OpenActionDialog {
+            action_id, hook, ..
+        } => Some(ViewerUiIntent::InvokePluginQuickAction {
+            plugin_id: item.plugin_id.clone(),
+            action_id: action_id.clone(),
+            hook: hook.clone(),
+            panel_id: None,
+        }),
         PluginOptionsMenuKind::OpenPluginSettings => Some(ViewerUiIntent::OpenPluginSettings(
             Some(item.plugin_id.clone()),
         )),

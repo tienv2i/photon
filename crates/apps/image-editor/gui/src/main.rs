@@ -245,6 +245,7 @@ struct EditorEguiApp {
     last_ppp: f32,
     last_window_width: u16,
     last_window_height: u16,
+    last_window_maximized: bool,
     focus_seq: Arc<AtomicU64>,
     handled_focus_seq: u64,
     pending_activation_token: PendingActivationTokenSlot,
@@ -302,6 +303,7 @@ impl EditorEguiApp {
                 &self.config,
                 self.last_window_width,
                 self.last_window_height,
+                self.last_window_maximized,
             );
             let _ = save_editor_ui_state(&snap, &self.ui_state_file_path);
         }
@@ -1343,10 +1345,14 @@ impl eframe::App for EditorEguiApp {
 
         self.service_focus_request(&ctx, frame);
 
-        let win_rect = ctx.content_rect();
-        if win_rect.width() > 200.0 && win_rect.height() > 200.0 {
-            self.last_window_width = win_rect.width().round() as u16;
-            self.last_window_height = win_rect.height().round() as u16;
+        let is_maximized = ctx.input(|i| i.viewport().maximized).unwrap_or(false);
+        self.last_window_maximized = is_maximized;
+        if !is_maximized {
+            let win_rect = ctx.content_rect();
+            if win_rect.width() > 200.0 && win_rect.height() > 200.0 {
+                self.last_window_width = win_rect.width().round() as u16;
+                self.last_window_height = win_rect.height().round() as u16;
+            }
         }
 
         let scale = self.current_scale_state(&ctx);
@@ -2303,6 +2309,13 @@ fn main() -> ExitCode {
         quit_repaint();
     });
 
+    let init_maximized = match host.config.workspace.startup_sizing {
+        editor_protocol::StartupWindowMode::LastState => {
+            saved_ui.as_ref().is_some_and(|s| s.window_maximized)
+        }
+        editor_protocol::StartupWindowMode::Maximize => true,
+    };
+
     let native_opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(&identity.display_name)
@@ -2311,7 +2324,8 @@ fn main() -> ExitCode {
             .with_min_inner_size([
                 f32::from(host.config.workspace.min_width_pt),
                 f32::from(host.config.workspace.min_height_pt),
-            ]),
+            ])
+            .with_maximized(init_maximized),
         ..Default::default()
     };
 
@@ -2436,6 +2450,7 @@ fn main() -> ExitCode {
                 last_ppp: 1.0,
                 last_window_width: init_w as u16,
                 last_window_height: init_h as u16,
+                last_window_maximized: init_maximized,
                 focus_seq,
                 handled_focus_seq: 0,
                 pending_activation_token,

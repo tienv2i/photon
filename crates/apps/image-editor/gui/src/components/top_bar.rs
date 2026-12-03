@@ -291,7 +291,7 @@ pub fn render_top_bar(
                         TOOLBAR_BTN_SIZE,
                     );
                     *appearance_anchor = Some((
-                        Pos2::new(app_resp.rect.right() - 230.0, app_resp.rect.bottom() + 2.0),
+                        Pos2::new(app_resp.rect.right(), app_resp.rect.bottom() + 4.0),
                         app_resp.rect,
                     ));
                     push_semantic(

@@ -29,7 +29,9 @@ use fw_storage::{
     resolve_app_identity, write_bytes_atomically, write_json_atomically,
 };
 use manager_protocol::{
-    IoModeSetting, MANAGER_APP_ID_BASE, MANAGER_APP_SLUG, MANAGER_DISPLAY_NAME, MANAGER_ENV_PREFIX,
+    BatchCropAnchor, BatchCropCoordMode, BatchCropUnit, BatchFlipAxis, BatchOutputMode,
+    BatchOutputOptions, BatchResample, BatchResizeMode, BatchRotateAngle, IoModeSetting,
+    MANAGER_APP_ID_BASE, MANAGER_APP_SLUG, MANAGER_DISPLAY_NAME, MANAGER_ENV_PREFIX,
     ManagerCommand, ManagerConfig, ManagerEvent, ManagerQuery, ManagerSortField, ManagerSortOrder,
     ManagerThumbSize, ManagerViewMode,
 };
@@ -261,6 +263,190 @@ enum AutomationSub {
     },
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliBatchOutputMode {
+    Overwrite,
+    Alongside,
+    Folder,
+}
+
+impl From<CliBatchOutputMode> for BatchOutputMode {
+    fn from(v: CliBatchOutputMode) -> Self {
+        match v {
+            CliBatchOutputMode::Overwrite => Self::OverwriteWithBackup,
+            CliBatchOutputMode::Alongside => Self::SaveAlongside,
+            CliBatchOutputMode::Folder => Self::OutputFolder,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliRotateAngle {
+    #[value(name = "90cw")]
+    Cw90,
+    #[value(name = "180")]
+    Deg180,
+    #[value(name = "90ccw")]
+    Ccw90,
+}
+
+impl From<CliRotateAngle> for BatchRotateAngle {
+    fn from(v: CliRotateAngle) -> Self {
+        match v {
+            CliRotateAngle::Cw90 => Self::Cw90,
+            CliRotateAngle::Deg180 => Self::Deg180,
+            CliRotateAngle::Ccw90 => Self::Ccw90,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliFlipAxis {
+    Horizontal,
+    Vertical,
+    Both,
+}
+
+impl From<CliFlipAxis> for BatchFlipAxis {
+    fn from(v: CliFlipAxis) -> Self {
+        match v {
+            CliFlipAxis::Horizontal => Self::Horizontal,
+            CliFlipAxis::Vertical => Self::Vertical,
+            CliFlipAxis::Both => Self::Both,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliResizeMode {
+    Fit,
+    Pad,
+    Stretch,
+}
+
+impl From<CliResizeMode> for BatchResizeMode {
+    fn from(v: CliResizeMode) -> Self {
+        match v {
+            CliResizeMode::Fit => Self::FitKeepAspect,
+            CliResizeMode::Pad => Self::PadKeepAspect,
+            CliResizeMode::Stretch => Self::StretchExact,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliResample {
+    Nearest,
+    Bilinear,
+    Bicubic,
+    Gaussian,
+    Lanczos,
+}
+
+impl From<CliResample> for BatchResample {
+    fn from(v: CliResample) -> Self {
+        match v {
+            CliResample::Nearest => Self::Nearest,
+            CliResample::Bilinear => Self::Bilinear,
+            CliResample::Bicubic => Self::Bicubic,
+            CliResample::Gaussian => Self::Gaussian,
+            CliResample::Lanczos => Self::Lanczos,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliCropCoordMode {
+    Xy,
+    Anchor,
+}
+
+impl From<CliCropCoordMode> for BatchCropCoordMode {
+    fn from(v: CliCropCoordMode) -> Self {
+        match v {
+            CliCropCoordMode::Xy => Self::Xy,
+            CliCropCoordMode::Anchor => Self::Anchor,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliCropUnit {
+    Px,
+    Pct,
+}
+
+impl From<CliCropUnit> for BatchCropUnit {
+    fn from(v: CliCropUnit) -> Self {
+        match v {
+            CliCropUnit::Px => Self::Pixels,
+            CliCropUnit::Pct => Self::Percent,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliCropAnchor {
+    TopLeft,
+    TopCenter,
+    TopRight,
+    MiddleLeft,
+    Center,
+    MiddleRight,
+    BottomLeft,
+    BottomCenter,
+    BottomRight,
+}
+
+impl From<CliCropAnchor> for BatchCropAnchor {
+    fn from(v: CliCropAnchor) -> Self {
+        match v {
+            CliCropAnchor::TopLeft => Self::TopLeft,
+            CliCropAnchor::TopCenter => Self::TopCenter,
+            CliCropAnchor::TopRight => Self::TopRight,
+            CliCropAnchor::MiddleLeft => Self::MiddleLeft,
+            CliCropAnchor::Center => Self::Center,
+            CliCropAnchor::MiddleRight => Self::MiddleRight,
+            CliCropAnchor::BottomLeft => Self::BottomLeft,
+            CliCropAnchor::BottomCenter => Self::BottomCenter,
+            CliCropAnchor::BottomRight => Self::BottomRight,
+        }
+    }
+}
+
+fn parse_hex_rgba(raw: &str) -> Result<[u8; 4], String> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("transparent") {
+        return Ok([0, 0, 0, 0]);
+    }
+    let hex = trimmed.trim_start_matches('#');
+    match hex.len() {
+        6 => {
+            let r = u8::from_str_radix(&hex[0..2], 16)
+                .map_err(|_| format!("invalid hex color: {raw}"))?;
+            let g = u8::from_str_radix(&hex[2..4], 16)
+                .map_err(|_| format!("invalid hex color: {raw}"))?;
+            let b = u8::from_str_radix(&hex[4..6], 16)
+                .map_err(|_| format!("invalid hex color: {raw}"))?;
+            Ok([r, g, b, 255])
+        }
+        8 => {
+            let r = u8::from_str_radix(&hex[0..2], 16)
+                .map_err(|_| format!("invalid hex color: {raw}"))?;
+            let g = u8::from_str_radix(&hex[2..4], 16)
+                .map_err(|_| format!("invalid hex color: {raw}"))?;
+            let b = u8::from_str_radix(&hex[4..6], 16)
+                .map_err(|_| format!("invalid hex color: {raw}"))?;
+            let a = u8::from_str_radix(&hex[6..8], 16)
+                .map_err(|_| format!("invalid hex color: {raw}"))?;
+            Ok([r, g, b, a])
+        }
+        _ => Err(format!(
+            "expected #RRGGBB, #RRGGBBAA, or transparent; got {raw}"
+        )),
+    }
+}
+
 #[derive(Debug, Subcommand)]
 enum SubCmd {
     Status,
@@ -304,6 +490,80 @@ enum SubCmd {
         mode: CliIoMode,
     },
     Focus,
+    /// Batch rotate eligible selected raster images
+    BatchRotate {
+        #[arg(long, value_enum, default_value_t = CliRotateAngle::Cw90)]
+        angle: CliRotateAngle,
+        #[arg(long, value_enum, default_value_t = CliBatchOutputMode::Overwrite)]
+        output: CliBatchOutputMode,
+        #[arg(long)]
+        output_dir: Option<String>,
+        #[arg(long, default_value_t = 94)]
+        quality: u8,
+        #[arg(required = true)]
+        paths: Vec<String>,
+    },
+    /// Batch flip eligible selected raster images
+    BatchFlip {
+        #[arg(long, value_enum, default_value_t = CliFlipAxis::Horizontal)]
+        axis: CliFlipAxis,
+        #[arg(long, value_enum, default_value_t = CliBatchOutputMode::Overwrite)]
+        output: CliBatchOutputMode,
+        #[arg(long)]
+        output_dir: Option<String>,
+        #[arg(long, default_value_t = 94)]
+        quality: u8,
+        #[arg(required = true)]
+        paths: Vec<String>,
+    },
+    /// Batch resize eligible selected raster images (supports Fill & Pad with color)
+    BatchResize {
+        #[arg(long, value_enum, default_value_t = CliResizeMode::Fit)]
+        mode: CliResizeMode,
+        #[arg(long)]
+        width: u32,
+        #[arg(long)]
+        height: u32,
+        #[arg(long, value_enum, default_value_t = CliResample::Lanczos)]
+        resample: CliResample,
+        #[arg(long, default_value = "#000000")]
+        pad_color: String,
+        #[arg(long, value_enum, default_value_t = CliBatchOutputMode::Overwrite)]
+        output: CliBatchOutputMode,
+        #[arg(long)]
+        output_dir: Option<String>,
+        #[arg(long, default_value_t = 94)]
+        quality: u8,
+        #[arg(required = true)]
+        paths: Vec<String>,
+    },
+    /// Batch crop eligible selected raster images (X/Y or 9-point Anchor)
+    BatchCrop {
+        #[arg(long, value_enum, default_value_t = CliCropCoordMode::Anchor)]
+        coord_mode: CliCropCoordMode,
+        #[arg(long, value_enum, default_value_t = CliCropUnit::Px)]
+        unit: CliCropUnit,
+        #[arg(long, default_value_t = 0)]
+        x: u32,
+        #[arg(long, default_value_t = 0)]
+        y: u32,
+        #[arg(long, value_enum, default_value_t = CliCropAnchor::Center)]
+        anchor: CliCropAnchor,
+        #[arg(long)]
+        width: u32,
+        #[arg(long)]
+        height: u32,
+        #[arg(long, value_enum, default_value_t = CliBatchOutputMode::Overwrite)]
+        output: CliBatchOutputMode,
+        #[arg(long)]
+        output_dir: Option<String>,
+        #[arg(long, default_value_t = 94)]
+        quality: u8,
+        #[arg(required = true)]
+        paths: Vec<String>,
+    },
+    /// Cancel any currently running batch operation
+    BatchCancel,
     Formats,
     Recent {
         #[arg(long)]
@@ -557,6 +817,120 @@ async fn run_cli(
             .await
         }
         SubCmd::Focus => send_cmd(socket, ManagerCommand::FocusWindow, cli, compact).await,
+        SubCmd::BatchRotate {
+            angle,
+            output,
+            output_dir,
+            quality,
+            paths,
+        } => {
+            send_cmd(
+                socket,
+                ManagerCommand::BatchRotate {
+                    paths: paths.clone(),
+                    angle: (*angle).into(),
+                    output: BatchOutputOptions {
+                        mode: (*output).into(),
+                        output_folder: output_dir.clone(),
+                        jpeg_quality: *quality,
+                    },
+                },
+                cli,
+                compact,
+            )
+            .await
+        }
+        SubCmd::BatchFlip {
+            axis,
+            output,
+            output_dir,
+            quality,
+            paths,
+        } => {
+            send_cmd(
+                socket,
+                ManagerCommand::BatchFlip {
+                    paths: paths.clone(),
+                    axis: (*axis).into(),
+                    output: BatchOutputOptions {
+                        mode: (*output).into(),
+                        output_folder: output_dir.clone(),
+                        jpeg_quality: *quality,
+                    },
+                },
+                cli,
+                compact,
+            )
+            .await
+        }
+        SubCmd::BatchResize {
+            mode,
+            width,
+            height,
+            resample,
+            pad_color,
+            output,
+            output_dir,
+            quality,
+            paths,
+        } => {
+            let pad_color_rgba = parse_hex_rgba(pad_color)?;
+            send_cmd(
+                socket,
+                ManagerCommand::BatchResize {
+                    paths: paths.clone(),
+                    mode: (*mode).into(),
+                    width: *width,
+                    height: *height,
+                    resample: (*resample).into(),
+                    pad_color_rgba,
+                    output: BatchOutputOptions {
+                        mode: (*output).into(),
+                        output_folder: output_dir.clone(),
+                        jpeg_quality: *quality,
+                    },
+                },
+                cli,
+                compact,
+            )
+            .await
+        }
+        SubCmd::BatchCrop {
+            coord_mode,
+            unit,
+            x,
+            y,
+            anchor,
+            width,
+            height,
+            output,
+            output_dir,
+            quality,
+            paths,
+        } => {
+            send_cmd(
+                socket,
+                ManagerCommand::BatchCrop {
+                    paths: paths.clone(),
+                    coord_mode: (*coord_mode).into(),
+                    unit: (*unit).into(),
+                    x: *x,
+                    y: *y,
+                    anchor: (*anchor).into(),
+                    width: *width,
+                    height: *height,
+                    output: BatchOutputOptions {
+                        mode: (*output).into(),
+                        output_folder: output_dir.clone(),
+                        jpeg_quality: *quality,
+                    },
+                },
+                cli,
+                compact,
+            )
+            .await
+        }
+        SubCmd::BatchCancel => send_cmd(socket, ManagerCommand::CancelBatchJob, cli, compact).await,
         SubCmd::Formats => {
             print_json(
                 &json!({

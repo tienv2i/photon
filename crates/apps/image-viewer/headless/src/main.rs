@@ -372,6 +372,7 @@ fn cli_edit_request(cli: &Cli) -> Result<ViewerEditRequest, String> {
             width,
             height,
             resample: cli.resample.unwrap_or(CliResample::Bilinear).into(),
+            pad_rgba: None,
         });
     }
     Ok(ViewerEditRequest {

@@ -12,13 +12,14 @@ use comp_egui_kit::{
     DesignTokens, DialogFooterSpec, FontChoice, MinWindowFields, OrganizerHeight, OrganizerItem,
     PluginAvailabilityBadge, PluginManagementEntry, PluginModelDownloadState, PluginModelUiItem,
     PluginParamField, PluginParamKind, PluginParamRule, PluginsTabControllerOutcome, ScrubberSpec,
-    active_palette, appearance_settings_section, collect_settings_semantic_items,
+    SegmentOption, active_palette, appearance_settings_section, collect_settings_semantic_items,
     color_picker_dialog, companion_apps_section, dual_list_organizer_with_priority,
     labeled_scrubber, render_plugin_detail_modal_step, render_plugins_tab_step, section_heading,
-    setting_dimensions_row, setting_toggle_row, settings_dialog,
+    segmented_control_sized, setting_dimensions_row, setting_row, setting_toggle_row,
+    settings_dialog,
 };
 use comp_egui_viewport::SemanticCollector;
-use editor_protocol::{CanvasBackgroundMode, EditorConfig, EditorQuickActionId};
+use editor_protocol::{CanvasBackgroundMode, EditorConfig, EditorQuickActionId, StartupWindowMode};
 use egui::{Context, Id};
 use fw_protocol::CompanionAppMode;
 use fw_protocol::plugin::{
@@ -527,6 +528,37 @@ pub fn render_editor_settings_dialog(
                         &mut config.workspace.show_grid,
                         "",
                     );
+                    setting_row(ui, "Startup Sizing", |ui, ctrl_w| {
+                        let modes = [StartupWindowMode::LastState, StartupWindowMode::Maximize];
+                        let segs = [
+                            SegmentOption {
+                                id: "ed-fit-last",
+                                label: "Last State",
+                                icon: None,
+                                tooltip: "Restore last window size and maximized state",
+                            },
+                            SegmentOption {
+                                id: "ed-fit-max",
+                                label: "Maximize",
+                                icon: None,
+                                tooltip: "Always open window maximized",
+                            },
+                        ];
+                        let sel = modes
+                            .iter()
+                            .position(|&m| m == config.workspace.startup_sizing)
+                            .unwrap_or(0);
+                        let out = segmented_control_sized(
+                            ui,
+                            &segs,
+                            sel,
+                            ctrl_w,
+                            DesignTokens::CONTROL_HEIGHT,
+                        );
+                        if let Some(idx) = out.clicked_index {
+                            config.workspace.startup_sizing = modes[idx];
+                        }
+                    });
                     setting_toggle_row(
                         ui,
                         "Remember Panel Layout (ui_state.json)",

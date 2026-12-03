@@ -2189,3 +2189,343 @@ fn clipboard_copy_layer_copy_merged_and_paste_undo_redo_work() {
     let merged = crate::copy_merged_document_to_clipboard(&doc_store, &clip_slot, doc_id).unwrap();
     assert_eq!((merged.width, merged.height), (200, 120));
 }
+
+#[test]
+fn tile_aligned_blitter_matches_pixel_reference_all_modes_masks_and_clipping() {
+    use crate::blend::{composite_pixel_straight, composite_rect_layers};
+    use crate::tile::TiledMask;
+
+    let all_modes = [
+        BlendMode::Normal,
+        BlendMode::Multiply,
+        BlendMode::Screen,
+        BlendMode::Overlay,
+        BlendMode::Darken,
+        BlendMode::Lighten,
+        BlendMode::Difference,
+    ];
+
+    for (mi, &mode) in all_modes.iter().enumerate() {
+        let mut base = Layer::new_empty_raster(LayerId(1), "Base".to_owned());
+        base.meta.offset_x = -13;
+        base.meta.offset_y = 7;
+        base.raster_surface_mut()
+            .unwrap()
+            .fill_rect(0, 0, 300, 300, [180, 90, 45, 200]);
+
+        let mut top = Layer::new_empty_raster(LayerId(2), "Top".to_owned());
+        top.meta.blend_mode = mode;
+        top.meta.opacity = if mi % 2 == 0 { 1.0 } else { 0.65 };
+        top.meta.offset_x = 19;
+        top.meta.offset_y = -11;
+        top.meta.clipped_to_below = mi % 3 == 0;
+        top.raster_surface_mut()
+            .unwrap()
+            .fill_rect(0, 0, 280, 280, [40, 210, 160, 185]);
+        if mi % 2 == 1 {
+            let mut mask = TiledMask::hide_all();
+            mask.fill_rect(5, 5, 260, 260, 190);
+            top.mask = Some(mask);
+            top.meta.mask_enabled = true;
+            top.meta.mask_offset_x = 3;
+            top.meta.mask_offset_y = -4;
+        }
+
+        let layers = vec![base, top];
+        let w = 270u32;
+        let h = 270u32;
+        let mut fast = vec![0u8; (w * h * 4) as usize];
+        composite_rect_layers(&layers, Some([24, 30, 38]), 0, 0, w, h, &mut fast);
+
+        // Compute pixel-by-pixel reference using `composite_pixel_straight`
+        let mut reference = vec![0u8; (w * h * 4) as usize];
+        for px in reference.as_chunks_mut::<4>().0 {
+            *px = [24, 30, 38, 255];
+        }
+        for (idx, layer) in layers.iter().enumerate() {
+            let surf = layer.raster_surface().unwrap();
+            let clip_base = if layer.meta.clipped_to_below && idx > 0 {
+                Some(&layers[0])
+            } else {
+                None
+            };
+            for cy in 0..i64::from(h) {
+                for cx in 0..i64::from(w) {
+                    let src = surf.get_pixel(
+                        cx - i64::from(layer.meta.offset_x),
+                        cy - i64::from(layer.meta.offset_y),
+                    );
+                    let mask_a = if layer.meta.mask_enabled {
+                        layer
+                            .mask
+                            .as_ref()
+                            .map(|m| {
+                                m.get_alpha(
+                                    cx - i64::from(layer.meta.mask_offset_x),
+                                    cy - i64::from(layer.meta.mask_offset_y),
+                                )
+                            })
+                            .unwrap_or(255)
+                    } else {
+                        255
+                    };
+                    let clip_a = if let Some(b) = clip_base {
+                        let bs = b.raster_surface().unwrap();
+                        let ba = bs.get_pixel(
+                            cx - i64::from(b.meta.offset_x),
+                            cy - i64::from(b.meta.offset_y),
+                        )[3];
+                        ((f32::from(ba) / 255.0) * b.meta.opacity * 255.0)
+                            .round()
+                            .clamp(0.0, 255.0) as u8
+                    } else {
+                        255
+                    };
+                    let off = ((cy as usize) * (w as usize) + (cx as usize)) * 4;
+                    let dst = [
+                        reference[off],
+                        reference[off + 1],
+                        reference[off + 2],
+                        reference[off + 3],
+                    ];
+                    let res = composite_pixel_straight(
+                        dst,
+                        src,
+                        layer.meta.opacity,
+                        mask_a,
+                        clip_a,
+                        layer.meta.blend_mode,
+                    );
+                    reference[off..off + 4].copy_from_slice(&res);
+                }
+            }
+        }
+
+        let max_diff = fast
+            .iter()
+            .zip(reference.iter())
+            .map(|(&a, &b)| a.abs_diff(b))
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_diff <= 1,
+            "mode {:?} diverged by {} LSB from W3C reference",
+            mode,
+            max_diff
+        );
+    }
+}
+
+#[test]
+fn mipmap_pyramid_lod_native_and_incremental_move_zero_mip_rebuilds() {
+    use editor_protocol::DocumentId;
+
+    use crate::compositor::{
+        build_level_dims, build_padded_gpu_tile_rgba_snapshot, composite_overview_rgba_snapshot,
+        compute_overview_size,
+    };
+
+    let mut bg = Layer::new_empty_raster(LayerId(1), "BG".to_owned());
+    bg.raster_surface_mut()
+        .unwrap()
+        .fill_rect(0, 0, 2048, 2048, [60, 110, 180, 255]);
+    let mut fg = Layer::new_empty_raster(LayerId(2), "FG".to_owned());
+    fg.raster_surface_mut()
+        .unwrap()
+        .fill_rect(256, 256, 1024, 1024, [240, 80, 60, 220]);
+
+    let mut doc = crate::document::EditorDocument::new(
+        DocumentId(42),
+        "Large8K".to_owned(),
+        None,
+        8192,
+        8192,
+        vec![bg, fg],
+        "New",
+        16,
+        16 * 1024 * 1024,
+    );
+
+    let mut cache = CpuCompositeCache::new(64 * 1024 * 1024);
+    let ov_size = compute_overview_size(doc.canvas_width, doc.canvas_height);
+    assert_eq!(ov_size, [1024, 1024]);
+
+    // First overview build lazily builds mip pyramid at LOD 3 (8192 -> 1024)
+    let snap1 = doc.render_snapshot();
+    let ov1 = composite_overview_rgba_snapshot(&snap1, &mut cache, ov_size, None).unwrap();
+    assert_eq!(ov1.len(), (ov_size[0] * ov_size[1] * 4) as usize);
+    let mips_after_first = cache.stats().mip_tiles_built;
+    assert!(mips_after_first > 0, "expected lazy mip tiles built");
+
+    // Verify LOD 2 GPU tile renders directly from LOD-2 composite tiles without touching LOD 0
+    let level_dims = build_level_dims(doc.canvas_width, doc.canvas_height);
+    let gpu_tile =
+        build_padded_gpu_tile_rgba_snapshot(&snap1, &mut cache, &level_dims, 2, 0, 0, None)
+            .unwrap();
+    assert_eq!(gpu_tile.content_width, 510);
+
+    // Move foreground layer -> 0 mipmap rebuilds needed!
+    doc.layers[1].meta.offset_x = 512;
+    doc.layers[1].meta.offset_y = 256;
+    doc.doc_revision += 1;
+    cache.invalidate_tiles(doc.id, &[TileCoord::new(0, 0), TileCoord::new(1, 1)]);
+    let snap2 = doc.render_snapshot();
+    let mips_before_move = cache.stats().mip_tiles_built;
+    let ov2 = composite_overview_rgba_snapshot(&snap2, &mut cache, ov_size, None).unwrap();
+    assert_eq!(
+        cache.stats().mip_tiles_built,
+        mips_before_move,
+        "MoveLayer must reuse cached layer mipmaps with 0 rebuilds"
+    );
+    assert_ne!(ov1, ov2);
+}
+
+#[test]
+fn three_tier_projection_cache_matches_full_stack_with_clipping_and_blend_modes() {
+    use editor_protocol::DocumentId;
+
+    use crate::tile::CPU_TILE_SIZE;
+    let mut l0 = Layer::new_empty_raster(LayerId(1), "BG".to_owned());
+    l0.raster_surface_mut()
+        .unwrap()
+        .fill_rect(0, 0, 256, 256, [120, 80, 200, 255]);
+
+    let mut l1 = Layer::new_empty_raster(LayerId(2), "Mid1".to_owned());
+    l1.meta.blend_mode = BlendMode::Multiply;
+    l1.meta.opacity = 0.7;
+    l1.raster_surface_mut()
+        .unwrap()
+        .fill_rect(20, 20, 200, 200, [200, 180, 100, 220]);
+
+    let mut l2 = Layer::new_empty_raster(LayerId(3), "ActiveBase".to_owned());
+    l2.raster_surface_mut()
+        .unwrap()
+        .fill_rect(40, 40, 140, 140, [40, 220, 130, 210]);
+
+    let mut l3 = Layer::new_empty_raster(LayerId(4), "ActiveClippedChild".to_owned());
+    l3.meta.clipped_to_below = true;
+    l3.meta.blend_mode = BlendMode::Overlay;
+    l3.raster_surface_mut()
+        .unwrap()
+        .fill_rect(60, 60, 160, 160, [250, 90, 40, 200]);
+
+    let mut l4 = Layer::new_empty_raster(LayerId(5), "TopNormal1".to_owned());
+    l4.meta.opacity = 0.5;
+    l4.raster_surface_mut()
+        .unwrap()
+        .fill_rect(10, 10, 180, 180, [255, 255, 255, 160]);
+
+    let mut l5 = Layer::new_empty_raster(LayerId(6), "TopNormal2".to_owned());
+    l5.meta.opacity = 0.4;
+    l5.raster_surface_mut()
+        .unwrap()
+        .fill_rect(80, 80, 150, 150, [20, 40, 90, 200]);
+
+    let mut doc = crate::document::EditorDocument::new(
+        DocumentId(77),
+        "ThreeTier".to_owned(),
+        None,
+        256,
+        256,
+        vec![l0, l1, l2, l3, l4, l5],
+        "New",
+        16,
+        16 * 1024 * 1024,
+    );
+    doc.active_layer_id = Some(LayerId(3));
+
+    let mut cache = CpuCompositeCache::new(32 * 1024 * 1024);
+    let snap1 = doc.render_snapshot();
+    let tile1 = cache.get_or_composite_tile_snapshot_lod(&snap1, 0, TileCoord::new(0, 0));
+
+    let mut ref1 = vec![0u8; CPU_TILE_RGBA_BYTES];
+    doc.composite_rect(0, 0, CPU_TILE_SIZE, CPU_TILE_SIZE, &mut ref1);
+    let max_diff1 = tile1
+        .iter()
+        .zip(ref1.iter())
+        .map(|(&a, &b)| a.abs_diff(b))
+        .max()
+        .unwrap_or(0);
+    assert!(
+        max_diff1 <= 1,
+        "3-tier projection initial pass diverged by {} LSB from full-stack composite",
+        max_diff1
+    );
+
+    // Now move the active layer and invalidate tile (0,0) -> below & above projection caches hit!
+    doc.layers[2].meta.offset_x = 18;
+    doc.layers[2].meta.offset_y = -12;
+    cache.invalidate_tiles(doc.id, &[TileCoord::new(0, 0)]);
+
+    let snap2 = doc.render_snapshot();
+    let tile2 = cache.get_or_composite_tile_snapshot_lod(&snap2, 0, TileCoord::new(0, 0));
+    assert!(
+        cache.stats().projection_hits >= 1,
+        "expected 3-tier projection cache hits on active layer move"
+    );
+
+    let mut ref2 = vec![0u8; CPU_TILE_RGBA_BYTES];
+    doc.composite_rect(0, 0, CPU_TILE_SIZE, CPU_TILE_SIZE, &mut ref2);
+    let max_diff = tile2
+        .iter()
+        .zip(ref2.iter())
+        .map(|(&a, &b)| a.abs_diff(b))
+        .max()
+        .unwrap_or(0);
+    assert!(
+        max_diff <= 1,
+        "3-tier projection diverged by {} LSB from full-stack composite",
+        max_diff
+    );
+}
+
+#[test]
+fn cooperative_cancellation_aborts_compositing_immediately() {
+    use std::sync::atomic::AtomicU64;
+
+    use editor_protocol::DocumentId;
+
+    use crate::compositor::{
+        CancelToken, build_level_dims, build_padded_gpu_tile_rgba_snapshot,
+        composite_overview_rgba_snapshot, compute_overview_size,
+    };
+
+    let mut l0 = Layer::new_empty_raster(LayerId(1), "BG".to_owned());
+    l0.raster_surface_mut()
+        .unwrap()
+        .fill_rect(0, 0, 512, 512, [10, 20, 30, 255]);
+    let doc = crate::document::EditorDocument::new(
+        DocumentId(88),
+        "Cancel".to_owned(),
+        None,
+        1024,
+        1024,
+        vec![l0],
+        "New",
+        16,
+        16 * 1024 * 1024,
+    );
+    let snap = doc.render_snapshot();
+    let mut cache = CpuCompositeCache::new(16 * 1024 * 1024);
+    let epoch = AtomicU64::new(5);
+    let cancelled = CancelToken::new(&epoch, 4);
+
+    let level_dims = build_level_dims(doc.canvas_width, doc.canvas_height);
+    assert!(
+        build_padded_gpu_tile_rgba_snapshot(
+            &snap,
+            &mut cache,
+            &level_dims,
+            0,
+            0,
+            0,
+            Some(cancelled)
+        )
+        .is_none()
+    );
+    let ov_size = compute_overview_size(doc.canvas_width, doc.canvas_height);
+    assert!(
+        composite_overview_rgba_snapshot(&snap, &mut cache, ov_size, Some(cancelled)).is_none()
+    );
+    assert_eq!(cache.stats().tiles_computed, 0);
+}

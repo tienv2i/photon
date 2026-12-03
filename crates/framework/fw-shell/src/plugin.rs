@@ -2983,6 +2983,15 @@ impl AppPluginBridge {
                     .cloned()
                     .unwrap_or_else(|| HOOK_PHOTON_ACTION.to_owned()),
             ),
+            fw_protocol::plugin::PluginActionTrigger::OpenActionDialog {
+                action_id, hook, ..
+            } => (
+                action_id.clone(),
+                None,
+                hook.clone()
+                    .or_else(|| plugin.manifest.hooks.first().cloned())
+                    .unwrap_or_else(|| HOOK_PHOTON_ACTION.to_owned()),
+            ),
             fw_protocol::plugin::PluginActionTrigger::OpenSettings => {
                 return Err("settings trigger cannot be invoked as a background action".to_owned());
             }
@@ -3023,6 +3032,136 @@ impl AppPluginBridge {
         self.runner
             .as_ref()
             .is_some_and(PluginActionRunner::is_busy)
+    }
+
+    pub fn cancel_all(&self) {
+        if let Some(runner) = self.runner.as_ref() {
+            runner.cancel_all();
+        }
+    }
+
+    /// Resolve a plugin's declarative parameters for an action dialog, preserving `param_keys`
+    /// order (or all manifest params when `param_keys` is empty) and seeding values from
+    /// manifest defaults + app profile defaults + persisted user config.
+    pub fn plugin_param_rows(
+        &mut self,
+        plugin_id: &str,
+        param_keys: &[String],
+    ) -> Vec<PluginParamViewRow> {
+        self.ensure_discovered(false);
+        let Some(plugin) = self
+            .registry
+            .as_ref()
+            .and_then(|r| r.find(plugin_id))
+            .cloned()
+        else {
+            return Vec::new();
+        };
+        let mut merged = BTreeMap::new();
+        for p in &plugin.manifest.params {
+            if let Some(def) = &p.default {
+                merged.insert(p.key.clone(), def.clone());
+            }
+        }
+        if let Some(profile) = plugin.manifest.app_profiles.get(&self.app) {
+            for (k, v) in &profile.default_params {
+                merged.insert(k.clone(), v.clone());
+            }
+        }
+        let user_cfg =
+            load_plugins_user_config(Some(&resolve_plugins_state_path(self.profile.as_deref())));
+        for (k, v) in user_cfg.params_for(&plugin.manifest.id) {
+            merged.insert(k, v);
+        }
+
+        let ordered_specs: Vec<&fw_protocol::plugin::PluginParamSpec> = if param_keys.is_empty() {
+            plugin.manifest.params.iter().collect()
+        } else {
+            param_keys
+                .iter()
+                .filter_map(|key| plugin.manifest.params.iter().find(|p| p.key == *key))
+                .collect()
+        };
+
+        ordered_specs
+            .into_iter()
+            .map(|raw_spec| {
+                let spec = resolve_param_spec_with_models(raw_spec, &plugin.manifest.models);
+                let default_value = json_scalar_to_string(spec.default.as_ref(), spec.kind);
+                let value = merged
+                    .get(&spec.key)
+                    .map(|v| json_scalar_to_string(Some(v), spec.kind))
+                    .unwrap_or_else(|| default_value.clone());
+                let kind = match spec.kind {
+                    fw_protocol::plugin::PluginParamKind::Bool => "bool",
+                    fw_protocol::plugin::PluginParamKind::Int => "int",
+                    fw_protocol::plugin::PluginParamKind::Float => "float",
+                    fw_protocol::plugin::PluginParamKind::Enum => "enum",
+                    fw_protocol::plugin::PluginParamKind::Color => "color",
+                    fw_protocol::plugin::PluginParamKind::Text => "text",
+                    fw_protocol::plugin::PluginParamKind::Path => "path",
+                    fw_protocol::plugin::PluginParamKind::Language => "language",
+                };
+                PluginParamViewRow {
+                    key: spec.key,
+                    label: spec.label,
+                    kind,
+                    options: spec.options,
+                    option_labels: spec.option_labels,
+                    value,
+                    default_value,
+                    enabled_when: spec.enabled_when,
+                    visible_when: spec.visible_when,
+                    show_in_settings: spec.show_in_settings,
+                }
+            })
+            .collect()
+    }
+
+    /// Invoke a plugin action directly with explicit dialog/override parameters.
+    pub fn invoke_action_with_params(
+        &mut self,
+        plugin_id: &str,
+        action_id: String,
+        hook: Option<String>,
+        params_override: BTreeMap<String, serde_json::Value>,
+        context: PluginActionContext,
+        repaint_hook: Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<String, String> {
+        self.ensure_discovered(false);
+        let plugin = self
+            .registry
+            .as_ref()
+            .and_then(|r| r.find(plugin_id))
+            .cloned()
+            .ok_or_else(|| format!("plugin '{plugin_id}' not found"))?;
+        let hook = hook
+            .or_else(|| plugin.manifest.hooks.first().cloned())
+            .unwrap_or_else(|| HOOK_PHOTON_ACTION.to_owned());
+        let mut merged = match self.merged_params(&plugin) {
+            serde_json::Value::Object(map) => map,
+            _ => serde_json::Map::new(),
+        };
+        for (k, v) in params_override {
+            merged.insert(k, v);
+        }
+        self.next_job += 1;
+        let job_id = format!("{}-{}-{}", self.app.as_str(), plugin_id, self.next_job);
+        let req = PluginActionJobRequest::invoke_action(
+            job_id.clone(),
+            &plugin,
+            hook,
+            self.app,
+            action_id,
+            None,
+            serde_json::Value::Object(merged),
+            context,
+        )
+        .with_timeout(Duration::from_secs(300));
+        self.ensure_runner(repaint_hook)
+            .submit(req)
+            .map_err(|e| e.message)?;
+        Ok(job_id)
     }
 }
 

@@ -50,7 +50,10 @@
       ],
       "optional": [
         "photon.cap.file_path.v1",
-        "photon.cap.open_output.v1"
+        "photon.cap.open_output.v1",
+        "photon.cap.ui_quick_action.v1",
+        "photon.cap.ui_context_menu.v1",
+        "photon.cap.ui_options_menu.v1"
       ],
       "default_params": {
         "output_mode": "save_alongside"
@@ -298,16 +301,35 @@
         "requires_target": "active_file"
       },
       {
+        "id": "ctx_dewatermark_manager",
+        "label": "Remove Watermark…",
+        "icon": "eraser",
+        "apps": ["manager"],
+        "targets": ["manager_image", "manager_multi_selection"],
+        "placement": "quick_action",
+        "trigger": {
+          "type": "open_action_dialog",
+          "action_id": "dewatermark_run",
+          "title": "Dewatermark",
+          "confirm_label": "Remove Watermark",
+          "param_keys": [
+            "watermark_mode",
+            "gemini_size",
+            "force_remove",
+            "region_preset",
+            "strength",
+            "device",
+            "output_mode"
+          ]
+        },
+        "requires_target": "selection"
+      },
+      {
         "id": "ctx_dewatermark",
         "label": "Remove Watermark",
         "icon": "eraser",
-        "apps": ["manager", "editor"],
-        "targets": [
-          "manager_image",
-          "manager_multi_selection",
-          "editor_canvas",
-          "editor_layer"
-        ],
+        "apps": ["editor"],
+        "targets": ["editor_canvas", "editor_layer"],
         "placement": "quick_action",
         "trigger": {
           "type": "run_action",
@@ -317,6 +339,28 @@
       }
     ],
     "options_menus": [
+      {
+        "id": "action_dewatermark_manager",
+        "label": "Dewatermark…",
+        "icon": "eraser",
+        "apps": ["manager"],
+        "surfaces": [{ "type": "actions_menu" }],
+        "kind": {
+          "type": "open_action_dialog",
+          "action_id": "dewatermark_run",
+          "title": "Dewatermark",
+          "confirm_label": "Remove Watermark",
+          "param_keys": [
+            "watermark_mode",
+            "gemini_size",
+            "force_remove",
+            "region_preset",
+            "strength",
+            "device",
+            "output_mode"
+          ]
+        }
+      },
       {
         "id": "opt_dewatermark_settings",
         "label": "Plugin & Model Settings…",

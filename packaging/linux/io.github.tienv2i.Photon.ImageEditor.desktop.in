@@ -12,6 +12,7 @@ Icon=io.github.tienv2i.Photon.ImageEditor
 Terminal=false
 Categories=Graphics;2DGraphics;RasterGraphics;Photography;
 Keywords=photo;image;editor;layers;ora;psd;canvas;
+MimeType=@MIMETYPES@
 Actions=new-window;
 StartupWMClass=io.github.tienv2i.Photon.ImageEditor
 StartupNotify=true

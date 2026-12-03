@@ -417,117 +417,109 @@ fn render_tool_options_body(
     }
 
     if let (Some(po), Some(doc)) = (paste_opts.clone(), state.active_document()) {
-        let layer_locked = doc
-            .layers
-            .iter()
-            .find(|l| l.id == po.layer_id)
-            .is_some_and(|l| l.locked);
-        Frame::NONE
-            .fill(pal.bg_elevated)
-            .corner_radius(CornerRadius::same(DesignTokens::RADIUS_SM))
-            .stroke(Stroke::new(1.0, pal.border))
-            .inner_margin(Margin::same(8))
-            .show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new("Paste Options")
-                            .strong()
-                            .size(DesignTokens::TEXT_BODY)
-                            .color(pal.text_primary),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if toolbar_icon_button(
-                            ui,
-                            Icon::Close,
-                            false,
-                            true,
-                            "Dismiss paste options",
-                            18.0,
-                        )
-                        .clicked()
-                        {
-                            intents.push(EditorUiIntent::DismissPasteOptions);
-                        }
-                    });
-                });
-                let src_suffix = po
-                    .source_label
-                    .as_deref()
-                    .map(|s| format!(" · {s}"))
-                    .unwrap_or_default();
-                ui.label(
-                    egui::RichText::new(format!(
-                        "{} · {} × {} px{src_suffix}",
-                        po.layer_name, po.width, po.height
-                    ))
-                    .size(DesignTokens::TEXT_CAPTION)
-                    .color(pal.text_secondary),
-                );
-                ui.horizontal_wrapped(|ui| {
-                    if ui
-                        .add_enabled(!layer_locked, egui::Button::new("Center"))
-                        .clicked()
-                    {
-                        intents.push(EditorUiIntent::Command(EditorCommand::MoveLayer {
-                            layer_id: po.layer_id,
-                            offset_x: (doc.width as i32 - po.width as i32) / 2,
-                            offset_y: (doc.height as i32 - po.height as i32) / 2,
-                            gesture_id: None,
-                        }));
-                    }
-                    if ui
-                        .add_enabled(!layer_locked, egui::Button::new("Origin (0, 0)"))
-                        .clicked()
-                    {
-                        intents.push(EditorUiIntent::Command(EditorCommand::MoveLayer {
-                            layer_id: po.layer_id,
-                            offset_x: 0,
-                            offset_y: 0,
-                            gesture_id: None,
-                        }));
-                    }
-                    if let Some([cx, cy]) = po.paste_cursor_offset
-                        && ui
-                            .add_enabled(!layer_locked, egui::Button::new("At Cursor"))
-                            .clicked()
-                    {
-                        intents.push(EditorUiIntent::Command(EditorCommand::MoveLayer {
-                            layer_id: po.layer_id,
-                            offset_x: cx - (po.width as i32) / 2,
-                            offset_y: cy - (po.height as i32) / 2,
-                            gesture_id: None,
-                        }));
-                    }
-                });
-                ui.horizontal_wrapped(|ui| {
-                    if ui
-                        .add_enabled(!layer_locked, egui::Button::new("Fit to Canvas"))
-                        .clicked()
-                    {
-                        intents.push(EditorUiIntent::Command(EditorCommand::FitLayerToCanvas {
-                            layer_id: po.layer_id,
-                        }));
-                    }
-                    if (po.width > doc.width || po.height > doc.height)
-                        && ui.button("Expand Canvas").clicked()
-                    {
-                        intents.push(EditorUiIntent::ExpandCanvasToFitLayer {
-                            layer_id: po.layer_id,
-                        });
-                    }
-                });
-                ui.horizontal_wrapped(|ui| {
-                    if state.active_tool != EditorTool::Move && ui.button("Move Tool").clicked() {
-                        intents.push(EditorUiIntent::Command(EditorCommand::SetActiveTool {
-                            tool: EditorTool::Move,
-                        }));
-                    }
-                    if ui.button("New Doc from Paste").clicked() {
-                        intents.push(EditorUiIntent::NewDocumentFromClipboardRequested);
-                    }
-                });
+        let layer_opt = doc.layers.iter().find(|l| l.id == po.layer_id);
+        let layer_locked = layer_opt.is_some_and(|l| l.locked);
+        let (cur_w, cur_h) = layer_opt
+            .and_then(|l| l.bounds_px)
+            .map(|[x0, y0, x1, y1]| ((x1 - x0).max(1) as u32, (y1 - y0).max(1) as u32))
+            .unwrap_or((po.width, po.height));
+        let can_expand = cur_w > doc.width || cur_h > doc.height;
+
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new("Paste Options")
+                    .strong()
+                    .size(DesignTokens::TEXT_BODY)
+                    .color(pal.text_primary),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if toolbar_icon_button(ui, Icon::Close, false, true, "Dismiss paste options", 18.0)
+                    .clicked()
+                {
+                    intents.push(EditorUiIntent::DismissPasteOptions);
+                }
             });
+        });
+        let src_suffix = po
+            .source_label
+            .as_deref()
+            .map(|s| format!(" · {s}"))
+            .unwrap_or_default();
+        ui.label(
+            egui::RichText::new(format!(
+                "{} · {} × {} px{src_suffix}",
+                po.layer_name, cur_w, cur_h
+            ))
+            .size(DesignTokens::TEXT_CAPTION)
+            .color(pal.text_secondary),
+        );
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+            if ui
+                .add_enabled(!layer_locked, egui::Button::new("Center"))
+                .clicked()
+            {
+                intents.push(EditorUiIntent::Command(EditorCommand::MoveLayer {
+                    layer_id: po.layer_id,
+                    offset_x: (doc.width as i32 - cur_w as i32) / 2,
+                    offset_y: (doc.height as i32 - cur_h as i32) / 2,
+                    gesture_id: None,
+                }));
+            }
+            if ui
+                .add_enabled(!layer_locked, egui::Button::new("Origin (0, 0)"))
+                .clicked()
+            {
+                intents.push(EditorUiIntent::Command(EditorCommand::MoveLayer {
+                    layer_id: po.layer_id,
+                    offset_x: 0,
+                    offset_y: 0,
+                    gesture_id: None,
+                }));
+            }
+            if let Some([cx, cy]) = po.paste_cursor_offset
+                && ui
+                    .add_enabled(!layer_locked, egui::Button::new("At Cursor"))
+                    .clicked()
+            {
+                intents.push(EditorUiIntent::Command(EditorCommand::MoveLayer {
+                    layer_id: po.layer_id,
+                    offset_x: cx - (cur_w as i32) / 2,
+                    offset_y: cy - (cur_h as i32) / 2,
+                    gesture_id: None,
+                }));
+            }
+            if ui
+                .add_enabled(!layer_locked, egui::Button::new("Fit to Canvas"))
+                .clicked()
+            {
+                intents.push(EditorUiIntent::Command(EditorCommand::FitLayerToCanvas {
+                    layer_id: po.layer_id,
+                }));
+            }
+            if ui
+                .add_enabled(can_expand, egui::Button::new("Expand Canvas"))
+                .clicked()
+            {
+                intents.push(EditorUiIntent::ExpandCanvasToFitLayer {
+                    layer_id: po.layer_id,
+                });
+            }
+            if ui.button("New Doc from Paste").clicked() {
+                intents.push(EditorUiIntent::NewDocumentFromClipboardRequested);
+            }
+            if ui
+                .add_enabled(
+                    state.active_tool != EditorTool::Move,
+                    egui::Button::new("Move Tool"),
+                )
+                .clicked()
+            {
+                intents.push(EditorUiIntent::Command(EditorCommand::SetActiveTool {
+                    tool: EditorTool::Move,
+                }));
+            }
+        });
         ui.separator();
     }
 
@@ -952,122 +944,115 @@ fn render_layers_body(
     ui.separator();
     ui.add_space(4.0);
 
-    // Pinned Canvas Background row (fixed at bottom of Layers panel; 0 tile RAM, non-reorderable)
-    Frame::NONE
-        .fill(pal.bg_elevated)
-        .corner_radius(CornerRadius::same(DesignTokens::RADIUS_SM))
-        .stroke(Stroke::new(1.0, pal.border))
-        .inner_margin(Margin::symmetric(6, 4))
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                let bg_vis = doc.canvas_background_visible;
-                let bg_color = doc.canvas_background;
-                let eye_icon = if bg_vis { Icon::Eye } else { Icon::EyeOff };
-                let (vr, vresp) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::click());
-                paint_icon(
-                    ui.painter(),
-                    vr,
-                    eye_icon,
-                    if bg_vis {
-                        pal.text_primary
-                    } else {
-                        pal.text_muted
-                    },
-                );
-                if vresp
-                    .on_hover_text("Toggle background visibility")
-                    .clicked()
-                {
-                    intents.push(EditorUiIntent::Command(
-                        EditorCommand::SetCanvasBackground {
-                            color: bg_color,
-                            visible: !bg_vis,
-                        },
-                    ));
-                }
+    // Pinned Canvas Background row (Seamless IDE Dock: no nested card border, separated by 1pt
+    // hairline, fixed at bottom of Layers panel; 0 tile RAM, non-reorderable)
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let bg_vis = doc.canvas_background_visible;
+        let bg_color = doc.canvas_background;
+        let eye_icon = if bg_vis { Icon::Eye } else { Icon::EyeOff };
+        let (vr, vresp) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::click());
+        paint_icon(
+            ui.painter(),
+            vr,
+            eye_icon,
+            if bg_vis {
+                pal.text_primary
+            } else {
+                pal.text_muted
+            },
+        );
+        if vresp
+            .on_hover_text("Toggle background visibility")
+            .clicked()
+        {
+            intents.push(EditorUiIntent::Command(
+                EditorCommand::SetCanvasBackground {
+                    color: bg_color,
+                    visible: !bg_vis,
+                },
+            ));
+        }
 
-                // 24×24 preview swatch (checkerboard when transparent or hidden; solid RGB when active)
-                let (swatch_r, _) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
-                paint_alpha_checkerboard(ui.painter(), swatch_r, 4.0);
-                if bg_vis && let Some([r, g, b]) = bg_color {
-                    ui.painter().rect_filled(
-                        swatch_r,
-                        CornerRadius::same(2),
-                        egui::Color32::from_rgb(r, g, b),
-                    );
-                }
-                ui.painter().rect_stroke(
-                    swatch_r,
-                    CornerRadius::same(2),
-                    Stroke::new(1.0, pal.border_strong),
-                    egui::StrokeKind::Middle,
-                );
+        // 22×22 preview swatch (checkerboard when transparent or hidden; solid RGB when active)
+        let (swatch_r, _) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
+        paint_alpha_checkerboard(ui.painter(), swatch_r, 4.0);
+        if bg_vis && let Some([r, g, b]) = bg_color {
+            ui.painter().rect_filled(
+                swatch_r,
+                CornerRadius::same(2),
+                egui::Color32::from_rgb(r, g, b),
+            );
+        }
+        ui.painter().rect_stroke(
+            swatch_r,
+            CornerRadius::same(2),
+            Stroke::new(1.0, pal.border_strong),
+            egui::StrokeKind::Middle,
+        );
 
-                ui.label(
-                    egui::RichText::new("Background")
-                        .size(DesignTokens::TEXT_CONTROL)
-                        .color(if bg_vis {
-                            pal.text_primary
-                        } else {
-                            pal.text_muted
-                        }),
-                );
+        ui.label(
+            egui::RichText::new("Background")
+                .size(DesignTokens::TEXT_CONTROL)
+                .color(if bg_vis {
+                    pal.text_primary
+                } else {
+                    pal.text_muted
+                }),
+        );
 
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let selected_label = match bg_color {
-                        None => "Transparent".to_owned(),
-                        Some([255, 255, 255]) => "White".to_owned(),
-                        Some([0, 0, 0]) => "Black".to_owned(),
-                        Some([r, g, b]) => format!("#{r:02X}{g:02X}{b:02X}"),
-                    };
-                    egui::ComboBox::from_id_salt(("canvas-bg-combo", doc.id.0))
-                        .width(96.0)
-                        .selected_text(selected_label)
-                        .show_ui(ui, |ui| {
-                            if ui
-                                .selectable_label(bg_color.is_none(), "Transparent")
-                                .clicked()
-                            {
-                                intents.push(EditorUiIntent::Command(
-                                    EditorCommand::SetCanvasBackground {
-                                        color: None,
-                                        visible: true,
-                                    },
-                                ));
-                            }
-                            if ui
-                                .selectable_label(bg_color == Some([255, 255, 255]), "White")
-                                .clicked()
-                            {
-                                intents.push(EditorUiIntent::Command(
-                                    EditorCommand::SetCanvasBackground {
-                                        color: Some([255, 255, 255]),
-                                        visible: true,
-                                    },
-                                ));
-                            }
-                            if ui
-                                .selectable_label(bg_color == Some([0, 0, 0]), "Black")
-                                .clicked()
-                            {
-                                intents.push(EditorUiIntent::Command(
-                                    EditorCommand::SetCanvasBackground {
-                                        color: Some([0, 0, 0]),
-                                        visible: true,
-                                    },
-                                ));
-                            }
-                            if ui.selectable_label(false, "Custom…").clicked() {
-                                intents.push(EditorUiIntent::OpenColorPicker(
-                                    super::ColorPickerTarget::CanvasBackground,
-                                ));
-                            }
-                        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let selected_label = match bg_color {
+                None => "Transparent".to_owned(),
+                Some([255, 255, 255]) => "White".to_owned(),
+                Some([0, 0, 0]) => "Black".to_owned(),
+                Some([r, g, b]) => format!("#{r:02X}{g:02X}{b:02X}"),
+            };
+            egui::ComboBox::from_id_salt(("canvas-bg-combo", doc.id.0))
+                .width(96.0)
+                .selected_text(selected_label)
+                .show_ui(ui, |ui| {
+                    if ui
+                        .selectable_label(bg_color.is_none(), "Transparent")
+                        .clicked()
+                    {
+                        intents.push(EditorUiIntent::Command(
+                            EditorCommand::SetCanvasBackground {
+                                color: None,
+                                visible: true,
+                            },
+                        ));
+                    }
+                    if ui
+                        .selectable_label(bg_color == Some([255, 255, 255]), "White")
+                        .clicked()
+                    {
+                        intents.push(EditorUiIntent::Command(
+                            EditorCommand::SetCanvasBackground {
+                                color: Some([255, 255, 255]),
+                                visible: true,
+                            },
+                        ));
+                    }
+                    if ui
+                        .selectable_label(bg_color == Some([0, 0, 0]), "Black")
+                        .clicked()
+                    {
+                        intents.push(EditorUiIntent::Command(
+                            EditorCommand::SetCanvasBackground {
+                                color: Some([0, 0, 0]),
+                                visible: true,
+                            },
+                        ));
+                    }
+                    if ui.selectable_label(false, "Custom…").clicked() {
+                        intents.push(EditorUiIntent::OpenColorPicker(
+                            super::ColorPickerTarget::CanvasBackground,
+                        ));
+                    }
                 });
-            });
         });
+    });
 
     ui.add_space(6.0);
     ui.separator();

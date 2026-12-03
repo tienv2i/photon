@@ -446,6 +446,13 @@ fn handle_canvas_input(
         *pan += resp.drag_delta();
     }
 
+    // Clear stale keyboard focus from sidebar buttons/combos when clicking the canvas
+    if (resp.clicked() || resp.drag_started())
+        && let Some(focused_id) = ui.memory(|m| m.focused())
+    {
+        ui.memory_mut(|m| m.surrender_focus(focused_id));
+    }
+
     // Move tool interactive layer drag (coalesced into 1 Undo entry via gesture_id)
     if state.active_tool == EditorTool::Move && !space_down {
         if resp.drag_started_by(PointerButton::Primary)

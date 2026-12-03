@@ -885,7 +885,7 @@ fn render_desktop_menu(
             PopupMenuEntry::Item(PopupMenuItem {
                 id: "del-layer",
                 label: "Delete Layer",
-                shortcut: "",
+                shortcut: "Del",
                 icon: Some(Icon::Trash),
                 enabled: doc.map(|d| d.layers.len() > 1).unwrap_or(false),
                 active: false,
@@ -896,7 +896,7 @@ fn render_desktop_menu(
             PopupMenuEntry::Item(PopupMenuItem {
                 id: "zoom-in",
                 label: "Zoom In",
-                shortcut: "+",
+                shortcut: "Ctrl++",
                 icon: Some(Icon::ZoomIn),
                 enabled: has_doc,
                 active: false,
@@ -905,7 +905,7 @@ fn render_desktop_menu(
             PopupMenuEntry::Item(PopupMenuItem {
                 id: "zoom-out",
                 label: "Zoom Out",
-                shortcut: "-",
+                shortcut: "Ctrl+-",
                 icon: Some(Icon::ZoomOut),
                 enabled: has_doc,
                 active: false,
@@ -914,7 +914,7 @@ fn render_desktop_menu(
             PopupMenuEntry::Item(PopupMenuItem {
                 id: "zoom-fit",
                 label: "Fit to View",
-                shortcut: "0",
+                shortcut: "Ctrl+0",
                 icon: Some(Icon::FitView),
                 enabled: has_doc,
                 active: false,
@@ -923,7 +923,7 @@ fn render_desktop_menu(
             PopupMenuEntry::Item(PopupMenuItem {
                 id: "zoom-100",
                 label: "Actual Size (100%)",
-                shortcut: "1",
+                shortcut: "Ctrl+1",
                 icon: Some(Icon::ActualSize),
                 enabled: has_doc,
                 active: false,

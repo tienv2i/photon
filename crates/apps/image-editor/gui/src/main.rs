@@ -458,7 +458,15 @@ impl EditorEguiApp {
     ) {
         for intent in intents {
             match intent {
-                EditorUiIntent::Command(cmd) => self.dispatch_cmd(cmd),
+                EditorUiIntent::Command(cmd) => {
+                    // Dismiss Paste Options only when switching to a different tool (not Move)
+                    if let EditorCommand::SetActiveTool { tool } = &cmd
+                        && *tool != EditorTool::Move
+                    {
+                        self.paste_options = None;
+                    }
+                    self.dispatch_cmd(cmd);
+                }
                 EditorUiIntent::OpenNewDocModal => {
                     self.new_doc_title.clear();
                     self.new_doc_width = self.config.workspace.default_doc_width.clamp(16, 16_384);
@@ -843,7 +851,9 @@ impl EditorEguiApp {
         frame: &eframe::Frame,
         state: &EditorState,
     ) {
-        if ctx.egui_wants_keyboard_input() || self.has_modal_open() {
+        // All TextEdits in Editor live inside modals (`has_modal_open()`), so do NOT let stale
+        // egui focus on a sidebar Button / Slider / ComboBox block global Photoshop shortcuts!
+        if self.has_modal_open() {
             return;
         }
         let mut intents = Vec::new();
@@ -852,7 +862,24 @@ impl EditorEguiApp {
             let shift = i.modifiers.shift;
             let alt = i.modifiers.alt;
             let no_mods = !ctrl && !shift && !alt;
-            if ctrl && shift && i.key_pressed(Key::N) {
+
+            // Check egui's synthesized clipboard events (`Event::Copy`, `Event::Cut`, `Event::Paste`)
+            // because winit/egui on Linux often consumes Ctrl+C/X/V into these events without
+            // keeping a separate `Key::C/X/V` press!
+            let mut has_copy_evt = false;
+            let mut has_cut_evt = false;
+            let mut has_paste_evt = false;
+            for ev in &i.events {
+                match ev {
+                    egui::Event::Copy => has_copy_evt = true,
+                    egui::Event::Cut => has_cut_evt = true,
+                    egui::Event::Paste(_) => has_paste_evt = true,
+                    _ => {}
+                }
+            }
+
+            // ── File shortcuts (Photoshop standard) ────────────────────────────
+            if ctrl && shift && !alt && i.key_pressed(Key::N) {
                 intents.push(EditorUiIntent::Command(EditorCommand::AddEmptyLayer {
                     name: None,
                 }));
@@ -860,13 +887,25 @@ impl EditorEguiApp {
                 intents.push(EditorUiIntent::OpenNewDocModal);
             } else if ctrl && !shift && !alt && i.key_pressed(Key::O) {
                 intents.push(EditorUiIntent::OpenFileDialog);
+            } else if ctrl && shift && alt && i.key_pressed(Key::S) {
+                intents.push(EditorUiIntent::ExportDialog);
             } else if ctrl && shift && !alt && i.key_pressed(Key::S) {
                 intents.push(EditorUiIntent::SaveAsDialog);
             } else if ctrl && !shift && !alt && i.key_pressed(Key::S) {
                 intents.push(EditorUiIntent::SaveDialog);
             } else if ctrl && shift && !alt && i.key_pressed(Key::E) {
                 intents.push(EditorUiIntent::ExportDialog);
-            } else if (ctrl && shift && !alt && i.key_pressed(Key::Z))
+            } else if ctrl && !shift && !alt && i.key_pressed(Key::W) {
+                if let Some(doc_id) = state.active_doc_id {
+                    intents.push(EditorUiIntent::Command(EditorCommand::CloseDocument {
+                        doc_id,
+                    }));
+                }
+            } else if ctrl && !shift && !alt && i.key_pressed(Key::Q) {
+                intents.push(EditorUiIntent::QuitApp);
+            }
+            // ── Edit / History / Clipboard (Photoshop standard) ────────────────
+            else if (ctrl && shift && !alt && i.key_pressed(Key::Z))
                 || (ctrl && !shift && !alt && i.key_pressed(Key::Y))
             {
                 intents.push(EditorUiIntent::Command(EditorCommand::Redo));
@@ -874,13 +913,23 @@ impl EditorEguiApp {
                 intents.push(EditorUiIntent::Command(EditorCommand::Undo));
             } else if ctrl && shift && !alt && i.key_pressed(Key::C) {
                 intents.push(EditorUiIntent::CopyMergedRequested);
-            } else if ctrl && !shift && !alt && i.key_pressed(Key::C) {
+            } else if (ctrl && !shift && !alt && i.key_pressed(Key::C)) || (has_copy_evt && !shift)
+            {
                 intents.push(EditorUiIntent::CopyLayerRequested);
-            } else if ctrl && !shift && !alt && i.key_pressed(Key::X) {
+            } else if (ctrl && !shift && !alt && i.key_pressed(Key::X)) || has_cut_evt {
                 intents.push(EditorUiIntent::CutLayerRequested);
-            } else if ctrl && !shift && !alt && i.key_pressed(Key::V) {
+            } else if ctrl && shift && !alt && i.key_pressed(Key::V) {
+                intents.push(EditorUiIntent::PasteClipboardRequested {
+                    at_doc_pos: Some([0, 0]),
+                });
+            } else if (ctrl && !shift && !alt && i.key_pressed(Key::V)) || has_paste_evt {
                 intents.push(EditorUiIntent::PasteClipboardRequested { at_doc_pos: None });
-            } else if ctrl && !shift && !alt && i.key_pressed(Key::J) {
+            } else if ctrl && !shift && !alt && (i.key_pressed(Key::K) || i.key_pressed(Key::Comma))
+            {
+                intents.push(EditorUiIntent::OpenSettingsDialog);
+            }
+            // ── Layer shortcuts (Photoshop standard) ───────────────────────────
+            else if ctrl && !shift && !alt && i.key_pressed(Key::J) {
                 if let Some(doc) = state.active_document()
                     && let Some(layer_id) = doc.active_layer_id
                 {
@@ -888,17 +937,158 @@ impl EditorEguiApp {
                         layer_id,
                     }));
                 }
-            } else if ctrl && !shift && !alt && i.key_pressed(Key::Comma) {
-                intents.push(EditorUiIntent::OpenSettingsDialog);
+            } else if ctrl && alt && !shift && i.key_pressed(Key::G) {
+                if let Some(doc) = state.active_document()
+                    && let Some(layer_id) = doc.active_layer_id
+                    && let Some(layer) = doc.layers.iter().find(|l| l.id == layer_id)
+                {
+                    intents.push(EditorUiIntent::Command(EditorCommand::SetLayerClipped {
+                        layer_id,
+                        clipped: !layer.clipped_to_below,
+                    }));
+                }
+            } else if ctrl && !shift && !alt && i.key_pressed(Key::Slash) {
+                if let Some(doc) = state.active_document()
+                    && let Some(layer_id) = doc.active_layer_id
+                    && let Some(layer) = doc.layers.iter().find(|l| l.id == layer_id)
+                {
+                    intents.push(EditorUiIntent::Command(EditorCommand::SetLayerLocked {
+                        layer_id,
+                        locked: !layer.locked,
+                    }));
+                }
+            } else if no_mods && i.key_pressed(Key::Slash) {
+                if let Some(doc) = state.active_document()
+                    && let Some(layer_id) = doc.active_layer_id
+                    && let Some(layer) = doc.layers.iter().find(|l| l.id == layer_id)
+                {
+                    intents.push(EditorUiIntent::Command(EditorCommand::SetLayerAlphaLock {
+                        layer_id,
+                        alpha_lock: !layer.alpha_lock,
+                    }));
+                }
+            } else if ctrl && shift && !alt && i.key_pressed(Key::CloseBracket) {
+                if let Some(doc) = state.active_document()
+                    && let Some(layer_id) = doc.active_layer_id
+                    && doc.layers.len() > 1
+                {
+                    intents.push(EditorUiIntent::Command(EditorCommand::ReorderLayer {
+                        layer_id,
+                        new_index: doc.layers.len() - 1,
+                    }));
+                }
+            } else if ctrl && shift && !alt && i.key_pressed(Key::OpenBracket) {
+                if let Some(doc) = state.active_document()
+                    && let Some(layer_id) = doc.active_layer_id
+                    && doc.layers.len() > 1
+                {
+                    intents.push(EditorUiIntent::Command(EditorCommand::ReorderLayer {
+                        layer_id,
+                        new_index: 0,
+                    }));
+                }
+            } else if ctrl && !shift && !alt && i.key_pressed(Key::CloseBracket) {
+                if let Some(doc) = state.active_document()
+                    && let Some(layer_id) = doc.active_layer_id
+                    && let Some(pos) = doc.layers.iter().position(|l| l.id == layer_id)
+                    && pos + 1 < doc.layers.len()
+                {
+                    intents.push(EditorUiIntent::Command(EditorCommand::ReorderLayer {
+                        layer_id,
+                        new_index: pos + 1,
+                    }));
+                }
+            } else if ctrl && !shift && !alt && i.key_pressed(Key::OpenBracket) {
+                if let Some(doc) = state.active_document()
+                    && let Some(layer_id) = doc.active_layer_id
+                    && let Some(pos) = doc.layers.iter().position(|l| l.id == layer_id)
+                    && pos > 0
+                {
+                    intents.push(EditorUiIntent::Command(EditorCommand::ReorderLayer {
+                        layer_id,
+                        new_index: pos - 1,
+                    }));
+                }
+            } else if alt && !ctrl && !shift && i.key_pressed(Key::CloseBracket) {
+                if let Some(doc) = state.active_document()
+                    && let Some(layer_id) = doc.active_layer_id
+                    && let Some(pos) = doc.layers.iter().position(|l| l.id == layer_id)
+                    && pos + 1 < doc.layers.len()
+                {
+                    let next_id = doc.layers[pos + 1].id;
+                    intents.push(EditorUiIntent::Command(EditorCommand::SelectLayers {
+                        layer_ids: vec![next_id],
+                        active_layer_id: Some(next_id),
+                    }));
+                }
+            } else if alt && !ctrl && !shift && i.key_pressed(Key::OpenBracket) {
+                if let Some(doc) = state.active_document()
+                    && let Some(layer_id) = doc.active_layer_id
+                    && let Some(pos) = doc.layers.iter().position(|l| l.id == layer_id)
+                    && pos > 0
+                {
+                    let prev_id = doc.layers[pos - 1].id;
+                    intents.push(EditorUiIntent::Command(EditorCommand::SelectLayers {
+                        layer_ids: vec![prev_id],
+                        active_layer_id: Some(prev_id),
+                    }));
+                }
+            } else if no_mods && (i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace)) {
+                if let Some(doc) = state.active_document()
+                    && doc.layers.len() > 1
+                    && let Some(layer_id) = doc.active_layer_id
+                    && doc
+                        .layers
+                        .iter()
+                        .find(|l| l.id == layer_id)
+                        .is_some_and(|l| !l.locked)
+                {
+                    intents.push(EditorUiIntent::Command(EditorCommand::DeleteLayer {
+                        layer_id,
+                    }));
+                }
+            }
+            // ── View / Zoom / Guides (Photoshop standard: Ctrl+0/1/+/- & plain 0/1/+/-) ─
+            else if (ctrl && !shift && !alt && i.key_pressed(Key::Num0))
+                || (no_mods && i.key_pressed(Key::Num0))
+            {
+                intents.push(EditorUiIntent::ZoomFit);
+            } else if (ctrl && !shift && !alt && i.key_pressed(Key::Num1))
+                || (no_mods && i.key_pressed(Key::Num1))
+            {
+                intents.push(EditorUiIntent::ZoomActualSize);
+            } else if !alt && (i.key_pressed(Key::Equals) || i.key_pressed(Key::Plus)) {
+                intents.push(EditorUiIntent::ZoomIn);
+            } else if !alt && i.key_pressed(Key::Minus) {
+                intents.push(EditorUiIntent::ZoomOut);
             } else if ctrl && !shift && !alt && i.key_pressed(Key::R) {
                 intents.push(EditorUiIntent::Command(EditorCommand::ToggleRulers));
             } else if ctrl && !shift && !alt && i.key_pressed(Key::Semicolon) {
                 intents.push(EditorUiIntent::Command(EditorCommand::ToggleGuides));
             } else if ctrl && !shift && !alt && i.key_pressed(Key::Quote) {
                 intents.push(EditorUiIntent::Command(EditorCommand::ToggleGrid));
-            } else if ctrl && !shift && !alt && i.key_pressed(Key::Q) {
-                intents.push(EditorUiIntent::QuitApp);
-            } else if no_mods && i.key_pressed(Key::V) {
+            } else if ctrl && !alt && i.key_pressed(Key::Tab) {
+                if state.documents.len() > 1
+                    && let Some(cur_id) = state.active_doc_id
+                    && let Some(idx) = state.documents.iter().position(|d| d.id == cur_id)
+                {
+                    let len = state.documents.len();
+                    let next_idx = if shift {
+                        (idx + len - 1) % len
+                    } else {
+                        (idx + 1) % len
+                    };
+                    intents.push(EditorUiIntent::Command(EditorCommand::SelectDocument {
+                        doc_id: state.documents[next_idx].id,
+                    }));
+                }
+            } else if no_mods && i.key_pressed(Key::F7) {
+                self.prefs.show_layers_panel = !self.prefs.show_layers_panel;
+            } else if no_mods && i.key_pressed(Key::F11) {
+                intents.push(EditorUiIntent::ToggleFullscreen);
+            }
+            // ── Tools & Colors (Photoshop standard) ────────────────────────────
+            else if no_mods && i.key_pressed(Key::V) {
                 intents.push(EditorUiIntent::Command(EditorCommand::SetActiveTool {
                     tool: EditorTool::Move,
                 }));
@@ -914,16 +1104,34 @@ impl EditorEguiApp {
                 intents.push(EditorUiIntent::Command(EditorCommand::SwapColors));
             } else if no_mods && i.key_pressed(Key::D) {
                 intents.push(EditorUiIntent::Command(EditorCommand::ResetColors));
-            } else if no_mods && i.key_pressed(Key::Num0) {
-                intents.push(EditorUiIntent::ZoomFit);
-            } else if no_mods && i.key_pressed(Key::Num1) {
-                intents.push(EditorUiIntent::ZoomActualSize);
-            } else if !ctrl && !alt && (i.key_pressed(Key::Equals) || i.key_pressed(Key::Plus)) {
-                intents.push(EditorUiIntent::ZoomIn);
-            } else if !ctrl && !alt && i.key_pressed(Key::Minus) {
-                intents.push(EditorUiIntent::ZoomOut);
-            } else if no_mods && i.key_pressed(Key::F11) {
-                intents.push(EditorUiIntent::ToggleFullscreen);
+            }
+            // ── Arrow key layer nudge (Move tool: 1px, Shift+Arrow: 10px) ──────
+            else if !ctrl && !alt && state.active_tool == EditorTool::Move {
+                let step = if shift { 10 } else { 1 };
+                let (dx, dy) = if i.key_pressed(Key::ArrowLeft) {
+                    (-step, 0)
+                } else if i.key_pressed(Key::ArrowRight) {
+                    (step, 0)
+                } else if i.key_pressed(Key::ArrowUp) {
+                    (0, -step)
+                } else if i.key_pressed(Key::ArrowDown) {
+                    (0, step)
+                } else {
+                    (0, 0)
+                };
+                if (dx != 0 || dy != 0)
+                    && let Some(doc) = state.active_document()
+                    && let Some(layer_id) = doc.active_layer_id
+                    && let Some(layer) = doc.layers.iter().find(|l| l.id == layer_id)
+                    && !layer.locked
+                {
+                    intents.push(EditorUiIntent::Command(EditorCommand::MoveLayer {
+                        layer_id,
+                        offset_x: layer.offset_x.saturating_add(dx),
+                        offset_y: layer.offset_y.saturating_add(dy),
+                        gesture_id: None,
+                    }));
+                }
             }
         });
         self.handle_intents(ctx, frame, state, intents);
@@ -2068,7 +2276,7 @@ impl eframe::App for EditorEguiApp {
                         ui,
                         "Paste Image",
                         &mut self.new_doc_paste_clipboard,
-                        "Insert clipboard / URL image as Layer 1",
+                        "As Layer 1",
                     );
                 });
 

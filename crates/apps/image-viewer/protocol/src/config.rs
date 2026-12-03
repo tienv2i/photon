@@ -5,7 +5,9 @@
 
 use std::collections::BTreeMap;
 
-use fw_protocol::{CompanionAppSpec, QuickSlotKind, sanitize_quick_actions};
+use fw_protocol::{
+    CompanionAppSpec, ExtensibleQuickActionId, QuickSlotKind, sanitize_extensible_quick_actions,
+};
 pub use fw_protocol::{ConfigAntiAliasingMode, ConfigFontChoice, ConfigThemeMode, IoModeSetting};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -759,44 +761,45 @@ impl ViewerQuickActionId {
     }
 }
 
-fn default_viewer_quick_order() -> Vec<ViewerQuickActionId> {
+/// Quick-action slot inside Viewer's customizable top toolbar (built-in or `"plugin:<id>:<action>"`).
+pub type ViewerQuickSlot = ExtensibleQuickActionId<ViewerQuickActionId>;
+
+fn default_viewer_quick_order() -> Vec<ViewerQuickSlot> {
     vec![
         // `Open File` is an ordinary quick action (the old separate left-edge pin is gone), so it
         // leads the first group exactly where users expect the file entry point.
-        ViewerQuickActionId::OpenFile,
-        ViewerQuickActionId::Refresh,
-        ViewerQuickActionId::Separator,
-        ViewerQuickActionId::ZoomGroup,
-        ViewerQuickActionId::Separator,
-        ViewerQuickActionId::ActionGroup,
-        ViewerQuickActionId::Separator,
-        ViewerQuickActionId::NavGroup,
-        ViewerQuickActionId::Separator,
-        ViewerQuickActionId::ViewModeGroup,
-        ViewerQuickActionId::Spring,
-        ViewerQuickActionId::Filmstrip,
-        ViewerQuickActionId::ColorAdjust,
-        ViewerQuickActionId::Info,
-        ViewerQuickActionId::Inspector,
-        ViewerQuickActionId::Separator,
-        ViewerQuickActionId::QuickEdit,
-        ViewerQuickActionId::Edit,
-        ViewerQuickActionId::BackToManager,
+        ViewerQuickActionId::OpenFile.into(),
+        ViewerQuickActionId::Refresh.into(),
+        ViewerQuickActionId::Separator.into(),
+        ViewerQuickActionId::ZoomGroup.into(),
+        ViewerQuickActionId::Separator.into(),
+        ViewerQuickActionId::ActionGroup.into(),
+        ViewerQuickActionId::Separator.into(),
+        ViewerQuickActionId::NavGroup.into(),
+        ViewerQuickActionId::Separator.into(),
+        ViewerQuickActionId::ViewModeGroup.into(),
+        ViewerQuickActionId::Spring.into(),
+        ViewerQuickActionId::Filmstrip.into(),
+        ViewerQuickActionId::ColorAdjust.into(),
+        ViewerQuickActionId::Info.into(),
+        ViewerQuickActionId::Inspector.into(),
+        ViewerQuickActionId::Separator.into(),
+        ViewerQuickActionId::QuickEdit.into(),
+        ViewerQuickActionId::Edit.into(),
+        ViewerQuickActionId::BackToManager.into(),
     ]
 }
 
-fn default_viewer_quick_pinned() -> Vec<ViewerQuickActionId> {
+fn default_viewer_quick_pinned() -> Vec<ViewerQuickSlot> {
     vec![
-        ViewerQuickActionId::NavGroup,
-        ViewerQuickActionId::QuickEdit,
-        ViewerQuickActionId::Edit,
-        ViewerQuickActionId::BackToManager,
+        ViewerQuickActionId::NavGroup.into(),
+        ViewerQuickActionId::QuickEdit.into(),
+        ViewerQuickActionId::Edit.into(),
+        ViewerQuickActionId::BackToManager.into(),
     ]
 }
 
-fn deserialize_quick_action_list<'de, D>(
-    deserializer: D,
-) -> Result<Vec<ViewerQuickActionId>, D::Error>
+fn deserialize_quick_action_list<'de, D>(deserializer: D) -> Result<Vec<ViewerQuickSlot>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
@@ -808,43 +811,48 @@ where
         match tok.as_str() {
             "zoom" => {
                 saw_legacy_group = true;
-                out.extend_from_slice(&[
-                    ViewerQuickActionId::ZoomIn,
-                    ViewerQuickActionId::ZoomOut,
-                    ViewerQuickActionId::ActualSize,
-                    ViewerQuickActionId::FitWindow,
+                out.extend([
+                    ViewerQuickActionId::ZoomIn.into(),
+                    ViewerQuickActionId::ZoomOut.into(),
+                    ViewerQuickActionId::ActualSize.into(),
+                    ViewerQuickActionId::FitWindow.into(),
                 ]);
             }
             "flip" => {
                 saw_legacy_group = true;
-                out.extend_from_slice(&[ViewerQuickActionId::FlipH, ViewerQuickActionId::FlipV]);
+                out.extend([
+                    ViewerQuickActionId::FlipH.into(),
+                    ViewerQuickActionId::FlipV.into(),
+                ]);
             }
             "rotate" => {
                 saw_legacy_group = true;
-                out.extend_from_slice(&[
-                    ViewerQuickActionId::RotateLeft,
-                    ViewerQuickActionId::RotateRight,
-                    ViewerQuickActionId::ResetRotate,
+                out.extend([
+                    ViewerQuickActionId::RotateLeft.into(),
+                    ViewerQuickActionId::RotateRight.into(),
+                    ViewerQuickActionId::ResetRotate.into(),
                 ]);
             }
             "view_modes" => {
                 saw_legacy_group = true;
-                out.extend_from_slice(&[
-                    ViewerQuickActionId::ViewSingle,
-                    ViewerQuickActionId::ViewDual,
-                    ViewerQuickActionId::ViewManhwa,
-                    ViewerQuickActionId::ReaderOptions,
+                out.extend([
+                    ViewerQuickActionId::ViewSingle.into(),
+                    ViewerQuickActionId::ViewDual.into(),
+                    ViewerQuickActionId::ViewManhwa.into(),
+                    ViewerQuickActionId::ReaderOptions.into(),
                 ]);
             }
             other => {
-                let id = ViewerQuickActionId::deserialize(serde::de::value::StrDeserializer::<
-                    D::Error,
-                >::new(other))?;
+                let id = ViewerQuickSlot::deserialize(
+                    serde::de::value::StrDeserializer::<D::Error>::new(other),
+                )?;
                 if matches!(
-                    id,
-                    ViewerQuickActionId::Prev
-                        | ViewerQuickActionId::Fullscreen
-                        | ViewerQuickActionId::Next
+                    id.as_builtin(),
+                    Some(
+                        ViewerQuickActionId::Prev
+                            | ViewerQuickActionId::Fullscreen
+                            | ViewerQuickActionId::Next
+                    )
                 ) {
                     saw_nav = true;
                 }
@@ -853,10 +861,10 @@ where
         }
     }
     if saw_legacy_group && !saw_nav {
-        out.extend_from_slice(&[
-            ViewerQuickActionId::Prev,
-            ViewerQuickActionId::Fullscreen,
-            ViewerQuickActionId::Next,
+        out.extend([
+            ViewerQuickActionId::Prev.into(),
+            ViewerQuickActionId::Fullscreen.into(),
+            ViewerQuickActionId::Next.into(),
         ]);
     }
     Ok(out)
@@ -882,11 +890,11 @@ pub struct ViewerQuickActionConfig {
         default = "default_viewer_quick_order",
         deserialize_with = "deserialize_quick_action_list"
     )]
-    pub active: Vec<ViewerQuickActionId>,
+    pub active: Vec<ViewerQuickSlot>,
     /// Quick actions prioritized to stay visible longer on the top toolbar before auto-collapsing
     /// into the `...` overflow menu.
     #[serde(default = "default_viewer_quick_pinned")]
-    pub pinned: Vec<ViewerQuickActionId>,
+    pub pinned: Vec<ViewerQuickSlot>,
 }
 
 impl Default for ViewerQuickActionConfig {
@@ -904,11 +912,12 @@ impl ViewerQuickActionConfig {
     pub fn sanitized(mut self) -> Self {
         let migrated = Self::apply_legacy_migration(self.active, self.legacy_align.take());
         self.legacy_show_left_open = None;
-        let (active, pinned) = sanitize_quick_actions(migrated, self.pinned, |id| match id {
-            ViewerQuickActionId::Spring => QuickSlotKind::Spring,
-            ViewerQuickActionId::Separator => QuickSlotKind::Separator,
-            _ => QuickSlotKind::Action,
-        });
+        let (active, pinned) =
+            sanitize_extensible_quick_actions(migrated, self.pinned, |id| match id {
+                ViewerQuickActionId::Spring => QuickSlotKind::Spring,
+                ViewerQuickActionId::Separator => QuickSlotKind::Separator,
+                _ => QuickSlotKind::Action,
+            });
         self.active = active;
         self.pinned = pinned;
         self
@@ -919,13 +928,15 @@ impl ViewerQuickActionConfig {
     /// insert one flexible spring before the trailing panel group (or at the end when no such
     /// group exists).
     fn apply_legacy_migration(
-        active: Vec<ViewerQuickActionId>,
+        active: Vec<ViewerQuickSlot>,
         legacy: Option<LegacyToolbarAlign>,
-    ) -> Vec<ViewerQuickActionId> {
+    ) -> Vec<ViewerQuickSlot> {
         let Some(legacy) = legacy else {
             return active;
         };
-        if legacy == LegacyToolbarAlign::Left || active.contains(&ViewerQuickActionId::Spring) {
+        if legacy == LegacyToolbarAlign::Left
+            || active.contains(&ViewerQuickSlot::Builtin(ViewerQuickActionId::Spring))
+        {
             return active;
         }
         // Trailing utility cluster first, then the nav group: both used to live on the side that
@@ -943,27 +954,41 @@ impl ViewerQuickActionConfig {
         ];
         let insert_at = active
             .iter()
-            .position(|id| TRAILING_GROUP.contains(id))
+            .position(|slot| {
+                slot.as_builtin()
+                    .is_some_and(|id| TRAILING_GROUP.contains(id))
+            })
             .unwrap_or(active.len());
         let mut out = active;
         // Never place a spring immediately before a trailing separator: it would orphan it.
         let mut at = insert_at;
-        while at > 0 && out[at - 1] == ViewerQuickActionId::Separator {
+        while at > 0 && out[at - 1] == ViewerQuickSlot::Builtin(ViewerQuickActionId::Separator) {
             at -= 1;
         }
-        out.insert(at, ViewerQuickActionId::Spring);
+        out.insert(at, ViewerQuickActionId::Spring.into());
         out
     }
 
     pub fn contains(&self, id: ViewerQuickActionId) -> bool {
-        self.active.contains(&id)
+        self.active.contains(&ViewerQuickSlot::Builtin(id))
+    }
+
+    pub fn contains_slot(&self, slot: &ViewerQuickSlot) -> bool {
+        self.active.contains(slot)
     }
 
     pub fn is_pinned(&self, id: ViewerQuickActionId) -> bool {
         !matches!(
             id,
             ViewerQuickActionId::Separator | ViewerQuickActionId::Spring
-        ) && self.pinned.contains(&id)
+        ) && self.pinned.contains(&ViewerQuickSlot::Builtin(id))
+    }
+
+    pub fn is_slot_pinned(&self, slot: &ViewerQuickSlot) -> bool {
+        !matches!(
+            slot.as_builtin(),
+            Some(ViewerQuickActionId::Separator | ViewerQuickActionId::Spring)
+        ) && self.pinned.contains(slot)
     }
 
     pub fn is_effectively_pinned(&self, id: ViewerQuickActionId) -> bool {
@@ -985,7 +1010,14 @@ impl ViewerQuickActionConfig {
             | ViewerQuickActionId::Next => Some(ViewerQuickActionId::NavGroup),
             _ => None,
         };
-        parent_group.is_some_and(|g| self.pinned.contains(&g))
+        parent_group.is_some_and(|g| self.pinned.contains(&ViewerQuickSlot::Builtin(g)))
+    }
+
+    pub fn is_slot_effectively_pinned(&self, slot: &ViewerQuickSlot) -> bool {
+        match slot {
+            ViewerQuickSlot::Builtin(id) => self.is_effectively_pinned(*id),
+            ViewerQuickSlot::Plugin(_) => self.pinned.contains(slot),
+        }
     }
 }
 
@@ -994,152 +1026,6 @@ impl ViewerQuickActionConfig {
 pub struct ViewerCompanionAppsConfig {
     pub editor: CompanionAppSpec,
     pub manager: CompanionAppSpec,
-}
-
-fn default_source_language() -> String {
-    "auto".to_owned()
-}
-fn default_target_language() -> String {
-    "vi".to_owned()
-}
-fn default_translate_policy() -> TranslateLivePolicy {
-    TranslateLivePolicy::Auto
-}
-fn default_max_region_pt() -> u16 {
-    4096
-}
-fn default_region_timeout_s() -> u16 {
-    120
-}
-
-/// When the Translate stage is allowed to run while the selection is still being dragged.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum TranslateLivePolicy {
-    /// Translate live only when the local model is warm; otherwise translate on release.
-    #[default]
-    Auto,
-    /// Always translate live (may cold-start a local model).
-    Always,
-    /// Never translate live; translate committed selections only.
-    Never,
-}
-
-impl TranslateLivePolicy {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Auto => "auto",
-            Self::Always => "always",
-            Self::Never => "never",
-        }
-    }
-}
-
-/// Durable OCR & Translate region tool configuration (`config.json` -> `region`).
-///
-/// Forward/backward compatible: the struct is `#[serde(default)]` without
-/// `deny_unknown_fields`, so configs written by older or newer builds still load.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(default)]
-pub struct RegionOcrConfig {
-    /// Whether the Translate post-step is toggled On (OCR always runs first).
-    #[serde(default)]
-    pub translate_enabled: bool,
-    /// Optional OCR model selector (forwarded in plugin params when set; empty = plugin default).
-    #[serde(default)]
-    pub ocr_model: String,
-    /// `auto` lets the plugin detect the language; otherwise a BCP-47-ish tag (`en`, `ja`, ...).
-    pub source_language: String,
-    pub target_language: String,
-    /// Preferred plugin id; empty means "first plugin that supports the operation".
-    pub preferred_plugin: String,
-    /// Live preview policy for the Translate stage (OCR preview is always live).
-    pub translate_live: TranslateLivePolicy,
-    pub show_ocr_overlay: bool,
-    pub show_translation_overlay: bool,
-    /// Draw text scaled to fit neatly inside each covered overlay box.
-    pub fit_text_to_box: bool,
-    /// Upper bound for a selection edge in canvas points (`0` = only the pixel budget applies).
-    pub max_region_pt: u16,
-    /// Per-job timeout in seconds (child is killed after the grace window).
-    pub job_timeout_s: u16,
-}
-
-impl Default for RegionOcrConfig {
-    fn default() -> Self {
-        Self {
-            translate_enabled: false,
-            ocr_model: String::new(),
-            source_language: default_source_language(),
-            target_language: default_target_language(),
-            preferred_plugin: String::new(),
-            translate_live: default_translate_policy(),
-            show_ocr_overlay: true,
-            show_translation_overlay: true,
-            fit_text_to_box: true,
-            max_region_pt: default_max_region_pt(),
-            job_timeout_s: default_region_timeout_s(),
-        }
-    }
-}
-
-impl RegionOcrConfig {
-    pub fn sanitized(mut self) -> Self {
-        self.ocr_model = self
-            .ocr_model
-            .trim()
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':' | '/'))
-            .take(128)
-            .collect();
-        self.source_language = sanitize_language_tag(&self.source_language, "auto");
-        self.target_language = sanitize_language_tag(&self.target_language, "vi");
-        self.preferred_plugin = self
-            .preferred_plugin
-            .trim()
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
-            .take(128)
-            .collect();
-        self.max_region_pt = self.max_region_pt.clamp(64, 16_384);
-        self.job_timeout_s = self.job_timeout_s.clamp(5, 900);
-        self
-    }
-
-    pub fn plugin_choice(&self) -> Option<&str> {
-        (!self.preferred_plugin.is_empty()).then_some(self.preferred_plugin.as_str())
-    }
-}
-
-/// Normalize a language tag (`en`, `ja`, `zh-Hant`, or `auto`). Anything invalid falls back.
-pub fn sanitize_language_tag(raw: &str, fallback: &str) -> String {
-    let tag = raw.trim();
-    if tag.eq_ignore_ascii_case("auto") {
-        return "auto".to_owned();
-    }
-    let mut out = String::with_capacity(tag.len());
-    for (idx, part) in tag.split(['-', '_']).enumerate() {
-        if part.is_empty() || part.len() > 8 || !part.chars().all(|c| c.is_ascii_alphabetic()) {
-            return fallback.to_owned();
-        }
-        if idx > 0 {
-            out.push('-');
-        }
-        if idx == 0 {
-            out.push_str(&part.to_ascii_lowercase());
-        } else if part.len() == 4 {
-            // Script subtag (`Hant`, `Latn`) keeps title case.
-            out.push_str(&part[..1].to_ascii_uppercase());
-            out.push_str(&part[1..].to_ascii_lowercase());
-        } else {
-            out.push_str(&part.to_ascii_uppercase());
-        }
-    }
-    if out.is_empty() {
-        fallback.to_owned()
-    } else {
-        out
-    }
 }
 
 /// Durable user & policy configuration specific to `photon-image-viewer` (`config.json`).
@@ -1165,8 +1051,6 @@ pub struct ViewerConfig {
     pub quick_actions: ViewerQuickActionConfig,
     #[serde(default)]
     pub apps: ViewerCompanionAppsConfig,
-    #[serde(default)]
-    pub region: RegionOcrConfig,
 }
 
 impl Default for ViewerConfig {
@@ -1182,7 +1066,6 @@ impl Default for ViewerConfig {
             reader: ReaderConfig::default(),
             quick_actions: ViewerQuickActionConfig::default(),
             apps: ViewerCompanionAppsConfig::default(),
-            region: RegionOcrConfig::default(),
         }
     }
 }
@@ -1221,7 +1104,6 @@ impl ViewerConfig {
         self.quick_actions = self.quick_actions.sanitized();
         self.apps.editor = self.apps.editor.sanitized();
         self.apps.manager = self.apps.manager.sanitized();
-        self.region = self.region.sanitized();
         self
     }
 }
@@ -1244,9 +1126,9 @@ pub struct ViewerUiState {
     pub show_filmstrip: bool,
     #[serde(default)]
     pub show_color_panel: bool,
-    /// OCR & Translate sidebar visibility (opt-in; opened from the `View` menu).
-    #[serde(default)]
-    pub show_region_panel: bool,
+    /// Open declarative plugin sidebar panel IDs (`"plugin:<plugin_id>:<panel_id>"`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub open_plugin_panels: Vec<String>,
     /// Quick Edit sidebar visibility (session-scoped, toggled by `Q` / the toolbar button).
     #[serde(default)]
     pub show_quick_edit_panel: bool,
@@ -1277,7 +1159,7 @@ impl Default for ViewerUiState {
             show_inspector: false,
             show_filmstrip: false,
             show_color_panel: false,
-            show_region_panel: false,
+            open_plugin_panels: Vec::new(),
             show_quick_edit_panel: false,
             sidebar_order: Vec::new(),
             sidebar_collapsed: Vec::new(),
@@ -1398,19 +1280,19 @@ mod tests {
         let spring_at = sanitized
             .active
             .iter()
-            .position(|id| *id == ViewerQuickActionId::Spring)
+            .position(|id| *id == ViewerQuickSlot::Builtin(ViewerQuickActionId::Spring))
             .unwrap_or_else(|| panic!("no spring in {:?}", sanitized.active));
         let back_at = sanitized
             .active
             .iter()
-            .position(|id| *id == ViewerQuickActionId::BackToManager)
+            .position(|id| *id == ViewerQuickSlot::Builtin(ViewerQuickActionId::BackToManager))
             .unwrap();
         assert!(spring_at < back_at, "{:?}", sanitized.active);
         assert_eq!(
             sanitized
                 .active
                 .iter()
-                .filter(|id| **id == ViewerQuickActionId::Spring)
+                .filter(|id| **id == ViewerQuickSlot::Builtin(ViewerQuickActionId::Spring))
                 .count(),
             1
         );
@@ -1461,7 +1343,7 @@ mod tests {
                 .quick_actions
                 .active
                 .iter()
-                .filter(|id| **id == ViewerQuickActionId::Spring)
+                .filter(|id| **id == ViewerQuickSlot::Builtin(ViewerQuickActionId::Spring))
                 .count(),
             1,
             "{:?}",
@@ -1497,20 +1379,23 @@ mod tests {
         assert!(!sanitized.contains(ViewerQuickActionId::Spring));
         assert_eq!(
             sanitized.active,
-            vec![ViewerQuickActionId::Refresh, ViewerQuickActionId::Inspector]
+            vec![
+                ViewerQuickSlot::Builtin(ViewerQuickActionId::Refresh),
+                ViewerQuickSlot::Builtin(ViewerQuickActionId::Inspector),
+            ]
         );
     }
 
     #[test]
-    fn springs_are_repeatable_but_collapse_at_edges_and_in_runs() {
+    fn springs_are_repeatable_keep_leading_and_collapse_trailing_or_adjacent() {
         let cfg = ViewerQuickActionConfig {
             active: vec![
-                ViewerQuickActionId::Spring,
-                ViewerQuickActionId::Refresh,
-                ViewerQuickActionId::Spring,
-                ViewerQuickActionId::Spring,
-                ViewerQuickActionId::Inspector,
-                ViewerQuickActionId::Spring,
+                ViewerQuickActionId::Spring.into(),
+                ViewerQuickActionId::Refresh.into(),
+                ViewerQuickActionId::Spring.into(),
+                ViewerQuickActionId::Spring.into(),
+                ViewerQuickActionId::Inspector.into(),
+                ViewerQuickActionId::Spring.into(),
             ],
             ..ViewerQuickActionConfig::default()
         }
@@ -1518,16 +1403,35 @@ mod tests {
         assert_eq!(
             cfg.active,
             vec![
-                ViewerQuickActionId::Refresh,
-                ViewerQuickActionId::Spring,
-                ViewerQuickActionId::Inspector
+                ViewerQuickSlot::Builtin(ViewerQuickActionId::Spring),
+                ViewerQuickSlot::Builtin(ViewerQuickActionId::Refresh),
+                ViewerQuickSlot::Builtin(ViewerQuickActionId::Spring),
+                ViewerQuickSlot::Builtin(ViewerQuickActionId::Inspector),
             ]
         );
         assert!(
             cfg.pinned
                 .iter()
-                .all(|id| *id != ViewerQuickActionId::Spring)
+                .all(|id| *id != ViewerQuickSlot::Builtin(ViewerQuickActionId::Spring))
         );
+
+        let after_leading_sep = ViewerQuickActionConfig {
+            active: vec![
+                ViewerQuickActionId::Separator.into(),
+                ViewerQuickActionId::Spring.into(),
+                ViewerQuickActionId::Refresh.into(),
+            ],
+            ..ViewerQuickActionConfig::default()
+        }
+        .sanitized();
+        assert_eq!(
+            after_leading_sep.active,
+            vec![
+                ViewerQuickSlot::Builtin(ViewerQuickActionId::Spring),
+                ViewerQuickSlot::Builtin(ViewerQuickActionId::Refresh),
+            ]
+        );
+        assert_eq!(after_leading_sep.clone().sanitized(), after_leading_sep);
     }
 
     #[test]
@@ -1537,7 +1441,7 @@ mod tests {
             .active
             .iter()
             .enumerate()
-            .filter(|(_, id)| **id == ViewerQuickActionId::Spring)
+            .filter(|(_, id)| **id == ViewerQuickSlot::Builtin(ViewerQuickActionId::Spring))
             .map(|(i, _)| i)
             .collect();
         assert_eq!(springs.len(), 1, "{:?}", cfg.active);
@@ -1610,49 +1514,26 @@ mod tests {
     }
 
     #[test]
-    fn region_config_defaults_and_sanitization_are_stable() {
-        let cfg = RegionOcrConfig::default();
-        assert_eq!(cfg.source_language, "auto");
-        assert_eq!(cfg.target_language, "vi");
-        assert!(cfg.show_ocr_overlay && cfg.show_translation_overlay);
-        assert_eq!(cfg.translate_live, TranslateLivePolicy::Auto);
-        assert!(cfg.plugin_choice().is_none());
-
-        let cleaned = RegionOcrConfig {
-            source_language: " EN-us ".to_owned(),
-            target_language: "zh_hant".to_owned(),
-            preferred_plugin: " org.photon.ocr-translate ".to_owned(),
-            max_region_pt: 5,
-            job_timeout_s: 10_000,
-            ..RegionOcrConfig::default()
-        }
-        .sanitized();
-        assert_eq!(cleaned.source_language, "en-US");
-        assert_eq!(cleaned.target_language, "zh-Hant");
-        assert_eq!(cleaned.preferred_plugin, "org.photon.ocr-translate");
-        assert_eq!(cleaned.plugin_choice(), Some("org.photon.ocr-translate"));
-        assert_eq!(cleaned.max_region_pt, 64);
-        assert_eq!(cleaned.job_timeout_s, 900);
-    }
-
-    #[test]
-    fn region_config_is_absent_from_legacy_config_and_tolerates_unknown_keys() {
-        let legacy = r#"{"version": 1, "decode": {"max_dimension": 2048}}"#;
-        let parsed: ViewerConfig = serde_json::from_str(legacy).expect("legacy config loads");
+    fn plugin_quick_slots_and_legacy_unknown_keys_round_trip_cleanly() {
+        let legacy = r#"{
+            "version": 1,
+            "decode": {"max_dimension": 2048},
+            "region": {"target_language": "ja", "future_field": true},
+            "quick_actions": {
+                "active": ["open_file", "plugin:org.photon.ocr-translate:toggle_ocr", "spring", "edit"],
+                "pinned": ["plugin:org.photon.ocr-translate:toggle_ocr"]
+            }
+        }"#;
+        let parsed = serde_json::from_str::<ViewerConfig>(legacy)
+            .expect("legacy config loads")
+            .sanitized();
         assert_eq!(parsed.decode.max_dimension, 2048);
-        assert_eq!(parsed.region, RegionOcrConfig::default());
-
-        let future = r#"{"region": {"target_language": "ja", "future_field": true}}"#;
-        let parsed: ViewerConfig = serde_json::from_str(future).expect("unknown keys tolerated");
-        assert_eq!(parsed.region.target_language, "ja");
-    }
-
-    #[test]
-    fn invalid_language_tags_fall_back() {
-        assert_eq!(sanitize_language_tag("!!", "auto"), "auto");
-        assert_eq!(sanitize_language_tag("", "vi"), "vi");
-        assert_eq!(sanitize_language_tag("AUTO", "vi"), "auto");
-        assert_eq!(sanitize_language_tag("ja", "vi"), "ja");
-        assert_eq!(sanitize_language_tag("en-GB", "vi"), "en-GB");
+        let plugin_slot = ViewerQuickSlot::plugin("org.photon.ocr-translate", "toggle_ocr");
+        assert!(parsed.quick_actions.contains_slot(&plugin_slot));
+        assert!(
+            parsed
+                .quick_actions
+                .is_slot_effectively_pinned(&plugin_slot)
+        );
     }
 }

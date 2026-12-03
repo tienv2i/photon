@@ -18,11 +18,13 @@ use comp_dir_scan::browser::{ThumbSize, list_subdirectories, step_thumb_size};
 use comp_egui_kit::{
     ActiveFontInfo, ButtonVariant, ClipboardService, CompanionAppLaunchSpec, CompanionLaunchMode,
     DesignTokens, DialogAction, DialogFooterButton, DialogFooterSpec, DpiController,
-    FileFilterSpec, FontManager, FontSourcePolicy, Icon, PendingActivationTokenSlot, PendingDialog,
-    PopupMenuEntry, PopupMenuItem, ScaleState, ThemeController, WindowFocusHelper, active_palette,
+    FileFilterSpec, FontManager, FontSourcePolicy, Icon, OwnedPopupMenuEntry,
+    PendingActivationTokenSlot, PendingDialog, PluginContextMenuEntryView,
+    PluginContextMenuPlacement, PopupMenuEntry, PopupMenuItem, PopupMenuOptions, ScaleState,
+    ThemeController, WindowFocusHelper, active_palette, build_plugin_context_menu_sections,
     confirm_dialog, copy_file_to_dir, launch_companion_app_with_activation,
-    modal_dialog_with_footer, open_externally_system, paint_drop_overlay, poll_file_drop,
-    popup_menu, render_modal_lock_scrim_with_rect,
+    modal_dialog_with_footer, open_externally_system, owned_popup_menu_with_options,
+    paint_drop_overlay, poll_file_drop, popup_menu, render_modal_lock_scrim_with_rect,
 };
 use comp_egui_viewport::{
     SemanticCollector, ThumbnailTexturePool, ViewportSemanticNode, WindowCommandController,
@@ -252,6 +254,7 @@ struct ManagerEguiApp {
     handled_focus_seq: u64,
     pending_activation_token: PendingActivationTokenSlot,
     focus_helper: WindowFocusHelper,
+    plugin_bridge: fw_shell::plugin::AppPluginBridge,
     close_sent: bool,
 }
 
@@ -1047,6 +1050,33 @@ impl ManagerEguiApp {
     }
 
     fn service_debug_waiters(&mut self, ctx: &egui::Context, state: &ManagerState) {
+        for ev in self.plugin_bridge.drain_events() {
+            match ev {
+                fw_shell::plugin::PluginActionEvent::Progress { progress, .. } => {
+                    self.status_notice = Some(if progress.message.is_empty() {
+                        format!("{} ({:.0}%)", progress.stage, progress.percent)
+                    } else {
+                        progress.message
+                    });
+                }
+                fw_shell::plugin::PluginActionEvent::Finished { outcome, .. } => match outcome {
+                    fw_shell::plugin::PluginActionOutcome::ActionResult(res) => {
+                        if let Some(notice) = res.notice {
+                            self.status_notice = Some(notice.message);
+                        }
+                        self.dispatch_cmd(ManagerCommand::Refresh);
+                    }
+                    fw_shell::plugin::PluginActionOutcome::Failed { message, .. } => {
+                        self.status_notice = Some(format!("Plugin error: {message}"));
+                    }
+                    fw_shell::plugin::PluginActionOutcome::Cancelled => {
+                        self.status_notice = Some("Plugin action cancelled.".to_owned());
+                    }
+                    fw_shell::plugin::PluginActionOutcome::RegionResult(_) => {}
+                },
+            }
+        }
+
         if let Some(outcome) = self.window_ctl.step(ctx)
             && let Some(pending) = self.pending_window_cmd.take()
         {
@@ -1902,65 +1932,146 @@ impl eframe::App for ManagerEguiApp {
                 active: false,
             }));
 
+            let target_kind = if sel_paths.len() > 1 {
+                fw_protocol::plugin::PluginContextTarget::ManagerMultiSelection
+            } else if is_dir {
+                fw_protocol::plugin::PluginContextTarget::ManagerFolder
+            } else {
+                fw_protocol::plugin::PluginContextTarget::ManagerImage
+            };
+            let mut owned_entries: Vec<OwnedPopupMenuEntry> = menu_items
+                .into_iter()
+                .map(OwnedPopupMenuEntry::from)
+                .collect();
+            let plugin_busy = self.plugin_bridge.is_busy();
+            let plugin_ctx_ids: Vec<String> = {
+                let catalog = self.plugin_bridge.ensure_discovered(false);
+                let items = catalog.context_menus_for_target(target_kind);
+                let views: Vec<PluginContextMenuEntryView<'_>> = items
+                    .iter()
+                    .map(|it| PluginContextMenuEntryView {
+                        id: it.unique_id.as_str(),
+                        label: it.spec.label.as_str(),
+                        shortcut: it.spec.shortcut.as_deref(),
+                        icon: it.spec.icon.as_deref().and_then(Icon::from_token),
+                        enabled: !plugin_busy,
+                        active: false,
+                        placement: match it.spec.placement {
+                            fw_protocol::plugin::PluginContextPlacement::QuickAction => {
+                                PluginContextMenuPlacement::QuickAction
+                            }
+                            fw_protocol::plugin::PluginContextPlacement::PluginsSubmenu => {
+                                PluginContextMenuPlacement::PluginsSubmenu
+                            }
+                        },
+                        submenu: it.spec.submenu.as_deref(),
+                    })
+                    .collect();
+                let sections = build_plugin_context_menu_sections(&views);
+                if !sections.quick_actions.is_empty() || sections.plugins_submenu.is_some() {
+                    owned_entries.push(OwnedPopupMenuEntry::Separator);
+                    owned_entries.extend(sections.quick_actions);
+                    if let Some(sub) = sections.plugins_submenu {
+                        owned_entries.push(sub);
+                    }
+                }
+                items.into_iter().map(|it| it.unique_id.clone()).collect()
+            };
+
             let mut open = true;
-            let clicked = popup_menu(&ctx, "manager_entry_ctx", pos, &menu_items, &mut open);
+            let clicked = owned_popup_menu_with_options(
+                &ctx,
+                "manager_entry_ctx",
+                pos,
+                &owned_entries,
+                &mut open,
+                PopupMenuOptions::default(),
+            )
+            .clicked_id;
             if !open {
                 self.entry_context_menu = None;
             }
             if let Some(id) = clicked {
                 self.entry_context_menu = None;
-                match id.as_str() {
-                    "ctx-open-folder" => {
-                        intents.push(ManagerUiIntent::Domain(ManagerCommand::OpenFolder {
-                            path: target_path,
-                        }));
+                if plugin_ctx_ids.iter().any(|pid| pid == &id) {
+                    let repaint_ctx = ctx.clone();
+                    let context = fw_protocol::plugin::PluginActionContext {
+                        file_paths: sel_paths.iter().map(PathBuf::from).collect(),
+                        selection_count: sel_paths.len(),
+                        ..Default::default()
+                    };
+                    match self.plugin_bridge.invoke_context_menu_action(
+                        &id,
+                        context,
+                        Arc::new(move || repaint_ctx.request_repaint()),
+                    ) {
+                        Ok(_) => {
+                            self.status_notice = Some("Running plugin action…".to_owned());
+                        }
+                        Err(err) => {
+                            self.status_notice = Some(format!("Plugin error: {err}"));
+                        }
                     }
-                    "ctx-pin-fav" => {
-                        intents.push(ManagerUiIntent::Domain(if is_fav {
-                            ManagerCommand::RemoveFavorite { path: target_path }
-                        } else {
-                            ManagerCommand::AddFavorite { path: target_path }
-                        }));
+                } else {
+                    match id.as_str() {
+                        "ctx-open-folder" => {
+                            intents.push(ManagerUiIntent::Domain(ManagerCommand::OpenFolder {
+                                path: target_path,
+                            }));
+                        }
+                        "ctx-pin-fav" => {
+                            intents.push(ManagerUiIntent::Domain(if is_fav {
+                                ManagerCommand::RemoveFavorite { path: target_path }
+                            } else {
+                                ManagerCommand::AddFavorite { path: target_path }
+                            }));
+                        }
+                        "ctx-view" => {
+                            intents.push(ManagerUiIntent::OpenInViewerRequested(target_path))
+                        }
+                        "ctx-edit" => {
+                            intents.push(ManagerUiIntent::EditInEditorRequested(target_path))
+                        }
+                        "ctx-open-ext" => {
+                            intents.push(ManagerUiIntent::OpenExternallyRequested(target_path));
+                        }
+                        "ctx-open-with" => {
+                            intents.push(ManagerUiIntent::OpenWithRequested(target_path));
+                        }
+                        "ctx-copy" => intents.push(ManagerUiIntent::CopyFilesRequested(sel_paths)),
+                        "ctx-paste" => intents.push(ManagerUiIntent::PasteFilesRequested),
+                        "ctx-copy-img" => {
+                            intents.push(ManagerUiIntent::CopyImageContentRequested(target_path));
+                        }
+                        "ctx-copy-path" => {
+                            intents.push(ManagerUiIntent::CopyPathRequested(target_path))
+                        }
+                        "ctx-reveal" => {
+                            intents.push(ManagerUiIntent::RevealInFolderRequested(target_path));
+                        }
+                        "ctx-more-open-folder" => {
+                            intents.push(ManagerUiIntent::OpenFolderDialogRequested);
+                        }
+                        "ctx-more-new-folder" => {
+                            intents.push(ManagerUiIntent::StartNewFolderRequested);
+                        }
+                        "ctx-more-filter" => intents.push(ManagerUiIntent::ToggleFilterBar),
+                        "ctx-more-thumbs" => intents.push(ManagerUiIntent::ToggleThumbnails),
+                        "ctx-more-select-all" => intents.push(ManagerUiIntent::SelectAllRequested),
+                        "ctx-rename" => {
+                            intents.push(ManagerUiIntent::StartRenameRequested(target_path));
+                        }
+                        "ctx-duplicate" => {
+                            intents.push(ManagerUiIntent::DuplicateRequested(sel_paths))
+                        }
+                        "ctx-copy-to" => intents.push(ManagerUiIntent::CopyToRequested(sel_paths)),
+                        "ctx-move-to" => intents.push(ManagerUiIntent::MoveToRequested(sel_paths)),
+                        "ctx-trash" => intents.push(ManagerUiIntent::TrashRequested(sel_paths)),
+                        "ctx-delete" => {
+                            intents.push(ManagerUiIntent::DeletePermanentlyPrompt(sel_paths));
+                        }
+                        _ => {}
                     }
-                    "ctx-view" => intents.push(ManagerUiIntent::OpenInViewerRequested(target_path)),
-                    "ctx-edit" => intents.push(ManagerUiIntent::EditInEditorRequested(target_path)),
-                    "ctx-open-ext" => {
-                        intents.push(ManagerUiIntent::OpenExternallyRequested(target_path));
-                    }
-                    "ctx-open-with" => {
-                        intents.push(ManagerUiIntent::OpenWithRequested(target_path));
-                    }
-                    "ctx-copy" => intents.push(ManagerUiIntent::CopyFilesRequested(sel_paths)),
-                    "ctx-paste" => intents.push(ManagerUiIntent::PasteFilesRequested),
-                    "ctx-copy-img" => {
-                        intents.push(ManagerUiIntent::CopyImageContentRequested(target_path));
-                    }
-                    "ctx-copy-path" => {
-                        intents.push(ManagerUiIntent::CopyPathRequested(target_path))
-                    }
-                    "ctx-reveal" => {
-                        intents.push(ManagerUiIntent::RevealInFolderRequested(target_path));
-                    }
-                    "ctx-more-open-folder" => {
-                        intents.push(ManagerUiIntent::OpenFolderDialogRequested);
-                    }
-                    "ctx-more-new-folder" => {
-                        intents.push(ManagerUiIntent::StartNewFolderRequested);
-                    }
-                    "ctx-more-filter" => intents.push(ManagerUiIntent::ToggleFilterBar),
-                    "ctx-more-thumbs" => intents.push(ManagerUiIntent::ToggleThumbnails),
-                    "ctx-more-select-all" => intents.push(ManagerUiIntent::SelectAllRequested),
-                    "ctx-rename" => {
-                        intents.push(ManagerUiIntent::StartRenameRequested(target_path));
-                    }
-                    "ctx-duplicate" => intents.push(ManagerUiIntent::DuplicateRequested(sel_paths)),
-                    "ctx-copy-to" => intents.push(ManagerUiIntent::CopyToRequested(sel_paths)),
-                    "ctx-move-to" => intents.push(ManagerUiIntent::MoveToRequested(sel_paths)),
-                    "ctx-trash" => intents.push(ManagerUiIntent::TrashRequested(sel_paths)),
-                    "ctx-delete" => {
-                        intents.push(ManagerUiIntent::DeletePermanentlyPrompt(sel_paths));
-                    }
-                    _ => {}
                 }
             }
         }
@@ -2767,6 +2878,24 @@ fn main() -> ExitCode {
                 handled_focus_seq: 0,
                 pending_activation_token: pending_token,
                 focus_helper: WindowFocusHelper::new(),
+                plugin_bridge: fw_shell::plugin::AppPluginBridge::new(
+                    fw_protocol::plugin::PluginTargetApp::Manager,
+                    fw_storage::Profile::resolve(None, None, "PHOTON_MANAGER")
+                        .ok()
+                        .and_then(|p| matches!(p, fw_storage::Profile::Dev).then_some("dev"))
+                        .map(str::to_owned),
+                    vec![
+                        fw_protocol::plugin::CAP_FILE_PATH.to_owned(),
+                        fw_protocol::plugin::CAP_SELECTION_PATHS.to_owned(),
+                        fw_protocol::plugin::CAP_PROGRESS_CANCEL.to_owned(),
+                        fw_protocol::plugin::CAP_OPEN_OUTPUT.to_owned(),
+                        fw_protocol::plugin::CAP_INSPECTOR_KV.to_owned(),
+                        fw_protocol::plugin::CAP_UI_SIDEBAR_PANEL.to_owned(),
+                        fw_protocol::plugin::CAP_UI_QUICK_ACTION.to_owned(),
+                        fw_protocol::plugin::CAP_UI_CONTEXT_MENU.to_owned(),
+                        fw_protocol::plugin::CAP_UI_OPTIONS_MENU.to_owned(),
+                    ],
+                ),
                 close_sent: false,
             }))
         }),

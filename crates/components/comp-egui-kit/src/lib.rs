@@ -50,15 +50,20 @@ pub use fonts::{
 };
 pub use icons::{Icon, paint_icon, set_use_svg_icons, use_svg_icons};
 pub use plugin_ui::{
-    PluginAvailabilityBadge, PluginCatalogEntry, PluginCatalogRowOutcome, PluginJobProgress,
-    PluginJobProgressOutcome, PluginKvSectionView, PluginManagementEntry, PluginModelDownloadState,
-    PluginModelUiItem, PluginPanelActionView, PluginPanelOutcome, PluginPanelRegionToolView,
-    PluginPanelSemanticItem, PluginPanelViewModel, PluginParamField, PluginParamKind,
+    PluginAvailabilityBadge, PluginCatalogEntry, PluginCatalogRowOutcome,
+    PluginContextMenuEntryView, PluginContextMenuPlacement, PluginContextMenuSections,
+    PluginJobProgress, PluginJobProgressOutcome, PluginKvSectionView, PluginManagementEntry,
+    PluginModelDownloadState, PluginModelUiItem, PluginPanelActionView, PluginPanelOutcome,
+    PluginPanelRegionToolView, PluginPanelSemanticItem, PluginPanelViewModel, PluginParamField,
+    PluginParamKind, PluginParamRule, PluginPythonEnvUi, PluginPythonTaskLogUi,
     PluginRegionItemView, PluginResultCardOutcome, PluginResultLine, PluginSettingsModalOutcome,
-    PluginTextBlockView, PluginsTabControllerOutcome, PluginsTabOutcome, param_control,
-    param_widget_id, plugin_catalog_row, plugin_job_progress_row, plugin_result_card,
-    plugin_settings_dialog, plugins_management_section, render_plugin_detail_modal_step,
-    render_plugin_panel_body, render_plugins_tab_step, request_open_plugin_settings_modal,
+    PluginTextBlockView, PluginsTabControllerOutcome, PluginsTabOutcome, PythonTaskLogAction,
+    build_plugin_context_menu_sections, param_control, param_widget_id, plugin_catalog_row,
+    plugin_job_progress_row, plugin_result_card, plugin_settings_dialog,
+    plugin_settings_dialog_with_log, plugins_management_section, plugins_python_env_section,
+    refresh_param_field_conditions, render_plugin_detail_modal_step,
+    render_plugin_detail_modal_step_with_log, render_plugin_panel_body, render_plugins_tab_step,
+    render_python_task_log_panel, request_open_plugin_settings_modal,
 };
 pub use settings_shared::{
     AppearanceSectionOptions, AppearanceSectionOutcome, CommonUiPrefs, CompanionAppField,
@@ -87,8 +92,8 @@ pub use theme::{
 };
 pub use toolbar_layout::{
     IndexedToolbarEntries, ToolbarEntry, ToolbarSlot, build_toolbar_slots, distribute_spring_width,
-    index_toolbar_entries, measure_fixed_slots_width, resolve_overflow_indexed_with_priority,
-    resolve_overflow_with_priority,
+    distribute_spring_width_with_gap, index_toolbar_entries, measure_fixed_slots_width,
+    resolve_overflow_indexed_with_priority, resolve_overflow_with_priority,
 };
 pub use widgets::{
     BannerKind, BreadcrumbOutcome, ButtonVariant, ColorDropdownOutcome, ColorPresetOption,

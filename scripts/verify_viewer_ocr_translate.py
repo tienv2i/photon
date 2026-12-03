@@ -1,25 +1,28 @@
 #!/usr/bin/env python3
-"""Phase H–J / O1 verification for Photon Viewer OCR & Translate region plugins.
+"""E2E verification for Photon Viewer's generalized declarative plugin runtime.
 
 Deterministic (no WM, no DBus, no OpenGL) checks against the fixture plugin in
 `scripts/fixtures/plugins/ocr-translate`:
 
-Headless (`photon-image-viewer-headless --region-*`):
-  1. Boot KPI: no plugin process exists before the first region command.
-  2. OCR job returns blocks + a journal descriptor checksum (never pixels/paths).
-  3. Translate-only job returns translations.
-  4. OCR + Translate chained job returns both in one plugin call.
-  5. `PHOTON_FIXTURE_FAIL=1` surfaces a structured `fixture_failure` error.
-  6. No plugin directory -> "no installed plugin supports" error.
-  7. Virtual `.cbz` entry runs with `virtual_entry=true` and no filesystem path.
-  8. Repeated identical selections produce identical journal checksums.
+Headless (`photon-image-viewer-headless --plugin ...`):
+  1. Boot KPI: no plugin process exists before the first plugin job.
+  2. `mode=ocr` returns `ocr_blocks` + deterministic descriptor-only journal checksum.
+  3. Repeated identical selections produce identical journal checksums.
+  4. `mode=translate` (with `target_language=ja`) returns translated text segments.
+  5. Whole-image action (`viewer.image_action`) runs cleanly with `geometry=None` and path context.
+  6. `PHOTON_FIXTURE_FAIL=1` surfaces a structured `plugin_action_failed` error.
+  7. Empty plugin directory surfaces a clean missing-plugin error.
+  8. Virtual `.cbz` entry runs with `virtual_entry=true` and `photon-zip://` document_id.
 
 IPC (`photon-image-viewerctl` against a running GUI):
-  9. `plugin list` is empty until explicitly requested (lazy discovery).
- 10. Sidebar tool nodes exist and clicking one arms the tool (`set_region_tool`).
- 11. `region-ocr run` on the live GUI reaches `done` and projects OCR text.
- 12. Cancel leaves the job in a terminal `cancelled` state.
- 13. Journal record for `run_region_job` carries the checksum, not pixel data.
+  9. `plugin_catalog` is empty until explicitly requested (lazy discovery at boot).
+ 10. `plugin list` discovers `photon.ocr-translate` (`apps: ["viewer"]`) without spawning it.
+ 11. Workspace menu `ws-plugin-panel:plugin:photon.ocr-translate:ocr_translate` opens the panel,
+     auto-closes the menu, exposes declarative sidebar controls (`plugin-ocr_translate-*`),
+     and arms the generalized region tool (`RegionToolState::Armed`).
+ 12. `plugin run` on the live GUI reaches `done`, updates `plugin_panels`, and projects OCR text.
+ 13. `plugin cancel` leaves the job in a terminal (`cancelled`/`done`) state.
+ 14. Journal record for `InvokePluginAction` carries `fnv1a64:` checksum and no pixel leakage.
 
 Everything else that needs a real window manager / GPU is marked `[manual]`.
 """
@@ -44,6 +47,10 @@ HEADLESS_BIN = BIN_DIR / "photon-image-viewer-headless"
 GUI_BIN = BIN_DIR / "photon-image-viewer"
 CTL_BIN = BIN_DIR / "photon-image-viewerctl"
 PLUGIN_DIR = ROOT / "scripts" / "fixtures" / "plugins"
+PLUGIN_ID = "photon.ocr-translate"
+PANEL_ID = "ocr_translate"
+PANEL_UID = f"plugin:{PLUGIN_ID}:{PANEL_ID}"
+WS_PLUGIN_NODE_ID = f"ws-plugin-panel:{PANEL_UID}"
 ARTIFACTS_DIR = ROOT / "artifacts"
 FIXTURE_TEXT = "Fixture OCR text"
 FIXTURE_TRANSLATION = "Fixture translation"
@@ -73,14 +80,9 @@ def make_png(path: Path, width: int = 600, height: int = 400) -> None:
 MASK64 = (1 << 64) - 1
 
 
-def region_checksum(journal: dict) -> str:
-    """Re-implementation of `RegionJobJournalEntry::checksum` (FNV-1a 64 over descriptors).
-
-    Used to prove the GUI/headless journal value is derived from descriptors only: display
-    geometry, timings, and pixels can never influence it.
-    """
+def plugin_journal_checksum(journal: dict) -> str:
+    """Re-implementation of `PluginActionJournalEntry::checksum` (FNV-1a 64 over descriptors)."""
     h = 0xCBF29CE484222325
-    # Note: the crate multiplies by 0x1000_0000_01b3 (12 hex digits).
 
     def feed(part: str) -> None:
         nonlocal h
@@ -90,13 +92,15 @@ def region_checksum(journal: dict) -> str:
         h ^= 0xFF
         h = (h * 0x1000000001B3) & MASK64
 
-    feed(journal["operation"])
-    feed(journal.get("plugin_id") or "")
+    feed(journal["plugin_id"])
+    feed(journal["action_id"])
+    feed(journal["hook"])
     feed(journal["layout"])
     feed(journal["document_id"])
     feed(str(journal["page_index"]))
-    for v in journal["source_rect"]:
-        feed(f"{v:.5f}")
+    if journal.get("source_rect"):
+        for v in journal["source_rect"]:
+            feed(f"{v:.5f}")
     return f"fnv1a64:{h:016x}"
 
 
@@ -194,37 +198,32 @@ def wait_node(
 
 
 def open_view_menu(sandbox: Path, inst: str, deadline_s: float = 5.0) -> None:
-    """Click `Appearance & Settings` until the View menu entries are actually laid out.
-
-    The popover is an `egui::Area` added on the frame after the click, so a fast follow-up
-    click can still miss the semantic nodes; retrying is deterministic, not a workaround.
-    """
+    """Click `Appearance & Settings` until the View menu plugin panel entries appear."""
     end = time.monotonic() + deadline_s
     while time.monotonic() < end:
         rc, tree = ctl(sandbox, inst, ["debug", "ui-tree"])
         if rc == 0 and isinstance(tree, dict):
             ids = {n["id"] for n in tree.get("nodes", [])}
-            if "ws-panel-region" in ids:
+            if WS_PLUGIN_NODE_ID in ids:
                 return
-            if "ws-panel-region" not in ids and ids:
-                # Either closed or mid-open: a click toggles it.
+            if WS_PLUGIN_NODE_ID not in ids and ids:
                 ctl(sandbox, inst, ["debug", "action", "--target-id", "btn-appearance", "--action", "click"])
         time.sleep(0.1)
-    raise RuntimeError("View menu never exposed `ws-panel-region`")
+    raise RuntimeError(f"View menu never exposed `{WS_PLUGIN_NODE_ID}`")
 
 
-def wait_region_terminal(sandbox: Path, inst: str, deadline_s: float = 30.0) -> dict:
+def wait_plugin_terminal(sandbox: Path, inst: str, deadline_s: float = 30.0) -> dict:
     end = time.monotonic() + deadline_s
     last: dict = {}
     while time.monotonic() < end:
         rc, state = ctl(sandbox, inst, ["query", "state"])
         if rc == 0 and isinstance(state, dict):
             last = state
-            job = state.get("region_job") or {}
+            job = state.get("active_plugin_job") or {}
             if job.get("status") in {"done", "failed", "cancelled"}:
                 return state
         time.sleep(0.1)
-    raise RuntimeError(f"region job never reached a terminal state: {last.get('region_job')}")
+    raise RuntimeError(f"plugin job never reached a terminal state: {last.get('active_plugin_job')}")
 
 
 def headless_checks(tmp: Path) -> dict:
@@ -236,94 +235,177 @@ def headless_checks(tmp: Path) -> dict:
     results: dict = {}
 
     # 1. Boot KPI: nothing spawned before the job.
-    assert not plugin_processes(), "plugin process alive before any region job"
+    assert not plugin_processes(), "plugin process alive before any plugin job"
 
-    # 2. OCR only.
-    rc, report = headless(sandbox, ["--region-operation", "ocr", "--region-rect", rect, str(page)])
-    assert rc == 0, f"headless OCR failed: {report}"
-    assert report["status"] == "done"
-    assert report["virtual_entry"] is False
-    assert report["journal"]["operation"] == "ocr"
-    assert abs(report["journal"]["source_rect"][0] - 0.1) < 1e-4, report["journal"]
-    assert report["checksum"].startswith("fnv1a64:")
-    ocr_texts = [b["text"] for b in report["result"]["ocr_blocks"]]
-    assert ocr_texts == [FIXTURE_TEXT], ocr_texts
-    assert report["result"]["translations"] == []
-    assert report["result"]["job_id"].startswith("region-job-")
-    assert report["checksum"] == region_checksum(report["journal"]), report["journal"]
-    results["ocr_checksum"] = report["checksum"]
-    results["ocr_journal"] = report["journal"]
-
-    # 8. Deterministic checksum for the same selection.
-    rc, again = headless(sandbox, ["--region-operation", "ocr", "--region-rect", rect, str(page)])
-    assert rc == 0, again
-    assert again["checksum"] == results["ocr_checksum"], "checksum must be deterministic"
-
-    # 3. Translate only.
+    # 2. OCR-only mode (`mode=ocr`) via generalized region action.
     rc, report = headless(
         sandbox,
         [
-            "--region-operation",
-            "translate",
+            "--plugin",
+            PLUGIN_ID,
+            "--plugin-action",
+            "run_ocr_translate",
+            "--plugin-panel",
+            PANEL_ID,
             "--region-rect",
             rect,
-            "--region-target-lang",
-            "ja",
+            "--plugin-param",
+            "mode=ocr",
             str(page),
         ],
     )
-    assert rc == 0, f"headless translate failed: {report}"
-    assert report["result"]["ocr_blocks"] == []
-    seg = report["result"]["translations"][0]
+    assert rc == 0, f"headless plugin OCR failed: {report}"
+    assert report["status"] == "done", report
+    assert report["plugin_id"] == PLUGIN_ID, report
+    assert report["virtual_entry"] is False
+    assert report["journal"]["action_id"] == "run_ocr_translate"
+    assert abs(report["journal"]["source_rect"][0] - 0.1) < 1e-4, report["journal"]
+    assert report["checksum"].startswith("fnv1a64:")
+    reg_res = report["result"]["region_result"]
+    ocr_texts = [b["text"] for b in reg_res["ocr_blocks"]]
+    assert ocr_texts == [FIXTURE_TEXT], ocr_texts
+    assert reg_res["translations"] == []
+    assert report["checksum"] == plugin_journal_checksum(report["journal"]), report["journal"]
+    results["ocr_checksum"] = report["checksum"]
+    results["ocr_journal"] = report["journal"]
+
+    # 3. Deterministic checksum for the same selection.
+    rc, again = headless(
+        sandbox,
+        [
+            "--plugin",
+            PLUGIN_ID,
+            "--plugin-action",
+            "run_ocr_translate",
+            "--plugin-panel",
+            PANEL_ID,
+            "--region-rect",
+            rect,
+            "--plugin-param",
+            "mode=ocr",
+            str(page),
+        ],
+    )
+    assert rc == 0, again
+    assert again["checksum"] == results["ocr_checksum"], "checksum must be deterministic"
+
+    # 4. Translate mode (`mode=translate`, custom `target_language=ja`).
+    rc, report = headless(
+        sandbox,
+        [
+            "--plugin",
+            PLUGIN_ID,
+            "--plugin-action",
+            "run_ocr_translate",
+            "--plugin-panel",
+            PANEL_ID,
+            "--region-rect",
+            rect,
+            "--plugin-param",
+            "mode=translate",
+            "--plugin-param",
+            "target_language=ja",
+            str(page),
+        ],
+    )
+    assert rc == 0, f"headless plugin translate failed: {report}"
+    reg_res = report["result"]["region_result"]
+    assert len(reg_res["ocr_blocks"]) == 1, reg_res
+    seg = reg_res["translations"][0]
     assert seg["translated_text"] == FIXTURE_TRANSLATION, seg
     assert report["journal"]["params"]["target_language"] == "ja"
 
-    # 4. Chained OCR + Translate in a single plugin call.
-    rc, report = headless(
-        sandbox, ["--region-operation", "ocr-translate", "--region-rect", rect, str(page)]
-    )
-    assert rc == 0, f"headless ocr-translate failed: {report}"
-    assert len(report["result"]["ocr_blocks"]) == 1
-    assert len(report["result"]["translations"]) == 1
-
-    # 5. Fixture failure surfaces a structured error.
+    # 5. Whole-image hook (`viewer.image_action` without `--region-rect`).
     rc, report = headless(
         sandbox,
-        ["--region-operation", "ocr", "--region-rect", rect, str(page)],
+        [
+            "--plugin",
+            PLUGIN_ID,
+            "--plugin-action",
+            "scan_full_image",
+            "--plugin-hook",
+            "viewer.image_action",
+            "--plugin-panel",
+            PANEL_ID,
+            "--plugin-param",
+            "mode=translate",
+            str(page),
+        ],
+    )
+    assert rc == 0, f"headless whole-image plugin action failed: {report}"
+    assert report["journal"].get("source_rect") is None, report["journal"]
+    assert report["journal"]["layout"] == "whole", report["journal"]
+    assert len(report["result"]["region_result"]["ocr_blocks"]) == 1
+
+    # 6. Fixture failure surfaces a structured error.
+    rc, report = headless(
+        sandbox,
+        [
+            "--plugin",
+            PLUGIN_ID,
+            "--plugin-action",
+            "run_ocr_translate",
+            "--region-rect",
+            rect,
+            "--plugin-param",
+            "mode=ocr",
+            str(page),
+        ],
         {"PHOTON_FIXTURE_FAIL": "1"},
     )
     assert rc != 0, "PHOTON_FIXTURE_FAIL must fail the run"
-    assert report["code"] == "region_job_failed", report
+    assert report["code"] == "plugin_action_failed", report
     assert "fixture_failure" in report["message"], report
 
-    # 6. No plugin directory → clean "no plugin" error.
+    # 7. No plugin directory -> clean missing-plugin error.
     empty_dir = tmp / "empty-plugins"
     empty_dir.mkdir()
     rc, report = headless(
         sandbox,
-        ["--region-operation", "ocr", "--region-rect", rect, str(page)],
+        [
+            "--plugin",
+            PLUGIN_ID,
+            "--plugin-action",
+            "run_ocr_translate",
+            "--region-rect",
+            rect,
+            str(page),
+        ],
         {"PHOTON_PLUGIN_DIRS": str(empty_dir)},
     )
     assert rc != 0
-    assert "no installed plugin supports 'ocr'" in report["message"], report
+    assert PLUGIN_ID in report["message"], report
 
-    # 7. Virtual container entry: snapshot only, never a filesystem path.
+    # 8. Virtual container entry: snapshot only, never a filesystem path.
     import zipfile
 
     cbz = tmp / "pages.cbz"
     with zipfile.ZipFile(cbz, "w") as zf:
         zf.writestr("page1.png", page.read_bytes())
     rc, report = headless(
-        sandbox, ["--region-operation", "ocr", "--region-rect", rect, str(cbz)]
+        sandbox,
+        [
+            "--plugin",
+            PLUGIN_ID,
+            "--plugin-action",
+            "run_ocr_translate",
+            "--plugin-panel",
+            PANEL_ID,
+            "--region-rect",
+            rect,
+            "--plugin-param",
+            "mode=ocr",
+            str(cbz),
+        ],
     )
-    assert rc == 0, f"virtual entry OCR failed: {report}"
+    assert rc == 0, f"virtual entry plugin OCR failed: {report}"
     assert report["virtual_entry"] is True
     assert report["journal"]["document_id"].startswith("photon-zip://"), report["journal"]
-    assert len(report["result"]["ocr_blocks"]) == 1
+    assert len(report["result"]["region_result"]["ocr_blocks"]) == 1
 
     # The job never leaves a plugin process behind.
     time.sleep(0.5)
-    assert not plugin_processes(), "plugin process leaked after the jobs"
+    assert not plugin_processes(), "plugin process leaked after headless jobs"
     return results
 
 
@@ -361,72 +443,137 @@ def gui_checks(tmp: Path, results: dict) -> None:
 
         rc, catalog = ctl(sandbox, "ocr", ["plugin", "list"])
         assert rc == 0, catalog
-        ids = [p["id"] for p in catalog.get("plugins", [])]
-        assert "org.photon.fixture.ocr-translate" in ids, catalog
-
-        # 10. Sidebar: View menu toggle -> tool nodes -> click arms the tool.
+        plugins = catalog.get("plugins", [])
+        match = [p for p in plugins if p["id"] == PLUGIN_ID]
+        assert match, catalog
+        assert match[0]["apps"] == ["viewer"], match[0]
+        assert match[0]["available"] is True, match[0]
         assert not plugin_processes(), "listing a plugin must not spawn it"
-        ok_win, _ = ensure_min_window(lambda args: ctl(sandbox, "ocr", args), min_w=1024, min_h=680, label="verify_viewer_ocr_translate")
+
+        # 10. Workspace menu toggle -> generalized plugin sidebar panel -> arm region tool.
+        ok_win, _ = ensure_min_window(
+            lambda args: ctl(sandbox, "ocr", args),
+            min_w=1024,
+            min_h=680,
+            label="verify_viewer_ocr_translate",
+        )
         if not ok_win:
             ctl(sandbox, "ocr", ["quit"])
             return
+
         open_view_menu(sandbox, "ocr")
-        rc, _ = ctl(sandbox, "ocr", ["debug", "action", "--target-id", "ws-panel-region", "--action", "click"])
-        assert rc == 0, "View menu `OCR & Translate` entry missing"
+        rc, _ = ctl(sandbox, "ocr", ["debug", "action", "--target-id", WS_PLUGIN_NODE_ID, "--action", "click"])
+        assert rc == 0, f"View menu `{WS_PLUGIN_NODE_ID}` click failed"
         time.sleep(0.3)
-        nodes = wait_node(sandbox, "ocr", "region_ocr")
-        assert "btn-ocr-tool-ocr" in nodes and "viewer-sidebar" in nodes, sorted(nodes)[:40]
-        assert "ws-panel-region" not in nodes, "choosing option auto-closes the options menu"
+
+        tool_region_id = f"plugin-{PANEL_ID}-tool-region"
+        nodes = wait_node(sandbox, "ocr", tool_region_id)
+        assert "viewer-sidebar" in nodes, sorted(nodes)[:40]
+        assert WS_PLUGIN_NODE_ID not in nodes, "choosing option auto-closes the options menu"
+
         open_view_menu(sandbox, "ocr")
-        nodes_reopen = wait_node(sandbox, "ocr", "ws-panel-region")
-        assert nodes_reopen["ws-panel-region"]["selected"] is True, "reopening View menu reflects live check"
+        nodes_reopen = wait_node(sandbox, "ocr", WS_PLUGIN_NODE_ID)
+        assert nodes_reopen[WS_PLUGIN_NODE_ID]["selected"] is True, (
+            "reopening View menu reflects open plugin panel check"
+        )
         assert ctl(sandbox, "ocr", ["debug", "action", "--target-id", "btn-appearance", "--action", "click"])[0] == 0
         time.sleep(0.15)
-        rc, ack = ctl(sandbox, "ocr", ["debug", "action", "--target-id", "btn-ocr-tool-ocr", "--action", "click"])
+
+        rc, ack = ctl(sandbox, "ocr", ["debug", "action", "--target-id", tool_region_id, "--action", "click"])
         assert rc == 0, ack
         time.sleep(0.2)
         rc, state = ctl(sandbox, "ocr", ["query", "state"])
         assert rc == 0
         assert state["region_tool"]["state"] == "armed", state["region_tool"]
-        assert state["region_tool"]["tool"] == "ocr"
+        assert state["region_tool"]["panel_unique_id"] == PANEL_UID, state["region_tool"]
 
-        # 11. Region job through the shared core pipeline.
+        # 11. Generalized plugin action through the shared core pipeline.
         rect = "0.1,0.1,0.5,0.4"
-        rc, run = ctl(sandbox, "ocr", ["region-ocr", "run", "ocr", "--rect", rect])
+        rc, run = ctl(
+            sandbox,
+            "ocr",
+            [
+                "plugin",
+                "run",
+                PLUGIN_ID,
+                "--action",
+                "run_ocr_translate",
+                "--panel",
+                PANEL_ID,
+                "--rect",
+                rect,
+                "--param",
+                "mode=ocr",
+            ],
+        )
         assert rc == 0, run
-        state = wait_region_terminal(sandbox, "ocr")
-        assert state["region_job"]["status"] == "done", state["region_job"]
-        result = state["region_result"]
-        assert result is not None
-        assert [b["text"] for b in result["ocr_blocks"]] == [FIXTURE_TEXT]
+        state = wait_plugin_terminal(sandbox, "ocr")
+        assert state["active_plugin_job"]["status"] == "done", state["active_plugin_job"]
+        panel_state = state["plugin_panels"][PANEL_UID]
+        assert len(panel_state["regions"]) >= 1, panel_state
+        reg_res = panel_state["regions"][0]["result"]
+        assert reg_res is not None
+        assert [b["text"] for b in reg_res["ocr_blocks"]] == [FIXTURE_TEXT]
+
         results["gui_checksum"] = run.get("data", {}).get("checksum")
         assert results["gui_checksum"].startswith("fnv1a64:"), run
-        # The document id is part of the descriptor hash, so GUI and headless only agree when
-        # they opened the same path; re-deriving the hash proves no pixel/display data leaks in.
         gui_journal = run["data"]["journal"]
-        assert results["gui_checksum"] == region_checksum(gui_journal), gui_journal
+        assert results["gui_checksum"] == plugin_journal_checksum(gui_journal), gui_journal
         assert abs(gui_journal["source_rect"][0] - 0.1) < 1e-4, gui_journal
         assert abs(gui_journal["source_rect"][2] - 0.5) < 1e-4, gui_journal
         assert gui_journal["virtual_entry"] is False
 
         # Same selection twice through the GUI journals the same checksum.
-        rc, rerun = ctl(sandbox, "ocr", ["region-ocr", "run", "ocr", "--rect", rect])
+        rc, rerun = ctl(
+            sandbox,
+            "ocr",
+            [
+                "plugin",
+                "run",
+                PLUGIN_ID,
+                "--action",
+                "run_ocr_translate",
+                "--panel",
+                PANEL_ID,
+                "--rect",
+                rect,
+                "--param",
+                "mode=ocr",
+            ],
+        )
         assert rc == 0, rerun
         assert rerun["data"]["checksum"] == results["gui_checksum"], rerun
 
         # 12. Cancel keeps a terminal, non-crashing state.
-        rc, _ = ctl(sandbox, "ocr", ["region-ocr", "run", "ocr", "--rect", rect, "--no-wait"])
+        rc, _ = ctl(
+            sandbox,
+            "ocr",
+            [
+                "plugin",
+                "run",
+                PLUGIN_ID,
+                "--action",
+                "run_ocr_translate",
+                "--panel",
+                PANEL_ID,
+                "--rect",
+                rect,
+                "--param",
+                "mode=ocr",
+                "--no-wait",
+            ],
+        )
         assert rc == 0
-        rc, cancel = ctl(sandbox, "ocr", ["region-ocr", "cancel"])
+        rc, cancel = ctl(sandbox, "ocr", ["plugin", "cancel", "--plugin", PLUGIN_ID])
         assert rc == 0, cancel
-        state = wait_region_terminal(sandbox, "ocr")
-        assert state["region_job"]["status"] in {"cancelled", "done"}, state["region_job"]
+        state = wait_plugin_terminal(sandbox, "ocr")
+        assert state["active_plugin_job"]["status"] in {"cancelled", "done"}, state["active_plugin_job"]
 
         # 13. Journal holds the checksum, not pixels.
         rc, recs = ctl(sandbox, "ocr", ["journal", "export"])
         if rc == 0:
             text = json.dumps(recs)
-            assert "fnv1a64:" in text, "journal must record the region checksum"
+            assert "fnv1a64:" in text, "journal must record the plugin checksum"
             assert "iVBOR" not in text and "PNG" not in text, "pixels leaked into the journal"
 
         assert ctl(sandbox, "ocr", ["quit"])[0] == 0
@@ -449,11 +596,13 @@ def main() -> None:
     tmp = Path(tempfile.mkdtemp(prefix="photon-ocr-e2e-"))
     try:
         results = headless_checks(tmp)
-        print(f"[auto] headless: OCR/Translate/chain/fail/no-plugin/virtual OK "
-              f"(checksum {results['ocr_checksum']})")
+        print(
+            f"[auto] headless: generalized plugin OCR/Translate/whole-image/fail/no-plugin/virtual OK "
+            f"(checksum {results['ocr_checksum']})"
+        )
         gui_checks(tmp, results)
-        print("[auto] GUI IPC: lazy discovery, sidebar tool nodes, run/cancel, journal checksum OK")
-        print("ALL VIEWER OCR & TRANSLATE CHECKS PASSED")
+        print("[auto] GUI IPC: lazy discovery, declarative sidebar/menu, plugin run/cancel, journal checksum OK")
+        print("ALL VIEWER PLUGIN OCR & TRANSLATE CHECKS PASSED")
         print(
             "[manual] WM-only items: live marquee drag on canvas, progress badge animation, "
             "Dark/Light screenshots, DPI 1.25x overlay alignment, Dual/Vertical region mapping."

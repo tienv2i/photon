@@ -313,8 +313,9 @@ pub enum QuickSlotKind {
 
 /// Sanitize a toolbar `(active, pinned)` pair:
 /// - deduplicates regular actions in order
-/// - collapses adjacent separators and strips leading separators
-/// - collapses leading/trailing/adjacent flexible springs
+/// - collapses adjacent separators and strips leading/trailing separators
+/// - preserves a leading spring (pushing all quick actions right), while collapsing
+///   adjacent and trailing flexible springs
 /// - drops non-pinnable spacers and duplicates from `pinned`
 pub fn sanitize_quick_actions<T: Clone + PartialEq>(
     active: Vec<T>,
@@ -326,10 +327,9 @@ pub fn sanitize_quick_actions<T: Clone + PartialEq>(
     for id in active {
         match kind_of(id.clone()) {
             QuickSlotKind::Spring => {
-                if dedup.is_empty()
-                    || dedup
-                        .last()
-                        .is_some_and(|prev| kind_of(prev.clone()) == QuickSlotKind::Spring)
+                if dedup
+                    .last()
+                    .is_some_and(|prev| kind_of(prev.clone()) == QuickSlotKind::Spring)
                 {
                     continue;
                 }
@@ -351,10 +351,12 @@ pub fn sanitize_quick_actions<T: Clone + PartialEq>(
             }
         }
     }
-    while dedup
-        .last()
-        .is_some_and(|last| kind_of(last.clone()) == QuickSlotKind::Spring)
-    {
+    while dedup.last().is_some_and(|last| {
+        matches!(
+            kind_of(last.clone()),
+            QuickSlotKind::Spring | QuickSlotKind::Separator
+        )
+    }) {
         dedup.pop();
     }
     while dedup
@@ -415,6 +417,7 @@ mod tests {
         let (act, pin) = sanitize_quick_actions(
             vec![
                 Item::Spr,
+                Item::Spr,
                 Item::Sep,
                 Item::A,
                 Item::Sep,
@@ -428,8 +431,31 @@ mod tests {
             vec![Item::Sep, Item::Spr, Item::A, Item::A, Item::B],
             kind,
         );
-        assert_eq!(act, vec![Item::A, Item::Sep, Item::Spr, Item::B]);
+        assert_eq!(
+            act,
+            vec![Item::Spr, Item::Sep, Item::A, Item::Sep, Item::Spr, Item::B]
+        );
         assert_eq!(pin, vec![Item::A, Item::B]);
+
+        // Leading separator followed by spring strips only the leading separator and is idempotent.
+        let (sep_spr, _) = sanitize_quick_actions(
+            vec![Item::Sep, Item::Spr, Item::Spr, Item::A, Item::B],
+            vec![],
+            kind,
+        );
+        assert_eq!(sep_spr, vec![Item::Spr, Item::A, Item::B]);
+        let (sep_spr_again, _) = sanitize_quick_actions(sep_spr.clone(), vec![], kind);
+        assert_eq!(sep_spr_again, sep_spr);
+
+        // First separator between groups followed by spring preserves both.
+        let (mid_sep_spr, _) =
+            sanitize_quick_actions(vec![Item::A, Item::Sep, Item::Spr, Item::B], vec![], kind);
+        assert_eq!(mid_sep_spr, vec![Item::A, Item::Sep, Item::Spr, Item::B]);
+
+        // Empty strip with only spacers collapses cleanly.
+        let (only_spacers, _) =
+            sanitize_quick_actions(vec![Item::Spr, Item::Sep, Item::Spr], vec![], kind);
+        assert!(only_spacers.is_empty());
     }
 
     #[test]

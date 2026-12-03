@@ -3,14 +3,17 @@
 //! button, and inline `...` overflow menu.
 
 use comp_egui_kit::{
-    DesignTokens, Icon, PopupMenuEntry, PopupMenuItem, PopupMenuOptions, active_palette,
-    popup_menu_with_options, toolbar_icon_button, toolbar_separator_sized,
+    DesignTokens, Icon, OwnedPopupMenuEntry, OwnedPopupMenuItem, PopupMenuOptions, active_palette,
+    owned_popup_menu_with_options, toolbar_icon_button, toolbar_separator_sized,
 };
 use comp_egui_viewport::{SemanticCollector, ViewportSemanticNode};
 use egui::{CornerRadius, Frame, Id, Margin, Order, Pos2, Rect, Sense, Stroke, Ui, UiBuilder};
+use fw_protocol::QuickSlotToken;
+use fw_protocol::plugin::{PluginActionTargetRequirement, PluginActionTrigger, PluginTargetApp};
 use viewer_protocol::{
     HudAnchor, ToolbarConfig, ToolbarIconSize, ToolbarPlacement, ViewerCommand,
-    ViewerQuickActionConfig, ViewerQuickActionId, ViewerState, ViewerViewMode,
+    ViewerQuickActionConfig, ViewerQuickActionId, ViewerQuickSlot, ViewerState, ViewerViewMode,
+    plugin_contrib_id,
 };
 
 use super::ViewerUiIntent;
@@ -258,39 +261,197 @@ pub fn is_quick_action_visible(act: ToolbarAction, cfg: &ViewerQuickActionConfig
     }
 }
 
+/// Projected plugin quick-action descriptor rendered identically alongside built-in toolbar slots.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginToolbarItem {
+    pub slot_token: QuickSlotToken,
+    pub unique_id: String,
+    pub plugin_id: String,
+    pub action_id: String,
+    pub hook: Option<String>,
+    pub panel_id: Option<String>,
+    pub target_panel_unique_id: Option<String>,
+    pub opens_settings: bool,
+    pub label: String,
+    pub shortcut: String,
+    pub icon: Icon,
+    pub active: bool,
+    pub enabled: bool,
+    pub default_visible: bool,
+}
+
+pub fn plugin_target_satisfied(state: &ViewerState, req: PluginActionTargetRequirement) -> bool {
+    match req {
+        PluginActionTargetRequirement::None => true,
+        PluginActionTargetRequirement::ActiveFile
+        | PluginActionTargetRequirement::ActiveDocument
+        | PluginActionTargetRequirement::Selection => state.current_path.is_some(),
+        PluginActionTargetRequirement::RegularFile => state
+            .current_path
+            .as_deref()
+            .is_some_and(|p| !p.contains("://")),
+    }
+}
+
+pub fn collect_plugin_toolbar_items(
+    state: &ViewerState,
+    open_plugin_panels: &[String],
+) -> Vec<PluginToolbarItem> {
+    let Some(catalog) = state.plugin_catalog.as_ref() else {
+        return Vec::new();
+    };
+    let mut items = Vec::new();
+    for plugin in catalog.available_plugins() {
+        for qa in &plugin.contributions.quick_actions {
+            if !qa.apps.is_empty() && !qa.apps.contains(&PluginTargetApp::Viewer) {
+                continue;
+            }
+            let (target_panel_unique_id, action_id, hook, panel_id, opens_settings, active) =
+                match &qa.trigger {
+                    PluginActionTrigger::TogglePanel { panel_id } => {
+                        let puid = plugin_contrib_id(&plugin.id, panel_id);
+                        let is_open = open_plugin_panels.iter().any(|p| p == &puid);
+                        (
+                            Some(puid),
+                            qa.id.clone(),
+                            None,
+                            Some(panel_id.clone()),
+                            false,
+                            is_open,
+                        )
+                    }
+                    PluginActionTrigger::RunAction { action_id, hook } => (
+                        None,
+                        if action_id.is_empty() {
+                            qa.id.clone()
+                        } else {
+                            action_id.clone()
+                        },
+                        hook.clone(),
+                        None,
+                        false,
+                        false,
+                    ),
+                    PluginActionTrigger::OpenSettings => {
+                        (None, qa.id.clone(), None, None, true, false)
+                    }
+                };
+            items.push(PluginToolbarItem {
+                slot_token: QuickSlotToken::new(&plugin.id, &qa.id),
+                unique_id: plugin_contrib_id(&plugin.id, &qa.id),
+                plugin_id: plugin.id.clone(),
+                action_id,
+                hook,
+                panel_id,
+                target_panel_unique_id,
+                opens_settings,
+                label: qa.label.clone(),
+                shortcut: qa.shortcut.clone().unwrap_or_default(),
+                icon: qa
+                    .icon
+                    .as_deref()
+                    .and_then(Icon::from_token)
+                    .unwrap_or(Icon::Grid),
+                active,
+                enabled: plugin_target_satisfied(state, qa.requires_target),
+                default_visible: qa.default_visible,
+            });
+        }
+    }
+    items
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TopBarToken {
+    Builtin(ToolbarAction),
+    Plugin(usize),
+}
+
 pub use comp_egui_kit::toolbar_layout::ToolbarSlot;
 
 fn to_toolbar_entries(
     quick_cfg: &ViewerQuickActionConfig,
-) -> Vec<comp_egui_kit::ToolbarEntry<ToolbarAction>> {
+    plugin_items: &[PluginToolbarItem],
+) -> Vec<comp_egui_kit::ToolbarEntry<TopBarToken>> {
     let mut entries = Vec::new();
-    for &id in &quick_cfg.active {
-        match id {
-            ViewerQuickActionId::Separator => entries.push(comp_egui_kit::ToolbarEntry::Separator),
-            ViewerQuickActionId::Spring => entries.push(comp_egui_kit::ToolbarEntry::Spring),
-            _ => {
-                for &act in quick_id_to_actions(id) {
-                    entries.push(comp_egui_kit::ToolbarEntry::Action(act));
+    let mut included_plugins = vec![false; plugin_items.len()];
+    for slot in &quick_cfg.active {
+        match slot {
+            ViewerQuickSlot::Builtin(ViewerQuickActionId::Separator) => {
+                entries.push(comp_egui_kit::ToolbarEntry::Separator);
+            }
+            ViewerQuickSlot::Builtin(ViewerQuickActionId::Spring) => {
+                entries.push(comp_egui_kit::ToolbarEntry::Spring);
+            }
+            ViewerQuickSlot::Builtin(id) => {
+                for &act in quick_id_to_actions(*id) {
+                    entries.push(comp_egui_kit::ToolbarEntry::Action(TopBarToken::Builtin(
+                        act,
+                    )));
                 }
             }
+            ViewerQuickSlot::Plugin(tok) => {
+                if let Some((idx, _)) = plugin_items
+                    .iter()
+                    .enumerate()
+                    .find(|(_, item)| &item.slot_token == tok)
+                {
+                    included_plugins[idx] = true;
+                    entries.push(comp_egui_kit::ToolbarEntry::Action(TopBarToken::Plugin(
+                        idx,
+                    )));
+                }
+            }
+        }
+    }
+    for (idx, item) in plugin_items.iter().enumerate() {
+        if item.default_visible && !included_plugins[idx] {
+            entries.push(comp_egui_kit::ToolbarEntry::Action(TopBarToken::Plugin(
+                idx,
+            )));
         }
     }
     entries
 }
 
-/// Resolve `quick_cfg.active` into render slots following the user's exact order: `Separator`
-/// closes the current group, `Spring` becomes a flexible gap, groups expand to their buttons.
+/// Resolve `quick_cfg.active` (+ enabled plugin quick actions) into render slots.
+fn ordered_toolbar_slots_with_plugins(
+    quick_cfg: &ViewerQuickActionConfig,
+    plugin_items: &[PluginToolbarItem],
+    hidden_tokens: &[TopBarToken],
+) -> Vec<ToolbarSlot<TopBarToken>> {
+    let entries = to_toolbar_entries(quick_cfg, plugin_items);
+    comp_egui_kit::build_toolbar_slots(&entries, hidden_tokens)
+}
+
+#[cfg(test)]
 fn ordered_toolbar_slots(
     quick_cfg: &ViewerQuickActionConfig,
     hidden_actions: &[ToolbarAction],
 ) -> Vec<ToolbarSlot<ToolbarAction>> {
-    let entries = to_toolbar_entries(quick_cfg);
+    let entries: Vec<comp_egui_kit::ToolbarEntry<ToolbarAction>> = quick_cfg
+        .active
+        .iter()
+        .flat_map(|slot| match slot {
+            ViewerQuickSlot::Builtin(ViewerQuickActionId::Separator) => {
+                vec![comp_egui_kit::ToolbarEntry::Separator]
+            }
+            ViewerQuickSlot::Builtin(ViewerQuickActionId::Spring) => {
+                vec![comp_egui_kit::ToolbarEntry::Spring]
+            }
+            ViewerQuickSlot::Builtin(id) => quick_id_to_actions(*id)
+                .iter()
+                .map(|&act| comp_egui_kit::ToolbarEntry::Action(act))
+                .collect(),
+            ViewerQuickSlot::Plugin(_) => Vec::new(),
+        })
+        .collect();
     comp_egui_kit::build_toolbar_slots(&entries, hidden_actions)
 }
 
 /// Width of everything in the row except the flexible springs.
-fn fixed_slot_width(
-    slots: &[ToolbarSlot<ToolbarAction>],
+fn fixed_slot_width<A>(
+    slots: &[ToolbarSlot<A>],
     overflow_button_side: Option<f32>,
     btn_w: f32,
     gap: f32,
@@ -305,10 +466,6 @@ fn menu_button_side(row_width: f32, button_side: f32) -> f32 {
     button_side.min(available_side.max(f32::from(ToolbarIconSize::DEFAULT_PT)))
 }
 
-/// Choose which enabled buttons auto-collapse 1-by-1 into the inline `...` overflow menu so the
-/// remaining toolbar fits inside `row_width`. Unpinned items always collapse before prioritized
-/// (`pinned`) items, while extreme narrow widths gracefully collapse prioritized items too so
-/// nothing is rigidly locked or clipped off-screen.
 #[cfg(test)]
 pub fn resolve_toolbar_overflow_count(
     row_width: f32,
@@ -317,23 +474,62 @@ pub fn resolve_toolbar_overflow_count(
     resolve_toolbar_overflow_count_with(row_width, quick_cfg, ToolbarMetrics::default())
 }
 
-/// Same as [`resolve_toolbar_overflow_count`] for explicit toolbar metrics.
+#[cfg(test)]
 pub fn resolve_toolbar_overflow_count_with(
     row_width: f32,
     quick_cfg: &ViewerQuickActionConfig,
     metrics: ToolbarMetrics,
 ) -> Vec<ToolbarAction> {
+    resolve_toolbar_overflow_tokens_with(row_width, quick_cfg, &[], metrics)
+        .into_iter()
+        .filter_map(|t| match t {
+            TopBarToken::Builtin(act) => Some(act),
+            TopBarToken::Plugin(_) => None,
+        })
+        .collect()
+}
+
+fn resolve_toolbar_overflow_tokens_with(
+    row_width: f32,
+    quick_cfg: &ViewerQuickActionConfig,
+    plugin_items: &[PluginToolbarItem],
+    metrics: ToolbarMetrics,
+) -> Vec<TopBarToken> {
     let btn_w = metrics.button_side;
     let menu_side = menu_button_side(row_width, btn_w);
-    let entries = to_toolbar_entries(quick_cfg);
+    let entries = to_toolbar_entries(quick_cfg, plugin_items);
+    let mut demotion: Vec<TopBarToken> = DEMOTION_ORDER
+        .iter()
+        .copied()
+        .map(TopBarToken::Builtin)
+        .collect();
+    for idx in 0..plugin_items.len() {
+        demotion.push(TopBarToken::Plugin(idx));
+    }
     comp_egui_kit::resolve_overflow_with_priority(
         row_width,
         menu_side,
         8.0,
         &entries,
-        &DEMOTION_ORDER,
-        |act| act != ToolbarAction::Settings && is_quick_action_visible(act, quick_cfg),
-        |act| action_to_quick_id(act).is_some_and(|qid| quick_cfg.is_effectively_pinned(qid)),
+        &demotion,
+        |tok| match tok {
+            TopBarToken::Builtin(act) => {
+                act != ToolbarAction::Settings && is_quick_action_visible(act, quick_cfg)
+            }
+            TopBarToken::Plugin(idx) => plugin_items.get(idx).is_some_and(|item| {
+                item.default_visible
+                    || quick_cfg.contains_slot(&ViewerQuickSlot::Plugin(item.slot_token.clone()))
+            }),
+        },
+        |tok| match tok {
+            TopBarToken::Builtin(act) => {
+                action_to_quick_id(act).is_some_and(|qid| quick_cfg.is_effectively_pinned(qid))
+            }
+            TopBarToken::Plugin(idx) => plugin_items.get(idx).is_some_and(|item| {
+                quick_cfg
+                    .is_slot_effectively_pinned(&ViewerQuickSlot::Plugin(item.slot_token.clone()))
+            }),
+        },
         menu_side,
         btn_w,
         metrics.gap,
@@ -728,6 +924,23 @@ fn emit_intent(
     }
 }
 
+fn emit_plugin_toolbar_intent(item: &PluginToolbarItem, intents: &mut Vec<ViewerUiIntent>) {
+    if let Some(puid) = &item.target_panel_unique_id {
+        intents.push(ViewerUiIntent::TogglePluginPanel(puid.clone()));
+    } else if item.opens_settings {
+        intents.push(ViewerUiIntent::OpenPluginSettings(Some(
+            item.plugin_id.clone(),
+        )));
+    } else {
+        intents.push(ViewerUiIntent::InvokePluginQuickAction {
+            plugin_id: item.plugin_id.clone(),
+            action_id: item.action_id.clone(),
+            hook: item.hook.clone(),
+            panel_id: item.panel_id.clone(),
+        });
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_toolbar_btn(
     ui: &mut Ui,
@@ -794,6 +1007,7 @@ pub struct ToolbarZoneLayout {
 
 fn hud_desired_width(
     quick_cfg: &ViewerQuickActionConfig,
+    plugin_items: &[PluginToolbarItem],
     metrics: ToolbarMetrics,
     max_w: f32,
     info_chip_w: f32,
@@ -815,7 +1029,7 @@ fn hud_desired_width(
     } else {
         info_chip_w
     };
-    let slots = ordered_toolbar_slots(quick_cfg, &[]);
+    let slots = ordered_toolbar_slots_with_plugins(quick_cfg, plugin_items, &[]);
     let strip_w = fixed_slot_width(
         &slots,
         None,
@@ -835,6 +1049,7 @@ pub fn compute_toolbar_zone(
     metrics: ToolbarMetrics,
     toolbar_cfg: &ToolbarConfig,
     quick_cfg: &ViewerQuickActionConfig,
+    plugin_items: &[PluginToolbarItem],
     right_dock_left_x: Option<f32>,
     overlay_filmstrip_top_y: Option<f32>,
     docked_filmstrip_h_pt: f32,
@@ -897,7 +1112,7 @@ pub fn compute_toolbar_zone(
             } else {
                 0.0
             };
-            let pill_w = hud_desired_width(quick_cfg, metrics, avail_w, chip_w);
+            let pill_w = hud_desired_width(quick_cfg, plugin_items, metrics, avail_w, chip_w);
             let pill_h = metrics.bar_height;
 
             let min_x = screen_rect.left() + safe_margin;
@@ -966,6 +1181,7 @@ pub fn render_top_bar(
     state: &ViewerState,
     prefs: &ViewerUiPrefs,
     quick_cfg: &ViewerQuickActionConfig,
+    plugin_items: &[PluginToolbarItem],
     show_color_panel: bool,
     reader_options_open: bool,
     workspace_menu_open: bool,
@@ -1013,7 +1229,7 @@ pub fn render_top_bar(
 
     let mut overflow_anchor: Option<Pos2> = None;
     let mut overflow_trigger_rect: Option<Rect> = None;
-    let mut hidden_actions: Vec<ToolbarAction> = Vec::new();
+    let mut hidden_tokens: Vec<TopBarToken> = Vec::new();
 
     let area_resp = egui::Area::new(Id::unique("viewer_toolbar"))
         .order(Order::Middle)
@@ -1038,16 +1254,18 @@ pub fn render_top_bar(
                     .unwrap_or(0.0);
                 let chip_reserve = if chip_w > 0.0 { chip_w + 6.0 } else { 0.0 };
 
-                hidden_actions = resolve_toolbar_overflow_count_with(
+                hidden_tokens = resolve_toolbar_overflow_tokens_with(
                     (row_rect.width() - chip_reserve).max(1.0),
                     quick_cfg,
+                    plugin_items,
                     metrics,
                 );
-                let is_visible = |act: ToolbarAction| {
-                    is_quick_action_visible(act, quick_cfg) && !hidden_actions.contains(&act)
+                let is_builtin_visible = |act: ToolbarAction| {
+                    is_quick_action_visible(act, quick_cfg)
+                        && !hidden_tokens.contains(&TopBarToken::Builtin(act))
                 };
 
-                if hidden_actions.is_empty() {
+                if hidden_tokens.is_empty() {
                     *overflow_open = false;
                 }
 
@@ -1056,12 +1274,11 @@ pub fn render_top_bar(
 
                     // Settings always occupies the far-right edge; everything else flows left to
                     // right through the user's ordered slots, with springs absorbing the slack.
-                    let mut visible_settings: Vec<ToolbarAction> = RIGHT_SETTINGS_GROUP
+                    let visible_settings: Vec<ToolbarAction> = RIGHT_SETTINGS_GROUP
                         .iter()
                         .copied()
-                        .filter(|a| is_visible(*a))
+                        .filter(|a| is_builtin_visible(*a))
                         .collect();
-                    visible_settings.retain(|a| !hidden_actions.contains(a));
                     let settings_w = group_width(visible_settings.len(), menu_side, metrics.gap);
                     let tail_w = settings_w
                         + if chip_w > 0.0 {
@@ -1071,8 +1288,9 @@ pub fn render_top_bar(
                         };
                     let settings_gap = if tail_w > 0.0 { 8.0 } else { 0.0 };
 
-                    let slots = ordered_toolbar_slots(quick_cfg, &hidden_actions);
-                    let has_overflow = !hidden_actions.is_empty();
+                    let slots =
+                        ordered_toolbar_slots_with_plugins(quick_cfg, plugin_items, &hidden_tokens);
+                    let has_overflow = !hidden_tokens.is_empty();
                     let strip_w = fixed_slot_width(
                         &slots,
                         has_overflow.then_some(menu_side),
@@ -1080,23 +1298,19 @@ pub fn render_top_bar(
                         metrics.gap,
                         metrics.sep_w,
                     );
-                    let spring_count = slots
-                        .iter()
-                        .filter(|slot| matches!(slot, ToolbarSlot::Spring))
-                        .count();
-                    let available_w = (row_rect.width() - strip_w - tail_w - settings_gap).max(0.0);
-                    let spring_w = if spring_count > 0 {
-                        available_w / spring_count as f32
-                    } else {
-                        0.0
-                    };
-
                     let strip_rect = Rect::from_min_max(
                         row_rect.left_top(),
                         Pos2::new(
                             (row_rect.right() - tail_w - settings_gap).max(row_rect.left()),
                             row_rect.bottom(),
                         ),
+                    );
+                    let spring_w = comp_egui_kit::distribute_spring_width_with_gap(
+                        strip_rect.width(),
+                        strip_w,
+                        metrics.gap,
+                        &slots,
+                        has_overflow,
                     );
 
                     ui.scope_builder(UiBuilder::new().max_rect(strip_rect), |ui| {
@@ -1107,13 +1321,7 @@ pub fn render_top_bar(
                             for (idx, slot) in slots.iter().enumerate() {
                                 match slot {
                                     ToolbarSlot::Spring => {
-                                        let w = if idx + 1 == slot_count {
-                                            // A trailing spring already has its slack reserved by
-                                            // the Settings gap; nothing left to absorb.
-                                            0.0
-                                        } else {
-                                            spring_w
-                                        };
+                                        let w = if idx + 1 == slot_count { 0.0 } else { spring_w };
                                         if w > 0.5 {
                                             ui.allocate_exact_size(
                                                 egui::vec2(w, metrics.button_side),
@@ -1123,7 +1331,7 @@ pub fn render_top_bar(
                                         need_sep = false;
                                         last_was_spring = true;
                                     }
-                                    ToolbarSlot::Group(actions) if !actions.is_empty() => {
+                                    ToolbarSlot::Group(tokens) if !tokens.is_empty() => {
                                         if need_sep {
                                             toolbar_separator_sized(
                                                 ui,
@@ -1131,22 +1339,61 @@ pub fn render_top_bar(
                                                 metrics.sep_h,
                                             );
                                         }
-                                        for &act in actions {
-                                            render_toolbar_btn(
-                                                ui,
-                                                act,
-                                                state,
-                                                prefs,
-                                                show_color_panel,
-                                                reader_options_open,
-                                                workspace_menu_open,
-                                                is_fullscreen,
-                                                dialog_open,
-                                                effective_pixel_scale,
-                                                metrics.button_side,
-                                                semantics,
-                                                intents,
-                                            );
+                                        for &tok in tokens {
+                                            match tok {
+                                                TopBarToken::Builtin(act) => {
+                                                    render_toolbar_btn(
+                                                        ui,
+                                                        act,
+                                                        state,
+                                                        prefs,
+                                                        show_color_panel,
+                                                        reader_options_open,
+                                                        workspace_menu_open,
+                                                        is_fullscreen,
+                                                        dialog_open,
+                                                        effective_pixel_scale,
+                                                        metrics.button_side,
+                                                        semantics,
+                                                        intents,
+                                                    );
+                                                }
+                                                TopBarToken::Plugin(pidx) => {
+                                                    if let Some(item) = plugin_items.get(pidx) {
+                                                        let tooltip = if item.shortcut.is_empty() {
+                                                            item.label.clone()
+                                                        } else {
+                                                            format!(
+                                                                "{} ({})",
+                                                                item.label, item.shortcut
+                                                            )
+                                                        };
+                                                        let sem_id =
+                                                            format!("btn-{}", item.unique_id);
+                                                        let resp = toolbar_icon_button(
+                                                            ui,
+                                                            item.icon,
+                                                            item.active,
+                                                            item.enabled && !dialog_open,
+                                                            &tooltip,
+                                                            metrics.button_side.max(18.0),
+                                                        );
+                                                        semantics.record_response(
+                                                            &sem_id,
+                                                            "button",
+                                                            &item.label,
+                                                            &resp,
+                                                            item.active,
+                                                            None,
+                                                        );
+                                                        if resp.clicked() {
+                                                            emit_plugin_toolbar_intent(
+                                                                item, intents,
+                                                            );
+                                                        }
+                                                    }
+                                                }
+                                            }
                                         }
                                         need_sep = true;
                                         last_was_spring = false;
@@ -1172,7 +1419,7 @@ pub fn render_top_bar(
                                     "More Toolbar Controls",
                                     &more_r,
                                     *overflow_open,
-                                    Some(format!("{}", hidden_actions.len())),
+                                    Some(format!("{}", hidden_tokens.len())),
                                 );
                                 if more_r.clicked() {
                                     *overflow_open = !*overflow_open;
@@ -1230,15 +1477,14 @@ pub fn render_top_bar(
 
     if *overflow_open
         && let Some(anchor) = overflow_anchor
-        && !hidden_actions.is_empty()
+        && !hidden_tokens.is_empty()
     {
-        let metas: Vec<(ToolbarAction, ActionMeta)> = hidden_actions
-            .iter()
-            .copied()
-            .map(|act| {
-                (
-                    act,
-                    describe_action(
+        let mut entries: Vec<OwnedPopupMenuEntry> = Vec::with_capacity(hidden_tokens.len());
+        let mut click_targets: Vec<(String, TopBarToken)> = Vec::with_capacity(hidden_tokens.len());
+        for &tok in &hidden_tokens {
+            match tok {
+                TopBarToken::Builtin(act) => {
+                    let m = describe_action(
                         act,
                         state,
                         prefs,
@@ -1247,25 +1493,30 @@ pub fn render_top_bar(
                         workspace_menu_open,
                         is_fullscreen,
                         dialog_open,
-                    ),
-                )
-            })
-            .collect();
-        let entries: Vec<PopupMenuEntry<'_>> = metas
-            .iter()
-            .map(|(_, m)| {
-                PopupMenuEntry::Item(PopupMenuItem {
-                    id: m.semantic_id,
-                    label: m.label,
-                    shortcut: m.shortcut,
-                    icon: Some(m.icon),
-                    enabled: m.enabled,
-                    danger: false,
-                    active: m.active,
-                })
-            })
-            .collect();
-        let ov_out = popup_menu_with_options(
+                    );
+                    let mut item = OwnedPopupMenuItem::new(m.semantic_id, m.label)
+                        .with_shortcut(m.shortcut)
+                        .with_enabled(m.enabled)
+                        .with_active(m.active);
+                    item.icon = Some(m.icon);
+                    entries.push(OwnedPopupMenuEntry::item(item));
+                    click_targets.push((m.semantic_id.to_owned(), tok));
+                }
+                TopBarToken::Plugin(pidx) => {
+                    if let Some(p) = plugin_items.get(pidx) {
+                        let sem_id = format!("btn-{}", p.unique_id);
+                        let mut item = OwnedPopupMenuItem::new(sem_id.clone(), &p.label)
+                            .with_shortcut(&p.shortcut)
+                            .with_enabled(p.enabled && !dialog_open)
+                            .with_active(p.active);
+                        item.icon = Some(p.icon);
+                        entries.push(OwnedPopupMenuEntry::item(item));
+                        click_targets.push((sem_id, tok));
+                    }
+                }
+            }
+        }
+        let ov_out = owned_popup_menu_with_options(
             &ctx,
             "toolbar_overflow",
             anchor,
@@ -1278,11 +1529,20 @@ pub fn render_top_bar(
             },
         );
         if let Some(clicked_id) = ov_out.clicked_id
-            && let Some((act, _)) = metas.into_iter().find(|(_, m)| m.semantic_id == clicked_id)
+            && let Some((_, tok)) = click_targets.into_iter().find(|(id, _)| id == &clicked_id)
         {
-            let trig_r =
-                overflow_trigger_rect.unwrap_or(Rect::from_min_size(anchor, egui::Vec2::ZERO));
-            emit_intent(act, state, effective_pixel_scale, trig_r, intents);
+            match tok {
+                TopBarToken::Builtin(act) => {
+                    let trig_r = overflow_trigger_rect
+                        .unwrap_or(Rect::from_min_size(anchor, egui::Vec2::ZERO));
+                    emit_intent(act, state, effective_pixel_scale, trig_r, intents);
+                }
+                TopBarToken::Plugin(pidx) => {
+                    if let Some(p) = plugin_items.get(pidx) {
+                        emit_plugin_toolbar_intent(p, intents);
+                    }
+                }
+            }
         }
     }
 
@@ -1294,7 +1554,7 @@ pub fn render_top_bar(
         enabled: !dialog_open,
         selected: false,
         visible: true,
-        value: Some(format!("overflow={}", hidden_actions.len())),
+        value: Some(format!("overflow={}", hidden_tokens.len())),
     });
 }
 
@@ -1324,7 +1584,7 @@ mod tests {
         assert!(!hidden_mid.contains(&ToolbarAction::Next));
 
         // Moving `Inspector` into `pinned` keeps `Inspector` visible while unpinned items collapse.
-        cfg.pinned.push(ViewerQuickActionId::Inspector);
+        cfg.pinned.push(ViewerQuickActionId::Inspector.into());
         let hidden_pin = resolve_toolbar_overflow_count(480.0, &cfg);
         assert!(!hidden_pin.contains(&ToolbarAction::Inspector));
         assert!(hidden_pin.contains(&ToolbarAction::ReaderOptions));
@@ -1343,15 +1603,15 @@ mod tests {
     fn ordered_slots_follow_quick_action_order_with_springs_and_separators() {
         let cfg = ViewerQuickActionConfig {
             active: vec![
-                ViewerQuickActionId::OpenFile,
-                ViewerQuickActionId::OpenFolder,
-                ViewerQuickActionId::Separator,
-                ViewerQuickActionId::Inspector,
-                ViewerQuickActionId::Spring,
-                ViewerQuickActionId::Refresh,
-                ViewerQuickActionId::BackToManager,
+                ViewerQuickActionId::OpenFile.into(),
+                ViewerQuickActionId::OpenFolder.into(),
+                ViewerQuickActionId::Separator.into(),
+                ViewerQuickActionId::Inspector.into(),
+                ViewerQuickActionId::Spring.into(),
+                ViewerQuickActionId::Refresh.into(),
+                ViewerQuickActionId::BackToManager.into(),
             ],
-            pinned: vec![ViewerQuickActionId::BackToManager],
+            pinned: vec![ViewerQuickActionId::BackToManager.into()],
             ..ViewerQuickActionConfig::default()
         };
         assert!(!is_quick_action_visible(ToolbarAction::Prev, &cfg));
@@ -1389,7 +1649,7 @@ mod tests {
     #[test]
     fn view_mode_group_is_one_slot_with_the_four_reader_buttons_in_order() {
         let cfg = ViewerQuickActionConfig {
-            active: vec![ViewerQuickActionId::ViewModeGroup],
+            active: vec![ViewerQuickActionId::ViewModeGroup.into()],
             ..ViewerQuickActionConfig::default()
         };
         let slots = ordered_toolbar_slots(&cfg, &[]);
@@ -1441,6 +1701,43 @@ mod tests {
     }
 
     #[test]
+    fn leading_spring_and_spring_after_first_separator_survive_slot_resolution() {
+        let leading_cfg = ViewerQuickActionConfig {
+            active: vec![
+                ViewerQuickActionId::Spring.into(),
+                ViewerQuickActionId::Refresh.into(),
+                ViewerQuickActionId::BackToManager.into(),
+            ],
+            ..ViewerQuickActionConfig::default()
+        }
+        .sanitized();
+        assert_eq!(
+            ordered_toolbar_slots(&leading_cfg, &[]),
+            vec![
+                ToolbarSlot::Spring,
+                ToolbarSlot::Group(vec![ToolbarAction::Refresh, ToolbarAction::BackToManager]),
+            ]
+        );
+
+        let after_sep_cfg = ViewerQuickActionConfig {
+            active: vec![
+                ViewerQuickActionId::Separator.into(),
+                ViewerQuickActionId::Spring.into(),
+                ViewerQuickActionId::Refresh.into(),
+            ],
+            ..ViewerQuickActionConfig::default()
+        }
+        .sanitized();
+        assert_eq!(
+            ordered_toolbar_slots(&after_sep_cfg, &[]),
+            vec![
+                ToolbarSlot::Spring,
+                ToolbarSlot::Group(vec![ToolbarAction::Refresh]),
+            ]
+        );
+    }
+
+    #[test]
     fn larger_buttons_grow_the_bar_and_overflow_sooner() {
         let cfg = ViewerQuickActionConfig::default();
         let compact = ToolbarMetrics::from_icon_size(ToolbarIconSize::new(20));
@@ -1479,6 +1776,7 @@ mod tests {
                         metrics,
                         &tb,
                         &quick,
+                        &[],
                         sidebar_left,
                         filmstrip_top,
                         0.0,

@@ -9,15 +9,17 @@ pub mod color_panel;
 pub mod export_dialog;
 pub mod filmstrip;
 pub mod inspector_panel;
+pub mod plugin_panel;
 pub mod quick_edit_panel;
 pub mod quick_edit_preview;
 pub mod region_mapper;
 pub mod region_overlay;
-pub mod region_panel;
 pub mod region_tool;
 pub mod settings_dialog;
 pub mod status_bar;
 pub mod top_bar;
+
+use std::collections::BTreeMap;
 
 use egui::{Pos2, Rect};
 use viewer_protocol::ViewerCommand;
@@ -48,25 +50,43 @@ pub enum ViewerUiIntent {
         button_rect: Rect,
     },
     ManhwaVisibleIndexChanged(usize),
-    /// Arm/disarm confirmed by the sidebar (`true` = disarmed / pointer mode).
-    RegionToolToggled(bool),
-    /// Explicitly switch OCR canvas mode (`false` = draw Region marquee, `true` = Pointer pan/select).
-    SetOcrPointerMode(bool),
-    /// Apply OCR/Translate options immediately on dropdown/popover selection.
-    ApplyRegionOptions(viewer_protocol::RegionOcrConfig),
-    /// Show/hide overlay layers without resubmitting the job.
-    ToggleRegionOverlay {
-        ocr: Option<bool>,
-        translation: Option<bool>,
+    /// Show/hide any declarative plugin sidebar panel (`unique_id = "plugin:<id>:<panel>"`).
+    TogglePluginPanel(String),
+    /// Open or toggle a declarative plugin panel's options popover.
+    TogglePluginPanelOptions {
+        unique_id: String,
+        anchor: Pos2,
+        button_rect: Rect,
+    },
+    /// Switch a declarative plugin panel's tool mode (`false` = draw Region marquee, `true` = Pointer pan/select).
+    SetPluginPanelToolMode {
+        unique_id: String,
+        pointer_mode: bool,
+    },
+    /// Persist updated manifest parameter values for a plugin (and optionally cancel invalidating active jobs).
+    UpdatePluginParams {
+        plugin_id: String,
+        params: BTreeMap<String, serde_json::Value>,
+        cancel_active: bool,
+    },
+    /// Execute any plugin action triggered from quick actions, context menus, options menus, or panels.
+    InvokePluginQuickAction {
+        plugin_id: String,
+        action_id: String,
+        hook: Option<String>,
+        panel_id: Option<String>,
     },
     /// Open Settings directly on Tab `Plugins` (and optional plugin detail modal).
-    OpenOcrPluginSettings(Option<String>),
-    /// Re-run a specific region entry (or last region if `None`).
-    RetryRegionEntry(Option<String>),
-    /// Copy arbitrary text (from Original / Translated box) to the clipboard.
+    OpenPluginSettings(Option<String>),
+    /// Re-run a specific region entry on a plugin panel (or the panel's active region).
+    RetryPluginRegion {
+        panel_unique_id: String,
+        region_id: Option<String>,
+    },
+    /// Open a path returned in a plugin action's `open_paths`.
+    OpenPluginOutputPath(String),
+    /// Copy arbitrary text to the clipboard.
     CopyText(String),
-    /// Show/hide the OCR & Translate sidebar card stack.
-    ToggleRegionPanel,
     /// Show/hide the Quick Edit (rotate / flip / crop / resize) sidebar card.
     ToggleQuickEditPanel,
     /// Open the Export / Print modal on the Export tab.
@@ -77,8 +97,6 @@ pub enum ViewerUiIntent {
     RegionSelectionTooSmall,
     /// The current layout (Dual / Vertical) has no region mapper yet.
     RegionSelectionUnsupported,
-    /// User clicked Region tool when no OCR plugin is installed/enabled.
-    RegionNoPluginInstalled,
     ManhwaScrollToIndex(usize),
     Domain(ViewerCommand),
     ToggleFullscreen,

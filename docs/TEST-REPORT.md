@@ -236,3 +236,19 @@ Kiểm chứng căn chỉnh **`AutoFit` Startup Window Sizing trên KDE Plasma W
 | Viewer Quick Edit / Export / Print (`verify_viewer_quick_edit_export.py`) | `python3 scripts/verify_viewer_quick_edit_export.py` | **PASS** — headless PNG/PDF + GUI `btn-qe-*` stack/export/print |
 
 > Mục còn giữ `[manual]`: marquee drag bằng chuột thật trên canvas, queue máy in CUPS vật lý, Save-As hệ thống, và kiểm chứng GNOME Shell thật / Windows native (`T10`/`T11` đang tạm ngưng).
+
+---
+
+## 14. Chuyển hoá OCR & Translate thành Plugin Độc lập Dành riêng Viewer (`0.1.7-dev`, bản `dev`) — 2026-12-03
+
+| Kiểm chứng | Lệnh | Kết quả |
+|---|---|---|
+| Cổng đầy đủ workspace (`4/4`) | `just check` (`check_deps.py` + `cargo fmt --all -- --check` + `cargo clippy --workspace --all-targets -- -D warnings` + `cargo test --workspace`) | **PASS** — `18` crate L3 đạt 100% ranh giới; `0` cảnh báo clippy; `54` suites, **299 passed / 0 failed / 0 ignored** |
+| Build 3 app dev + headless | `just build viewer --with-headless && just build manager --with-headless && just build editor --with-headless` | **PASS** (`9` binaries dev) |
+| Unit tests plugin độc lập | `python3 -m unittest discover -s plugins/ocr-translate -p "test_*.py" -v` | **PASS** — `6/6` passed (`apps == ["viewer"]`, chuẩn hoá toạ độ `geometry.source`, `mode=ocr`/`translate`, script detect, `cancel`, `missing_image_input`) |
+| Viewer Generalized Plugin E2E | `python3 scripts/verify_viewer_ocr_translate.py` | **PASS** — headless (`--plugin` + `--plugin-action` + `--region-rect`, whole-image `viewer.image_action`, `PHOTON_FIXTURE_FAIL`, empty plugin dir, virtual `.cbz`) + GUI IPC (lazy discovery, Workspace menu `ws-plugin-panel:*` auto-close, declarative `plugin-ocr_translate-*`, `plugin run`/`cancel`, `PluginActionJournalEntry` checksum `fnv1a64:9c059b8ec00f1815`) |
+| Live GUI screenshot (`plugins/ocr-translate`) | `photon-image-viewer` (`PHOTON_PLUGIN_DIRS=plugins`) + `viewerctl plugin list` + `debug screenshot` | **PASS** — panel `plugin:photon.ocr-translate:ocr_translate` hiển thị đúng `[Region \| Pointer]`, `Mode`, `Source Language` + `swap`, `Target Language`, `[Scan Selection]`, `[Scan Full Page]`, split boxes |
+| Viewer E2E & Benchmarks | `python3 scripts/verify_e2e_and_bench.py` | **PASS** — Scenario A/B/C/D, `16` MCP tools (gồm `viewer_plugin_action`), `replay_divergences=0` |
+| Reader Modes & Streaming Containers | `python3 scripts/verify_phase6_ux_reader_modes.py` + `python3 scripts/verify_phase8_containers_and_streaming.py` | **PASS** — 4 screenshots Phase 6 + 6 screenshots Phase 8 |
+
+> Chưa chạy trong đợt này (`--no-release`, ngoài phạm vi): `verify_phase4_open_and_formats.py`, `verify_phase5_glow_tiled_lod.py`, `verify_phase7_manager.py`, `verify_phase9_editor.py`, `verify_viewer_quick_edit_export.py`. Mục `[manual]`: marquee drag chuột thật trên canvas, chạy thực tế OCR/translation engine Python bên ngoài (nếu hệ thống chưa cài `rapidocr`/`paddleocr`/`tesseract`/`argostranslate`).

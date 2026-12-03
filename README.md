@@ -453,7 +453,7 @@ Cấu hình MCP client (ví dụ trong `claude_desktop_config.json`):
 
 | App | Số tool | Tool |
 |---|---:|---|
-| Viewer | 16 | `viewer_status`, `viewer_capabilities`, `viewer_query`, `viewer_dispatch`, `viewer_filmstrip`, `viewer_screenshot`, `viewer_ui_tree`, `viewer_resize_window`, `viewer_window_control`, `viewer_diagnostics`, `viewer_plugins`, `viewer_region_job`, `viewer_edit`, `viewer_export`, `viewer_print`, `viewer_printers` |
+| Viewer | 16 | `viewer_status`, `viewer_capabilities`, `viewer_query`, `viewer_dispatch`, `viewer_filmstrip`, `viewer_screenshot`, `viewer_ui_tree`, `viewer_resize_window`, `viewer_window_control`, `viewer_diagnostics`, `viewer_plugins`, `viewer_plugin_action`, `viewer_edit`, `viewer_export`, `viewer_print`, `viewer_printers` |
 | Manager | 9 | `manager_status`, `manager_query`, `manager_dispatch`, `manager_screenshot`, `manager_ui_tree`, `manager_resize_window`, `manager_window_control`, `manager_diagnostics`, `manager_config` |
 | Editor | 7 | `editor_status`, `editor_state`, `editor_diagnostics`, `editor_dispatch`, `editor_resize_window`, `editor_window_control`, `editor_config` |
 

@@ -1,0 +1,330 @@
+{
+  "id": "photon.dewatermark",
+  "name": "Dewatermark",
+  "version": "0.2.0",
+  "description": "Local Gemini reverse-alpha and general watermark/logo removal.",
+  "api_version": "1.0",
+  "entrypoint": "./run-plugin",
+  "apps": ["viewer", "manager", "editor"],
+  "hooks": [
+    "viewer.image_action",
+    "manager.entry_action.v1",
+    "editor.document_action.v1"
+  ],
+  "requires": [
+    "photon.cap.progress_cancel.v1"
+  ],
+  "optional": [
+    "photon.cap.file_path.v1",
+    "photon.cap.selection_paths.v1",
+    "photon.cap.region_snapshot.v1",
+    "photon.cap.region_geometry.v1",
+    "photon.cap.document_meta.v1",
+    "photon.cap.import_layer.v1",
+    "photon.cap.open_output.v1",
+    "photon.cap.ui_sidebar_panel.v1",
+    "photon.cap.ui_quick_action.v1",
+    "photon.cap.ui_context_menu.v1",
+    "photon.cap.ui_options_menu.v1"
+  ],
+  "app_profiles": {
+    "viewer": {
+      "hooks": ["viewer.image_action"],
+      "requires": [
+        "photon.cap.file_path.v1",
+        "photon.cap.progress_cancel.v1"
+      ],
+      "optional": [
+        "photon.cap.document_meta.v1",
+        "photon.cap.open_output.v1"
+      ],
+      "default_params": {
+        "output_mode": "overwrite"
+      }
+    },
+    "manager": {
+      "hooks": ["manager.entry_action.v1"],
+      "requires": [
+        "photon.cap.selection_paths.v1",
+        "photon.cap.progress_cancel.v1"
+      ],
+      "optional": [
+        "photon.cap.file_path.v1",
+        "photon.cap.open_output.v1"
+      ],
+      "default_params": {
+        "output_mode": "save_alongside"
+      }
+    },
+    "editor": {
+      "hooks": ["editor.document_action.v1"],
+      "requires": [
+        "photon.cap.region_snapshot.v1",
+        "photon.cap.document_meta.v1",
+        "photon.cap.import_layer.v1",
+        "photon.cap.progress_cancel.v1"
+      ],
+      "default_params": {
+        "output_mode": "import_layer"
+      }
+    }
+  },
+  "runtime": {
+    "lazy_init": true,
+    "keep_warm": true,
+    "idle_shutdown_ms": 300000
+  },
+  "model_runtime": "local",
+  "network_required": false,
+  "memory_hint_mib": 768,
+  "python_packages": ["pillow", "numpy", "opencv-python", "onnxruntime"],
+  "models": [
+    {
+      "id": "gemini_alpha",
+      "name": "Gemini Reverse Alpha Blending",
+      "description": "Lossless reverse alpha blending using real Gemini 48x48 and 96x96 sparkle alpha maps.",
+      "size_bytes": 0,
+      "url": "",
+      "filename": "",
+      "kind": "watermark_removal",
+      "estimated_ram_mib": 32
+    },
+    {
+      "id": "lama_fp16",
+      "name": "LaMa Inpainting (FP16 ONNX)",
+      "description": "Large Mask Inpainting ONNX model for general watermark/logo removal.",
+      "size_bytes": 0,
+      "url": "",
+      "filename": "lama_fp16.onnx",
+      "kind": "inpainting",
+      "estimated_ram_mib": 768
+    }
+  ],
+  "params": [
+    {
+      "key": "watermark_mode",
+      "label": "Mode",
+      "type": "enum",
+      "options": ["gemini", "normal"],
+      "option_labels": {
+        "gemini": "Gemini",
+        "normal": "General"
+      },
+      "default": "gemini",
+      "invalidates_active_job": true,
+      "show_in_settings": false
+    },
+    {
+      "key": "gemini_size",
+      "label": "Logo Size",
+      "type": "enum",
+      "options": ["auto", "small", "large"],
+      "option_labels": {
+        "auto": "Auto",
+        "small": "48×48",
+        "large": "96×96"
+      },
+      "default": "auto",
+      "visible_when": { "key": "watermark_mode", "equals": "gemini" },
+      "invalidates_active_job": true,
+      "show_in_settings": false
+    },
+    {
+      "key": "force_remove",
+      "label": "Force Remove",
+      "type": "bool",
+      "default": false,
+      "visible_when": { "key": "watermark_mode", "equals": "gemini" },
+      "invalidates_active_job": true,
+      "show_in_settings": false
+    },
+    {
+      "key": "region_preset",
+      "label": "Region",
+      "type": "enum",
+      "options": ["bottom_right", "bottom_left", "top_right", "top_left", "full_image"],
+      "option_labels": {
+        "bottom_right": "Bottom Right",
+        "bottom_left": "Bottom Left",
+        "top_right": "Top Right",
+        "top_left": "Top Left",
+        "full_image": "Full Image"
+      },
+      "default": "bottom_right",
+      "visible_when": { "key": "watermark_mode", "equals": "normal" },
+      "invalidates_active_job": true,
+      "show_in_settings": false
+    },
+    {
+      "key": "strength",
+      "label": "Strength",
+      "type": "float",
+      "default": 0.85,
+      "visible_when": { "key": "watermark_mode", "equals": "normal" },
+      "invalidates_active_job": true,
+      "show_in_settings": false
+    },
+    {
+      "key": "device",
+      "label": "Device",
+      "type": "enum",
+      "options": ["auto", "cpu", "gpu"],
+      "option_labels": {
+        "auto": "Auto",
+        "cpu": "CPU",
+        "gpu": "GPU"
+      },
+      "default": "auto",
+      "visible_when": { "key": "watermark_mode", "equals": "normal" },
+      "invalidates_active_job": true,
+      "show_in_settings": false
+    },
+    {
+      "key": "output_mode",
+      "label": "Output",
+      "type": "enum",
+      "options": ["overwrite", "save_alongside"],
+      "option_labels": {
+        "overwrite": "Overwrite",
+        "save_alongside": "Save Alongside"
+      },
+      "default": "overwrite",
+      "invalidates_active_job": true,
+      "show_in_settings": false
+    }
+  ],
+  "contributions": {
+    "sidebar_panels": [
+      {
+        "id": "dewatermark_panel",
+        "title": "Dewatermark",
+        "icon": "eraser",
+        "apps": ["viewer"],
+        "dock_side": "right",
+        "default_open": false,
+        "has_options": true,
+        "tool_mode": "none",
+        "result_layout": "auto",
+        "param_keys": [
+          "watermark_mode",
+          "gemini_size",
+          "force_remove",
+          "region_preset",
+          "strength",
+          "device",
+          "output_mode"
+        ],
+        "actions": [
+          {
+            "id": "dewatermark_run",
+            "label": "Remove Watermark",
+            "tooltip": "Remove Gemini logo or watermark locally (backs up original as .bak in Overwrite mode)",
+            "icon": "eraser",
+            "primary": true,
+            "requires_target": "active_file"
+          }
+        ]
+      },
+      {
+        "id": "dewatermark_editor_panel",
+        "title": "Dewatermark",
+        "icon": "eraser",
+        "apps": ["editor"],
+        "dock_side": "right",
+        "default_open": false,
+        "has_options": true,
+        "tool_mode": "none",
+        "result_layout": "auto",
+        "param_keys": [
+          "watermark_mode",
+          "gemini_size",
+          "force_remove",
+          "region_preset",
+          "strength",
+          "device"
+        ],
+        "actions": [
+          {
+            "id": "dewatermark_run",
+            "label": "Remove Watermark",
+            "tooltip": "Remove watermark and import as a new layer",
+            "icon": "eraser",
+            "primary": true,
+            "requires_target": "active_file"
+          }
+        ]
+      }
+    ],
+    "quick_actions": [
+      {
+        "id": "toggle_dewatermark_panel",
+        "label": "Dewatermark",
+        "tooltip": "Toggle Dewatermark panel",
+        "icon": "eraser",
+        "apps": ["viewer"],
+        "default_visible": false,
+        "trigger": {
+          "type": "toggle_panel",
+          "panel_id": "dewatermark_panel"
+        },
+        "requires_target": "none"
+      },
+      {
+        "id": "dewatermark_run",
+        "label": "Dewatermark",
+        "tooltip": "Remove watermark locally",
+        "icon": "eraser",
+        "apps": ["manager", "editor"],
+        "default_visible": false,
+        "trigger": {
+          "type": "run_action",
+          "action_id": "dewatermark_run"
+        },
+        "requires_target": "active_file"
+      }
+    ],
+    "context_menus": [
+      {
+        "id": "ctx_dewatermark_viewer",
+        "label": "Remove Watermark",
+        "icon": "eraser",
+        "apps": ["viewer"],
+        "targets": ["viewer_canvas"],
+        "placement": "quick_action",
+        "trigger": {
+          "type": "toggle_panel",
+          "panel_id": "dewatermark_panel"
+        },
+        "requires_target": "active_file"
+      },
+      {
+        "id": "ctx_dewatermark",
+        "label": "Remove Watermark",
+        "icon": "eraser",
+        "apps": ["manager", "editor"],
+        "targets": [
+          "manager_image",
+          "manager_multi_selection",
+          "editor_canvas",
+          "editor_layer"
+        ],
+        "placement": "quick_action",
+        "trigger": {
+          "type": "run_action",
+          "action_id": "dewatermark_run"
+        },
+        "requires_target": "active_file"
+      }
+    ],
+    "options_menus": [
+      {
+        "id": "opt_dewatermark_settings",
+        "label": "Plugin & Model Settings…",
+        "icon": "settings",
+        "apps": ["viewer", "editor"],
+        "surfaces": [{ "type": "panel_options", "panel_id": "dewatermark_panel" }],
+        "kind": { "type": "open_plugin_settings" }
+      }
+    ]
+  }
+}

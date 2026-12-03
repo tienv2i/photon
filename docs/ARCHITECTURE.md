@@ -214,25 +214,27 @@ mở font hệ thống** lúc khởi động. `CustomFontFiles` có sẵn cho ng
 
 ---
 
-## 7. Plugin engine (OCR/Translate)
+## 7. Plugin engine khái quát (Declarative Host & Viewer-exclusive Plugins)
 
 ```text
-Viewer core                      plugin process (NDJSON over stdio)
-──────────                       ─────────────────────────────────
-decode → crop (oriented RGBA)
-       → PNG snapshot (≤ 8192 px)
-       → descriptor ───────────►  stdin:  { request, snapshot_path, rect, langs }
-                                   stdout: { ocr_blocks[], translations[], progress }
-       ◄─────────────────────────
-overlay boxes (không bake pixel)
-journal: checksum FNV-1a 64 trên descriptor
+plugin.json (L1 schema: apps, hooks, params, models, contributions)
+        │
+        ▼ (lọc target_app qua PluginSettingsHost::new_for_app & PluginExtensionCatalog)
+Viewer core / GUI                plugin process (NDJSON over stdio, schema_version=1)
+─────────────────                ──────────────────────────────────────────────────
+region_select / whole-image
+  → PNG snapshot (<= 8192 px)
+  → PluginRequest::InvokeAction ─► stdin:  { hook, action_id, panel_id, params, context }
+                                   stdout: progress / action_result { notice, region_result } / error
+  ◄───────────────────────────────
+render_plugin_panel_body (L2) + RegionOverlay (không bake pixel)
+journal: PluginActionJournalEntry -> checksum FNV-1a 64 trên descriptor
 ```
 
-- Registry **lazy**: `catalog() == None` lúc boot; không quét thư mục, không đọc manifest, không spawn.
-- Snapshot không bao giờ đi kèm source path (xử lý triệt để JP2/HEIC/AVIF và entry trong
-  `.cbz`/`.zip`/`.pdf`).
-- Snapshot tạm được prune sau 10 phút.
-- `generation`/`content_generation` guard để kết quả cũ không ghi đè kết quả mới.
+- **Cô lập theo `target_app`**: `PluginSettingsHost::new_for_app` và `PluginHost` lọc trường `apps` trong `plugin.json`; plugin Viewer-only (`"apps": ["viewer"]` như `plugins/ocr-translate/`) chỉ khả dụng ở Viewer và bị đánh dấu incompatible tại Manager/Editor. Các plugin đa ứng dụng (`plugins/dewatermark/`, `plugins/rembg/`) hỗ trợ thêm `reload_active_file` (ghi đè `.bak` + reload tại chỗ) và `auto_open_output` (Save Alongside tự mở file mới) trong `PluginActionResult`.
+- **0% hardcode OCR/Translate ở Viewer**: sidebar panel, quick action toolbar, context menu, menu tuỳ chọn (`panel_options`), điều kiện tham số (`enabled_when`/`visible_when`), nút swap (`swap_with`), danh sách engine từ models (`options_from_models`) đều suy xuất từ manifest qua `comp_egui_kit::render_plugin_panel_body`.
+- **Registry lazy**: `catalog() == None` lúc boot; không quét thư mục, không đọc manifest, không spawn.
+- **Bảo vệ đường dẫn nguồn**: snapshot cho entry ảo (`.cbz`/`.zip`/`.pdf`) hoặc khi chưa cấp `photon.cap.file_path.v1` không bao giờ truyền `file_paths`; snapshot tạm được prune sau 10 phút; `content_generation` guard tránh stale write.
 
 ---
 

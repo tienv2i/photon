@@ -644,10 +644,10 @@ pub fn section_heading(ui: &mut Ui, title: &str) {
 /// and toggle row aligns cleanly along one common right margin.
 pub fn setting_row(ui: &mut Ui, label: &str, add_control: impl FnOnce(&mut Ui, f32)) {
     let pal = active_palette(ui.ctx());
-    let row_w = ui.available_width().max(220.0);
-    let label_w = (row_w * 0.36).clamp(136.0, 156.0);
+    let row_w = ui.available_width().max(200.0);
+    let label_w = (row_w * 0.36).clamp(96.0, 156.0);
     let gap = 8.0_f32;
-    let ctrl_w = (row_w - label_w - gap).max(110.0);
+    let ctrl_w = (row_w - label_w - gap).max(96.0);
     ui.allocate_ui_with_layout(
         Vec2::new(row_w, DesignTokens::CONTROL_HEIGHT),
         Layout::left_to_right(Align::Center),

@@ -35,10 +35,11 @@ use plugin_host::{PluginHost, PluginTick};
 use tokio::sync::{Notify, watch};
 use viewer_protocol::MAX_SNAPSHOT_BYTES;
 use viewer_protocol::{
-    FilmstripDiagnostics, ImageSummary, LoadStatus, RegionJobRequest, RegionJobStatus,
+    FilmstripDiagnostics, ImageSummary, LoadStatus, PluginJobStatus, PluginRegionEntry,
     RegionToolState, ViewerCommand, ViewerConfig, ViewerEditRequest, ViewerEvent,
-    ViewerExportRequest, ViewerPrintRequest, ViewerQuery, ViewerState, ViewerViewMode,
-    ViewportDiagnostics, dual_spread_slots, protocol_schemas, step_dual_spread_index,
+    ViewerExportRequest, ViewerPluginActionRequest, ViewerPluginPanelState, ViewerPrintRequest,
+    ViewerQuery, ViewerState, ViewerViewMode, ViewportDiagnostics, dual_spread_slots,
+    plugin_contrib_id, protocol_schemas, step_dual_spread_index,
 };
 
 pub const MIN_ZOOM: f32 = 0.05;
@@ -398,9 +399,10 @@ struct PendingDecodeJob {
     display_path: String,
 }
 
-struct PendingRegionJob {
-    request: RegionJobRequest,
-    materials: viewer_protocol::plugin::RegionJobMaterials,
+struct PendingPluginJob {
+    request: ViewerPluginActionRequest,
+    materials: viewer_protocol::plugin::PluginActionMaterials,
+    source_file_path: Option<PathBuf>,
     content_generation: u64,
 }
 
@@ -446,8 +448,8 @@ pub struct ViewerCore {
     /// Lazy plugin registry + region job coordinator (`None` overhead until used).
     plugins: PluginHost,
     plugin_snapshot_root: PathBuf,
-    /// Pending snapshot request assembled during dispatch (decoder runs off-thread).
-    pending_region_job: Option<PendingRegionJob>,
+    /// Pending plugin action assembled during dispatch (snapshot crop runs off-thread if needed).
+    pending_plugin_job: Option<PendingPluginJob>,
     plugin_tick_inflight: bool,
     next_region_seq: u64,
 }
@@ -492,8 +494,6 @@ impl ViewerCore {
             manga_cover_separate: config.reader.manga_cover_separate,
             manga_page_gap_pt: config.reader.manga_page_gap_pt,
             manhwa_fit_mode: config.reader.manhwa_fit_mode,
-            region_show_ocr: config.region.show_ocr_overlay,
-            region_show_translation: config.region.show_translation_overlay,
             plugin_catalog: None,
             ..ViewerState::default()
         };
@@ -533,7 +533,7 @@ impl ViewerCore {
                     .unwrap_or_else(std::env::temp_dir),
             ),
             plugin_snapshot_root: opts.plugin_snapshot_root.unwrap_or_else(std::env::temp_dir),
-            pending_region_job: None,
+            pending_plugin_job: None,
             plugin_tick_inflight: false,
             next_region_seq: 0,
         }
@@ -830,32 +830,124 @@ impl ViewerCore {
         self.state.revision += 1;
     }
 
-    /// Drop region overlay + in-flight job (image/page change, close, shutdown).
-    pub(crate) fn clear_region_state(&mut self) {
-        self.pending_region_job = None;
+    fn current_source_file_path(&self) -> Option<PathBuf> {
+        if self.current_entry_is_virtual() {
+            return None;
+        }
+        self.state.current_path.as_deref().and_then(|raw| {
+            if raw.contains("://") {
+                None
+            } else {
+                Some(PathBuf::from(raw))
+            }
+        })
+    }
+
+    /// Drop plugin overlays, panel outputs, and any in-flight job (image/page change, close).
+    pub(crate) fn clear_plugin_state(&mut self) {
+        self.pending_plugin_job = None;
         self.plugins.reset_for_image_change();
-        if self.state.region_result.is_none()
-            && self.state.region_entries.is_empty()
-            && self.state.selected_region_id.is_none()
-            && self.state.region_job.is_none()
+        if self.state.plugin_panels.is_empty()
+            && self.state.active_region_panel_id.is_none()
+            && self.state.active_plugin_job.is_none()
+            && self.state.plugin_inspector_sections.is_empty()
             && self.state.region_tool.is_inactive()
         {
             return;
         }
-        self.state.region_result = None;
-        self.state.region_entries.clear();
-        self.state.selected_region_id = None;
-        self.state.region_job = None;
+        self.state.plugin_panels.clear();
+        self.state.active_region_panel_id = None;
+        self.state.active_plugin_job = None;
+        self.state.plugin_inspector_sections.clear();
         self.state.region_tool = RegionToolState::Inactive;
     }
 
-    fn ensure_region_entry_for_request(&mut self, clean: &mut RegionJobRequest) -> String {
+    fn split_panel_unique_id(unique_id: &str) -> Option<(String, String)> {
+        let rest = unique_id.strip_prefix("plugin:")?;
+        let (plugin_id, panel_id) = rest.split_once(':')?;
+        if plugin_id.is_empty() || panel_id.is_empty() {
+            return None;
+        }
+        Some((plugin_id.to_owned(), panel_id.to_owned()))
+    }
+
+    fn ensure_panel_state_mut(
+        &mut self,
+        unique_id: &str,
+        plugin_id: &str,
+        panel_id: &str,
+    ) -> &mut ViewerPluginPanelState {
+        self.state
+            .plugin_panels
+            .entry(unique_id.to_owned())
+            .or_insert_with(|| ViewerPluginPanelState {
+                unique_id: unique_id.to_owned(),
+                plugin_id: plugin_id.to_owned(),
+                panel_id: panel_id.to_owned(),
+                ..ViewerPluginPanelState::default()
+            })
+    }
+
+    fn resolve_panel_ids_for_request(
+        &self,
+        req: &ViewerPluginActionRequest,
+    ) -> Option<(String, String)> {
+        if let Some(pid) = req
+            .panel_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some((pid.to_owned(), plugin_contrib_id(&req.plugin_id, pid)));
+        }
+        if let Some(catalog) = self.plugins.catalog()
+            && let Some(plugin) = catalog.find(&req.plugin_id)
+        {
+            let matched = plugin
+                .contributions
+                .sidebar_panels
+                .iter()
+                .find(|panel| panel.region_action_id.as_deref() == Some(req.action_id.as_str()))
+                .or_else(|| {
+                    if req.region.is_some() {
+                        plugin.contributions.sidebar_panels.first()
+                    } else {
+                        None
+                    }
+                });
+            if let Some(panel) = matched {
+                return Some((
+                    panel.id.clone(),
+                    plugin_contrib_id(&req.plugin_id, &panel.id),
+                ));
+            }
+        }
+        if req.region.is_some() {
+            let pid = "default".to_owned();
+            return Some((pid.clone(), plugin_contrib_id(&req.plugin_id, &pid)));
+        }
+        None
+    }
+
+    fn ensure_panel_region_entry(
+        &mut self,
+        unique_id: &str,
+        plugin_id: &str,
+        panel_id: &str,
+        clean: &mut ViewerPluginActionRequest,
+    ) -> Option<String> {
+        let region = clean.region.as_ref()?.clone();
         let reuse_id = clean
             .target_region_id
             .as_deref()
             .map(str::trim)
             .filter(|id| !id.is_empty())
-            .filter(|id| self.state.region_entries.iter().any(|e| e.region_id == *id))
+            .filter(|id| {
+                self.state
+                    .plugin_panels
+                    .get(unique_id)
+                    .is_some_and(|panel| panel.regions.iter().any(|e| e.region_id == *id))
+            })
             .map(str::to_owned);
         let region_id = match reuse_id {
             Some(id) => id,
@@ -865,63 +957,198 @@ impl ViewerCore {
             }
         };
         clean.target_region_id = Some(region_id.clone());
-        if let Some(existing) = self
-            .state
-            .region_entries
+
+        let panel = self.ensure_panel_state_mut(unique_id, plugin_id, panel_id);
+        if let Some(existing) = panel
+            .regions
             .iter_mut()
-            .find(|e| e.region_id == region_id)
+            .find(|entry| entry.region_id == region_id)
         {
-            existing.x = clean.x;
-            existing.y = clean.y;
-            existing.width = clean.width;
-            existing.height = clean.height;
-            existing.status = RegionJobStatus::Queued;
+            existing.x = region.x;
+            existing.y = region.y;
+            existing.width = region.width;
+            existing.height = region.height;
+            existing.status = PluginJobStatus::Queued;
             existing.error_message = None;
         } else {
-            self.state
-                .region_entries
-                .push(viewer_protocol::RegionOverlayEntry {
-                    region_id: region_id.clone(),
-                    x: clean.x,
-                    y: clean.y,
-                    width: clean.width,
-                    height: clean.height,
-                    result: viewer_protocol::ViewerRegionResult {
-                        region_id: region_id.clone(),
-                        operation: clean.operation,
-                        ..Default::default()
-                    },
-                    visible: true,
-                    status: RegionJobStatus::Queued,
-                    error_message: None,
-                });
+            panel.regions.push(PluginRegionEntry {
+                region_id: region_id.clone(),
+                x: region.x,
+                y: region.y,
+                width: region.width,
+                height: region.height,
+                visible: true,
+                status: PluginJobStatus::Queued,
+                error_message: None,
+                result: None,
+            });
         }
-        self.state.selected_region_id = Some(region_id.clone());
-        region_id
+        panel.selected_region_id = Some(region_id.clone());
+        Some(region_id)
     }
 
-    fn sync_region_entry_outcome(
+    fn sync_panel_region_outcome(
         &mut self,
-        region_id: &str,
-        status: &RegionJobStatus,
-        projected: Option<&viewer_protocol::ViewerRegionResult>,
+        panel_unique_id: Option<&str>,
+        region_id: Option<&str>,
+        status: &PluginJobStatus,
+        region_result: Option<&fw_protocol::plugin::RegionJobResult>,
         error_msg: Option<&str>,
     ) {
-        if let Some(entry) = self
-            .state
-            .region_entries
-            .iter_mut()
-            .find(|e| e.region_id == region_id)
+        let Some(puid) = panel_unique_id else {
+            return;
+        };
+        let Some(panel) = self.state.plugin_panels.get_mut(puid) else {
+            return;
+        };
+        if let Some(rid) = region_id
+            && let Some(entry) = panel.regions.iter_mut().find(|e| e.region_id == rid)
         {
             entry.status = status.clone();
             entry.error_message = error_msg.map(str::to_owned);
-            if let Some(res) = projected {
-                entry.result = res.clone();
+            if let Some(res) = region_result {
+                entry.result = Some(res.clone());
             }
         }
-        if let Some(res) = projected {
-            self.state.region_result = Some(res.clone());
-            self.state.selected_region_id = Some(region_id.to_owned());
+        if region_result.is_some()
+            && let Some(rid) = region_id
+        {
+            panel.selected_region_id = Some(rid.to_owned());
+        }
+    }
+
+    fn apply_plugin_action_result(
+        &mut self,
+        job_id: &str,
+        plugin_id: &str,
+        panel_id: Option<&str>,
+        panel_unique_id: Option<&str>,
+        region_id: Option<&str>,
+        result: fw_protocol::plugin::PluginActionResult,
+    ) {
+        if !result.param_patches.is_empty() {
+            let mut user_cfg = fw_shell::plugin::load_plugins_user_config(None);
+            let mut merged = user_cfg.params_for(plugin_id);
+            for (k, v) in &result.param_patches {
+                merged.insert(k.clone(), v.clone());
+            }
+            user_cfg.set_params(plugin_id, merged.clone());
+            let _ = fw_shell::plugin::save_plugins_user_config(&user_cfg, None);
+            self.plugins.update_cached_user_params(plugin_id, merged);
+            self.state.plugin_catalog = self.plugins.catalog().cloned();
+        }
+
+        if panel_unique_id.is_none() && !result.inspector_sections.is_empty() {
+            self.state.plugin_inspector_sections = result.inspector_sections.clone();
+        }
+
+        let should_reload = result.reload_active_file;
+        let auto_open_path = if result.auto_open_output {
+            result.open_paths.first().cloned()
+        } else {
+            None
+        };
+        let target_puid = panel_unique_id.map(str::to_owned);
+        if let Some(puid) = target_puid.as_deref() {
+            let pid = panel_id.unwrap_or("default");
+            let panel = self.ensure_panel_state_mut(puid, plugin_id, pid);
+            if result.clear_regions {
+                panel.regions.clear();
+                panel.selected_region_id = None;
+            }
+            panel.active_job = Some(PluginJobStatus::Done);
+            panel.notice = result.notice;
+            panel.kv_sections = result.inspector_sections;
+            panel.text_blocks = result.text_blocks;
+            panel.open_paths = result
+                .open_paths
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect();
+            panel.preview_image = result.preview_image;
+        }
+
+        if let Some(new_path) = auto_open_path.filter(|p| p.is_file()) {
+            self.cancel_background_work();
+            self.prefetch_slot = None;
+            self.state.collection_epoch += 1;
+            self.reset_reader_tracking();
+            let epoch = self.state.collection_epoch;
+            self.nav_step_dir = 1;
+
+            let normalized_display = new_path.to_string_lossy().into_owned();
+            let anchor_id = self.alloc_item_id();
+            let anchor_entry = PlaylistEntry {
+                id: anchor_id,
+                path: new_path.clone(),
+                display_path: normalized_display.clone(),
+            };
+            self.entries = vec![anchor_entry.clone()];
+            self.sync_playlist_projection();
+            self.state.current_index = Some(0);
+            self.state.fit_to_window = true;
+            self.state.zoom = 1.0;
+            self.state.pan_x = 0.0;
+            self.state.pan_y = 0.0;
+            self.state.rotation_deg = 0;
+            self.state.flip_h = false;
+            self.state.flip_v = false;
+
+            if let Some(parent) = new_path.parent() {
+                let parent_dir = if parent.as_os_str().is_empty() {
+                    PathBuf::from(".")
+                } else {
+                    parent.to_path_buf()
+                };
+                if parent_dir.is_dir() {
+                    let cancel = Arc::new(AtomicBool::new(false));
+                    self.active_scan_cancel = Some(cancel.clone());
+                    self.state.scan_in_progress = true;
+                    self.pending_scan = Some(PendingScanJob {
+                        collection_epoch: epoch,
+                        anchor_item_id: anchor_id,
+                        anchor_path: new_path,
+                        anchor_display: normalized_display,
+                        parent_dir,
+                        cancel,
+                    });
+                }
+            }
+            self.schedule_decode(&anchor_entry);
+        } else if should_reload
+            && let Some(idx) = self.state.current_index
+            && let Some(entry) = self.entries.get(idx).cloned()
+        {
+            if let Some((_, ref cached_path, _)) = self.prefetch_slot
+                && cached_path == &entry.path
+            {
+                self.prefetch_slot = None;
+            }
+            self.schedule_decode(&entry);
+        }
+
+        if let Some(ref reg_res) = result.region_result {
+            self.sync_panel_region_outcome(
+                target_puid.as_deref(),
+                region_id,
+                &PluginJobStatus::Done,
+                Some(reg_res),
+                None,
+            );
+            if let Some(puid) = target_puid {
+                self.state.region_tool = RegionToolState::ShowingResult {
+                    panel_unique_id: puid,
+                    job_id: job_id.to_owned(),
+                };
+            }
+        } else if region_id.is_some() {
+            self.sync_panel_region_outcome(
+                target_puid.as_deref(),
+                region_id,
+                &PluginJobStatus::Done,
+                None,
+                None,
+            );
         }
     }
 
@@ -960,8 +1187,8 @@ impl ViewerCore {
         self.state.content_generation += 1;
         let rev = self.state.revision;
         let generation = self.state.content_generation;
-        // New pixels supersede any region overlay/job from the previous image.
-        self.clear_region_state();
+        // New pixels supersede any plugin overlay/job from the previous image.
+        self.clear_plugin_state();
         // A different image must not inherit the previous Quick Edit stack.
         let size = self.state.image_info.as_ref().map(|i| [i.width, i.height]);
         self.state.edit = edit::reset_edit_state(size);
@@ -1820,6 +2047,7 @@ impl AppCore for ViewerCore {
                 } else {
                     None
                 };
+                self.plugins.reap_idle_workers();
                 self.plugins.ensure_discovered(refresh, profile);
                 self.state.plugin_catalog = self.plugins.catalog().cloned();
                 self.state.revision += 1;
@@ -1829,33 +2057,89 @@ impl AppCore for ViewerCore {
                     format!("plugins-{}", self.plugins.discovered_count()),
                 )
             }
-            ViewerCommand::SetRegionTool { tool } => {
-                if tool.is_none() {
-                    self.pending_region_job = None;
+            ViewerCommand::PluginWarmup {
+                plugin_id,
+                panel_id,
+            } => {
+                let profile = if cfg!(debug_assertions) {
+                    Some("dev")
+                } else {
+                    None
+                };
+                self.plugins.reap_idle_workers();
+                match self.plugins.warmup_plugin(&plugin_id, panel_id, profile) {
+                    Ok(job_id) => CommandResponse::accepted(
+                        envelope.id,
+                        self.state.revision,
+                        if job_id.is_empty() {
+                            "warmup-skipped".to_owned()
+                        } else {
+                            job_id
+                        },
+                    ),
+                    Err(err) => CommandResponse::failed(
+                        envelope.id,
+                        self.state.revision,
+                        ProtocolError::new("plugin_warmup_failed", err),
+                    ),
                 }
-                if let Some(kind) = tool {
-                    self.state.region_tool_kind = kind;
+            }
+            ViewerCommand::SetPluginPanelTool {
+                panel_unique_id,
+                pointer_mode,
+            } => {
+                if let Some((plugin_id, panel_id)) = Self::split_panel_unique_id(&panel_unique_id) {
+                    let panel =
+                        self.ensure_panel_state_mut(&panel_unique_id, &plugin_id, &panel_id);
+                    panel.pointer_mode = pointer_mode;
+                } else if let Some(panel) = self.state.plugin_panels.get_mut(&panel_unique_id) {
+                    panel.pointer_mode = pointer_mode;
                 }
                 let mut region_tool = std::mem::take(&mut self.state.region_tool);
-                self.plugins.set_tool(tool, &mut region_tool);
-                self.state.region_tool = region_tool;
-                if tool.is_none() {
-                    self.state.region_job = None;
+                if pointer_mode {
+                    self.pending_plugin_job = None;
+                    self.plugins.set_panel_tool(None, &mut region_tool);
+                    if self.state.active_region_panel_id.as_deref()
+                        == Some(panel_unique_id.as_str())
+                    {
+                        self.state.active_region_panel_id = None;
+                    }
+                    self.state.active_plugin_job = None;
+                } else {
+                    self.state.active_region_panel_id = Some(panel_unique_id.clone());
+                    self.plugins
+                        .set_panel_tool(Some(panel_unique_id.clone()), &mut region_tool);
                 }
+                self.state.region_tool = region_tool;
                 self.state.revision += 1;
                 CommandResponse::accepted(
                     envelope.id,
                     self.state.revision,
-                    if tool.is_some() {
-                        "region-tool-armed"
+                    if pointer_mode {
+                        "plugin-panel-pointer"
                     } else {
-                        "region-tool-off"
+                        "plugin-panel-armed"
                     },
                 )
             }
-            ViewerCommand::RunRegionJob { request } => {
+            ViewerCommand::InvokePluginAction { request } => {
+                let profile = if cfg!(debug_assertions) {
+                    Some("dev")
+                } else {
+                    None
+                };
+                self.plugins.ensure_discovered(false, profile);
+                self.state.plugin_catalog = self.plugins.catalog().cloned();
+
                 let mut clean = request.sanitized();
-                if clean.is_degenerate() {
+                if clean.plugin_id.is_empty() {
+                    return CommandResponse::failed(
+                        envelope.id,
+                        self.state.revision,
+                        ProtocolError::new(ERR_INVALID_REQUEST, "plugin_id must not be empty"),
+                    );
+                }
+                if clean.region.as_ref().is_some_and(|r| r.is_degenerate()) {
                     return CommandResponse::failed(
                         envelope.id,
                         self.state.revision,
@@ -1879,55 +2163,79 @@ impl AppCore for ViewerCore {
                         self.state.revision,
                         ProtocolError::new(ERR_NOT_READY, "image content is not ready"),
                     );
-                };
-                if !clean.preview {
-                    let _ = self.ensure_region_entry_for_request(&mut clean);
                 }
-                let materials = viewer_protocol::plugin::RegionJobMaterials {
+
+                let panel_ids = self.resolve_panel_ids_for_request(&clean);
+                if let Some((ref pid, ref puid)) = panel_ids {
+                    if clean.panel_id.is_none() {
+                        clean.panel_id = Some(pid.clone());
+                    }
+                    if !clean.preview && clean.region.is_some() {
+                        let plugin_id = clean.plugin_id.clone();
+                        let _ = self.ensure_panel_region_entry(puid, &plugin_id, pid, &mut clean);
+                    } else {
+                        let panel = self.ensure_panel_state_mut(puid, &clean.plugin_id, pid);
+                        panel.active_job = Some(PluginJobStatus::Queued);
+                    }
+                    self.state.active_region_panel_id = Some(puid.clone());
+                }
+
+                let title = std::path::Path::new(&document_id)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(str::to_owned);
+                let img_info = self.state.image_info.clone();
+                let virtual_entry = self.current_entry_is_virtual();
+                let source_file_path = self.current_source_file_path();
+                let materials = viewer_protocol::plugin::PluginActionMaterials {
                     request: clean.clone(),
                     document_id,
+                    title,
+                    format: img_info.as_ref().map(|i| i.format.clone()),
+                    width: img_info.as_ref().map(|i| i.width),
+                    height: img_info.as_ref().map(|i| i.height),
                     page_index: self.state.current_index.unwrap_or(0),
+                    page_count: self.entries.len(),
                     orientation_applied: true,
-                    virtual_entry: self.current_entry_is_virtual(),
+                    virtual_entry,
                 };
                 let content_generation = self.state.content_generation;
-                // Journal-safe summary: descriptors + checksum, never pixels. `Open`/`OpenFiles`
-                // are the only commands that index filesystem paths; a region job contributes a
-                // rectangle, an operation, and a deterministic descriptor checksum.
-                let entry = viewer_protocol::plugin::RegionJobJournalEntry::from_request(
+                let hook = clean.hook.clone().unwrap_or_else(|| {
+                    if clean.region.is_some() {
+                        fw_protocol::plugin::HOOK_IMAGE_REGION_ACTION.to_owned()
+                    } else {
+                        fw_protocol::plugin::HOOK_IMAGE_ACTION.to_owned()
+                    }
+                });
+                let entry = viewer_protocol::plugin::PluginActionJournalEntry::from_request(
                     &materials.request,
+                    &hook,
                     &materials.document_id,
                     materials.page_index,
                     content_generation,
                     materials.virtual_entry,
                 );
                 let checksum = entry.checksum();
-                self.pending_region_job = Some(PendingRegionJob {
+                self.pending_plugin_job = Some(PendingPluginJob {
                     request: clean.clone(),
                     materials,
+                    source_file_path,
                     content_generation,
                 });
-                self.state.region_tool_kind = match clean.operation {
-                    viewer_protocol::ViewerRegionOperation::Ocr => {
-                        viewer_protocol::RegionToolKind::Ocr
-                    }
-                    viewer_protocol::ViewerRegionOperation::Translate => {
-                        viewer_protocol::RegionToolKind::Translate
-                    }
-                    viewer_protocol::ViewerRegionOperation::OcrTranslate => {
-                        viewer_protocol::RegionToolKind::Both
-                    }
-                };
-                self.state.region_job = Some(RegionJobStatus::Queued);
-                self.state.region_tool = RegionToolState::Pending {
-                    tool: self.state.region_tool_kind,
-                    job_id: "pending".to_owned(),
-                };
+                self.state.active_plugin_job = Some(PluginJobStatus::Queued);
+                if clean.region.is_some()
+                    && let Some((_, ref puid)) = panel_ids
+                {
+                    self.state.region_tool = RegionToolState::Pending {
+                        panel_unique_id: puid.clone(),
+                        job_id: "pending".to_owned(),
+                    };
+                }
                 self.state.revision += 1;
                 let mut resp = CommandResponse::accepted(
                     envelope.id,
                     self.state.revision,
-                    format!("region-job-queued:{checksum}"),
+                    format!("plugin-action-queued:{checksum}"),
                 );
                 resp.data = Some(serde_json::json!({
                     "journal": entry,
@@ -1935,19 +2243,43 @@ impl AppCore for ViewerCore {
                 }));
                 resp
             }
-            ViewerCommand::CancelRegionJob { job_id } => {
-                self.pending_region_job = None;
-                let cancelled = self.plugins.cancel(job_id.as_deref());
-                if cancelled || self.state.region_job.is_some() {
-                    self.state.region_job = Some(RegionJobStatus::Cancelled);
-                    self.state.region_tool = RegionToolState::Inactive;
-                    if let Some(sel) = self.state.selected_region_id.clone() {
-                        self.sync_region_entry_outcome(
-                            &sel,
-                            &RegionJobStatus::Cancelled,
-                            None,
-                            None,
-                        );
+            ViewerCommand::CancelPluginJob { job_id, plugin_id } => {
+                let mut cancelled = false;
+                let matches_pending = self.pending_plugin_job.as_ref().is_some_and(|pending| {
+                    plugin_id
+                        .as_deref()
+                        .is_none_or(|pid| pending.request.plugin_id == pid)
+                });
+                if matches_pending {
+                    self.pending_plugin_job = None;
+                    cancelled = true;
+                }
+                let matches_active = plugin_id.as_deref().is_none_or(|pid| {
+                    self.plugins
+                        .active_job_info()
+                        .is_some_and(|(active_pid, _)| active_pid == pid)
+                });
+                if matches_active && self.plugins.cancel(job_id.as_deref()) {
+                    cancelled = true;
+                }
+                if cancelled || self.state.active_plugin_job.is_some() {
+                    self.state.active_plugin_job = Some(PluginJobStatus::Cancelled);
+                    if let Some(puid) = self.state.active_region_panel_id.clone()
+                        && let Some(panel) = self.state.plugin_panels.get_mut(&puid)
+                    {
+                        panel.active_job = Some(PluginJobStatus::Cancelled);
+                        if let Some(sel) = panel.selected_region_id.clone() {
+                            self.sync_panel_region_outcome(
+                                Some(&puid),
+                                Some(&sel),
+                                &PluginJobStatus::Cancelled,
+                                None,
+                                None,
+                            );
+                        }
+                    }
+                    if matches!(self.state.region_tool, RegionToolState::Pending { .. }) {
+                        self.state.region_tool = RegionToolState::Inactive;
                     }
                 }
                 self.state.revision += 1;
@@ -1955,103 +2287,156 @@ impl AppCore for ViewerCore {
                     envelope.id,
                     self.state.revision,
                     if cancelled {
-                        "region-job-cancelled"
+                        "plugin-job-cancelled"
                     } else {
-                        "region-job-idle"
+                        "plugin-job-idle"
                     },
                 )
             }
-            ViewerCommand::SetRegionOptions { config } => {
+            ViewerCommand::SetPluginParams {
+                plugin_id,
+                params,
+                cancel_active,
+            } => {
+                let profile = if cfg!(debug_assertions) {
+                    Some("dev")
+                } else {
+                    None
+                };
+                self.plugins.ensure_discovered(false, profile);
+
+                let mut user_cfg = fw_shell::plugin::load_plugins_user_config(None);
+                let previous = self
+                    .plugins
+                    .catalog()
+                    .and_then(|c| c.find(&plugin_id))
+                    .map(|p| p.effective_params())
+                    .unwrap_or_else(|| user_cfg.params_for(&plugin_id));
+                let mut merged = user_cfg.params_for(&plugin_id);
+                for (k, v) in &params {
+                    merged.insert(k.clone(), v.clone());
+                }
+                user_cfg.set_params(&plugin_id, merged.clone());
+                let _ = fw_shell::plugin::save_plugins_user_config(&user_cfg, None);
+
+                let has_invalidating_change = self
+                    .plugins
+                    .catalog()
+                    .and_then(|c| c.find(&plugin_id))
+                    .is_some_and(|summary| {
+                        summary.params.iter().any(|spec| {
+                            spec.invalidates_active_job
+                                && params.get(&spec.key).is_some_and(|next_val| {
+                                    previous.get(&spec.key) != Some(next_val)
+                                })
+                        })
+                    });
+
+                self.plugins.update_cached_user_params(&plugin_id, merged);
+                self.state.plugin_catalog = self.plugins.catalog().cloned();
+
                 let mut cancelled = false;
-                if let Some(cfg) = config {
-                    let next = cfg.sanitized();
-                    let previous = std::mem::replace(&mut self.config.region, next);
-                    // J6: changing the languages or the preferred engine invalidates any
-                    // in-flight job — its prompt/target no longer matches the options.
-                    let reinvalidate = self.config.region.source_language
-                        != previous.source_language
-                        || self.config.region.target_language != previous.target_language
-                        || self.config.region.preferred_plugin != previous.preferred_plugin;
-                    if reinvalidate
-                        && (self.pending_region_job.is_some() || self.state.region_job.is_some())
-                    {
-                        self.pending_region_job = None;
+                if cancel_active || has_invalidating_change {
+                    let pending_for_plugin = self
+                        .pending_plugin_job
+                        .as_ref()
+                        .is_some_and(|p| p.request.plugin_id == plugin_id);
+                    let active_for_plugin = self
+                        .plugins
+                        .active_job_info()
+                        .is_some_and(|(active_pid, _)| active_pid == plugin_id);
+                    let state_active_for_plugin = self.state.plugin_panels.values().any(|panel| {
+                        panel.plugin_id == plugin_id
+                            && matches!(
+                                panel.active_job,
+                                Some(PluginJobStatus::Queued | PluginJobStatus::Running { .. })
+                            )
+                    });
+                    if pending_for_plugin || active_for_plugin || state_active_for_plugin {
+                        self.pending_plugin_job = None;
                         self.plugins.cancel(None);
-                        self.state.region_job = Some(RegionJobStatus::Cancelled);
+                        self.state.active_plugin_job = Some(PluginJobStatus::Cancelled);
+                        for panel in self.state.plugin_panels.values_mut() {
+                            if panel.plugin_id == plugin_id {
+                                panel.active_job = Some(PluginJobStatus::Cancelled);
+                            }
+                        }
                         self.state.region_tool = RegionToolState::Inactive;
                         cancelled = true;
                     }
-                    self.state.region_show_ocr = self.config.region.show_ocr_overlay;
-                    self.state.region_show_translation =
-                        self.config.region.show_translation_overlay;
                 }
                 self.state.revision += 1;
                 let mut resp = CommandResponse::completed(envelope.id, self.state.revision);
                 resp.message = Some(
                     if cancelled {
-                        "region-options-applied-job-cancelled"
+                        "plugin-params-applied-job-cancelled"
                     } else {
-                        "region-options-applied"
+                        "plugin-params-applied"
                     }
                     .to_owned(),
                 );
                 resp
             }
-            ViewerCommand::ClearRegionResult => {
-                self.plugins.cancel(None);
-                self.state.region_result = None;
-                self.state.region_entries.clear();
-                self.state.selected_region_id = None;
-                self.state.region_job = None;
-                self.state.region_tool = RegionToolState::Inactive;
+            ViewerCommand::ClearPluginPanelResults { panel_unique_id } => {
+                if self.state.active_region_panel_id.as_deref() == Some(panel_unique_id.as_str()) {
+                    self.pending_plugin_job = None;
+                    self.plugins.cancel(None);
+                    self.state.active_plugin_job = None;
+                }
+                if let Some(panel) = self.state.plugin_panels.get_mut(&panel_unique_id) {
+                    panel.active_job = None;
+                    panel.notice = None;
+                    panel.kv_sections.clear();
+                    panel.text_blocks.clear();
+                    panel.open_paths.clear();
+                    panel.preview_image = None;
+                    panel.regions.clear();
+                    panel.selected_region_id = None;
+                }
+                if self.state.region_tool.panel_unique_id() == Some(panel_unique_id.as_str()) {
+                    self.state.region_tool = RegionToolState::Inactive;
+                }
                 self.state.revision += 1;
-                CommandResponse::accepted(envelope.id, self.state.revision, "region-result-cleared")
+                CommandResponse::accepted(envelope.id, self.state.revision, "plugin-panel-cleared")
             }
-            ViewerCommand::SelectRegionEntry { region_id } => {
-                if let Some(entry) = self
-                    .state
-                    .region_entries
-                    .iter()
-                    .find(|e| e.region_id == region_id)
+            ViewerCommand::SelectPluginRegion {
+                panel_unique_id,
+                region_id,
+            } => {
+                if let Some(panel) = self.state.plugin_panels.get_mut(&panel_unique_id)
+                    && panel.regions.iter().any(|e| e.region_id == region_id)
                 {
-                    self.state.selected_region_id = Some(entry.region_id.clone());
-                    self.state.region_result = (!entry.result.ocr_blocks.is_empty()
-                        || !entry.result.translations.is_empty())
-                    .then(|| entry.result.clone());
+                    panel.selected_region_id = Some(region_id);
                     self.state.revision += 1;
                 }
                 CommandResponse::completed(envelope.id, self.state.revision)
             }
-            ViewerCommand::ToggleRegionEntryVisibility { region_id } => {
-                if let Some(entry) = self
-                    .state
-                    .region_entries
-                    .iter_mut()
-                    .find(|e| e.region_id == region_id)
+            ViewerCommand::TogglePluginRegionVisibility {
+                panel_unique_id,
+                region_id,
+            } => {
+                if let Some(panel) = self.state.plugin_panels.get_mut(&panel_unique_id)
+                    && let Some(entry) = panel.regions.iter_mut().find(|e| e.region_id == region_id)
                 {
                     entry.visible = !entry.visible;
                     self.state.revision += 1;
                 }
                 CommandResponse::completed(envelope.id, self.state.revision)
             }
-            ViewerCommand::RemoveRegionEntry { region_id } => {
-                let prev_len = self.state.region_entries.len();
-                self.state
-                    .region_entries
-                    .retain(|e| e.region_id != region_id);
-                if self.state.region_entries.len() != prev_len {
-                    if self.state.selected_region_id.as_deref() == Some(region_id.as_str()) {
-                        if let Some(last) = self.state.region_entries.last() {
-                            self.state.selected_region_id = Some(last.region_id.clone());
-                            self.state.region_result = (!last.result.ocr_blocks.is_empty()
-                                || !last.result.translations.is_empty())
-                            .then(|| last.result.clone());
-                        } else {
-                            self.state.selected_region_id = None;
-                            self.state.region_result = None;
+            ViewerCommand::RemovePluginRegion {
+                panel_unique_id,
+                region_id,
+            } => {
+                if let Some(panel) = self.state.plugin_panels.get_mut(&panel_unique_id) {
+                    let prev_len = panel.regions.len();
+                    panel.regions.retain(|e| e.region_id != region_id);
+                    if panel.regions.len() != prev_len {
+                        if panel.selected_region_id.as_deref() == Some(region_id.as_str()) {
+                            panel.selected_region_id =
+                                panel.regions.last().map(|r| r.region_id.clone());
                         }
+                        self.state.revision += 1;
                     }
-                    self.state.revision += 1;
                 }
                 CommandResponse::completed(envelope.id, self.state.revision)
             }
@@ -2311,155 +2696,17 @@ impl AppCore for ViewerCore {
             });
         }
 
-        if self.pending_region_job.is_some() {
-            self.spawn_pending_region_job(ctx);
+        if self.pending_plugin_job.is_some() {
+            self.spawn_pending_plugin_job(ctx);
         }
 
         // 1. Always launch Foreground main-image decode FIRST so it claims the reserved
         //    VolumeIoGate foreground slot BEFORE any background directory scan task runs!
-        if let Some(job) = self.pending_decode.take() {
-            // Check directional prefetch cache first!
-            if let Some((epoch, cached_path, cached_img)) = self.prefetch_slot.take()
-                && epoch == self.state.collection_epoch
-                && cached_path == job.path
-            {
-                self.io_gate.record_prefetch_hit();
-                let sender = ctx.custom_sender();
-                tokio::spawn(async move {
-                    let _ = sender
-                        .send(ViewerCustomMsg::DecodeCompleted {
-                            job_id: job.job_id,
-                            item_id: job.item_id,
-                            path: job.path,
-                            display_path: job.display_path,
-                            elapsed_ms: 0.0,
-                            volume_id: 0,
-                            result: Ok(cached_img),
-                        })
-                        .await;
-                });
-            } else {
-                let sender = ctx.custom_sender();
-                let gate = self.io_gate.clone();
-                let latest = self.latest_job_id.clone();
-                let budget = self.decode_budget();
-                let auto_orient = self.config.decode.auto_orient_exif;
-
-                tokio::spawn(async move {
-                    let vol = gate.resolve_volume(&job.path);
-                    let Some(_fg_permit) = gate.acquire_foreground_for_volume(vol.volume_id).await
-                    else {
-                        return;
-                    };
-                    if latest.load(Ordering::SeqCst) != job.job_id {
-                        let _ = sender
-                            .send(ViewerCustomMsg::DecodeCompleted {
-                                job_id: job.job_id,
-                                item_id: job.item_id,
-                                path: job.path,
-                                display_path: job.display_path,
-                                elapsed_ms: 0.0,
-                                volume_id: vol.volume_id,
-                                result: Err(ImageCodecError::Io {
-                                    path: String::new(),
-                                    reason: "superseded".to_owned(),
-                                }),
-                            })
-                            .await;
-                        return;
-                    }
-                    let t0 = Instant::now();
-                    let p = job.path.clone();
-                    let res = tokio::task::spawn_blocking(move || {
-                        decode_image_with_budget(&p, &budget, auto_orient)
-                    })
-                    .await
-                    .unwrap_or_else(|e| {
-                        Err(ImageCodecError::CorruptImage(format!(
-                            "decode worker panicked: {e}"
-                        )))
-                    });
-                    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-                    let _ = sender
-                        .send(ViewerCustomMsg::DecodeCompleted {
-                            job_id: job.job_id,
-                            item_id: job.item_id,
-                            path: job.path,
-                            display_path: job.display_path,
-                            elapsed_ms,
-                            volume_id: vol.volume_id,
-                            result: res,
-                        })
-                        .await;
-                });
-            }
-        }
+        self.spawn_pending_decode(ctx);
 
         // 2. Launch cooperative background sibling directory scan (automatically deferred on
         //    Conservative HDD/FUSE volumes by VolumeIoGate until Foreground read finishes!).
-        if let Some(scan_job) = self.pending_scan.take() {
-            let sender = ctx.custom_sender();
-            let gate = self.io_gate.clone();
-            let scanner = self.scanner.clone();
-
-            tokio::spawn(async move {
-                let Some(_bg_permit) = gate
-                    .acquire_background(
-                        &scan_job.parent_dir,
-                        BackgroundWorkKind::Scan,
-                        &scan_job.cancel,
-                    )
-                    .await
-                else {
-                    return;
-                };
-                if scan_job.cancel.load(Ordering::Relaxed) {
-                    return;
-                }
-                let dir = scan_job.parent_dir.clone();
-                let cancel_tok = scan_job.cancel.clone();
-                let res =
-                    tokio::task::spawn_blocking(move || scanner.scan_siblings(&dir, &cancel_tok))
-                        .await;
-
-                match res {
-                    Ok(Ok(files)) => {
-                        let _ = sender
-                            .send(ViewerCustomMsg::DirectoryScanCompleted {
-                                collection_epoch: scan_job.collection_epoch,
-                                anchor_item_id: scan_job.anchor_item_id,
-                                anchor_path: scan_job.anchor_path,
-                                anchor_display: scan_job.anchor_display,
-                                result: Ok(files),
-                            })
-                            .await;
-                    }
-                    Ok(Err(ScanError::Cancelled)) => {}
-                    Ok(Err(ScanError::Io(e))) => {
-                        let _ = sender
-                            .send(ViewerCustomMsg::DirectoryScanCompleted {
-                                collection_epoch: scan_job.collection_epoch,
-                                anchor_item_id: scan_job.anchor_item_id,
-                                anchor_path: scan_job.anchor_path,
-                                anchor_display: scan_job.anchor_display,
-                                result: Err(e.to_string()),
-                            })
-                            .await;
-                    }
-                    Err(e) => {
-                        let _ = sender
-                            .send(ViewerCustomMsg::DirectoryScanCompleted {
-                                collection_epoch: scan_job.collection_epoch,
-                                anchor_item_id: scan_job.anchor_item_id,
-                                anchor_path: scan_job.anchor_path,
-                                anchor_display: scan_job.anchor_display,
-                                result: Err(format!("scan worker panicked: {e}")),
-                            })
-                            .await;
-                    }
-                }
-            });
-        }
+        self.spawn_pending_scan(ctx);
         self.schedule_reader_work(ctx);
     }
 
@@ -2564,55 +2811,225 @@ impl AppCore for ViewerCore {
 }
 
 impl ViewerCore {
-    /// Snapshot source backed by the decoded frame shared with the renderer.
-    fn spawn_pending_region_job(&mut self, ctx: &RuntimeContext<Self>) {
-        let Some(pending) = self.pending_region_job.take() else {
+    fn spawn_pending_decode(&mut self, ctx: &RuntimeContext<Self>) {
+        let Some(job) = self.pending_decode.take() else {
             return;
         };
+        // Check directional prefetch cache first!
+        if let Some((epoch, cached_path, cached_img)) = self.prefetch_slot.take()
+            && epoch == self.state.collection_epoch
+            && cached_path == job.path
+        {
+            self.io_gate.record_prefetch_hit();
+            let sender = ctx.custom_sender();
+            tokio::spawn(async move {
+                let _ = sender
+                    .send(ViewerCustomMsg::DecodeCompleted {
+                        job_id: job.job_id,
+                        item_id: job.item_id,
+                        path: job.path,
+                        display_path: job.display_path,
+                        elapsed_ms: 0.0,
+                        volume_id: 0,
+                        result: Ok(cached_img),
+                    })
+                    .await;
+            });
+            return;
+        }
+
+        let sender = ctx.custom_sender();
+        let gate = self.io_gate.clone();
+        let latest = self.latest_job_id.clone();
+        let budget = self.decode_budget();
+        let auto_orient = self.config.decode.auto_orient_exif;
+
+        tokio::spawn(async move {
+            let vol = gate.resolve_volume(&job.path);
+            let Some(_fg_permit) = gate.acquire_foreground_for_volume(vol.volume_id).await else {
+                return;
+            };
+            if latest.load(Ordering::SeqCst) != job.job_id {
+                let _ = sender
+                    .send(ViewerCustomMsg::DecodeCompleted {
+                        job_id: job.job_id,
+                        item_id: job.item_id,
+                        path: job.path,
+                        display_path: job.display_path,
+                        elapsed_ms: 0.0,
+                        volume_id: vol.volume_id,
+                        result: Err(ImageCodecError::Io {
+                            path: String::new(),
+                            reason: "superseded".to_owned(),
+                        }),
+                    })
+                    .await;
+                return;
+            }
+            let t0 = Instant::now();
+            let p = job.path.clone();
+            let res = tokio::task::spawn_blocking(move || {
+                decode_image_with_budget(&p, &budget, auto_orient)
+            })
+            .await
+            .unwrap_or_else(|e| {
+                Err(ImageCodecError::CorruptImage(format!(
+                    "decode worker panicked: {e}"
+                )))
+            });
+            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let _ = sender
+                .send(ViewerCustomMsg::DecodeCompleted {
+                    job_id: job.job_id,
+                    item_id: job.item_id,
+                    path: job.path,
+                    display_path: job.display_path,
+                    elapsed_ms,
+                    volume_id: vol.volume_id,
+                    result: res,
+                })
+                .await;
+        });
+    }
+
+    fn spawn_pending_scan(&mut self, ctx: &RuntimeContext<Self>) {
+        let Some(scan_job) = self.pending_scan.take() else {
+            return;
+        };
+        let sender = ctx.custom_sender();
+        let gate = self.io_gate.clone();
+        let scanner = self.scanner.clone();
+
+        tokio::spawn(async move {
+            let Some(_bg_permit) = gate
+                .acquire_background(
+                    &scan_job.parent_dir,
+                    BackgroundWorkKind::Scan,
+                    &scan_job.cancel,
+                )
+                .await
+            else {
+                return;
+            };
+            if scan_job.cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            let dir = scan_job.parent_dir.clone();
+            let cancel_tok = scan_job.cancel.clone();
+            let res =
+                tokio::task::spawn_blocking(move || scanner.scan_siblings(&dir, &cancel_tok)).await;
+
+            match res {
+                Ok(Ok(files)) => {
+                    let _ = sender
+                        .send(ViewerCustomMsg::DirectoryScanCompleted {
+                            collection_epoch: scan_job.collection_epoch,
+                            anchor_item_id: scan_job.anchor_item_id,
+                            anchor_path: scan_job.anchor_path,
+                            anchor_display: scan_job.anchor_display,
+                            result: Ok(files),
+                        })
+                        .await;
+                }
+                Ok(Err(ScanError::Cancelled)) => {}
+                Ok(Err(ScanError::Io(e))) => {
+                    let _ = sender
+                        .send(ViewerCustomMsg::DirectoryScanCompleted {
+                            collection_epoch: scan_job.collection_epoch,
+                            anchor_item_id: scan_job.anchor_item_id,
+                            anchor_path: scan_job.anchor_path,
+                            anchor_display: scan_job.anchor_display,
+                            result: Err(e.to_string()),
+                        })
+                        .await;
+                }
+                Err(e) => {
+                    let _ = sender
+                        .send(ViewerCustomMsg::DirectoryScanCompleted {
+                            collection_epoch: scan_job.collection_epoch,
+                            anchor_item_id: scan_job.anchor_item_id,
+                            anchor_path: scan_job.anchor_path,
+                            anchor_display: scan_job.anchor_display,
+                            result: Err(format!("scan worker panicked: {e}")),
+                        })
+                        .await;
+                }
+            }
+        });
+    }
+
+    /// Snapshot source backed by the decoded frame shared with the renderer.
+    fn spawn_pending_plugin_job(&mut self, ctx: &RuntimeContext<Self>) {
+        let Some(pending) = self.pending_plugin_job.take() else {
+            return;
+        };
+        let panel_unique_id = pending
+            .request
+            .panel_id
+            .as_deref()
+            .map(|pid| plugin_contrib_id(&pending.request.plugin_id, pid));
         let Some(frame) = self.frames.latest() else {
-            self.fail_region_job("image content is not ready", true);
+            self.fail_plugin_job(
+                panel_unique_id.as_deref(),
+                pending.request.target_region_id.as_deref(),
+                "image content is not ready",
+                true,
+            );
             return;
         };
         if frame.content_generation != pending.content_generation
             || frame.content_generation != self.state.content_generation
         {
-            self.fail_region_job("image changed before the region snapshot was taken", true);
+            self.fail_plugin_job(
+                panel_unique_id.as_deref(),
+                pending.request.target_region_id.as_deref(),
+                "image changed before the plugin action started",
+                true,
+            );
             return;
         }
-        let width = frame.image.width;
-        let height = frame.image.height;
-        let rgba8 = frame.image.rgba8.clone();
-        let pyramid = frame.image.pyramid.as_ref().map(|levels| {
-            levels
-                .iter()
-                .map(|level| (level.width, level.height, level.rgba8.clone()))
-                .collect::<Vec<_>>()
+        let snapshot_source = pending.request.region.as_ref().map(|_| {
+            let width = frame.image.width;
+            let height = frame.image.height;
+            let rgba8 = frame.image.rgba8.clone();
+            let pyramid = frame.image.pyramid.as_ref().map(|levels| {
+                levels
+                    .iter()
+                    .map(|level| (level.width, level.height, level.rgba8.clone()))
+                    .collect::<Vec<_>>()
+            });
+            plugin_host::FrameSnapshotSource::new(width, height, rgba8, pyramid)
         });
         let snapshot_root = self.plugin_snapshot_root.clone();
         let repaint = self.repaint_hook.clone();
         let sender = ctx.custom_sender();
         let mut host = PluginHost::new(snapshot_root);
-        // Discovery is cached per-process inside the worker; the core already validated the
-        // catalog before queueing, so a fresh lazy discovery here is cheap and manifest-only.
-        host.ensure_discovered(false, None);
-        host.set_limits(
-            MAX_SNAPSHOT_BYTES,
-            std::time::Duration::from_secs(u64::from(self.config.region.job_timeout_s)),
-        );
-        let source = plugin_host::FrameSnapshotSource::new(width, height, rgba8, pyramid);
-        let started = host.start_region_job(
+        let profile = if cfg!(debug_assertions) {
+            Some("dev")
+        } else {
+            None
+        };
+        host.ensure_discovered(false, profile);
+        host.set_limits(MAX_SNAPSHOT_BYTES, std::time::Duration::from_secs(120));
+        let started = host.start_action_job(
             &pending.request,
             &pending.materials,
-            &source,
+            snapshot_source
+                .as_ref()
+                .map(|s| s as &dyn plugin_host::RegionSnapshotSource),
+            pending.source_file_path.as_deref(),
             pending.content_generation,
         );
         if let Err(err) = started {
-            self.fail_region_job(&err, true);
+            self.fail_plugin_job(
+                panel_unique_id.as_deref(),
+                pending.request.target_region_id.as_deref(),
+                &err,
+                true,
+            );
             return;
         }
         self.plugin_tick_inflight = true;
-        // One task per job: awaits the plugin's own event stream (progress + terminal) and
-        // forwards each tick to the core. Idle frames do no work and no timer exists.
         tokio::spawn(async move {
             loop {
                 match host.tick() {
@@ -2650,142 +3067,230 @@ impl ViewerCore {
         });
     }
 
-    fn fail_region_job(&mut self, message: &str, reset_tool: bool) {
+    fn fail_plugin_job(
+        &mut self,
+        panel_unique_id: Option<&str>,
+        region_id: Option<&str>,
+        message: &str,
+        reset_tool: bool,
+    ) {
         self.plugin_tick_inflight = false;
-        let status = RegionJobStatus::Failed {
-            code: "region_unavailable".to_owned(),
+        let status = PluginJobStatus::Failed {
+            code: "plugin_unavailable".to_owned(),
             message: message.to_owned(),
         };
-        self.state.region_job = Some(status.clone());
-        if let Some(sel) = self.state.selected_region_id.clone() {
-            self.sync_region_entry_outcome(&sel, &status, None, Some(message));
-        }
-        self.state.region_tool = if reset_tool {
-            RegionToolState::Inactive
-        } else {
-            RegionToolState::Error {
-                message: message.to_owned(),
+        self.state.active_plugin_job = Some(status.clone());
+        if let Some(puid) = panel_unique_id {
+            if let Some(panel) = self.state.plugin_panels.get_mut(puid) {
+                panel.active_job = Some(status.clone());
             }
-        };
+            self.sync_panel_region_outcome(Some(puid), region_id, &status, None, Some(message));
+            self.state.region_tool = if reset_tool {
+                RegionToolState::Inactive
+            } else {
+                RegionToolState::Error {
+                    panel_unique_id: puid.to_owned(),
+                    message: message.to_owned(),
+                }
+            };
+        } else {
+            self.state.region_tool = RegionToolState::Inactive;
+        }
         self.state.revision += 1;
     }
 
-    /// Apply a plugin tick: update progress/status, project results, discard stale jobs.
+    /// Apply a plugin tick: update progress/status, project action outputs, discard stale jobs.
     fn apply_plugin_tick(&mut self, tick: PluginTick, ctx: &RuntimeContext<Self>) {
         match tick {
-            PluginTick::Progress { job_id, progress } => {
-                self.state.region_job = Some(RegionJobStatus::Running {
+            PluginTick::Progress {
+                job_id,
+                plugin_id,
+                panel_unique_id,
+                progress,
+            } => {
+                let status = PluginJobStatus::Running {
                     stage: progress.stage,
                     message: progress.message,
                     percent: Some(progress.percent),
-                });
-                self.state.region_tool = RegionToolState::Pending {
-                    tool: self.state.region_tool_kind,
-                    job_id: job_id.clone(),
                 };
+                self.state.active_plugin_job = Some(status.clone());
+                if let Some(puid) = panel_unique_id.as_deref() {
+                    if let Some(panel) = self.state.plugin_panels.get_mut(puid) {
+                        panel.active_job = Some(status.clone());
+                    }
+                    if matches!(
+                        self.state.region_tool,
+                        RegionToolState::Pending { .. } | RegionToolState::Armed { .. }
+                    ) {
+                        self.state.region_tool = RegionToolState::Pending {
+                            panel_unique_id: puid.to_owned(),
+                            job_id: job_id.clone(),
+                        };
+                    }
+                }
                 self.state.revision += 1;
-                ctx.emit_event(ViewerEvent::RegionJobUpdated {
+                ctx.emit_event(ViewerEvent::PluginJobUpdated {
                     revision: self.state.revision,
                     job_id,
-                    status: self
-                        .state
-                        .region_job
-                        .clone()
-                        .unwrap_or(RegionJobStatus::Queued),
+                    plugin_id,
+                    status,
                 });
             }
             PluginTick::Finished {
                 job_id,
+                plugin_id,
+                action_id: _,
+                panel_id,
+                panel_unique_id,
                 region_id,
-                operation,
                 preview,
                 generation,
                 content_generation,
                 outcome,
             } => {
                 self.plugin_tick_inflight = false;
-                // Discard superseded jobs and results captured from a previous image.
                 if content_generation != self.state.content_generation
                     || generation < self.plugins.latest_generation()
                 {
                     return;
                 }
                 let status = match outcome {
-                    plugin_host::JobOutcome::Result(result) => {
-                        let projected = self.plugins.project(&job_id, &region_id, &result);
-                        self.state.region_result = Some(projected.clone());
-                        self.state.region_tool = RegionToolState::ShowingResult {
-                            job_id: job_id.clone(),
-                        };
-                        self.sync_region_entry_outcome(
-                            &region_id,
-                            &RegionJobStatus::Done,
-                            Some(&projected),
-                            None,
+                    plugin_host::JobOutcome::ActionResult(result) => {
+                        self.apply_plugin_action_result(
+                            &job_id,
+                            &plugin_id,
+                            panel_id.as_deref(),
+                            panel_unique_id.as_deref(),
+                            region_id.as_deref(),
+                            *result,
                         );
-                        RegionJobStatus::Done
+                        self.spawn_pending_decode(ctx);
+                        self.spawn_pending_scan(ctx);
+                        PluginJobStatus::Done
                     }
                     plugin_host::JobOutcome::Failed { code, message } => {
-                        self.state.region_tool = RegionToolState::Error {
-                            message: message.clone(),
-                        };
-                        let status = RegionJobStatus::Failed {
+                        let status = PluginJobStatus::Failed {
                             code,
                             message: message.clone(),
                         };
-                        self.sync_region_entry_outcome(&region_id, &status, None, Some(&message));
+                        if let Some(puid) = panel_unique_id.as_deref() {
+                            if let Some(panel) = self.state.plugin_panels.get_mut(puid) {
+                                panel.active_job = Some(status.clone());
+                            }
+                            self.sync_panel_region_outcome(
+                                Some(puid),
+                                region_id.as_deref(),
+                                &status,
+                                None,
+                                Some(&message),
+                            );
+                            if region_id.is_some() {
+                                self.state.region_tool = RegionToolState::Error {
+                                    panel_unique_id: puid.to_owned(),
+                                    message: message.clone(),
+                                };
+                            }
+                        }
                         status
                     }
                     plugin_host::JobOutcome::Cancelled => {
-                        self.state.region_tool = RegionToolState::Inactive;
-                        self.sync_region_entry_outcome(
-                            &region_id,
-                            &RegionJobStatus::Cancelled,
-                            None,
-                            None,
-                        );
-                        RegionJobStatus::Cancelled
+                        if region_id.is_some() {
+                            self.state.region_tool = RegionToolState::Inactive;
+                        }
+                        if let Some(puid) = panel_unique_id.as_deref() {
+                            if let Some(panel) = self.state.plugin_panels.get_mut(puid) {
+                                panel.active_job = Some(PluginJobStatus::Cancelled);
+                            }
+                            self.sync_panel_region_outcome(
+                                Some(puid),
+                                region_id.as_deref(),
+                                &PluginJobStatus::Cancelled,
+                                None,
+                                None,
+                            );
+                        }
+                        PluginJobStatus::Cancelled
                     }
                 };
-                if preview && let RegionJobStatus::Done = status {
-                    // Preview results are shown but never treated as committed output.
+                if preview && let PluginJobStatus::Done = status {
                     self.state.revision += 1;
                     return;
                 }
-                let _ = operation;
-                self.state.region_job = Some(status.clone());
+                self.state.active_plugin_job = Some(status.clone());
                 self.state.revision += 1;
-                ctx.emit_event(ViewerEvent::RegionJobUpdated {
+                ctx.emit_event(ViewerEvent::PluginJobUpdated {
                     revision: self.state.revision,
                     job_id,
+                    plugin_id,
                     status,
                 });
             }
         }
     }
 
-    /// Explicit, cancellable plugin job for CLI/MCP callers: runs synchronously through the
-    /// shared `PluginHost` on a blocking thread and returns the projected result.
-    pub fn run_region_job_blocking(
+    /// Explicit, cancellable plugin action for CLI/headless/MCP callers: runs synchronously
+    /// through the shared `PluginHost` and updates `ViewerState` identically to the GUI path.
+    pub fn run_plugin_action_blocking(
         &mut self,
-        request: &RegionJobRequest,
-        snapshot: &dyn plugin_host::RegionSnapshotSource,
-    ) -> Result<viewer_protocol::ViewerRegionResult, String> {
-        let mut clean = request.sanitized();
-        if !clean.preview {
-            let _ = self.ensure_region_entry_for_request(&mut clean);
-        }
-        let materials = viewer_protocol::plugin::RegionJobMaterials {
-            request: clean.clone(),
-            document_id: self.state.current_path.clone().unwrap_or_default(),
-            page_index: self.state.current_index.unwrap_or(0),
-            orientation_applied: true,
-            virtual_entry: self.current_entry_is_virtual(),
+        request: &ViewerPluginActionRequest,
+        snapshot: Option<&dyn plugin_host::RegionSnapshotSource>,
+    ) -> Result<fw_protocol::plugin::PluginActionResult, String> {
+        let profile = if cfg!(debug_assertions) {
+            Some("dev")
+        } else {
+            None
         };
-        let job_id = self.plugins.start_region_job(
+        self.plugins.ensure_discovered(false, profile);
+        self.state.plugin_catalog = self.plugins.catalog().cloned();
+
+        let mut clean = request.sanitized();
+        if let Some(pending) = self.pending_plugin_job.take()
+            && clean.target_region_id.is_none()
+            && pending.request.plugin_id == clean.plugin_id
+            && pending.request.panel_id == clean.panel_id
+        {
+            clean.target_region_id = pending.request.target_region_id;
+        }
+        let panel_ids = self.resolve_panel_ids_for_request(&clean);
+        if let Some((ref pid, ref puid)) = panel_ids {
+            if clean.panel_id.is_none() {
+                clean.panel_id = Some(pid.clone());
+            }
+            if !clean.preview && clean.region.is_some() {
+                let plugin_id = clean.plugin_id.clone();
+                let _ = self.ensure_panel_region_entry(puid, &plugin_id, pid, &mut clean);
+            } else {
+                let panel = self.ensure_panel_state_mut(puid, &clean.plugin_id, pid);
+                panel.active_job = Some(PluginJobStatus::Queued);
+            }
+            self.state.active_region_panel_id = Some(puid.clone());
+        }
+
+        let document_id = self.state.current_path.clone().unwrap_or_default();
+        let title = std::path::Path::new(&document_id)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::to_owned);
+        let img_info = self.state.image_info.clone();
+        let virtual_entry = self.current_entry_is_virtual();
+        let source_file_path = self.current_source_file_path();
+        let materials = viewer_protocol::plugin::PluginActionMaterials {
+            request: clean.clone(),
+            document_id,
+            title,
+            format: img_info.as_ref().map(|i| i.format.clone()),
+            width: img_info.as_ref().map(|i| i.width),
+            height: img_info.as_ref().map(|i| i.height),
+            page_index: self.state.current_index.unwrap_or(0),
+            page_count: self.entries.len(),
+            orientation_applied: true,
+            virtual_entry,
+        };
+        let job_id = self.plugins.start_action_job(
             &clean,
             &materials,
             snapshot,
+            source_file_path.as_deref(),
             self.state.content_generation,
         )?;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
@@ -2794,63 +3299,99 @@ impl ViewerCore {
                 Some(PluginTick::Progress { .. }) => continue,
                 Some(PluginTick::Finished {
                     job_id,
+                    plugin_id,
+                    panel_id,
+                    panel_unique_id,
                     region_id,
                     outcome,
                     ..
                 }) => {
-                    // Mirror the async path so CLI/headless callers observe the same
-                    // `ViewerState` the GUI would (result + terminal status).
                     let status = match outcome {
-                        plugin_host::JobOutcome::Result(result) => {
-                            let projected = self.plugins.project(&job_id, &region_id, &result);
-                            self.state.region_result = Some(projected.clone());
-                            self.state.region_tool = RegionToolState::ShowingResult {
-                                job_id: job_id.clone(),
-                            };
-                            self.state.region_job = Some(RegionJobStatus::Done);
-                            self.sync_region_entry_outcome(
-                                &region_id,
-                                &RegionJobStatus::Done,
-                                Some(&projected),
-                                None,
+                        plugin_host::JobOutcome::ActionResult(result) => {
+                            let res = *result;
+                            self.apply_plugin_action_result(
+                                &job_id,
+                                &plugin_id,
+                                panel_id.as_deref(),
+                                panel_unique_id.as_deref(),
+                                region_id.as_deref(),
+                                res.clone(),
                             );
+                            if let Some(job) = self.pending_decode.take() {
+                                let budget = self.decode_budget();
+                                let decoded = decode_image_with_budget(
+                                    &job.path,
+                                    &budget,
+                                    self.config.decode.auto_orient_exif,
+                                );
+                                let _ = self.apply_decode_outcome(
+                                    job.job_id,
+                                    job.item_id,
+                                    job.display_path,
+                                    0.0,
+                                    decoded,
+                                );
+                            }
+                            self.state.active_plugin_job = Some(PluginJobStatus::Done);
                             self.state.revision += 1;
-                            return Ok(projected);
+                            return Ok(res);
                         }
                         plugin_host::JobOutcome::Failed { code, message } => {
-                            self.state.region_tool = RegionToolState::Error {
+                            let st = PluginJobStatus::Failed {
+                                code,
                                 message: message.clone(),
                             };
-                            let st = RegionJobStatus::Failed {
-                                code: code.clone(),
-                                message: message.clone(),
-                            };
-                            self.sync_region_entry_outcome(&region_id, &st, None, Some(&message));
+                            if let Some(puid) = panel_unique_id.as_deref() {
+                                if let Some(panel) = self.state.plugin_panels.get_mut(puid) {
+                                    panel.active_job = Some(st.clone());
+                                }
+                                self.sync_panel_region_outcome(
+                                    Some(puid),
+                                    region_id.as_deref(),
+                                    &st,
+                                    None,
+                                    Some(&message),
+                                );
+                                if region_id.is_some() {
+                                    self.state.region_tool = RegionToolState::Error {
+                                        panel_unique_id: puid.to_owned(),
+                                        message: message.clone(),
+                                    };
+                                }
+                            }
                             st
                         }
                         plugin_host::JobOutcome::Cancelled => {
-                            self.state.region_tool = RegionToolState::Inactive;
-                            self.sync_region_entry_outcome(
-                                &region_id,
-                                &RegionJobStatus::Cancelled,
-                                None,
-                                None,
-                            );
-                            RegionJobStatus::Cancelled
+                            if region_id.is_some() {
+                                self.state.region_tool = RegionToolState::Inactive;
+                            }
+                            if let Some(puid) = panel_unique_id.as_deref() {
+                                if let Some(panel) = self.state.plugin_panels.get_mut(puid) {
+                                    panel.active_job = Some(PluginJobStatus::Cancelled);
+                                }
+                                self.sync_panel_region_outcome(
+                                    Some(puid),
+                                    region_id.as_deref(),
+                                    &PluginJobStatus::Cancelled,
+                                    None,
+                                    None,
+                                );
+                            }
+                            PluginJobStatus::Cancelled
                         }
                     };
                     let err = match &status {
-                        RegionJobStatus::Failed { code, message } => format!("{code}: {message}"),
+                        PluginJobStatus::Failed { code, message } => format!("{code}: {message}"),
                         _ => "cancelled".to_owned(),
                     };
-                    self.state.region_job = Some(status);
+                    self.state.active_plugin_job = Some(status);
                     self.state.revision += 1;
                     return Err(err);
                 }
                 None => std::thread::sleep(std::time::Duration::from_millis(10)),
             }
         }
-        Err(format!("region job {job_id} timed out"))
+        Err(format!("plugin job {job_id} timed out"))
     }
 
     pub fn plugin_host(&self) -> &PluginHost {
@@ -3272,9 +3813,10 @@ mod tests {
     }
 
     #[test]
-    fn changing_region_languages_cancels_the_in_flight_job() {
+    fn changing_invalidating_plugin_param_cancels_the_in_flight_job() {
+        use std::collections::BTreeMap;
         let tmp = std::env::temp_dir().join(format!(
-            "photon-region-lang-{}-{:?}",
+            "photon-plugin-cancel-opts-{}-{:?}",
             std::process::id(),
             std::thread::current().id()
         ));
@@ -3291,145 +3833,198 @@ mod tests {
         ));
         assert!(open.ok);
 
-        let queue = |core: &mut ViewerCore, id: &str| {
-            let request = RegionJobRequest {
-                operation: viewer_protocol::ViewerRegionOperation::Translate,
-                plugin_id: None,
-                params: Default::default(),
-                x: 0.1,
-                y: 0.1,
-                width: 0.5,
-                height: 0.5,
-                layout: "single".to_owned(),
-                canvas_x: 0.0,
-                canvas_y: 0.0,
-                canvas_width: 50.0,
-                canvas_height: 50.0,
-                preview: false,
-                target_region_id: None,
+        with_fixture_plugin_dirs(|| {
+            let xdg_dir = tmp.join("xdg_data");
+            let prev_xdg = std::env::var_os("XDG_DATA_HOME");
+            unsafe { std::env::set_var("XDG_DATA_HOME", &xdg_dir) };
+
+            let queue = |core: &mut ViewerCore, id: &str| {
+                let mut params = BTreeMap::new();
+                params.insert("mode".to_owned(), serde_json::json!("translate"));
+                let request = ViewerPluginActionRequest {
+                    plugin_id: "photon.ocr-translate".to_owned(),
+                    action_id: "run_ocr_translate".to_owned(),
+                    hook: Some(fw_protocol::plugin::HOOK_IMAGE_REGION_ACTION.to_owned()),
+                    panel_id: Some("ocr_translate".to_owned()),
+                    params,
+                    region: Some(viewer_protocol::ViewerRegionSelection {
+                        x: 0.1,
+                        y: 0.1,
+                        width: 0.5,
+                        height: 0.5,
+                        layout: "single".to_owned(),
+                        canvas_x: 0.0,
+                        canvas_y: 0.0,
+                        canvas_width: 50.0,
+                        canvas_height: 50.0,
+                    }),
+                    target_region_id: None,
+                    preview: false,
+                };
+                let resp = core.dispatch(Envelope::new(
+                    id,
+                    ClientKind::Cli,
+                    ViewerCommand::InvokePluginAction { request },
+                ));
+                assert!(resp.ok, "queued: {:?}", resp.error);
             };
-            let resp = core.dispatch(Envelope::new(
-                id,
+
+            // Overlay-only parameter change (invalidates_active_job: false) keeps the job alive.
+            queue(&mut core, "queue-1");
+            let mut overlay_only = BTreeMap::new();
+            overlay_only.insert("show_ocr_overlay".to_owned(), serde_json::json!(false));
+            let toggles = core.dispatch(Envelope::new(
+                "toggles",
                 ClientKind::Cli,
-                ViewerCommand::RunRegionJob { request },
+                ViewerCommand::SetPluginParams {
+                    plugin_id: "photon.ocr-translate".to_owned(),
+                    params: overlay_only,
+                    cancel_active: false,
+                },
             ));
-            assert!(resp.ok, "queued: {:?}", resp.error);
-        };
+            assert!(toggles.ok);
+            assert_ne!(
+                toggles.message.as_deref(),
+                Some("plugin-params-applied-job-cancelled"),
+                "overlay-only param changes must keep the queued job"
+            );
+            assert!(core.pending_plugin_job.is_some());
 
-        // Overlay-only change keeps the queued job alive.
-        queue(&mut core, "queue-1");
-        let toggles = core.dispatch(Envelope::new(
-            "toggles",
-            ClientKind::Cli,
-            ViewerCommand::SetRegionOptions {
-                config: Some(ViewerConfig::default().region),
-            },
-        ));
-        assert!(toggles.ok);
-        assert_ne!(
-            toggles.message.as_deref(),
-            Some("region-options-applied-job-cancelled"),
-            "overlay-only changes must keep the queued job"
-        );
-        assert!(core.pending_region_job.is_some());
+            // Changing `target_language` (`invalidates_active_job: true`) cancels the queued job.
+            let mut lang_change = BTreeMap::new();
+            lang_change.insert("target_language".to_owned(), serde_json::json!("ja"));
+            let changed = core.dispatch(Envelope::new(
+                "lang",
+                ClientKind::Cli,
+                ViewerCommand::SetPluginParams {
+                    plugin_id: "photon.ocr-translate".to_owned(),
+                    params: lang_change,
+                    cancel_active: false,
+                },
+            ));
+            assert!(changed.ok);
+            assert_eq!(
+                changed.message.as_deref(),
+                Some("plugin-params-applied-job-cancelled")
+            );
+            assert!(core.pending_plugin_job.is_none());
+            assert!(matches!(
+                core.state().active_plugin_job,
+                Some(PluginJobStatus::Cancelled)
+            ));
+            assert!(core.state().region_tool.is_inactive());
 
-        // Target language change invalidates the prompt → cancel the queued job.
-        let mut vi = ViewerConfig::default().region;
-        vi.target_language = if vi.target_language == "vi" {
-            "ja".to_owned()
-        } else {
-            "vi".to_owned()
-        };
-        let changed = core.dispatch(Envelope::new(
-            "lang",
-            ClientKind::Cli,
-            ViewerCommand::SetRegionOptions { config: Some(vi) },
-        ));
-        assert!(changed.ok);
-        assert_eq!(
-            changed.message.as_deref(),
-            Some("region-options-applied-job-cancelled")
-        );
-        assert!(core.pending_region_job.is_none());
-        assert!(matches!(
-            core.state().region_job,
-            Some(RegionJobStatus::Cancelled)
-        ));
-        assert!(core.state().region_tool.is_inactive());
+            match prev_xdg {
+                Some(v) => unsafe { std::env::set_var("XDG_DATA_HOME", v) },
+                None => unsafe { std::env::remove_var("XDG_DATA_HOME") },
+            }
+        });
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
-    fn region_job_journal_entry_hashes_descriptors_only() {
-        let request = RegionJobRequest {
-            operation: viewer_protocol::ViewerRegionOperation::Ocr,
-            plugin_id: Some("org.photon.fixture.ocr-translate".to_owned()),
+    fn plugin_action_journal_entry_hashes_descriptors_only() {
+        let request = ViewerPluginActionRequest {
+            plugin_id: "photon.ocr-translate".to_owned(),
+            action_id: "run_ocr_translate".to_owned(),
+            hook: Some(fw_protocol::plugin::HOOK_IMAGE_REGION_ACTION.to_owned()),
+            panel_id: Some("ocr_translate".to_owned()),
             params: Default::default(),
-            x: 0.1,
-            y: 0.2,
-            width: 0.3,
-            height: 0.4,
-            layout: "single".to_owned(),
-            canvas_x: 10.0,
-            canvas_y: 20.0,
-            canvas_width: 30.0,
-            canvas_height: 40.0,
-            preview: false,
+            region: Some(viewer_protocol::ViewerRegionSelection {
+                x: 0.1,
+                y: 0.2,
+                width: 0.3,
+                height: 0.4,
+                layout: "single".to_owned(),
+                canvas_x: 10.0,
+                canvas_y: 20.0,
+                canvas_width: 30.0,
+                canvas_height: 40.0,
+            }),
             target_region_id: None,
+            preview: false,
         };
-        let a = viewer_protocol::plugin::RegionJobJournalEntry::from_request(
-            &request, "page.png", 0, 1, false,
+        let a = viewer_protocol::plugin::PluginActionJournalEntry::from_request(
+            &request,
+            fw_protocol::plugin::HOOK_IMAGE_REGION_ACTION,
+            "page.png",
+            0,
+            1,
+            false,
         );
-        let b = viewer_protocol::plugin::RegionJobJournalEntry::from_request(
-            &request, "page.png", 0, 1, false,
+        let b = viewer_protocol::plugin::PluginActionJournalEntry::from_request(
+            &request,
+            fw_protocol::plugin::HOOK_IMAGE_REGION_ACTION,
+            "page.png",
+            0,
+            1,
+            false,
         );
         assert_eq!(a.checksum(), b.checksum());
-        // Canvas (display) points never feed the journal checksum: only source descriptors do.
         let mut moved_canvas = request.clone();
-        moved_canvas.canvas_x = 999.0;
+        moved_canvas.region.as_mut().unwrap().canvas_x = 999.0;
         assert_eq!(
             a.checksum(),
-            viewer_protocol::plugin::RegionJobJournalEntry::from_request(
+            viewer_protocol::plugin::PluginActionJournalEntry::from_request(
                 &moved_canvas,
+                fw_protocol::plugin::HOOK_IMAGE_REGION_ACTION,
                 "page.png",
                 0,
                 1,
-                false
+                false,
             )
             .checksum()
         );
-        // A different page or rectangle must change the checksum.
-        let other_page = viewer_protocol::plugin::RegionJobJournalEntry::from_request(
-            &request, "page.png", 1, 1, false,
+        let other_page = viewer_protocol::plugin::PluginActionJournalEntry::from_request(
+            &request,
+            fw_protocol::plugin::HOOK_IMAGE_REGION_ACTION,
+            "page.png",
+            1,
+            1,
+            false,
         );
         assert_ne!(a.checksum(), other_page.checksum());
         let mut moved = request.clone();
-        moved.x = 0.15;
+        moved.region.as_mut().unwrap().x = 0.15;
         assert_ne!(
             a.checksum(),
-            viewer_protocol::plugin::RegionJobJournalEntry::from_request(
-                &moved, "page.png", 0, 1, false
+            viewer_protocol::plugin::PluginActionJournalEntry::from_request(
+                &moved,
+                fw_protocol::plugin::HOOK_IMAGE_REGION_ACTION,
+                "page.png",
+                0,
+                1,
+                false,
             )
             .checksum()
         );
-        // The serialized entry never carries a filesystem path for the pixels.
         let json = serde_json::to_string(&a).unwrap();
         assert!(!json.contains("plugins/"));
         assert!(json.contains("\"source_rect\""));
     }
 
     #[test]
-    fn plugin_and_region_commands_are_not_replayable() {
+    fn plugin_commands_replayability_respects_boundaries() {
         use fw_protocol::ProtocolCommand;
         assert!(!ViewerCommand::PluginList { refresh: false }.is_replayable());
         assert!(
-            !ViewerCommand::CancelRegionJob { job_id: None }.is_replayable(),
+            !ViewerCommand::CancelPluginJob {
+                job_id: None,
+                plugin_id: None,
+            }
+            .is_replayable(),
             "cancelling a job touches the plugin process"
         );
-        assert!(ViewerCommand::ClearRegionResult.is_replayable());
         assert!(
-            ViewerCommand::SetRegionTool {
-                tool: Some(viewer_protocol::RegionToolKind::Ocr)
+            ViewerCommand::ClearPluginPanelResults {
+                panel_unique_id: "plugin:photon.ocr-translate:ocr_translate".to_owned(),
+            }
+            .is_replayable()
+        );
+        assert!(
+            ViewerCommand::SetPluginPanelTool {
+                panel_unique_id: "plugin:photon.ocr-translate:ocr_translate".to_owned(),
+                pointer_mode: false,
             }
             .is_replayable()
         );
@@ -3470,7 +4065,7 @@ mod tests {
     }
 
     #[test]
-    fn headless_region_run_mirrors_gui_state_and_reports_checksum() {
+    fn headless_plugin_action_mirrors_gui_state_and_reports_checksum() {
         let tmp = std::env::temp_dir().join(format!(
             "photon-region-headless-{}-{:?}",
             std::process::id(),
@@ -3496,26 +4091,33 @@ mod tests {
                 ViewerCommand::PluginList { refresh: false },
             ));
             assert!(list.ok);
-            let request = RegionJobRequest {
-                operation: viewer_protocol::ViewerRegionOperation::OcrTranslate,
-                plugin_id: None,
-                params: Default::default(),
-                x: 0.1,
-                y: 0.1,
-                width: 0.5,
-                height: 0.5,
-                layout: "single".to_owned(),
-                canvas_x: 0.0,
-                canvas_y: 0.0,
-                canvas_width: 100.0,
-                canvas_height: 100.0,
-                preview: false,
+            let request = ViewerPluginActionRequest {
+                plugin_id: "photon.ocr-translate".to_owned(),
+                action_id: "run_ocr_translate".to_owned(),
+                hook: Some(fw_protocol::plugin::HOOK_IMAGE_REGION_ACTION.to_owned()),
+                panel_id: Some("ocr_translate".to_owned()),
+                params: std::collections::BTreeMap::from([(
+                    "mode".to_owned(),
+                    serde_json::json!("translate"),
+                )]),
+                region: Some(viewer_protocol::ViewerRegionSelection {
+                    x: 0.1,
+                    y: 0.1,
+                    width: 0.5,
+                    height: 0.5,
+                    layout: "single".to_owned(),
+                    canvas_x: 0.0,
+                    canvas_y: 0.0,
+                    canvas_width: 100.0,
+                    canvas_height: 100.0,
+                }),
                 target_region_id: None,
+                preview: false,
             };
             let run = core.apply_sync_for_replay(Envelope::new(
                 "run",
                 ClientKind::Cli,
-                ViewerCommand::RunRegionJob {
+                ViewerCommand::InvokePluginAction {
                     request: request.clone(),
                 },
             ));
@@ -3529,31 +4131,31 @@ mod tests {
                 None,
             );
             let result = core
-                .run_region_job_blocking(&request, &source)
-                .expect("region job");
+                .run_plugin_action_blocking(&request, Some(&source))
+                .expect("plugin action");
             (data, result)
         });
 
         let (data, result) = outcome;
         assert!(data["checksum"].as_str().unwrap().starts_with("fnv1a64:"));
         assert_eq!(data["journal"]["virtual_entry"], false);
-        assert_eq!(result.ocr_blocks.len(), 1);
-        assert_eq!(result.translations.len(), 1);
+        let reg = result.region_result.expect("region result");
+        assert_eq!(reg.ocr_blocks.len(), 1);
+        assert_eq!(reg.translations.len(), 1);
         assert!(matches!(
-            core.state().region_job,
-            Some(RegionJobStatus::Done)
+            core.state().active_plugin_job,
+            Some(PluginJobStatus::Done)
         ));
         assert!(matches!(
             core.state().region_tool,
             RegionToolState::ShowingResult { .. }
         ));
-        assert_eq!(
-            core.state()
-                .region_result
-                .as_ref()
-                .map(|r| r.ocr_blocks.len()),
-            Some(1)
-        );
+        let panel = core
+            .state()
+            .plugin_panels
+            .get("plugin:photon.ocr-translate:ocr_translate")
+            .expect("panel state populated");
+        assert_eq!(panel.regions.len(), 1);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -3583,47 +4185,61 @@ mod tests {
             frame.image.rgba8.clone(),
             None,
         );
+        let panel_uid = "plugin:photon.ocr-translate:ocr_translate".to_owned();
 
         with_fixture_plugin_dirs(|| {
-            let mut req1 = RegionJobRequest {
-                operation: viewer_protocol::ViewerRegionOperation::Ocr,
-                plugin_id: None,
-                params: Default::default(),
-                x: 0.05,
-                y: 0.05,
-                width: 0.3,
-                height: 0.2,
-                layout: "single".to_owned(),
-                canvas_x: 0.0,
-                canvas_y: 0.0,
-                canvas_width: 100.0,
-                canvas_height: 100.0,
-                preview: false,
+            let mut req1 = ViewerPluginActionRequest {
+                plugin_id: "photon.ocr-translate".to_owned(),
+                action_id: "run_ocr_translate".to_owned(),
+                hook: Some(fw_protocol::plugin::HOOK_IMAGE_REGION_ACTION.to_owned()),
+                panel_id: Some("ocr_translate".to_owned()),
+                params: std::collections::BTreeMap::from([(
+                    "mode".to_owned(),
+                    serde_json::json!("translate"),
+                )]),
+                region: Some(viewer_protocol::ViewerRegionSelection {
+                    x: 0.05,
+                    y: 0.05,
+                    width: 0.3,
+                    height: 0.2,
+                    layout: "single".to_owned(),
+                    canvas_x: 0.0,
+                    canvas_y: 0.0,
+                    canvas_width: 100.0,
+                    canvas_height: 100.0,
+                }),
                 target_region_id: None,
+                preview: false,
             };
-            let _ = core.run_region_job_blocking(&req1, &source).expect("r1");
-            req1.x = 0.5;
-            let _ = core.run_region_job_blocking(&req1, &source).expect("r2");
+            let _ = core
+                .run_plugin_action_blocking(&req1, Some(&source))
+                .expect("r1");
+            req1.region.as_mut().unwrap().x = 0.5;
+            let _ = core
+                .run_plugin_action_blocking(&req1, Some(&source))
+                .expect("r2");
 
-            assert_eq!(core.state().region_entries.len(), 2);
-            let id1 = core.state().region_entries[0].region_id.clone();
-            let id2 = core.state().region_entries[1].region_id.clone();
-            assert_eq!(
-                core.state().selected_region_id.as_deref(),
-                Some(id2.as_str())
-            );
+            let panel = core.state().plugin_panels.get(&panel_uid).expect("panel");
+            assert_eq!(panel.regions.len(), 2);
+            let id1 = panel.regions[0].region_id.clone();
+            let id2 = panel.regions[1].region_id.clone();
+            assert_eq!(panel.selected_region_id.as_deref(), Some(id2.as_str()));
 
             // Select region 1 cleanly
             let sel = core.dispatch(Envelope::new(
                 "sel-1",
                 ClientKind::Cli,
-                ViewerCommand::SelectRegionEntry {
+                ViewerCommand::SelectPluginRegion {
+                    panel_unique_id: panel_uid.clone(),
                     region_id: id1.clone(),
                 },
             ));
             assert!(sel.ok);
             assert_eq!(
-                core.state().selected_region_id.as_deref(),
+                core.state()
+                    .plugin_panels
+                    .get(&panel_uid)
+                    .and_then(|p| p.selected_region_id.as_deref()),
                 Some(id1.as_str())
             );
 
@@ -3631,22 +4247,23 @@ mod tests {
             core.dispatch(Envelope::new(
                 "eye-1",
                 ClientKind::Cli,
-                ViewerCommand::ToggleRegionEntryVisibility {
+                ViewerCommand::TogglePluginRegionVisibility {
+                    panel_unique_id: panel_uid.clone(),
                     region_id: id1.clone(),
                 },
             ));
-            assert!(!core.state().region_entries[0].visible);
+            assert!(!core.state().plugin_panels[&panel_uid].regions[0].visible);
 
             // Retry region 1 in-place
             let mut retry_req = req1.clone();
             retry_req.target_region_id = Some(id1.clone());
-            retry_req.operation = viewer_protocol::ViewerRegionOperation::OcrTranslate;
             let _ = core
-                .run_region_job_blocking(&retry_req, &source)
+                .run_plugin_action_blocking(&retry_req, Some(&source))
                 .expect("retry r1");
-            assert_eq!(core.state().region_entries.len(), 2);
+            let panel_after = &core.state().plugin_panels[&panel_uid];
+            assert_eq!(panel_after.regions.len(), 2);
             assert_eq!(
-                core.state().selected_region_id.as_deref(),
+                panel_after.selected_region_id.as_deref(),
                 Some(id1.as_str())
             );
 
@@ -3654,11 +4271,15 @@ mod tests {
             core.dispatch(Envelope::new(
                 "rm-1",
                 ClientKind::Cli,
-                ViewerCommand::RemoveRegionEntry { region_id: id1 },
+                ViewerCommand::RemovePluginRegion {
+                    panel_unique_id: panel_uid.clone(),
+                    region_id: id1,
+                },
             ));
-            assert_eq!(core.state().region_entries.len(), 1);
+            let panel_final = &core.state().plugin_panels[&panel_uid];
+            assert_eq!(panel_final.regions.len(), 1);
             assert_eq!(
-                core.state().selected_region_id.as_deref(),
+                panel_final.selected_region_id.as_deref(),
                 Some(id2.as_str())
             );
         });

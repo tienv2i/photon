@@ -7,8 +7,9 @@ use comp_dir_scan::browser::{ThumbSize, step_thumb_size};
 use comp_egui_kit::{
     Icon, MenubarItemSpec, PopupMenuEntry, PopupMenuItem, PopupMenuOptions, SegmentOption,
     ThemeMode, ToolbarEntry, ToolbarSlot, active_palette, build_toolbar_slots,
-    distribute_spring_width, measure_fixed_slots_width, menubar_row, popup_menu_with_options,
-    resolve_overflow_with_priority, toolbar_icon_button, toolbar_separator_sized,
+    distribute_spring_width_with_gap, measure_fixed_slots_width, menubar_row,
+    popup_menu_with_options, resolve_overflow_with_priority, toolbar_icon_button,
+    toolbar_separator_sized,
 };
 use comp_egui_viewport::{SemanticCollector, ViewportSemanticNode};
 use egui::{
@@ -271,7 +272,7 @@ fn render_top_bar_inner(
         let first_sep_w = if slots.is_empty() && !has_overflow {
             0.0
         } else {
-            TOOLBAR_SEP_W + TOOLBAR_GAP * 2.0
+            TOOLBAR_SEP_W + TOOLBAR_GAP
         };
         let fixed_w = first_sep_w
             + measure_fixed_slots_width(
@@ -281,7 +282,13 @@ fn render_top_bar_inner(
                 TOOLBAR_GAP,
                 TOOLBAR_SEP_W,
             );
-        let spring_w = distribute_spring_width(remaining_w, fixed_w, &slots);
+        let spring_w = distribute_spring_width_with_gap(
+            remaining_w,
+            fixed_w,
+            TOOLBAR_GAP,
+            &slots,
+            has_overflow,
+        );
 
         ui.spacing_mut().item_spacing.x = TOOLBAR_GAP;
         let mut need_sep = false;
@@ -322,7 +329,9 @@ fn render_top_bar_inner(
         }
 
         if !overflow_actions.is_empty() {
-            toolbar_separator_sized(ui, TOOLBAR_SEP_W, TOOLBAR_SEP_H);
+            if !drew_initial_sep || need_sep {
+                toolbar_separator_sized(ui, TOOLBAR_SEP_W, TOOLBAR_SEP_H);
+            }
             let ov_r = toolbar_icon_button(
                 ui,
                 Icon::MoreHorizontal,

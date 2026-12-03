@@ -11,17 +11,21 @@ use comp_egui_kit::{
     AppearanceSectionOptions, ColorPresetOption, CompanionAppField, DEFAULT_SETTINGS_WIDTH,
     DesignTokens, DialogFooterSpec, FontChoice, MinWindowFields, OrganizerHeight, OrganizerItem,
     PluginAvailabilityBadge, PluginManagementEntry, PluginModelDownloadState, PluginModelUiItem,
-    PluginParamField, PluginParamKind, PluginsTabControllerOutcome, ScrubberSpec, active_palette,
-    appearance_settings_section, collect_settings_semantic_items, color_picker_dialog,
-    companion_apps_section, dual_list_organizer_with_priority, labeled_scrubber,
-    render_plugin_detail_modal_step, render_plugins_tab_step, section_heading,
+    PluginParamField, PluginParamKind, PluginParamRule, PluginsTabControllerOutcome, ScrubberSpec,
+    active_palette, appearance_settings_section, collect_settings_semantic_items,
+    color_picker_dialog, companion_apps_section, dual_list_organizer_with_priority,
+    labeled_scrubber, render_plugin_detail_modal_step, render_plugins_tab_step, section_heading,
     setting_dimensions_row, setting_toggle_row, settings_dialog,
 };
 use comp_egui_viewport::SemanticCollector;
 use editor_protocol::{CanvasBackgroundMode, EditorConfig, EditorQuickActionId};
 use egui::{Context, Id};
 use fw_protocol::CompanionAppMode;
-use fw_protocol::plugin::{CAP_FILE_PATH, CAP_INSPECTOR_KV, CAP_OPEN_OUTPUT, CAP_PROGRESS_CANCEL};
+use fw_protocol::plugin::{
+    CAP_DOCUMENT_META, CAP_FILE_PATH, CAP_IMPORT_LAYER, CAP_INSPECTOR_KV, CAP_OPEN_OUTPUT,
+    CAP_PROGRESS_CANCEL, CAP_REGION_SNAPSHOT, CAP_UI_CONTEXT_MENU, CAP_UI_OPTIONS_MENU,
+    CAP_UI_QUICK_ACTION, CAP_UI_SIDEBAR_PANEL, PluginTargetApp,
+};
 use fw_shell::plugin::{ModelDownloadProgress, PluginSettingsHost};
 
 use super::canvas_stage::parse_hex_rgb;
@@ -35,11 +39,25 @@ fn editor_plugins_host(ctx: &Context) -> Arc<Mutex<PluginSettingsHost>> {
     }
     let caps = vec![
         CAP_FILE_PATH.to_owned(),
+        CAP_DOCUMENT_META.to_owned(),
+        CAP_REGION_SNAPSHOT.to_owned(),
+        CAP_IMPORT_LAYER.to_owned(),
         CAP_PROGRESS_CANCEL.to_owned(),
         CAP_OPEN_OUTPUT.to_owned(),
         CAP_INSPECTOR_KV.to_owned(),
+        CAP_UI_SIDEBAR_PANEL.to_owned(),
+        CAP_UI_QUICK_ACTION.to_owned(),
+        CAP_UI_CONTEXT_MENU.to_owned(),
+        CAP_UI_OPTIONS_MENU.to_owned(),
     ];
-    let host = Arc::new(Mutex::new(PluginSettingsHost::new(None, caps)));
+    let profile = fw_storage::Profile::resolve(None, None, "PHOTON_EDITOR")
+        .ok()
+        .and_then(|p| matches!(p, fw_storage::Profile::Dev).then_some("dev"));
+    let host = Arc::new(Mutex::new(PluginSettingsHost::new_for_app(
+        profile,
+        Some(PluginTargetApp::Editor),
+        caps,
+    )));
     ctx.data_mut(|d| d.insert_temp(host_id, Arc::clone(&host)));
     host
 }
@@ -106,9 +124,25 @@ fn plugin_entries_from_host(
                     };
                     PluginParamField::new(p.key, p.label, kind, p.value)
                         .with_options(p.options)
+                        .with_option_labels(p.option_labels)
                         .with_default(p.default_value)
+                        .with_enabled_rule(p.enabled_when.map(|c| PluginParamRule {
+                            key: c.key,
+                            equals: c.equals,
+                            not_equals: c.not_equals,
+                            one_of: c.one_of,
+                        }))
+                        .with_visible_rule(p.visible_when.map(|c| PluginParamRule {
+                            key: c.key,
+                            equals: c.equals,
+                            not_equals: c.not_equals,
+                            one_of: c.one_of,
+                        }))
+                        .with_show_in_settings(p.show_in_settings)
                 })
                 .collect(),
+            python_bin_override: r.python_bin_override,
+            python_packages: r.python_packages,
         })
         .collect();
     (entries, rejected, notice)
@@ -588,7 +622,6 @@ pub fn render_editor_settings_dialog(
                             .into_iter()
                             .filter_map(|i| EditorQuickActionId::ALL.get(i).copied())
                             .collect();
-                        config.quick_actions = config.quick_actions.clone().sanitized();
                     }
                 }
                 3 => {

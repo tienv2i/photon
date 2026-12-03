@@ -5,8 +5,9 @@
 use comp_egui_kit::{
     Icon, MenubarItemSpec, PopupMenuEntry, PopupMenuItem, PopupMenuOptions, SegmentOption,
     ThemeMode, ToolbarEntry, ToolbarSlot, active_palette, build_toolbar_slots,
-    distribute_spring_width, measure_fixed_slots_width, menubar_row, popup_menu_with_options,
-    resolve_overflow_with_priority, toolbar_icon_button, toolbar_separator_sized,
+    distribute_spring_width_with_gap, measure_fixed_slots_width, menubar_row,
+    popup_menu_with_options, resolve_overflow_with_priority, toolbar_icon_button,
+    toolbar_separator_sized,
 };
 use comp_egui_viewport::SemanticCollector;
 use editor_protocol::{
@@ -214,7 +215,8 @@ pub fn render_top_bar(
                     4.0,
                     6.0,
                 );
-                let spring_w = distribute_spring_width(avail_w, fixed_w, &slots);
+                let spring_w =
+                    distribute_spring_width_with_gap(avail_w, fixed_w, 4.0, &slots, has_overflow);
 
                 let mut need_sep = false;
                 for slot in &slots {

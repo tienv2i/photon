@@ -8,10 +8,10 @@
 
 ## 1. Trạng thái & Git
 
-| Mục | Giá trị (2026-12-01) |
+| Mục | Giá trị (2026-12-03) |
 |---|---|
 | Repository | `/mnt/sdd-data/Projects/photon` (symlink `~/Projects/photon`), `origin = git@github.com:tienv2i/photon` |
-| Nhánh làm việc | `main` @ `eefe01e` (`T21` doc sync đang chốt) |
+| Nhánh làm việc | `main` (chuyển hoá OCR & Translate thành standalone plugin `plugins/ocr-translate`) |
 | Phiên bản | `0.1.7-dev` · Rust edition 2024 · Toolchain `1.100.0` (MSRV 1.95) · resolver 2 |
 | Nhánh khác | `origin/feat/viewer-plugin-engine` (`179af1b`, đã gộp vào `main`), `legacy` (`8422969`, mã `iced`/`wgpu` cũ), `wip-legacy` (`db98bf6`, dirty edits cũ) |
 | L1/L2 | **in-repo** `crates/framework/*` + `crates/components/*`, nối bằng `path =`. `Cargo.lock` **không** tham chiếu `photon-framework` |
@@ -20,9 +20,15 @@
 
 ---
 
-## 2. Việc đã hoàn thành (mốc gần nhất — 2026-12-01)
+## 2. Việc đã hoàn thành (mốc gần nhất — 2026-12-03)
 
-- **Cổng workspace & Toolchain (`T14`)**: ghim `rust-toolchain.toml` (`1.100.0`) + `rustfmt.toml`, format chuẩn toàn repo; `just check` **PASS 4/4** (`check_deps.py`, `fmt --check`, `clippy -D warnings`, **54 suites / 299 tests passed**).
+- **Hoàn thiện plugin `plugins/dewatermark` (Gemini Reverse Alpha Blending) & `plugins/rembg` (Remove Background + Fill nền) + Viewer In-Place Backup/Reload**:
+  - `plugins/dewatermark`: Port chuẩn thuật toán **Reverse Alpha Blending** (`assets/bg_48.png` + `assets/bg_96.png`, phát hiện đa tiêu chí + `Force Remove`), tách điều kiện hiển thị `Gemini` / `General`.
+  - `plugins/rembg`: Thêm tuỳ chọn `Fill` (`Transparent` / `White` / `Black` / `Custom Color` kèm color picker cho `PluginParamKind::Color` ở `comp-egui-kit`).
+  - L1/L3 (`fw-protocol` + `viewer-core`): Bổ sung `reload_active_file` và `auto_open_output` trong `PluginActionResult`; ở Viewer bỏ `New Layer`, chỉ giữ `Overwrite` (tự sao lưu `.bak`, ghi đè nguyên tử, tự reload canvas) và `Save Alongside` (tự mở file mới); sửa context menu Viewer sang `toggle_panel` + icon SVG (`eraser` / `sparkles`). Đã kiểm chứng thị giác trực tiếp trên ảnh Gemini thật & cửa sổ GUI Photon Viewer.
+- **Chuyển hoá OCR & Translate thành Standalone Viewer Plugin (`plugins/ocr-translate/`)**: Xoá 100% hardcode OCR/Translate (`RegionOcrConfig`, `RegionToolKind`, `ViewerRegionOperation`, `region_panel.rs`, `region-ocr`, `viewer_region_job`) khỏi `viewer-*`. Bổ sung cơ chế plugin khái quát ở L1/L2 (`PluginParamCondition`, `options_from_models`, `swap_with`, `PluginSettingsHost::new_for_app`, `PluginExtensionCatalog`, `render_plugin_panel_body`) và CLI/headless/MCP (`viewerctl plugin`, `--plugin`, `viewer_plugin_action`, giữ nguyên 16 MCP tool). Standalone plugin `photon.ocr-translate` khai báo `"apps": ["viewer"]` nên chỉ nạp ở Viewer và bị cô lập ở Manager/Editor (`6/6` Python `unittest` passed).
+- **Cổng workspace & Toolchain (`T14`)**: `just check` **PASS 4/4** (`check_deps.py`, `fmt --check`, `clippy -D warnings`, **54 suites / 299 tests passed**).
+- **E2E & GUI verified trên bản `dev`**: `just build {viewer,manager,editor} --with-headless` PASS; `verify_viewer_ocr_translate.py`, `verify_e2e_and_bench.py`, `verify_phase6_ux_reader_modes.py`, `verify_phase8_containers_and_streaming.py` PASS + live GUI screenshot `plugins/ocr-translate` verified.
 - **L2 & Wayland Focus (`T4`, `T15`, `T20`)**: hợp nhất `window_focus::{WindowFocusHelper, launch_companion_app_with_activation}` (`xdg_activation_v1`) lên `comp-egui-kit`; sửa co giãn dialog + `SizeBinding` + `crop_xy_row`; promote `CommonUiPrefs`, `CommonAppearanceConfig`, `ThumbnailTexturePool`, `format_bytes`, `fw-storage` helpers.
 - **Settings 3 app + Tab `Plugins` (`T19`, `T22`, `T23`)**: đồng bộ Controls 3 app, mở rộng `DEFAULT_SETTINGS_WIDTH = 620.0 pt` để 5 tab Settings không bị cắt, thêm Tab `Plugins` thống nhất (`PluginSettingsHost` + modal cài/gỡ/bật tắt/tải model AI), và thống nhất auto-close menu Options (`stay_open_ids: &[]`) trên cả 3 app.
 - **Viewer (`T1–T3`, `T5`, `T16–T18`)**: nướng màu `Color & Light` qua `Apply`/`Export`/`Print`, dọn dead code `EditTool::Transform`, tái thiết kế `OCR & Translate` (`[Region | Pointer]`, 4 ComboBox, split box `Original`/`Translated`, danh sách `Translation Regions`), hoàn tất Toolbar HUD Phase 2 (`Top`/`Bottom`/`HUD` 6 anchor, `AutoHide`/`Always`, `Ctrl+Shift+T`, `HUD Info Chip`, `0` idle repaint), sửa phím tắt & Manhwa `Ctrl+Scroll` zoom.

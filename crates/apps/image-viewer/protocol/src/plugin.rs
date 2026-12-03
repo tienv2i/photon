@@ -1,27 +1,25 @@
-//! Phase 1 plugin engine host state for Photon Viewer.
+//! Generalized plugin host DTOs for Photon Viewer (`L3 protocol`).
 //!
-//! This module is a domain adapter over `fw_protocol::plugin` + `fw_shell::plugin`.
-//! It is strictly additive: nothing here runs at boot. The plugin registry stays
-//! [`Option::None`] until a listing command runs, and no process is spawned until a
-//! job is explicitly started (Phase F1/F2).
-//!
-//! No GUI, no image decoder, no runtime — `viewer-protocol` shares these types with
-//! `viewer-cli` (which must stay decoder-free), so they are plain `serde` data.
+//! Zero GUI, zero image decoder, zero runtime dependencies — shared across
+//! `viewer-core`, `viewer-host`, `viewer-headless`, `viewer-cli`, and `viewer-gui`.
 
 use std::collections::BTreeMap;
 
+use fw_protocol::QuickSlotToken;
 use fw_protocol::plugin::{
-    CAP_FILE_PATH, CAP_INSPECTOR_KV, CAP_OPEN_OUTPUT, CAP_PROGRESS_CANCEL, CAP_REGION_GEOMETRY,
-    CAP_REGION_SNAPSHOT, HOOK_IMAGE_ACTION, HOOK_IMAGE_REGION_ACTION, PluginAvailability,
-    RegionGeometry, RegionOperation, RegionSnapshotDescriptor, RegionSnapshotSource,
+    CAP_DOCUMENT_META, CAP_FILE_PATH, CAP_INSPECTOR_KV, CAP_LANGUAGE_METADATA, CAP_OCR_BLOCKS,
+    CAP_OPEN_OUTPUT, CAP_PROGRESS_CANCEL, CAP_REGION_GEOMETRY, CAP_REGION_OVERLAY,
+    CAP_REGION_SNAPSHOT, CAP_TRANSLATION, CAP_UI_CONTEXT_MENU, CAP_UI_OPTIONS_MENU,
+    CAP_UI_QUICK_ACTION, CAP_UI_SIDEBAR_PANEL, HOOK_IMAGE_ACTION, HOOK_IMAGE_REGION_ACTION,
+    HOOK_PHOTON_ACTION, PluginActionNotice, PluginAvailability, PluginContributions,
+    PluginInspectorSection, PluginModelSpec, PluginParamSpec, PluginPreviewImage,
+    PluginSidebarPanelSpec, PluginTargetApp, PluginTextBlock, RegionGeometry, RegionJobResult,
+    RegionSnapshotDescriptor, RegionSnapshotSource,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 /// Every capability the Viewer host is willing to grant to a plugin.
-///
-/// `region_snapshot`/`region_geometry`/`progress_cancel` cover OCR & Translate;
-/// `file_path`/`inspector_kv`/`open_output` cover whole-image actions.
 pub const VIEWER_HOST_CAPABILITIES: &[&str] = &[
     CAP_FILE_PATH,
     CAP_PROGRESS_CANCEL,
@@ -29,10 +27,23 @@ pub const VIEWER_HOST_CAPABILITIES: &[&str] = &[
     CAP_INSPECTOR_KV,
     CAP_REGION_SNAPSHOT,
     CAP_REGION_GEOMETRY,
+    CAP_OCR_BLOCKS,
+    CAP_TRANSLATION,
+    CAP_LANGUAGE_METADATA,
+    CAP_REGION_OVERLAY,
+    CAP_DOCUMENT_META,
+    CAP_UI_SIDEBAR_PANEL,
+    CAP_UI_QUICK_ACTION,
+    CAP_UI_CONTEXT_MENU,
+    CAP_UI_OPTIONS_MENU,
 ];
 
-/// Viewer-side operations supported by [`RegionToolState`].
-pub use fw_protocol::plugin::RegionOperation as ViewerRegionOperation;
+/// Well-known hooks exported for adapter code that must not re-declare strings.
+pub const VIEWER_PLUGIN_HOOKS: &[&str] = &[
+    HOOK_PHOTON_ACTION,
+    HOOK_IMAGE_ACTION,
+    HOOK_IMAGE_REGION_ACTION,
+];
 
 /// Maximum pixel edge of a region snapshot (long side), keeps memory bounded.
 pub const MAX_SNAPSHOT_EDGE: u32 = 8192;
@@ -45,58 +56,37 @@ pub const PREVIEW_MOVE_EPSILON_PT: f32 = 8.0;
 /// Debounce delay before submitting a preview job.
 pub const PREVIEW_DEBOUNCE_MS: u64 = 180;
 
-/// Plugin modes exposed in the Viewer sidebar (Radio: 3 cohesive options).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum RegionToolKind {
-    #[default]
-    Ocr,
-    Translate,
-    Both,
+/// Format the unique contribution ID `"plugin:<plugin_id>:<contrib_id>"`.
+pub fn plugin_contrib_id(plugin_id: &str, contrib_id: &str) -> String {
+    QuickSlotToken::format_id(plugin_id, contrib_id)
 }
 
-impl RegionToolKind {
-    pub fn operation(self) -> RegionOperation {
-        match self {
-            Self::Ocr => RegionOperation::Ocr,
-            Self::Translate => RegionOperation::Translate,
-            Self::Both => RegionOperation::OcrTranslate,
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Ocr => "OCR",
-            Self::Translate => "Translate",
-            Self::Both => "OCR + Translate",
-        }
-    }
-}
-
-/// Region tool state machine (`Inactive` keeps all legacy pan/zoom input untouched).
+/// Canvas region tool state machine (`Inactive` keeps all legacy pan/zoom input untouched).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum RegionToolState {
     #[default]
     Inactive,
     Armed {
-        tool: RegionToolKind,
+        panel_unique_id: String,
     },
     Dragging {
-        tool: RegionToolKind,
+        panel_unique_id: String,
         start_x: f32,
         start_y: f32,
         current_x: f32,
         current_y: f32,
     },
     Pending {
-        tool: RegionToolKind,
+        panel_unique_id: String,
         job_id: String,
     },
     ShowingResult {
+        panel_unique_id: String,
         job_id: String,
     },
     Error {
+        panel_unique_id: String,
         message: String,
     },
 }
@@ -109,12 +99,33 @@ impl RegionToolState {
     pub fn is_capturing(&self) -> bool {
         matches!(self, Self::Armed { .. } | Self::Dragging { .. })
     }
+
+    pub fn panel_unique_id(&self) -> Option<&str> {
+        match self {
+            Self::Inactive => None,
+            Self::Armed {
+                panel_unique_id, ..
+            }
+            | Self::Dragging {
+                panel_unique_id, ..
+            }
+            | Self::Pending {
+                panel_unique_id, ..
+            }
+            | Self::ShowingResult {
+                panel_unique_id, ..
+            }
+            | Self::Error {
+                panel_unique_id, ..
+            } => Some(panel_unique_id.as_str()),
+        }
+    }
 }
 
-/// Lifecycle of one plugin job, surfaced to GUI/CLI/MCP identically.
+/// Lifecycle of one plugin job, surfaced identically to GUI, CLI, and MCP.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "status", rename_all = "snake_case")]
-pub enum RegionJobStatus {
+pub enum PluginJobStatus {
     Queued,
     Running {
         stage: String,
@@ -131,119 +142,124 @@ pub enum RegionJobStatus {
     },
 }
 
-/// One OCR block projected for overlay + sidebar (normalized source coordinates).
+/// One persisted/committed region overlay entry synchronized between canvas and plugin panel.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-pub struct ViewerOcrBlock {
-    pub x: f32,
-    pub y: f32,
-    pub width: f32,
-    pub height: f32,
-    pub text: String,
-    #[serde(default)]
-    pub confidence: f32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub language: Option<String>,
-}
-
-/// One translated segment keyed by OCR block index.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-pub struct ViewerTranslation {
-    pub block_index: usize,
-    pub source_text: String,
-    pub translated_text: String,
-    #[serde(default)]
-    pub source_language: String,
-    #[serde(default)]
-    pub target_language: String,
-}
-
-/// Completed region result projected into Viewer state.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-pub struct ViewerRegionResult {
-    pub job_id: String,
-    pub region_id: String,
-    pub operation: RegionOperation,
-    #[serde(default)]
-    pub ocr_blocks: Vec<ViewerOcrBlock>,
-    #[serde(default)]
-    pub translations: Vec<ViewerTranslation>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source_language: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub target_language: Option<String>,
-}
-
-impl Default for ViewerRegionResult {
-    fn default() -> Self {
-        Self {
-            job_id: String::new(),
-            region_id: String::new(),
-            operation: RegionOperation::Ocr,
-            ocr_blocks: Vec::new(),
-            translations: Vec::new(),
-            source_language: None,
-            target_language: None,
-        }
-    }
-}
-
-fn default_entry_visible() -> bool {
-    true
-}
-
-fn default_entry_status() -> RegionJobStatus {
-    RegionJobStatus::Done
-}
-
-/// One persisted/committed OCR + Translation region card synchronized between canvas and sidebar.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-pub struct RegionOverlayEntry {
+pub struct PluginRegionEntry {
     pub region_id: String,
     /// Normalized source rect `[0.0..=1.0]`.
     pub x: f32,
     pub y: f32,
     pub width: f32,
     pub height: f32,
-    #[serde(default)]
-    pub result: ViewerRegionResult,
     #[serde(default = "default_entry_visible")]
     pub visible: bool,
     #[serde(default = "default_entry_status")]
-    pub status: RegionJobStatus,
+    pub status: PluginJobStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<RegionJobResult>,
 }
 
-/// Registry entry projected for CLI/MCP/GUI listings.
+fn default_entry_visible() -> bool {
+    true
+}
+
+fn default_entry_status() -> PluginJobStatus {
+    PluginJobStatus::Done
+}
+
+/// Per-panel runtime state maintained in `ViewerState::plugin_panels` (keyed by `unique_id`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct ViewerPluginPanelState {
+    pub unique_id: String,
+    pub plugin_id: String,
+    pub panel_id: String,
+    pub pointer_mode: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_job: Option<PluginJobStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<PluginActionNotice>,
+    #[serde(default)]
+    pub kv_sections: Vec<PluginInspectorSection>,
+    #[serde(default)]
+    pub text_blocks: Vec<PluginTextBlock>,
+    #[serde(default)]
+    pub open_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_image: Option<PluginPreviewImage>,
+    #[serde(default)]
+    pub regions: Vec<PluginRegionEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_region_id: Option<String>,
+}
+
+/// Registry entry projected for CLI, MCP, and GUI (without GUI crate deps).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ViewerPluginSummary {
     pub id: String,
     pub name: String,
     pub version: String,
+    #[serde(default)]
+    pub description: String,
     pub available: bool,
+    #[serde(default)]
+    pub enabled: bool,
     #[serde(default)]
     pub missing_capabilities: Vec<String>,
     #[serde(default)]
+    pub apps: Vec<PluginTargetApp>,
+    #[serde(default)]
     pub hooks: Vec<String>,
     #[serde(default)]
-    pub operations: Vec<RegionOperation>,
+    pub params: Vec<PluginParamSpec>,
     #[serde(default)]
-    pub params: Vec<ViewerPluginParam>,
+    pub models: Vec<PluginModelSpec>,
     #[serde(default)]
-    pub models: Vec<String>,
+    pub contributions: PluginContributions,
+    #[serde(default)]
+    pub granted_capabilities: Vec<String>,
+    #[serde(default)]
+    pub user_params: BTreeMap<String, serde_json::Value>,
 }
 
-/// Declarative plugin parameter (protocol-shaped, decoder-free).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-pub struct ViewerPluginParam {
-    pub key: String,
-    pub label: String,
-    #[serde(rename = "type")]
-    pub kind: String,
-    #[serde(default)]
-    pub options: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub default: Option<serde_json::Value>,
+impl ViewerPluginSummary {
+    pub fn supports_app(&self, app: PluginTargetApp) -> bool {
+        self.apps.is_empty() || self.apps.contains(&app)
+    }
+
+    pub fn supports_hook(&self, hook: &str) -> bool {
+        self.hooks.iter().any(|candidate| candidate == hook)
+    }
+
+    pub fn effective_params(&self) -> BTreeMap<String, serde_json::Value> {
+        let mut out = BTreeMap::new();
+        for p in &self.params {
+            if let Some(def) = &p.default {
+                out.insert(p.key.clone(), def.clone());
+            }
+        }
+        for (k, v) in &self.user_params {
+            if self.params.iter().any(|p| p.key == *k) {
+                out.insert(k.clone(), v.clone());
+            }
+        }
+        out
+    }
+
+    pub fn param_bool(&self, key: &str, default: bool) -> bool {
+        self.user_params
+            .get(key)
+            .or_else(|| {
+                self.params
+                    .iter()
+                    .find(|p| p.key == key)
+                    .and_then(|p| p.default.as_ref())
+            })
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(default)
+    }
 }
 
 /// Why a manifest was rejected during discovery (surfaced, never swallowed silently).
@@ -252,16 +268,6 @@ pub struct ViewerRejectedPlugin {
     pub manifest_path: String,
     pub code: String,
     pub message: String,
-}
-
-impl ViewerPluginSummary {
-    pub fn supports(&self, operation: RegionOperation) -> bool {
-        self.available && (self.operations.is_empty() || self.operations.contains(&operation))
-    }
-
-    pub fn supports_hook(&self, hook: &str) -> bool {
-        self.hooks.iter().any(|candidate| candidate == hook)
-    }
 }
 
 /// Latest discovery snapshot returned by `PluginList`.
@@ -276,105 +282,52 @@ pub struct ViewerPluginCatalog {
 }
 
 impl ViewerPluginCatalog {
-    pub fn available_for(&self, operation: RegionOperation) -> Option<&ViewerPluginSummary> {
-        self.plugins
-            .iter()
-            .find(|plugin| plugin.supports(operation))
-    }
-
     pub fn find(&self, id: &str) -> Option<&ViewerPluginSummary> {
         self.plugins.iter().find(|plugin| plugin.id == id)
     }
-}
 
-/// Journal-safe description of a region job.
-///
-/// The journal records *this* instead of the raw [`RegionJobRequest`] pixels/paths so replay
-/// can reproduce the job deterministically: the source rectangle, the operation, the
-/// document/page identity, and the snapshot checksum *descriptor*. Never pixel data.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-pub struct RegionJobJournalEntry {
-    pub operation: RegionOperation,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub plugin_id: Option<String>,
-    #[serde(default)]
-    pub params: BTreeMap<String, serde_json::Value>,
-    pub source_rect: [f32; 4],
-    pub layout: String,
-    pub document_id: String,
-    pub page_index: usize,
-    /// Content generation the snapshot was captured from (stale-job guard).
-    pub content_generation: u64,
-    /// `true` when the snapshot was cropped from a virtual `.cbz`/`.zip`/`.pdf` entry.
-    pub virtual_entry: bool,
-}
+    pub fn available_plugins(&self) -> impl Iterator<Item = &ViewerPluginSummary> {
+        self.plugins
+            .iter()
+            .filter(|p| p.available && p.enabled && p.supports_app(PluginTargetApp::Viewer))
+    }
 
-impl RegionJobJournalEntry {
-    /// Deterministic, dependency-free combined checksum for the journal `detail` column.
-    ///
-    /// Only descriptors feed the hash (operation, rectangle, document, page, plugin), so the
-    /// same selection on the same page always produces the same string while no pixel byte
-    /// ever leaves the core.
-    pub fn checksum(&self) -> String {
-        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-        let mut feed = |part: &str| {
-            for byte in part.as_bytes() {
-                hash ^= u64::from(*byte);
-                hash = hash.wrapping_mul(0x1000_0000_01b3);
+    pub fn find_panel(
+        &self,
+        unique_id: &str,
+    ) -> Option<(&ViewerPluginSummary, &PluginSidebarPanelSpec)> {
+        for plugin in self.available_plugins() {
+            if !plugin
+                .granted_capabilities
+                .iter()
+                .any(|c| c == CAP_UI_SIDEBAR_PANEL)
+            {
+                continue;
             }
-            hash ^= 0xff;
-            hash = hash.wrapping_mul(0x1000_0000_01b3);
-        };
-        feed(self.operation.as_str());
-        feed(self.plugin_id.as_deref().unwrap_or(""));
-        feed(&self.layout);
-        feed(&self.document_id);
-        feed(&self.page_index.to_string());
-        for v in self.source_rect {
-            feed(&format!("{:.5}", v));
+            for spec in &plugin.contributions.sidebar_panels {
+                let app_ok = if !spec.apps.is_empty() {
+                    spec.apps.contains(&PluginTargetApp::Viewer)
+                } else {
+                    plugin.supports_app(PluginTargetApp::Viewer)
+                };
+                if app_ok && plugin_contrib_id(&plugin.id, &spec.id) == unique_id {
+                    return Some((plugin, spec));
+                }
+            }
         }
-        format!("fnv1a64:{hash:016x}")
-    }
-
-    pub fn from_request(
-        request: &RegionJobRequest,
-        document_id: &str,
-        page_index: usize,
-        content_generation: u64,
-        virtual_entry: bool,
-    ) -> Self {
-        let request = request.sanitized();
-        Self {
-            operation: request.operation,
-            plugin_id: request.plugin_id,
-            params: request.params,
-            source_rect: [request.x, request.y, request.width, request.height],
-            layout: request.layout,
-            document_id: document_id.to_owned(),
-            page_index,
-            content_generation,
-            virtual_entry,
-        }
+        None
     }
 }
 
-/// Request to run a region plugin job.
+/// Normalized source rectangle + optional display geometry for a region plugin action.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-pub struct RegionJobRequest {
-    pub operation: RegionOperation,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub plugin_id: Option<String>,
-    #[serde(default)]
-    pub params: BTreeMap<String, serde_json::Value>,
-    /// Normalized `0..=1` source rectangle for the selection.
+pub struct ViewerRegionSelection {
     pub x: f32,
     pub y: f32,
     pub width: f32,
     pub height: f32,
-    /// Host layout hint: `single` | `dual_ltr` | `dual_rtl` | `vertical`.
     #[serde(default = "default_layout")]
     pub layout: String,
-    /// Display rectangle in canvas points, used by the overlay only.
     #[serde(default)]
     pub canvas_x: f32,
     #[serde(default)]
@@ -383,19 +336,13 @@ pub struct RegionJobRequest {
     pub canvas_width: f32,
     #[serde(default)]
     pub canvas_height: f32,
-    /// When true, the job is a live preview (`false` = committed full-quality job).
-    #[serde(default)]
-    pub preview: bool,
-    /// Optional existing region id to update/retry in-place instead of appending a new region.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub target_region_id: Option<String>,
 }
 
 fn default_layout() -> String {
     "single".to_owned()
 }
 
-impl RegionJobRequest {
+impl ViewerRegionSelection {
     pub fn sanitized(&self) -> Self {
         let mut out = self.clone();
         out.x = out.x.clamp(0.0, 1.0);
@@ -410,40 +357,140 @@ impl RegionJobRequest {
     }
 }
 
-/// Materials the core assembled for the runner, before snapshot pixels exist.
-#[derive(Debug, Clone, PartialEq)]
-pub struct RegionJobMaterials {
-    pub request: RegionJobRequest,
+/// Generic request to invoke any Viewer plugin action (whole-image, panel action, or region selection).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ViewerPluginActionRequest {
+    pub plugin_id: String,
+    pub action_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hook: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub panel_id: Option<String>,
+    #[serde(default)]
+    pub params: BTreeMap<String, serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<ViewerRegionSelection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_region_id: Option<String>,
+    #[serde(default)]
+    pub preview: bool,
+}
+
+impl ViewerPluginActionRequest {
+    pub fn sanitized(&self) -> Self {
+        let mut out = self.clone();
+        out.region = out.region.as_ref().map(ViewerRegionSelection::sanitized);
+        out
+    }
+}
+
+/// Journal-safe description of a plugin action invocation (never holds pixel data or secrets).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct PluginActionJournalEntry {
+    pub plugin_id: String,
+    pub action_id: String,
+    pub hook: String,
+    #[serde(default)]
+    pub params: BTreeMap<String, serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_rect: Option<[f32; 4]>,
+    pub layout: String,
     pub document_id: String,
     pub page_index: usize,
-    pub orientation_applied: bool,
-    /// The page came from a virtual container entry, so the plugin must never be handed a
-    /// filesystem path — only the cropped PNG snapshot.
+    pub content_generation: u64,
     pub virtual_entry: bool,
 }
 
-impl RegionJobMaterials {
-    pub fn geometry(&self) -> RegionGeometry {
-        RegionGeometry {
-            source: fw_protocol::plugin::SourceRect {
-                x: self.request.x,
-                y: self.request.y,
-                width: self.request.width,
-                height: self.request.height,
-            },
-            display: fw_protocol::plugin::CanvasRect {
-                x: self.request.canvas_x,
-                y: self.request.canvas_y,
-                width: self.request.canvas_width,
-                height: self.request.canvas_height,
-            },
-            layout: self.request.layout.clone(),
-            page_rects: Vec::new(),
+impl PluginActionJournalEntry {
+    /// Deterministic descriptor-only FNV-1a 64 checksum for the journal `detail` column.
+    pub fn checksum(&self) -> String {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut feed = |part: &str| {
+            for byte in part.as_bytes() {
+                hash ^= u64::from(*byte);
+                hash = hash.wrapping_mul(0x1000_0000_01b3);
+            }
+            hash ^= 0xff;
+            hash = hash.wrapping_mul(0x1000_0000_01b3);
+        };
+        feed(&self.plugin_id);
+        feed(&self.action_id);
+        feed(&self.hook);
+        feed(&self.layout);
+        feed(&self.document_id);
+        feed(&self.page_index.to_string());
+        if let Some(rect) = self.source_rect {
+            for v in rect {
+                feed(&format!("{v:.5}"));
+            }
         }
+        format!("fnv1a64:{hash:016x}")
     }
 
-    pub fn snapshot(&self, descriptor: RegionSnapshotDescriptor) -> RegionSnapshotDescriptor {
-        let mut descriptor = descriptor;
+    pub fn from_request(
+        request: &ViewerPluginActionRequest,
+        hook: &str,
+        document_id: &str,
+        page_index: usize,
+        content_generation: u64,
+        virtual_entry: bool,
+    ) -> Self {
+        let clean = request.sanitized();
+        let (source_rect, layout) = match clean.region {
+            Some(r) => (Some([r.x, r.y, r.width, r.height]), r.layout),
+            None => (None, "whole".to_owned()),
+        };
+        Self {
+            plugin_id: clean.plugin_id,
+            action_id: clean.action_id,
+            hook: hook.to_owned(),
+            params: clean.params,
+            source_rect,
+            layout,
+            document_id: document_id.to_owned(),
+            page_index,
+            content_generation,
+            virtual_entry,
+        }
+    }
+}
+
+/// Materials assembled by `ViewerCore` before spawning a plugin action job.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PluginActionMaterials {
+    pub request: ViewerPluginActionRequest,
+    pub document_id: String,
+    pub title: Option<String>,
+    pub format: Option<String>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub page_index: usize,
+    pub page_count: usize,
+    pub orientation_applied: bool,
+    pub virtual_entry: bool,
+}
+
+impl PluginActionMaterials {
+    pub fn geometry(&self) -> Option<RegionGeometry> {
+        self.request.region.as_ref().map(|r| RegionGeometry {
+            source: fw_protocol::plugin::SourceRect {
+                x: r.x,
+                y: r.y,
+                width: r.width,
+                height: r.height,
+            },
+            display: fw_protocol::plugin::CanvasRect {
+                x: r.canvas_x,
+                y: r.canvas_y,
+                width: r.canvas_width,
+                height: r.canvas_height,
+            },
+            layout: r.layout.clone(),
+            page_rects: Vec::new(),
+        })
+    }
+
+    pub fn snapshot(&self, mut descriptor: RegionSnapshotDescriptor) -> RegionSnapshotDescriptor {
         descriptor.source = Some(RegionSnapshotSource {
             document_id: self.document_id.clone(),
             page_index: self.page_index,
@@ -452,62 +499,6 @@ impl RegionJobMaterials {
         descriptor
     }
 }
-
-/// Project a protocol result into the Viewer's decoder-free state shape.
-pub fn project_region_result(
-    job_id: &str,
-    region_id: &str,
-    result: &fw_protocol::plugin::RegionJobResult,
-) -> ViewerRegionResult {
-    ViewerRegionResult {
-        job_id: job_id.to_owned(),
-        region_id: region_id.to_owned(),
-        operation: result.operation,
-        ocr_blocks: result
-            .ocr_blocks
-            .iter()
-            .map(|block| ViewerOcrBlock {
-                x: block.rect.x,
-                y: block.rect.y,
-                width: block.rect.width,
-                height: block.rect.height,
-                text: block.text.clone(),
-                confidence: block.confidence,
-                language: block.language.clone(),
-            })
-            .collect(),
-        translations: result
-            .translations
-            .iter()
-            .map(|segment| ViewerTranslation {
-                block_index: segment.block_index,
-                source_text: segment.source_text.clone(),
-                translated_text: segment.translated_text.clone(),
-                source_language: segment.source_language.clone(),
-                target_language: segment.target_language.clone(),
-            })
-            .collect(),
-        source_language: result.source_language.clone(),
-        target_language: result.target_language.clone(),
-    }
-}
-
-/// Human-facing operation label (`OCR`, `Translate`, `OCR + Translate`).
-pub fn operation_label(operation: RegionOperation) -> &'static str {
-    match operation {
-        RegionOperation::Ocr => "OCR",
-        RegionOperation::Translate => "Translate",
-        RegionOperation::OcrTranslate => "OCR + Translate",
-    }
-}
-
-/// Hook used by [`RegionJobRequest::operation`].
-pub fn hook_for_operation(_operation: RegionOperation) -> &'static str {
-    HOOK_IMAGE_REGION_ACTION
-}
-
-/// Well-known hooks exported for adapter code that must not re-declare strings.
-pub const VIEWER_PLUGIN_HOOKS: &[&str] = &[HOOK_IMAGE_ACTION, HOOK_IMAGE_REGION_ACTION];
 
 /// Plugin availability projected into a plain bool + missing list.
 pub fn summarize_availability(availability: &PluginAvailability) -> (bool, Vec<String>) {
@@ -522,11 +513,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn request_sanitization_clamps_into_unit_square() {
-        let request = RegionJobRequest {
-            operation: RegionOperation::Ocr,
-            plugin_id: None,
-            params: BTreeMap::new(),
+    fn region_selection_sanitization_clamps_into_unit_square() {
+        let sel = ViewerRegionSelection {
             x: 0.8,
             y: 0.9,
             width: 0.9,
@@ -536,16 +524,14 @@ mod tests {
             canvas_y: 0.0,
             canvas_width: 0.0,
             canvas_height: 0.0,
-            preview: false,
-            target_region_id: None,
         };
-        let clean = request.sanitized();
+        let clean = sel.sanitized();
         assert!((clean.x - 0.8).abs() < 1e-6);
         assert!((clean.width - 0.2).abs() < 1e-6);
         assert!((clean.height - 0.1).abs() < 1e-6);
         assert!(!clean.is_degenerate());
 
-        let mut empty = request.clone();
+        let mut empty = sel;
         empty.width = 0.0;
         assert!(empty.sanitized().is_degenerate());
     }
@@ -554,15 +540,16 @@ mod tests {
     fn tool_state_machine_captures_only_when_armed_or_dragging() {
         assert!(RegionToolState::Inactive.is_inactive());
         assert!(!RegionToolState::Inactive.is_capturing());
+        let uid = "plugin:org.test.p:panel".to_owned();
         assert!(
             RegionToolState::Armed {
-                tool: RegionToolKind::Ocr
+                panel_unique_id: uid.clone()
             }
             .is_capturing()
         );
         assert!(
             RegionToolState::Dragging {
-                tool: RegionToolKind::Both,
+                panel_unique_id: uid.clone(),
                 start_x: 0.0,
                 start_y: 0.0,
                 current_x: 1.0,
@@ -572,7 +559,7 @@ mod tests {
         );
         assert!(
             !RegionToolState::Pending {
-                tool: RegionToolKind::Ocr,
+                panel_unique_id: uid,
                 job_id: "j".to_owned()
             }
             .is_capturing()
@@ -580,70 +567,47 @@ mod tests {
     }
 
     #[test]
-    fn tool_kinds_map_to_protocol_operations() {
-        assert_eq!(RegionToolKind::Ocr.operation(), RegionOperation::Ocr);
-        assert_eq!(
-            RegionToolKind::Translate.operation(),
-            RegionOperation::Translate
+    fn catalog_find_panel_filters_viewer_capability_and_app() {
+        let mut catalog = ViewerPluginCatalog::default();
+        catalog.plugins.push(ViewerPluginSummary {
+            id: "org.test.viewer-only".to_owned(),
+            name: "Viewer Plugin".to_owned(),
+            version: "0.1.0".to_owned(),
+            description: String::new(),
+            available: true,
+            enabled: true,
+            missing_capabilities: Vec::new(),
+            apps: vec![PluginTargetApp::Viewer],
+            hooks: vec![HOOK_PHOTON_ACTION.to_owned()],
+            params: Vec::new(),
+            models: Vec::new(),
+            contributions: PluginContributions {
+                sidebar_panels: vec![PluginSidebarPanelSpec {
+                    id: "main".to_owned(),
+                    title: "Main".to_owned(),
+                    icon: None,
+                    apps: Vec::new(),
+                    dock_side: Default::default(),
+                    default_open: false,
+                    has_options: false,
+                    tool_mode: fw_protocol::plugin::PluginPanelToolMode::RegionSelect,
+                    result_layout: Default::default(),
+                    region_action_id: None,
+                    region_labels: None,
+                    param_keys: Vec::new(),
+                    actions: Vec::new(),
+                }],
+                ..Default::default()
+            },
+            granted_capabilities: vec![CAP_UI_SIDEBAR_PANEL.to_owned()],
+            user_params: BTreeMap::new(),
+        });
+        assert!(
+            catalog
+                .find_panel("plugin:org.test.viewer-only:main")
+                .is_some()
         );
-        assert_eq!(
-            RegionToolKind::Both.operation(),
-            RegionOperation::OcrTranslate
-        );
-        assert_eq!(RegionToolKind::Both.label(), "OCR + Translate");
-    }
-
-    #[test]
-    fn result_projection_keeps_block_and_translation_indices() {
-        let result = fw_protocol::plugin::RegionJobResult {
-            operation: RegionOperation::OcrTranslate,
-            ocr_blocks: vec![fw_protocol::plugin::OcrBlock {
-                rect: fw_protocol::plugin::SourceRect {
-                    x: 0.1,
-                    y: 0.2,
-                    width: 0.3,
-                    height: 0.4,
-                },
-                text: "hello".to_owned(),
-                confidence: 0.5,
-                language: Some("en".to_owned()),
-            }],
-            translations: vec![fw_protocol::plugin::TranslationSegment {
-                block_index: 0,
-                source_text: "hello".to_owned(),
-                translated_text: "xin chào".to_owned(),
-                source_language: "en".to_owned(),
-                target_language: "vi".to_owned(),
-            }],
-            source_language: Some("en".to_owned()),
-            target_language: Some("vi".to_owned()),
-        };
-        let projected = project_region_result("job", "region", &result);
-        assert_eq!(projected.ocr_blocks[0].text, "hello");
-        assert_eq!(projected.translations[0].block_index, 0);
-        assert_eq!(projected.translations[0].translated_text, "xin chào");
-        assert_eq!(projected.operation, RegionOperation::OcrTranslate);
-    }
-
-    #[test]
-    fn catalog_availability_filters_by_operation() {
-        let catalog = ViewerPluginCatalog {
-            plugins: vec![ViewerPluginSummary {
-                id: "org.test.ocr".to_owned(),
-                name: "OCR".to_owned(),
-                version: "0.1.0".to_owned(),
-                available: true,
-                missing_capabilities: Vec::new(),
-                hooks: vec![HOOK_IMAGE_REGION_ACTION.to_owned()],
-                operations: vec![RegionOperation::Ocr],
-                params: Vec::new(),
-                models: Vec::new(),
-            }],
-            rejected: Vec::new(),
-            search_dirs: Vec::new(),
-        };
-        assert!(catalog.available_for(RegionOperation::Ocr).is_some());
-        assert!(catalog.available_for(RegionOperation::Translate).is_none());
+        assert!(catalog.find_panel("plugin:other:main").is_none());
     }
 
     #[test]

@@ -172,3 +172,16 @@ Lưu trữ chi tiết các giai đoạn trước của dự án.
 
 ---
 
+## Phase 10.6 — Chuyển hoá OCR & Translate thành Plugin Độc lập cho Viewer & Cơ chế Plugin Khái quát (`0.1.7-dev`)
+
+- **Ngày**: 2026-12-03 · **Nhánh**: `main`
+- **Mục tiêu**: Gỡ bỏ 100% mã nguồn/config/UI/CLI/MCP hardcode cho OCR & Translate khỏi Photon Image Viewer, thay bằng cơ chế plugin khai báo khái quát tại L1/L2/L3 và gói standalone plugin `plugins/ocr-translate` dành riêng cho Viewer (`"apps": ["viewer"]`).
+- **Kết quả chính**:
+  1. **L1 (`fw-protocol`, `fw-shell`)**: Bổ sung `PluginParamCondition` (`matches`), `PluginParamSpec::{option_labels, options_from_models, enabled_when, visible_when, swap_with, invalidates_active_job}`, `PluginRegionLabelsSpec`, `PluginOptionsMenuSpec::{separator_before, danger}`, `PluginActionResult::clear_regions`; thêm `PluginSettingsHost::new_for_app` và `PluginExtensionCatalog` lọc `target_app` để plugin Viewer-only không nạp hoặc lộ UI sang Manager/Editor.
+  2. **L2 (`comp-egui-kit`)**: Nâng cấp `render_plugin_panel_body` (`PluginPanelViewModel`, `PluginParamField`, nút swap inline `swap_with`, trigger `Icon::Sliders` cho `panel_options` popover, region tool & split results) + `owned_popup_menu_with_options`.
+  3. **Viewer (`protocol`, `core`, `host`, `headless`, `cli`, `gui`)**: Xoá `RegionOcrConfig`, `RegionToolKind`, `ViewerRegionOperation`, `region_panel.rs`, lệnh `region-ocr` và `viewer_region_job`. Thay bằng `ViewerQuickSlot` / `ExtensibleQuickActionId`, `ViewerUiState::open_plugin_panels`, `PluginHost::run_action`, `viewerctl plugin {list,run,cancel}`, `photon-image-viewer-headless --plugin`, MCP `viewer_plugin_action` (giữ nguyên **16 tool**), và `plugin_panel.rs` adapter dựng hoàn toàn từ manifest.
+  4. **Standalone Plugin (`plugins/ocr-translate/`)**: Package độc lập `"id": "photon.ocr-translate"`, `"apps": ["viewer"]`, khai báo `models` (`rapidocr`, `paddleocr`, `tesseract`), `params` (`mode`, `source_language` ↔ `target_language`, `ocr_model`, overlay toggles), `contributions` (`ocr_translate` sidebar panel, `T` quick action, canvas context menu, options popover) + worker Python NDJSON hỗ trợ `invoke_action`/`run`/`cancel`, chuẩn hoá toạ độ về `geometry.source` và `argostranslate` cục bộ. Cập nhật `scripts/fixtures/plugins/ocr-translate` và `scripts/verify_viewer_ocr_translate.py`.
+- **Kiểm chứng**: `[auto]` — `just check` (**4/4 PASS**: `check_deps.py`, `fmt`, `clippy -D warnings`, **54 suites / 299 passed**), `just build {viewer,manager,editor} --with-headless`, `unittest` cho `plugins/ocr-translate` (**6/6 passed**), `verify_viewer_ocr_translate.py`, `verify_e2e_and_bench.py`, `verify_phase6_ux_reader_modes.py`, `verify_phase8_containers_and_streaming.py`, và screenshot live GUI với `PHOTON_PLUGIN_DIRS=plugins`.
+
+---
+

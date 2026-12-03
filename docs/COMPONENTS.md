@@ -127,12 +127,12 @@ Bất biến kiểm bằng test rect:
 | | `dialog_footer` (`DialogFooterSpec`) | preset `restore_ok_cancel_apply` → `Restore Default --- OK \| Cancel \| Apply` (hỗ trợ `.with_enabled(bool)`); cũng có `ok_cancel`, `close_only`, `custom` |
 | | `settings_dialog` → `SettingsDialogResponse` | `DEFAULT_SETTINGS_WIDTH = 620.0 pt` (vừa 5 tab không cắt chữ khi mở); trả `action`, `restore_default_clicked`, `ok_clicked`, `cancel_clicked`, `apply_clicked`, `dialog_rect`, `tab_rects`, `footer_button_rects` |
 | | `confirm_dialog` | hộp xác nhận 1–2 nút |
-| | `popover_window` / `popup_menu` / `popup_menu_with_options` | popover với `trailing_check`, `stay_open_ids`, tự lật lên trên theo `trigger_rect`, `PopupMenuEntry::Segmented`; các menu Options của 3 app thống nhất `stay_open_ids: &[]` |
+| | `popover_window` / `popup_menu` / `popup_menu_with_options` / `owned_popup_menu_with_options` | popover với `trailing_check`, `stay_open_ids`, tự lật lên trên theo `trigger_rect`, `PopupMenuEntry::Segmented` / `OwnedPopupMenuEntry`; các menu Options của 3 app thống nhất `stay_open_ids: &[]` |
 | | `compute_context_menu_pos` | kẹp vị trí menu ngữ cảnh trong màn hình |
 | | **`clamp_dialog_rect`** | kẹp dialog trong work area — sửa lệch biên khi cửa sổ bị thu nhỏ dưới title bar |
 | `settings_shared` | `CommonUiPrefs`, `appearance_settings_section`, `companion_apps_settings_section`, `collect_settings_semantic_items` | giao diện Appearance & Companion Apps dùng chung cả 3 app, kèm `FontChoice::CustomFile` |
 | `window_focus` | `WindowFocusHelper`, `PendingActivationTokenSlot`, `launch_companion_app_with_activation` | kích hoạt cửa sổ đa nền tảng + Wayland `xdg_activation_v1` cho cả 3 app |
-| `plugin_ui` | `PluginSettingsHost`, `render_plugins_tab_step`, `render_plugin_detail_modal_step`, `plugin_settings_dialog`, `param_control` | tab `Plugins` dùng chung 3 app (cài thư mục, bật/tắt, gỡ, modal `Order::Tooltip` tải/huỷ/xoá model AI & cấu hình tham số) |
+| `plugin_ui` | `render_plugins_tab_step`, `render_plugin_detail_modal_step`, `render_plugin_panel_body`, `plugin_settings_dialog`, `param_control` (phối hợp `fw_shell::{PluginSettingsHost, PluginExtensionCatalog}`) | tab `Plugins` dùng chung 3 app (cô lập theo `target_app`, cài/bật/tắt/gỡ, modal tải model AI) & renderer panel plugin khái quát (`PluginPanelViewModel`, `PluginParamField`, `options_from_models`, `enabled_when`/`visible_when`, `swap_with`, split result, region list) |
 | `dialogs::color_picker` | `color_picker_dialog` → `ColorPickerOutcome` | HSV wheel + thanh Value + nhập `#RRGGBB`/R-G-B + swatch + nút **Pick** (XDG Portal `Screenshot.PickColor`) |
 | `dialogs::system` | `PendingDialog::pick_screen_color` | hút màu màn hình qua `libdbus-1.so.3` (lazy `dlopen`) |
 | | `ClipboardService` | text + RGBA image qua `arboard` |

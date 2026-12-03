@@ -1,0 +1,267 @@
+{
+  "id": "photon.ocr-translate",
+  "name": "OCR & Translate",
+  "version": "0.2.0",
+  "description": "Local offline OCR and text translation plugin exclusively for Photon Image Viewer.",
+  "api_version": "1.0",
+  "entrypoint": "./run-plugin",
+  "apps": ["viewer"],
+  "hooks": ["viewer.image_region_action.v1", "viewer.image_action"],
+  "operations": ["ocr", "translate", "ocr_translate"],
+  "requires": [
+    "photon.cap.region_snapshot.v1",
+    "photon.cap.region_geometry.v1",
+    "photon.cap.progress_cancel.v1"
+  ],
+  "optional": [
+    "photon.cap.language_metadata.v1",
+    "photon.cap.document_meta.v1",
+    "photon.cap.file_path.v1"
+  ],
+  "runtime": {
+    "lazy_init": true,
+    "keep_warm": true,
+    "idle_shutdown_ms": 300000
+  },
+  "model_runtime": "local",
+  "network_required": false,
+  "memory_hint_mib": 256,
+  "python_packages": ["pillow", "rapidocr_onnxruntime", "onnxruntime", "manga-ocr"],
+  "models": [
+    {
+      "id": "rapidocr",
+      "name": "RapidOCR ONNX",
+      "description": "Fast local ONNX OCR via Python rapidocr / rapidocr_onnxruntime.",
+      "kind": "ocr",
+      "estimated_ram_mib": 256,
+      "size_bytes": 0,
+      "url": "",
+      "filename": ""
+    },
+    {
+      "id": "manga_ocr",
+      "name": "Manga-OCR (Japanese)",
+      "description": "High-accuracy Japanese manga OCR (tategaki, furigana, stylized fonts) via manga-ocr.",
+      "kind": "ocr",
+      "languages": ["ja"],
+      "estimated_ram_mib": 1200,
+      "size_bytes": 0,
+      "url": "",
+      "filename": ""
+    },
+    {
+      "id": "paddleocr",
+      "name": "PaddleOCR",
+      "description": "Multi-language local OCR via Python paddleocr.",
+      "kind": "ocr",
+      "estimated_ram_mib": 768,
+      "size_bytes": 0,
+      "url": "",
+      "filename": ""
+    },
+    {
+      "id": "tesseract",
+      "name": "Tesseract OCR",
+      "description": "Local OCR via tesseract CLI or Python pytesseract.",
+      "kind": "ocr",
+      "estimated_ram_mib": 64,
+      "size_bytes": 0,
+      "url": "",
+      "filename": ""
+    }
+  ],
+  "params": [
+    {
+      "key": "source_language",
+      "label": "Source",
+      "type": "language",
+      "options": ["auto", "en", "vi", "ja", "zh", "ko", "fr", "de", "es"],
+      "option_labels": {
+        "auto": "Auto Detect",
+        "en": "English",
+        "vi": "Vietnamese",
+        "ja": "Japanese",
+        "zh": "Chinese",
+        "ko": "Korean",
+        "fr": "French",
+        "de": "German",
+        "es": "Spanish"
+      },
+      "default": "auto",
+      "swap_with": "target_language",
+      "invalidates_active_job": true,
+      "show_in_settings": false
+    },
+    {
+      "key": "target_language",
+      "label": "Translate",
+      "type": "language",
+      "options": ["none", "en", "vi", "ja", "zh", "ko", "fr", "de", "es"],
+      "option_labels": {
+        "none": "--- None ---",
+        "en": "English",
+        "vi": "Vietnamese",
+        "ja": "Japanese",
+        "zh": "Chinese",
+        "ko": "Korean",
+        "fr": "French",
+        "de": "German",
+        "es": "Spanish"
+      },
+      "default": "none",
+      "invalidates_active_job": true,
+      "show_in_settings": false
+    },
+    {
+      "key": "ocr_model",
+      "label": "OCR Model",
+      "type": "enum",
+      "options_from_models": true,
+      "default": "",
+      "invalidates_active_job": true,
+      "show_in_settings": false
+    },
+    {
+      "key": "translate_provider",
+      "label": "Engine",
+      "type": "enum",
+      "options": ["google", "local_ai", "ai_server", "argos"],
+      "option_labels": {
+        "google": "Google",
+        "local_ai": "Local AI",
+        "ai_server": "AI Server",
+        "argos": "Offline (Argos)"
+      },
+      "default": "google",
+      "invalidates_active_job": true,
+      "show_in_settings": false
+    },
+    {
+      "key": "translate_api_base",
+      "label": "Endpoint URL",
+      "type": "text",
+      "default": "http://localhost:11434/v1",
+      "invalidates_active_job": true
+    },
+    {
+      "key": "translate_model",
+      "label": "Model Name",
+      "type": "text",
+      "default": "qwen2.5:7b",
+      "invalidates_active_job": true
+    },
+    {
+      "key": "translate_api_key",
+      "label": "API Key",
+      "type": "text",
+      "default": ""
+    },
+    {
+      "key": "show_ocr_overlay",
+      "label": "Show OCR Boxes",
+      "type": "bool",
+      "default": true,
+      "show_in_settings": false
+    },
+    {
+      "key": "show_translation_overlay",
+      "label": "Show Translations",
+      "type": "bool",
+      "default": true,
+      "enabled_when": { "key": "target_language", "not_equals": "none" },
+      "show_in_settings": false
+    },
+    {
+      "key": "fit_text_to_box",
+      "label": "Fit Text Inside Boxes",
+      "type": "bool",
+      "default": true,
+      "show_in_settings": false
+    }
+  ],
+  "contributions": {
+    "sidebar_panels": [
+      {
+        "id": "ocr_translate",
+        "title": "OCR & Translate",
+        "icon": "select_rect",
+        "apps": ["viewer"],
+        "dock_side": "right",
+        "has_options": true,
+        "tool_mode": "region_select",
+        "result_layout": "split_text_pair",
+        "region_action_id": "run_ocr_translate",
+        "region_labels": {
+          "source_title": "Original Text",
+          "source_placeholder": "No OCR text",
+          "target_title": "Translated Text",
+          "target_placeholder": "None",
+          "regions_title": "OCR Regions",
+          "show_primary_overlay_param": "show_ocr_overlay",
+          "show_secondary_overlay_param": "show_translation_overlay",
+          "fit_text_param": "fit_text_to_box"
+        },
+        "param_keys": ["source_language", "target_language", "ocr_model", "translate_provider"],
+        "actions": []
+      }
+    ],
+    "quick_actions": [
+      {
+        "id": "toggle_ocr_panel",
+        "label": "OCR & Translate",
+        "tooltip": "Toggle OCR & Translate panel (T)",
+        "shortcut": "T",
+        "icon": "select_rect",
+        "apps": ["viewer"],
+        "default_visible": false,
+        "trigger": { "type": "toggle_panel", "panel_id": "ocr_translate" },
+        "requires_target": "none"
+      }
+    ],
+    "context_menus": [
+      {
+        "id": "ctx_ocr_translate",
+        "label": "OCR & Translate",
+        "shortcut": "T",
+        "icon": "select_rect",
+        "apps": ["viewer"],
+        "targets": ["viewer_canvas"],
+        "placement": "quick_action",
+        "trigger": { "type": "toggle_panel", "panel_id": "ocr_translate" },
+        "requires_target": "active_file"
+      }
+    ],
+    "options_menus": [
+      {
+        "id": "opt_show_ocr",
+        "label": "Show OCR Overlay",
+        "apps": ["viewer"],
+        "surfaces": [{ "type": "panel_options", "panel_id": "ocr_translate" }],
+        "kind": { "type": "toggle_param", "param_key": "show_ocr_overlay" }
+      },
+      {
+        "id": "opt_show_translation",
+        "label": "Show Translation Overlay",
+        "apps": ["viewer"],
+        "surfaces": [{ "type": "panel_options", "panel_id": "ocr_translate" }],
+        "kind": { "type": "toggle_param", "param_key": "show_translation_overlay" }
+      },
+      {
+        "id": "opt_fit_text",
+        "label": "Fit Text Inside Boxes",
+        "apps": ["viewer"],
+        "surfaces": [{ "type": "panel_options", "panel_id": "ocr_translate" }],
+        "kind": { "type": "toggle_param", "param_key": "fit_text_to_box" }
+      },
+      {
+        "id": "opt_plugin_settings",
+        "label": "Plugin & Model Settings…",
+        "icon": "settings",
+        "apps": ["viewer"],
+        "surfaces": [{ "type": "panel_options", "panel_id": "ocr_translate" }],
+        "kind": { "type": "open_plugin_settings" },
+        "separator_before": true
+      }
+    ]
+  }
+}

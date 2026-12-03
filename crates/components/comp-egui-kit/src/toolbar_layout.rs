@@ -22,7 +22,8 @@ pub enum ToolbarSlot<A> {
 /// Collapse an ordered slice of [`ToolbarEntry`] items into normalized [`ToolbarSlot`]s:
 /// - Drops `hidden` actions
 /// - Strips leading/trailing/adjacent separators within each run
-/// - Strips leading/trailing/adjacent springs and never separates across a spring
+/// - Preserves a leading spring (pushing all groups right), while stripping trailing/adjacent
+///   springs and never separating across a spring
 pub fn build_toolbar_slots<A: Copy + PartialEq>(
     entries: &[ToolbarEntry<A>],
     hidden: &[A],
@@ -48,7 +49,7 @@ pub fn build_toolbar_slots<A: Copy + PartialEq>(
             }
             ToolbarEntry::Spring => {
                 flush_group(&mut current, &mut slots);
-                if !slots.is_empty() && !matches!(slots.last(), Some(ToolbarSlot::Spring)) {
+                if !matches!(slots.last(), Some(ToolbarSlot::Spring)) {
                     slots.push(ToolbarSlot::Spring);
                 }
             }
@@ -158,14 +159,35 @@ pub fn resolve_overflow_with_priority<A: Copy + PartialEq>(
 
 /// Equal per-spring width for `slots` inside `available_w` after subtracting `fixed_w`.
 pub fn distribute_spring_width<A>(available_w: f32, fixed_w: f32, slots: &[ToolbarSlot<A>]) -> f32 {
-    let spring_count = slots
-        .iter()
-        .filter(|s| matches!(s, ToolbarSlot::Spring))
-        .count();
+    distribute_spring_width_with_gap(available_w, fixed_w, 0.0, slots, false)
+}
+
+/// Equal per-spring width for `slots` inside `available_w`, subtracting `fixed_w` and the
+/// horizontal `gap` (`item_spacing.x`) consumed around each allocated [`ToolbarSlot::Spring`].
+pub fn distribute_spring_width_with_gap<A>(
+    available_w: f32,
+    fixed_w: f32,
+    gap: f32,
+    slots: &[ToolbarSlot<A>],
+    has_trailing_widget: bool,
+) -> f32 {
+    let mut spring_count = 0usize;
+    let mut spring_gaps = 0usize;
+    for (idx, slot) in slots.iter().enumerate() {
+        if matches!(slot, ToolbarSlot::Spring) {
+            spring_count += 1;
+            if idx > 0 {
+                spring_gaps += 1;
+            }
+            if idx + 1 < slots.len() || has_trailing_widget {
+                spring_gaps += 1;
+            }
+        }
+    }
     if spring_count == 0 {
         0.0
     } else {
-        ((available_w - fixed_w) / spring_count as f32).max(0.0)
+        ((available_w - fixed_w - (spring_gaps as f32) * gap) / spring_count as f32).max(0.0)
     }
 }
 
@@ -328,5 +350,57 @@ mod tests {
             slots,
             vec![ToolbarSlot::Group(vec![0]), ToolbarSlot::Group(vec![1])]
         );
+    }
+
+    #[test]
+    fn leading_spring_and_spring_after_first_separator_are_preserved() {
+        // Spring at position 0 pushes all groups right.
+        let leading = [
+            ToolbarEntry::Spring,
+            ToolbarEntry::Action(1u8),
+            ToolbarEntry::Action(2),
+        ];
+        let slots = build_toolbar_slots(&leading, &[]);
+        assert_eq!(
+            slots,
+            vec![ToolbarSlot::Spring, ToolbarSlot::Group(vec![1, 2])]
+        );
+        let w = distribute_spring_width_with_gap(200.0, 60.0, 4.0, &slots, false);
+        assert_eq!(w, 200.0 - 60.0 - 4.0);
+
+        // Leading separator before spring still leaves the leading spring intact.
+        let after_leading_sep = [
+            ToolbarEntry::Separator,
+            ToolbarEntry::Spring,
+            ToolbarEntry::Action(1u8),
+        ];
+        assert_eq!(
+            build_toolbar_slots(&after_leading_sep, &[]),
+            vec![ToolbarSlot::Spring, ToolbarSlot::Group(vec![1])]
+        );
+
+        // First separator between groups followed by spring keeps the spring (and promotes it
+        // to leading if the first group is hidden).
+        let after_first_sep = [
+            ToolbarEntry::Action(1u8),
+            ToolbarEntry::Separator,
+            ToolbarEntry::Spring,
+            ToolbarEntry::Action(2),
+        ];
+        assert_eq!(
+            build_toolbar_slots(&after_first_sep, &[]),
+            vec![
+                ToolbarSlot::Group(vec![1]),
+                ToolbarSlot::Spring,
+                ToolbarSlot::Group(vec![2]),
+            ]
+        );
+        assert_eq!(
+            build_toolbar_slots(&after_first_sep, &[1]),
+            vec![ToolbarSlot::Spring, ToolbarSlot::Group(vec![2])]
+        );
+
+        // If all actions are hidden, a leading spring collapses cleanly.
+        assert!(build_toolbar_slots(&leading, &[1, 2]).is_empty());
     }
 }

@@ -10,8 +10,8 @@ use comp_egui_kit::{
 };
 use viewer_host::{load_viewer_ui_state, save_viewer_config, save_viewer_ui_state};
 use viewer_protocol::{
-    AppearanceConfig, ConfigAntiAliasingMode, ConfigFontChoice, ConfigThemeMode, RegionOcrConfig,
-    ToolbarConfig, ToolbarIconSize, ViewerConfig, ViewerUiState, ViewportBackground,
+    AppearanceConfig, ConfigAntiAliasingMode, ConfigFontChoice, ConfigThemeMode, ToolbarConfig,
+    ToolbarIconSize, ViewerConfig, ViewerUiState, ViewportBackground,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -38,12 +38,10 @@ pub struct ViewerUiPrefs {
     pub show_inspector: bool,
     pub show_filmstrip: bool,
     pub show_color_panel: bool,
-    /// OCR & Translate sidebar visibility (session-scoped like the Color panel).
-    pub show_region_panel: bool,
+    /// Open declarative plugin sidebar panels (`"plugin:<plugin_id>:<panel_id>"`).
+    pub open_plugin_panels: Vec<String>,
     /// Quick Edit sidebar visibility (session-scoped like the Color panel).
     pub show_quick_edit_panel: bool,
-    /// Staged OCR language/live-policy edits from the Tool Options card.
-    pub region: RegionOcrConfig,
     pub sidebar_order: Vec<String>,
     pub sidebar_collapsed: Vec<String>,
     pub sidebar_floating: Option<Vec<String>>,
@@ -103,17 +101,16 @@ impl ViewerUiPrefs {
             } else {
                 false
             },
-            show_region_panel: if cfg.window.remember_ui_state {
-                ui_state.show_region_panel
+            open_plugin_panels: if cfg.window.remember_ui_state {
+                ui_state.open_plugin_panels.clone()
             } else {
-                false
+                Vec::new()
             },
             show_quick_edit_panel: if cfg.window.remember_ui_state {
                 ui_state.show_quick_edit_panel
             } else {
                 false
             },
-            region: cfg.region.clone().sanitized(),
             sidebar_order: if cfg.window.remember_ui_state {
                 ui_state.sidebar_order.clone()
             } else {
@@ -190,7 +187,7 @@ impl ViewerUiPrefs {
                 show_inspector: self.show_inspector,
                 show_filmstrip: self.show_filmstrip,
                 show_color_panel: self.show_color_panel,
-                show_region_panel: self.show_region_panel,
+                open_plugin_panels: self.open_plugin_panels.clone(),
                 show_quick_edit_panel: self.show_quick_edit_panel,
                 sidebar_order: self.sidebar_order.clone(),
                 sidebar_collapsed: self.sidebar_collapsed.clone(),
@@ -209,7 +206,7 @@ impl ViewerUiPrefs {
                 show_inspector: false,
                 show_filmstrip: false,
                 show_color_panel: false,
-                show_region_panel: false,
+                open_plugin_panels: Vec::new(),
                 show_quick_edit_panel: false,
                 sidebar_order: Vec::new(),
                 sidebar_collapsed: Vec::new(),
@@ -254,9 +251,6 @@ impl ViewerUiPrefs {
 
     pub fn sync_into_config_and_save(&self, cfg: &mut ViewerConfig, config_path: &Path) {
         self.apply_appearance_to(&mut cfg.appearance);
-        // OCR & Translate options live in `config.region`; only overlay toggles + languages are
-        // staged in prefs so startup discovery stays untouched.
-        cfg.region = self.region.clone().sanitized();
         let _ = save_viewer_config(cfg, config_path);
     }
 }

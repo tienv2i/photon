@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Deterministic OCR/Translate fixture plugin for Photon plugin-engine tests.
 
-Reads bounded NDJSON requests on stdin and writes NDJSON events on stdout.
+Handles both generalized `invoke_action` requests and legacy `run` requests cleanly.
+Reads NDJSON requests on stdin and writes NDJSON events on stdout.
 No network, no model files, no third-party dependencies.
 
 Environment:
@@ -32,17 +33,35 @@ def delay() -> None:
         time.sleep(ms / 1000.0)
 
 
-def handle_run(msg: dict) -> None:
-    job_id = msg.get("job_id", "unknown")
-    operation = msg.get("operation", "ocr")
-    geometry = msg.get("geometry") or {}
-    source = geometry.get("source") or {}
+def resolve_operation(mode_param: str | None, fallback_op: str | None) -> str:
+    if mode_param == "ocr":
+        return "ocr"
+    if mode_param == "translate":
+        return "ocr_translate"
+    if fallback_op in ("ocr", "translate", "ocr_translate"):
+        return fallback_op
+    return "ocr_translate"
+
+
+def execute_region_pipeline(
+    job_id: str,
+    operation: str,
+    geometry: dict | None,
+    params: dict,
+    *,
+    as_action_result: bool,
+) -> None:
+    source = (geometry or {}).get("source") or {}
     rect = {
         "x": float(source.get("x", 0.0)),
         "y": float(source.get("y", 0.0)),
         "width": float(source.get("width", 1.0)),
         "height": float(source.get("height", 1.0)),
     }
+    source_lang = params.get("source_language") or "en"
+    if source_lang == "auto":
+        source_lang = "en"
+    target_lang = params.get("target_language") or "vi"
 
     emit(
         {
@@ -84,7 +103,7 @@ def handle_run(msg: dict) -> None:
                 "rect": rect,
                 "text": DEFAULT_SOURCE_TEXT,
                 "confidence": 0.99,
-                "language": "en",
+                "language": source_lang,
             }
         )
     if operation in ("translate", "ocr_translate"):
@@ -93,8 +112,8 @@ def handle_run(msg: dict) -> None:
                 "block_index": 0,
                 "source_text": DEFAULT_SOURCE_TEXT,
                 "translated_text": DEFAULT_TRANSLATION,
-                "source_language": "en",
-                "target_language": "vi",
+                "source_language": source_lang,
+                "target_language": target_lang,
             }
         )
 
@@ -108,19 +127,61 @@ def handle_run(msg: dict) -> None:
     )
     delay()
 
-    emit(
-        {
-            "type": "result",
-            "schema_version": SCHEMA_VERSION,
-            "job_id": job_id,
-            "result": {
-                "operation": operation,
-                "ocr_blocks": blocks,
-                "translations": translations,
-                "source_language": "en",
-                "target_language": "vi",
-            },
-        }
+    region_result = {
+        "operation": operation,
+        "ocr_blocks": blocks,
+        "translations": translations,
+        "source_language": source_lang,
+        "target_language": target_lang if operation in ("translate", "ocr_translate") else None,
+    }
+    if as_action_result:
+        emit(
+            {
+                "type": "action_result",
+                "schema_version": SCHEMA_VERSION,
+                "job_id": job_id,
+                "result": {
+                    "notice": {
+                        "message": f"Fixture completed ({operation})",
+                        "tone": "success",
+                    },
+                    "region_result": region_result,
+                },
+            }
+        )
+    else:
+        emit(
+            {
+                "type": "result",
+                "schema_version": SCHEMA_VERSION,
+                "job_id": job_id,
+                "result": region_result,
+            }
+        )
+
+
+def handle_run(msg: dict) -> None:
+    params = msg.get("params") or {}
+    op = resolve_operation(params.get("mode"), msg.get("operation"))
+    execute_region_pipeline(
+        msg.get("job_id", "unknown"),
+        op,
+        msg.get("geometry"),
+        params,
+        as_action_result=False,
+    )
+
+
+def handle_invoke_action(msg: dict) -> None:
+    params = msg.get("params") or {}
+    ctx = msg.get("context") or {}
+    op = resolve_operation(params.get("mode"), ctx.get("operation"))
+    execute_region_pipeline(
+        msg.get("job_id", "unknown"),
+        op,
+        ctx.get("geometry"),
+        params,
+        as_action_result=True,
     )
 
 
@@ -144,7 +205,9 @@ def main() -> int:
             continue
 
         kind = msg.get("type")
-        if kind == "run":
+        if kind == "invoke_action":
+            handle_invoke_action(msg)
+        elif kind == "run":
             handle_run(msg)
         elif kind == "cancel":
             emit(

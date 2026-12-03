@@ -7,6 +7,7 @@ pub mod config;
 pub mod edit;
 pub mod plugin;
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use fw_protocol::{ProtocolCommand, ProtocolError};
@@ -17,10 +18,10 @@ pub use config::{
     AppearanceConfig, CacheConfig, ConfigAntiAliasingMode, ConfigFontChoice, ConfigThemeMode,
     DecodeConfig, FilmstripConfig, FilmstripDiagnostics, HudAnchor, HudVisibility, IoDiagnostics,
     IoModeSetting, IoPolicyConfig, LegacyToolbarAlign, ManhwaFitMode, ReaderConfig,
-    RegionOcrConfig, StartupOpenMode, StartupWindowFitMode, ToolbarConfig, ToolbarIconSize,
-    ToolbarPlacement, TranslateLivePolicy, VIEWER_CONFIG_VERSION, ViewerCompanionAppsConfig,
-    ViewerConfig, ViewerQuickActionConfig, ViewerQuickActionId, ViewerUiState, ViewerViewMode,
-    ViewportBackground, ViewportDiagnostics, WindowConfig, WindowInstanceMode,
+    StartupOpenMode, StartupWindowFitMode, ToolbarConfig, ToolbarIconSize, ToolbarPlacement,
+    VIEWER_CONFIG_VERSION, ViewerCompanionAppsConfig, ViewerConfig, ViewerQuickActionConfig,
+    ViewerQuickActionId, ViewerQuickSlot, ViewerUiState, ViewerViewMode, ViewportBackground,
+    ViewportDiagnostics, WindowConfig, WindowInstanceMode,
 };
 pub use edit::{
     ViewerAlphaMatte, ViewerColorAdjust, ViewerEditOp, ViewerEditRequest, ViewerEditState,
@@ -31,10 +32,10 @@ pub use edit::{
 };
 pub use plugin::{
     MAX_SNAPSHOT_BYTES, MAX_SNAPSHOT_EDGE, MIN_REGION_EDGE_PT, PREVIEW_DEBOUNCE_MS,
-    PREVIEW_MOVE_EPSILON_PT, RegionJobRequest, RegionJobStatus, RegionOverlayEntry, RegionToolKind,
-    RegionToolState, VIEWER_HOST_CAPABILITIES, ViewerOcrBlock, ViewerPluginCatalog,
-    ViewerPluginParam, ViewerPluginSummary, ViewerRegionOperation, ViewerRegionResult,
-    ViewerRejectedPlugin, ViewerTranslation,
+    PREVIEW_MOVE_EPSILON_PT, PluginActionJournalEntry, PluginActionMaterials, PluginJobStatus,
+    PluginRegionEntry, RegionToolState, VIEWER_HOST_CAPABILITIES, VIEWER_PLUGIN_HOOKS,
+    ViewerPluginActionRequest, ViewerPluginCatalog, ViewerPluginPanelState, ViewerPluginSummary,
+    ViewerRegionSelection, ViewerRejectedPlugin, plugin_contrib_id,
 };
 
 pub const VIEWER_APP_SLUG: &str = "photon-image-viewer";
@@ -112,28 +113,21 @@ pub struct ViewerState {
     pub manga_page_gap_pt: u16,
     #[serde(default)]
     pub manhwa_fit_mode: ManhwaFitMode,
-    /// Region OCR/Translate tool state machine. `Inactive` keeps legacy input behavior.
+    /// Active plugin canvas region tool state machine (`Inactive` keeps legacy pan/zoom untouched).
     #[serde(default)]
     pub region_tool: RegionToolState,
-    #[serde(default)]
-    pub region_tool_kind: RegionToolKind,
-    /// Latest committed region result (cleared on image change).
+    /// Currently active region-selecting plugin panel unique ID (`"plugin:<id>:<panel>"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub region_result: Option<ViewerRegionResult>,
-    /// Multi-region OCR/Translate overlays for the current image.
-    #[serde(default)]
-    pub region_entries: Vec<RegionOverlayEntry>,
-    /// Currently selected region entry shown in the OCR/Translate sidebar boxes.
+    pub active_region_panel_id: Option<String>,
+    /// Per-panel plugin runtime state (job progress, notice, kv/text outputs, region entries).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub plugin_panels: BTreeMap<String, ViewerPluginPanelState>,
+    /// Latest plugin job status across Viewer (for CLI/MCP status polling).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub selected_region_id: Option<String>,
-    /// Live job status for the sidebar progress row.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub region_job: Option<RegionJobStatus>,
-    /// Overlay toggles mirrored from `ViewerConfig::region` for renderer convenience.
-    #[serde(default = "default_true_bool")]
-    pub region_show_ocr: bool,
-    #[serde(default = "default_true_bool")]
-    pub region_show_translation: bool,
+    pub active_plugin_job: Option<PluginJobStatus>,
+    /// Whole-image plugin inspector sections (cleared on image change).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plugin_inspector_sections: Vec<fw_protocol::plugin::PluginInspectorSection>,
     /// Discovered plugin catalog; `None` until the first `PluginList` (keeps boot lazy).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plugin_catalog: Option<ViewerPluginCatalog>,
@@ -143,10 +137,6 @@ pub struct ViewerState {
     /// Discovered CUPS destinations; `None` until the first `PrintDestinations`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub print_destinations: Option<Vec<ViewerPrintDestination>>,
-}
-
-fn default_true_bool() -> bool {
-    true
 }
 
 impl Default for ViewerState {
@@ -177,13 +167,10 @@ impl Default for ViewerState {
             manga_page_gap_pt: 8,
             manhwa_fit_mode: ManhwaFitMode::Auto,
             region_tool: RegionToolState::Inactive,
-            region_tool_kind: RegionToolKind::default(),
-            region_result: None,
-            region_entries: Vec::new(),
-            selected_region_id: None,
-            region_job: None,
-            region_show_ocr: true,
-            region_show_translation: true,
+            active_region_panel_id: None,
+            plugin_panels: BTreeMap::new(),
+            active_plugin_job: None,
+            plugin_inspector_sections: Vec::new(),
             plugin_catalog: None,
             edit: ViewerEditState::default(),
             print_destinations: None,
@@ -311,38 +298,55 @@ pub enum ViewerCommand {
         #[serde(default)]
         refresh: bool,
     },
-    /// Arm/disarm the canvas region tool. Input behavior is unchanged while `None`.
-    SetRegionTool {
+    /// Pre-warm a plugin worker and its active AI model in the background.
+    PluginWarmup {
+        plugin_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        tool: Option<RegionToolKind>,
+        panel_id: Option<String>,
     },
-    /// Run a region OCR/Translate job (`materials` are attached by the GUI runner).
-    RunRegionJob {
-        request: RegionJobRequest,
+    /// Arm or switch a declarative plugin panel's canvas region tool (`pointer_mode: true` disarms capture).
+    SetPluginPanelTool {
+        panel_unique_id: String,
+        #[serde(default)]
+        pointer_mode: bool,
     },
-    /// Cancel the active region job (`job_id` omitted cancels whatever is running).
-    CancelRegionJob {
+    /// Invoke any Viewer plugin action (whole-image, panel action, or canvas region action).
+    InvokePluginAction {
+        request: ViewerPluginActionRequest,
+    },
+    /// Cancel an active plugin job (`job_id` / `plugin_id` omitted cancels whatever is active).
+    CancelPluginJob {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         job_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        plugin_id: Option<String>,
     },
-    /// Clear all committed region entries, overlay boxes, and active result.
-    ClearRegionResult,
-    /// Select an existing region entry so its OCR/translation populates the sidebar & highlight.
-    SelectRegionEntry {
+    /// Persist updated parameters for a plugin (`plugins_state.json`), optionally cancelling active jobs.
+    SetPluginParams {
+        plugin_id: String,
+        #[serde(default)]
+        params: BTreeMap<String, serde_json::Value>,
+        #[serde(default)]
+        cancel_active: bool,
+    },
+    /// Clear all outputs and region overlays for one plugin panel.
+    ClearPluginPanelResults {
+        panel_unique_id: String,
+    },
+    /// Select an existing region entry inside a plugin panel.
+    SelectPluginRegion {
+        panel_unique_id: String,
         region_id: String,
     },
     /// Toggle an individual region overlay's canvas visibility (eye icon).
-    ToggleRegionEntryVisibility {
+    TogglePluginRegionVisibility {
+        panel_unique_id: String,
         region_id: String,
     },
-    /// Remove a single region entry from the current image.
-    RemoveRegionEntry {
+    /// Remove a single region entry from a plugin panel.
+    RemovePluginRegion {
+        panel_unique_id: String,
         region_id: String,
-    },
-    /// Patch OCR/Translate options (languages, live policy, overlay toggles).
-    SetRegionOptions {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        config: Option<RegionOcrConfig>,
     },
     /// Append one non-destructive Quick Edit step (`Rotate`/`Flip`/`Crop`/`Resize`).
     ApplyEditStep {
@@ -409,14 +413,15 @@ impl ProtocolCommand for ViewerCommand {
             Self::SetReaderOptions { .. } => "set_reader_options",
             Self::SetIoMode { .. } => "set_io_mode",
             Self::PluginList { .. } => "plugin_list",
-            Self::SetRegionTool { .. } => "set_region_tool",
-            Self::RunRegionJob { .. } => "run_region_job",
-            Self::CancelRegionJob { .. } => "cancel_region_job",
-            Self::ClearRegionResult => "clear_region_result",
-            Self::SelectRegionEntry { .. } => "select_region_entry",
-            Self::ToggleRegionEntryVisibility { .. } => "toggle_region_entry_visibility",
-            Self::RemoveRegionEntry { .. } => "remove_region_entry",
-            Self::SetRegionOptions { .. } => "set_region_options",
+            Self::PluginWarmup { .. } => "plugin_warmup",
+            Self::SetPluginPanelTool { .. } => "set_plugin_panel_tool",
+            Self::InvokePluginAction { .. } => "invoke_plugin_action",
+            Self::CancelPluginJob { .. } => "cancel_plugin_job",
+            Self::SetPluginParams { .. } => "set_plugin_params",
+            Self::ClearPluginPanelResults { .. } => "clear_plugin_panel_results",
+            Self::SelectPluginRegion { .. } => "select_plugin_region",
+            Self::TogglePluginRegionVisibility { .. } => "toggle_plugin_region_visibility",
+            Self::RemovePluginRegion { .. } => "remove_plugin_region",
             Self::ApplyEditStep { .. } => "apply_edit_step",
             Self::ApplyEdits { .. } => "apply_edits",
             Self::UndoEdit => "undo_edit",
@@ -450,8 +455,10 @@ impl ProtocolCommand for ViewerCommand {
         !matches!(
             self,
             Self::PluginList { .. }
-                | Self::RunRegionJob { .. }
-                | Self::CancelRegionJob { .. }
+                | Self::PluginWarmup { .. }
+                | Self::InvokePluginAction { .. }
+                | Self::CancelPluginJob { .. }
+                | Self::SetPluginParams { .. }
                 | Self::ExportImage { .. }
                 | Self::PrintImage { .. }
                 | Self::PrintDestinations { .. }
@@ -504,10 +511,11 @@ pub enum ViewerEvent {
         total_items: usize,
         scan_in_progress: bool,
     },
-    RegionJobUpdated {
+    PluginJobUpdated {
         revision: u64,
         job_id: String,
-        status: RegionJobStatus,
+        plugin_id: String,
+        status: PluginJobStatus,
     },
 }
 
@@ -522,8 +530,8 @@ pub fn protocol_schemas() -> serde_json::Value {
         "filmstrip_diagnostics": schemars::schema_for!(FilmstripDiagnostics),
         "viewport_diagnostics": schemars::schema_for!(ViewportDiagnostics),
         "plugin_catalog": schemars::schema_for!(ViewerPluginCatalog),
-        "region_job_request": schemars::schema_for!(RegionJobRequest),
-        "region_result": schemars::schema_for!(ViewerRegionResult),
+        "plugin_action_request": schemars::schema_for!(ViewerPluginActionRequest),
+        "plugin_panel_state": schemars::schema_for!(ViewerPluginPanelState),
         "edit_op": schemars::schema_for!(ViewerEditOp),
         "edit_request": schemars::schema_for!(ViewerEditRequest),
         "edit_state": schemars::schema_for!(ViewerEditState),

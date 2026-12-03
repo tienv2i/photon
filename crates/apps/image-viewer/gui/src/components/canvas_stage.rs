@@ -108,6 +108,17 @@ impl ReaderTextureCache {
     }
 }
 
+/// Active plugin region-selection tool context passed from `ViewerApp` to the canvas stage.
+pub struct ActivePluginRegionTool<'a> {
+    pub plugin_id: &'a str,
+    pub panel_id: &'a str,
+    pub panel_unique_id: &'a str,
+    pub action_id: &'a str,
+    pub hook: Option<&'a str>,
+    pub pointer_mode: bool,
+    pub params: &'a std::collections::BTreeMap<String, serde_json::Value>,
+}
+
 pub struct CanvasStageCtx<'a> {
     pub state: &'a ViewerState,
     pub active_frame: Option<&'a ActiveDecodedFrame>,
@@ -134,14 +145,8 @@ pub struct CanvasStageCtx<'a> {
     pub quick_edit_preview: &'a mut QuickEditPreviewCache,
     /// `true` when Quick Edit's Crop tab is active (left-drag draws crop; Space/Middle-drag pans).
     pub crop_mode_active: bool,
-    /// `true` when OCR & Translate panel is active (`!ocr_pointer_mode` draws OCR frame; `Space`/Middle pans).
-    pub ocr_mode_active: bool,
-    /// `true` when user switched OCR sidebar to Pointer mode (left-drag pans, clicks select region boxes).
-    pub ocr_pointer_mode: bool,
-    /// Effective OCR/Translate config (for preferred plugin/model/languages when committing a drag).
-    pub ocr_config: &'a viewer_protocol::RegionOcrConfig,
-    /// Active plugin manifest parameters for OCR/Translate.
-    pub ocr_params: &'a std::collections::BTreeMap<String, serde_json::Value>,
+    /// Active declarative plugin region-selection tool, if any.
+    pub active_plugin_tool: Option<ActivePluginRegionTool<'a>>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -199,10 +204,7 @@ pub fn render_canvas_stage(
         aa_filter,
         quick_edit_preview,
         crop_mode_active,
-        ocr_mode_active,
-        ocr_pointer_mode,
-        ocr_config,
-        ocr_params,
+        active_plugin_tool,
     } = stage;
     let ctx = ui.ctx().clone();
     let pal = active_palette(&ctx);
@@ -552,14 +554,15 @@ pub fn render_canvas_stage(
             let fit_rect =
                 compute_safe_fit_rect(canvas_rect, fit_top_inset_pt, fit_bottom_inset_pt);
 
-            // Pointer priority: in OCR or Crop mode, panning happens ONLY on Middle-drag or
+            // Pointer priority: in Region or Crop mode, panning happens ONLY on Middle-drag or
             // Space + drag; default left-drag draws the capture marquee frame.
             let crop_capturing = crop_mode_active
                 && state.view_mode == ViewerViewMode::Single
                 && !state.region_tool.is_capturing();
-            let ocr_capturing = !crop_capturing
-                && ((ocr_mode_active && !ocr_pointer_mode) || state.region_tool.is_capturing());
-            let tool_capturing = ocr_capturing || crop_capturing;
+            let region_capturing = !crop_capturing
+                && (active_plugin_tool.as_ref().is_some_and(|t| !t.pointer_mode)
+                    || state.region_tool.is_capturing());
+            let tool_capturing = region_capturing || crop_capturing;
             let (space_down, middle_down, ptr_delta) = ctx.input(|i| {
                 (
                     i.key_down(egui::Key::Space),
@@ -623,10 +626,10 @@ pub fn render_canvas_stage(
             } else {
                 ctx.data_mut(|d| d.remove::<Pos2>(crop_origin_id));
             }
-            let region_origin_id = egui::Id::unique("ocr_region_drag_origin");
-            let mut finished_ocr_drag: Option<(Pos2, Pos2)> = None;
+            let region_origin_id = egui::Id::unique("plugin_region_drag_origin");
+            let mut finished_region_drag: Option<(Pos2, Pos2)> = None;
             if !block_canvas_pointer
-                && ocr_capturing
+                && region_capturing
                 && pointer_mode == super::region_tool::CanvasPointer::Select
             {
                 if resp.hovered() && state.load_status == LoadStatus::Ready {
@@ -650,16 +653,19 @@ pub fn render_canvas_stage(
                     let origin = ctx
                         .data(|d| d.get_temp::<Pos2>(region_origin_id))
                         .unwrap_or(current);
-                    finished_ocr_drag = Some((origin, current));
+                    finished_region_drag = Some((origin, current));
                     ctx.data_mut(|d| d.remove::<Pos2>(region_origin_id));
                 } else {
                     ctx.data_mut(|d| d.remove::<Pos2>(region_origin_id));
-                    if resp.clicked() {
+                    if resp.clicked()
+                        && let Some(tool) = active_plugin_tool.as_ref()
+                    {
                         let clicked_existing = page_transform
                             .as_ref()
                             .zip(resp.interact_pointer_pos())
-                            .and_then(|(mapper, click_pos)| {
-                                state.region_entries.iter().rev().find(|entry| {
+                            .zip(state.plugin_panels.get(tool.panel_unique_id))
+                            .and_then(|((mapper, click_pos), panel)| {
+                                panel.regions.iter().rev().find(|entry| {
                                     entry.visible
                                         && mapper
                                             .source_rect_to_canvas(
@@ -675,7 +681,8 @@ pub fn render_canvas_stage(
                             });
                         if let Some(entry) = clicked_existing {
                             intents.push(ViewerUiIntent::Domain(
-                                ViewerCommand::SelectRegionEntry {
+                                ViewerCommand::SelectPluginRegion {
+                                    panel_unique_id: tool.panel_unique_id.to_owned(),
                                     region_id: entry.region_id.clone(),
                                 },
                             ));
@@ -1289,26 +1296,22 @@ pub fn render_canvas_stage(
                     }
                 }
 
-                if let Some((origin, current)) = finished_ocr_drag {
-                    let effective_kind = match state.region_tool {
-                        viewer_protocol::RegionToolState::Armed { tool }
-                        | viewer_protocol::RegionToolState::Dragging { tool, .. }
-                            if tool == viewer_protocol::RegionToolKind::Translate =>
-                        {
-                            tool
-                        }
-                        _ if ocr_config.translate_enabled => viewer_protocol::RegionToolKind::Both,
-                        _ => viewer_protocol::RegionToolKind::Ocr,
-                    };
+                if let Some((origin, current)) = finished_region_drag
+                    && let Some(tool) = active_plugin_tool.as_ref()
+                {
                     let drag = super::region_tool::drag_rect(origin, current);
                     if let Some(mapper) = page_transform {
-                        if let Some(cmd) = super::region_tool::commit_command_with_config(
-                            effective_kind,
+                        if let Some(cmd) = super::region_tool::commit_action_command(
+                            super::region_tool::RegionActionTarget {
+                                plugin_id: tool.plugin_id,
+                                action_id: tool.action_id,
+                                hook: tool.hook,
+                                panel_id: Some(tool.panel_id),
+                                params: tool.params,
+                            },
                             &mapper,
                             drag,
                             MIN_REGION_EDGE_PT,
-                            ocr_config,
-                            ocr_params,
                         ) {
                             intents.push(ViewerUiIntent::Domain(cmd));
                         } else {

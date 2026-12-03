@@ -16,11 +16,13 @@ use clap::Parser;
 use comp_egui_kit::{
     ActiveFontInfo, ButtonVariant, ClipboardService, CompanionAppLaunchSpec, CompanionLaunchMode,
     DesignTokens, DialogAction, DialogFooterButton, DialogFooterSpec, DpiController,
-    FileFilterSpec, FontManager, Icon, PendingActivationTokenSlot, PendingDialog, PopupMenuEntry,
-    PopupMenuItem, ScaleState, ThemeController, WindowFocusHelper, apply_anti_aliasing,
-    color_picker_dialog, launch_companion_app_with_activation, modal_dialog_with_footer,
-    paint_drop_overlay, poll_file_drop, popup_menu, render_modal_lock_scrim_with_rect,
-    set_use_svg_icons, setting_dimensions_row, setting_row,
+    FileFilterSpec, FontManager, Icon, OwnedPopupMenuEntry, PendingActivationTokenSlot,
+    PendingDialog, PluginContextMenuEntryView, PluginContextMenuPlacement, PopupMenuEntry,
+    PopupMenuItem, PopupMenuOptions, ScaleState, ThemeController, WindowFocusHelper,
+    apply_anti_aliasing, build_plugin_context_menu_sections, color_picker_dialog,
+    launch_companion_app_with_activation, modal_dialog_with_footer, owned_popup_menu_with_options,
+    paint_drop_overlay, poll_file_drop, render_modal_lock_scrim_with_rect, set_use_svg_icons,
+    setting_dimensions_row, setting_row,
 };
 use comp_egui_viewport::{
     SemanticCollector, ViewportSemanticNode, WindowCommandController, WindowCommandOutcome,
@@ -247,6 +249,7 @@ struct EditorEguiApp {
     handled_focus_seq: u64,
     pending_activation_token: PendingActivationTokenSlot,
     focus_helper: WindowFocusHelper,
+    plugin_bridge: fw_shell::plugin::AppPluginBridge,
     close_sent: bool,
     diag_slot: DiagnosticsSlot,
 }
@@ -1151,6 +1154,41 @@ impl EditorEguiApp {
             }
         }
 
+        for ev in self.plugin_bridge.drain_events() {
+            match ev {
+                fw_shell::plugin::PluginActionEvent::Progress { progress, .. } => {
+                    self.status_is_error = false;
+                    self.status_notice = Some(if progress.message.is_empty() {
+                        format!("{} ({:.0}%)", progress.stage, progress.percent)
+                    } else {
+                        progress.message
+                    });
+                }
+                fw_shell::plugin::PluginActionEvent::Finished { outcome, .. } => match outcome {
+                    fw_shell::plugin::PluginActionOutcome::ActionResult(res) => {
+                        self.status_is_error = false;
+                        if let Some(notice) = res.notice {
+                            self.status_notice = Some(notice.message);
+                        }
+                        for path in res.import_layer_paths {
+                            self.dispatch_cmd(EditorCommand::ImportLayer {
+                                path: path.to_string_lossy().into_owned(),
+                            });
+                        }
+                    }
+                    fw_shell::plugin::PluginActionOutcome::Failed { message, .. } => {
+                        self.status_is_error = true;
+                        self.status_notice = Some(format!("Plugin error: {message}"));
+                    }
+                    fw_shell::plugin::PluginActionOutcome::Cancelled => {
+                        self.status_is_error = false;
+                        self.status_notice = Some("Plugin action cancelled.".to_owned());
+                    }
+                    fw_shell::plugin::PluginActionOutcome::RegionResult(_) => {}
+                },
+            }
+        }
+
         if let Some(outcome) = self.window_ctl.step(ctx)
             && let Some(pending) = self.pending_window_cmd.take()
         {
@@ -1918,49 +1956,178 @@ impl eframe::App for EditorEguiApp {
                     active: false,
                 }),
             ];
-            if let Some(clicked) = popup_menu(
+            let mut owned_entries: Vec<OwnedPopupMenuEntry> =
+                entries.into_iter().map(OwnedPopupMenuEntry::from).collect();
+            let plugin_busy = self.plugin_bridge.is_busy();
+            let plugin_ctx_ids: Vec<String> = {
+                let catalog = self.plugin_bridge.ensure_discovered(false);
+                let mut items = catalog.context_menus_for_target(
+                    fw_protocol::plugin::PluginContextTarget::EditorCanvas,
+                );
+                for layer_item in catalog
+                    .context_menus_for_target(fw_protocol::plugin::PluginContextTarget::EditorLayer)
+                {
+                    if !items
+                        .iter()
+                        .any(|existing| existing.unique_id == layer_item.unique_id)
+                    {
+                        items.push(layer_item);
+                    }
+                }
+                let views: Vec<PluginContextMenuEntryView<'_>> = items
+                    .iter()
+                    .map(|it| PluginContextMenuEntryView {
+                        id: it.unique_id.as_str(),
+                        label: it.spec.label.as_str(),
+                        shortcut: it.spec.shortcut.as_deref(),
+                        icon: it.spec.icon.as_deref().and_then(Icon::from_token),
+                        enabled: has_doc && active_layer.is_some() && !plugin_busy,
+                        active: false,
+                        placement: match it.spec.placement {
+                            fw_protocol::plugin::PluginContextPlacement::QuickAction => {
+                                PluginContextMenuPlacement::QuickAction
+                            }
+                            fw_protocol::plugin::PluginContextPlacement::PluginsSubmenu => {
+                                PluginContextMenuPlacement::PluginsSubmenu
+                            }
+                        },
+                        submenu: it.spec.submenu.as_deref(),
+                    })
+                    .collect();
+                let sections = build_plugin_context_menu_sections(&views);
+                if !sections.quick_actions.is_empty() || sections.plugins_submenu.is_some() {
+                    owned_entries.push(OwnedPopupMenuEntry::Separator);
+                    owned_entries.extend(sections.quick_actions);
+                    if let Some(sub) = sections.plugins_submenu {
+                        owned_entries.push(sub);
+                    }
+                }
+                items.into_iter().map(|it| it.unique_id.clone()).collect()
+            };
+
+            if let Some(clicked) = owned_popup_menu_with_options(
                 &ctx,
                 "editor_canvas_context_menu",
                 self.canvas_ctx_anchor,
-                &entries,
+                &owned_entries,
                 &mut self.canvas_ctx_open,
-            ) {
-                match clicked.as_str() {
-                    "cctx-paste" => all_intents
-                        .push(EditorUiIntent::PasteClipboardRequested { at_doc_pos: None }),
-                    "cctx-paste-here" => {
-                        all_intents.push(EditorUiIntent::PasteClipboardRequested {
-                            at_doc_pos: self.canvas_ctx_doc_px,
-                        })
-                    }
-                    "cctx-paste-new-doc" => {
-                        all_intents.push(EditorUiIntent::NewDocumentFromClipboardRequested)
-                    }
-                    "cctx-copy" => all_intents.push(EditorUiIntent::CopyLayerRequested),
-                    "cctx-copy-merged" => all_intents.push(EditorUiIntent::CopyMergedRequested),
-                    "cctx-cut" => all_intents.push(EditorUiIntent::CutLayerRequested),
-                    "cctx-dup-layer" => {
-                        if let Some(l) = active_layer {
-                            all_intents.push(EditorUiIntent::Command(
-                                EditorCommand::DuplicateLayer { layer_id: l.id },
-                            ));
+                PopupMenuOptions::default(),
+            )
+            .clicked_id
+            {
+                if plugin_ctx_ids.iter().any(|pid| pid == &clicked) {
+                    if let Some(doc) = doc {
+                        match copy_active_layer_to_clipboard(
+                            &self.doc_store,
+                            &self.clipboard_slot,
+                            doc.id,
+                        ) {
+                            Ok((payload, layer_name)) => {
+                                match encode_png_rgba8(
+                                    payload.width,
+                                    payload.height,
+                                    &payload.rgba8,
+                                ) {
+                                    Ok(png_bytes) => {
+                                        let snap_path = std::env::temp_dir()
+                                            .join(format!("photon-editor-plugin-{}.png", now_ms()));
+                                        if let Err(err) =
+                                            write_bytes_atomically(&png_bytes, &snap_path)
+                                        {
+                                            self.status_is_error = true;
+                                            self.status_notice = Some(err.to_string());
+                                        } else {
+                                            let repaint_ctx = ctx.clone();
+                                            let context = fw_protocol::plugin::PluginActionContext {
+                                                document_meta: Some(
+                                                    fw_protocol::plugin::PluginDocumentMeta {
+                                                        document_id: Some(doc.id.0.to_string()),
+                                                        title: Some(doc.title.clone()),
+                                                        width: Some(doc.width),
+                                                        height: Some(doc.height),
+                                                        active_layer_name: Some(layer_name),
+                                                        layer_count: Some(doc.layers.len()),
+                                                        ..Default::default()
+                                                    },
+                                                ),
+                                                snapshot: Some(
+                                                    fw_protocol::plugin::RegionSnapshotDescriptor {
+                                                        path: snap_path,
+                                                        format: "png".to_owned(),
+                                                        width: payload.width,
+                                                        height: payload.height,
+                                                        checksum: None,
+                                                        source: None,
+                                                    },
+                                                ),
+                                                ..Default::default()
+                                            };
+                                            match self.plugin_bridge.invoke_context_menu_action(
+                                                &clicked,
+                                                context,
+                                                Arc::new(move || repaint_ctx.request_repaint()),
+                                            ) {
+                                                Ok(_) => {
+                                                    self.status_is_error = false;
+                                                    self.status_notice =
+                                                        Some("Running plugin action…".to_owned());
+                                                }
+                                                Err(err) => {
+                                                    self.status_is_error = true;
+                                                    self.status_notice =
+                                                        Some(format!("Plugin error: {err}"));
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Err(err) => {
+                                        self.status_is_error = true;
+                                        self.status_notice = Some(err.to_string());
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                self.status_is_error = true;
+                                self.status_notice = Some(err);
+                            }
                         }
                     }
-                    "cctx-new-layer" => {
-                        all_intents.push(EditorUiIntent::Command(EditorCommand::AddEmptyLayer {
-                            name: None,
-                        }))
-                    }
-                    "cctx-del-layer" => {
-                        if let Some(l) = active_layer {
-                            all_intents.push(EditorUiIntent::Command(EditorCommand::DeleteLayer {
-                                layer_id: l.id,
-                            }));
+                } else {
+                    match clicked.as_str() {
+                        "cctx-paste" => all_intents
+                            .push(EditorUiIntent::PasteClipboardRequested { at_doc_pos: None }),
+                        "cctx-paste-here" => {
+                            all_intents.push(EditorUiIntent::PasteClipboardRequested {
+                                at_doc_pos: self.canvas_ctx_doc_px,
+                            })
                         }
+                        "cctx-paste-new-doc" => {
+                            all_intents.push(EditorUiIntent::NewDocumentFromClipboardRequested)
+                        }
+                        "cctx-copy" => all_intents.push(EditorUiIntent::CopyLayerRequested),
+                        "cctx-copy-merged" => all_intents.push(EditorUiIntent::CopyMergedRequested),
+                        "cctx-cut" => all_intents.push(EditorUiIntent::CutLayerRequested),
+                        "cctx-dup-layer" => {
+                            if let Some(l) = active_layer {
+                                all_intents.push(EditorUiIntent::Command(
+                                    EditorCommand::DuplicateLayer { layer_id: l.id },
+                                ));
+                            }
+                        }
+                        "cctx-new-layer" => all_intents.push(EditorUiIntent::Command(
+                            EditorCommand::AddEmptyLayer { name: None },
+                        )),
+                        "cctx-del-layer" => {
+                            if let Some(l) = active_layer {
+                                all_intents.push(EditorUiIntent::Command(
+                                    EditorCommand::DeleteLayer { layer_id: l.id },
+                                ));
+                            }
+                        }
+                        "cctx-fit" => all_intents.push(EditorUiIntent::ZoomFit),
+                        "cctx-actual" => all_intents.push(EditorUiIntent::ZoomActualSize),
+                        _ => {}
                     }
-                    "cctx-fit" => all_intents.push(EditorUiIntent::ZoomFit),
-                    "cctx-actual" => all_intents.push(EditorUiIntent::ZoomActualSize),
-                    _ => {}
                 }
             }
         }
@@ -2273,6 +2440,26 @@ fn main() -> ExitCode {
                 handled_focus_seq: 0,
                 pending_activation_token,
                 focus_helper: WindowFocusHelper::new(),
+                plugin_bridge: fw_shell::plugin::AppPluginBridge::new(
+                    fw_protocol::plugin::PluginTargetApp::Editor,
+                    fw_storage::Profile::resolve(None, None, "PHOTON_EDITOR")
+                        .ok()
+                        .and_then(|p| matches!(p, fw_storage::Profile::Dev).then_some("dev"))
+                        .map(str::to_owned),
+                    vec![
+                        fw_protocol::plugin::CAP_FILE_PATH.to_owned(),
+                        fw_protocol::plugin::CAP_DOCUMENT_META.to_owned(),
+                        fw_protocol::plugin::CAP_REGION_SNAPSHOT.to_owned(),
+                        fw_protocol::plugin::CAP_IMPORT_LAYER.to_owned(),
+                        fw_protocol::plugin::CAP_PROGRESS_CANCEL.to_owned(),
+                        fw_protocol::plugin::CAP_OPEN_OUTPUT.to_owned(),
+                        fw_protocol::plugin::CAP_INSPECTOR_KV.to_owned(),
+                        fw_protocol::plugin::CAP_UI_SIDEBAR_PANEL.to_owned(),
+                        fw_protocol::plugin::CAP_UI_QUICK_ACTION.to_owned(),
+                        fw_protocol::plugin::CAP_UI_CONTEXT_MENU.to_owned(),
+                        fw_protocol::plugin::CAP_UI_OPTIONS_MENU.to_owned(),
+                    ],
+                ),
                 close_sent: false,
                 diag_slot,
             }))

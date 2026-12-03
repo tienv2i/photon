@@ -26,7 +26,7 @@
 | Quick Actions **32 mục** (`ViewerQuickActionId::ALL`) + `Spring` + `pinned` + `Print` + nhóm `ZoomGroup`/`ActionGroup`/`NavGroup`/`ViewModeGroup`; cỡ icon 20–256 pt | ✅ Verified (mặc định 24 pt) |
 | Settings 5 tab (`DEFAULT_SETTINGS_WIDTH = 620.0 pt`), Tab `Plugins`, footer `Restore Default --- OK \| Cancel \| Apply` + staged draft | ✅ Verified (`T15`/`T19`/`T23`) |
 | Quick Edit (`Q`): Transform / Crop / Resize + binder 2-trong-3 (`SizeBinding`) + 9 ratio preset + LoRA 1024/768 + Export 14 định dạng / PDF / Print CUPS | ✅ Verified (`verify_viewer_quick_edit_export.py` PASS; inQueue thật `[manual]`) |
-| OCR & Translate (`T17b`): Tool Strip `[Region \| Pointer]` + Options popover + 4 ComboBox + box `Original`/`Translated` tách đôi + danh sách `Translation Regions` nhiều vùng (`Vec<RegionOverlayEntry>`) | ✅ Verified (`verify_viewer_ocr_translate.py` PASS); Phase K/L/M(khó)/N **tạm ngưng** (`T6`) |
+| Plugin Engine khái quát + Standalone `plugins/ocr-translate` (`"apps": ["viewer"]`) | ✅ Verified (`verify_viewer_ocr_translate.py` + `plugins/ocr-translate/test_plugin.py` PASS; `render_plugin_panel_body`, `PluginExtensionCatalog`, `viewerctl plugin`, `--plugin`, `viewer_plugin_action`; `0%` OCR hardcode trong Viewer); Phase K/L/M(khó)/N **tạm ngưng** (`T6`) |
 | Toolbar Placement (`Top` / `Bottom` / Floating `HUD` 6 anchor, `Always`/`AutoHide`, `Ctrl+Shift+T`, Info Chip, 0 idle repaint) | ✅ Verified (`T5` — `top_bar` + `settings_dialog` tests PASS) |
 | Wayland `xdg_activation_v1` + `window_focus` hợp nhất tại L2 `comp-egui-kit` | ✅ Verified (`T4` — 3 app dùng chung) |
 | Menu Options auto-close (`stay_open_ids: &[]`, `trailing_check: true`) | ✅ Đồng bộ 3 app (`T22`) |

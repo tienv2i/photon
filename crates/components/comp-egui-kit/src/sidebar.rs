@@ -561,7 +561,9 @@ pub fn sidebar_container_side_styled(
             SidebarDockStyle::Card | SidebarDockStyle::CardTransparent => {
                 ScrollArea::vertical()
                     .id_salt(("photon_sidebar_scroll", id_salt))
+                    .auto_shrink([false, false])
                     .show(ui, |ui| {
+                        ui.set_max_width(ui.available_width());
                         ui.spacing_mut().item_spacing.y = 0.0;
                         add_panels(ui);
                     });
@@ -1467,6 +1469,38 @@ fn render_panel_card(
                         {
                             *collapsed = !*collapsed;
                         }
+                        let mut drag_union: Option<egui::Response> = None;
+                        if spec.floating {
+                            let (grip_rect, grip_resp) = ui.allocate_exact_size(
+                                Vec2::new(10.0, 20.0),
+                                Sense::click_and_drag(),
+                            );
+                            let grip_col = if grip_resp.dragged() || grip_resp.hovered() {
+                                pal.text_primary
+                            } else {
+                                pal.text_muted
+                            };
+                            let cx = grip_rect.center().x;
+                            let cy = grip_rect.center().y;
+                            for dx in [-2.0_f32, 2.0_f32] {
+                                for dy in [-3.5_f32, 0.0_f32, 3.5_f32] {
+                                    ui.painter().circle_filled(
+                                        Pos2::new(cx + dx, cy + dy),
+                                        1.1,
+                                        grip_col,
+                                    );
+                                }
+                            }
+                            let grip_cursor = if grip_resp.dragged() {
+                                CursorIcon::Grabbing
+                            } else {
+                                CursorIcon::Grab
+                            };
+                            let grip_resp = grip_resp
+                                .on_hover_cursor(grip_cursor)
+                                .on_hover_text("Drag to move");
+                            drag_union = Some(grip_resp);
+                        }
                         let lbl_text = if spec.tabs.is_empty() || *collapsed {
                             if spec.tabs.is_empty() {
                                 spec.title
@@ -1476,7 +1510,6 @@ fn render_panel_card(
                         } else {
                             ""
                         };
-                        let mut drag_union: Option<egui::Response> = None;
                         if spec.tabs.is_empty() || *collapsed {
                             let drag_lbl = ui.add(
                                 egui::Label::new(
@@ -1485,7 +1518,10 @@ fn render_panel_card(
                                 .truncate()
                                 .sense(Sense::click_and_drag()),
                             );
-                            drag_union = Some(drag_lbl);
+                            drag_union = Some(match drag_union {
+                                Some(prev) => prev.union(drag_lbl),
+                                None => drag_lbl,
+                            });
                         } else {
                             for (i, tab) in spec.tabs.iter().enumerate() {
                                 let is_active = i == active_tab_idx;
@@ -1552,6 +1588,16 @@ fn render_panel_card(
                         } else {
                             drag_union
                                 .unwrap_or_else(|| ui.allocate_response(Vec2::ZERO, Sense::hover()))
+                        };
+                        let drag_resp = if spec.floating {
+                            let drag_cursor = if drag_resp.dragged() {
+                                CursorIcon::Grabbing
+                            } else {
+                                CursorIcon::Grab
+                            };
+                            drag_resp.on_hover_cursor(drag_cursor)
+                        } else {
+                            drag_resp
                         };
                         if drag_resp.double_clicked() {
                             *collapsed = !*collapsed;

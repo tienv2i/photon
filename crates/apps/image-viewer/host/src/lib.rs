@@ -689,14 +689,16 @@ impl StartedViewerHost {
     }
 }
 
-/// One-shot region OCR/Translate request for CLI-less runners (headless verification).
+/// One-shot generalized plugin action request for CLI-less runners (headless verification).
 #[derive(Debug, Clone)]
-pub struct HeadlessRegionRequest {
+pub struct HeadlessPluginActionRequest {
     pub path: PathBuf,
-    /// Normalized `0..=1` source rectangle as `[x, y, width, height]`.
-    pub rect: [f32; 4],
-    pub operation: viewer_protocol::ViewerRegionOperation,
-    pub plugin_id: Option<String>,
+    pub plugin_id: String,
+    pub action_id: String,
+    pub hook: Option<String>,
+    pub panel_id: Option<String>,
+    /// Optional normalized `0..=1` source rectangle as `[x, y, width, height]`.
+    pub rect: Option<[f32; 4]>,
     pub params: std::collections::BTreeMap<String, serde_json::Value>,
 }
 
@@ -707,16 +709,15 @@ fn headless_snapshot_root(profile: Option<&str>, sandbox_dir: Option<PathBuf>) -
         .map(|(_, paths)| paths.cache_dir.clone())
 }
 
-/// Decode `path` inside an isolated in-memory core and run one region job to completion.
+/// Decode `path` inside an isolated in-memory core and run one plugin action to completion.
 ///
-/// Shares the exact dispatch + snapshot + plugin pipeline the GUI uses (`RunRegionJob` →
+/// Shares the exact dispatch + snapshot + plugin pipeline the GUI uses (`InvokePluginAction` →
 /// `PluginHost`); only the trigger differs, so headless never forks the command path.
-/// Returns the JSON report printed by `photon-image-viewer-headless --region-*`.
-pub fn run_region_job_headless(
+pub fn run_plugin_action_headless(
     profile: Option<&str>,
     sandbox_dir: Option<PathBuf>,
     limits: DecodeLimits,
-    request: HeadlessRegionRequest,
+    request: HeadlessPluginActionRequest,
 ) -> Result<serde_json::Value, String> {
     let frames = SharedFrameStore::new();
     let mut opts = viewer_core::ViewerCoreOptions {
@@ -727,25 +728,35 @@ pub fn run_region_job_headless(
     opts.config = opts.config.sanitized();
 
     let path_str = request.path.to_string_lossy().into_owned();
-    let [x, y, width, height] = request.rect;
-    let job_request = viewer_protocol::RegionJobRequest {
-        operation: request.operation,
+    let region = request.rect.map(
+        |[x, y, width, height]| viewer_protocol::ViewerRegionSelection {
+            x,
+            y,
+            width,
+            height,
+            layout: "single".to_owned(),
+            canvas_x: 0.0,
+            canvas_y: 0.0,
+            canvas_width: 0.0,
+            canvas_height: 0.0,
+        },
+    );
+    let action_request = viewer_protocol::ViewerPluginActionRequest {
         plugin_id: request.plugin_id.clone(),
+        action_id: request.action_id.clone(),
+        hook: request.hook.clone(),
+        panel_id: request.panel_id.clone(),
         params: request.params.clone(),
-        x,
-        y,
-        width,
-        height,
-        layout: "single".to_owned(),
-        canvas_x: 0.0,
-        canvas_y: 0.0,
-        canvas_width: 0.0,
-        canvas_height: 0.0,
-        preview: false,
+        region,
         target_region_id: None,
+        preview: false,
     }
     .sanitized();
-    if job_request.is_degenerate() {
+    if action_request
+        .region
+        .as_ref()
+        .is_some_and(|r| r.is_degenerate())
+    {
         return Err("region selection is empty".to_owned());
     }
 
@@ -785,83 +796,94 @@ pub fn run_region_job_headless(
         return Err("plugin discovery failed".to_owned());
     }
     let catalog = core.plugin_host().catalog().cloned().unwrap_or_default();
-    match request.plugin_id.as_deref() {
-        Some(id) if catalog.find(id).is_none() => {
-            return Err(format!("plugin '{id}' was not discovered"));
-        }
-        Some(id)
-            if !catalog
-                .find(id)
-                .is_some_and(|p| p.supports(job_request.operation)) =>
-        {
-            return Err(format!(
-                "plugin '{id}' does not support '{}'",
-                job_request.operation
-            ));
-        }
-        None if catalog.available_for(job_request.operation).is_none() => {
-            return Err(format!(
-                "no installed plugin supports '{}' (search dirs: {})",
-                job_request.operation,
-                if catalog.search_dirs.is_empty() {
-                    "<none>".to_owned()
-                } else {
-                    catalog.search_dirs.join(", ")
-                }
-            ));
-        }
-        _ => {}
+    let Some(plugin) = catalog.find(&action_request.plugin_id) else {
+        return Err(format!(
+            "plugin '{}' was not discovered (search dirs: {})",
+            action_request.plugin_id,
+            if catalog.search_dirs.is_empty() {
+                "<none>".to_owned()
+            } else {
+                catalog.search_dirs.join(", ")
+            }
+        ));
+    };
+    if !plugin.available {
+        return Err(format!(
+            "plugin '{}' is unavailable ({})",
+            plugin.id,
+            plugin.missing_capabilities.join(", ")
+        ));
     }
 
-    let journal_entry = viewer_protocol::plugin::RegionJobJournalEntry::from_request(
-        &job_request,
+    let hook = action_request.hook.clone().unwrap_or_else(|| {
+        if action_request.region.is_some() {
+            "viewer.image_region_action.v1".to_owned()
+        } else {
+            "viewer.image_action".to_owned()
+        }
+    });
+    let journal_entry = viewer_protocol::plugin::PluginActionJournalEntry::from_request(
+        &action_request,
+        &hook,
         &state.current_path.clone().unwrap_or_default(),
         state.current_index.unwrap_or(0),
         state.content_generation,
         core.current_entry_is_virtual(),
     );
     let run = core.apply_sync_for_replay(Envelope::new(
-        "headless-region-run",
+        "headless-plugin-run",
         ClientKind::Cli,
-        ViewerCommand::RunRegionJob {
-            request: job_request.clone(),
+        ViewerCommand::InvokePluginAction {
+            request: action_request.clone(),
         },
     ));
     if !run.ok {
         return Err(format!(
-            "region job rejected: {}",
+            "plugin action rejected: {}",
             run.error
                 .map(|e| format!("{}: {}", e.code, e.message))
                 .unwrap_or_else(|| "unknown error".to_owned())
         ));
     }
 
-    let Some(frame) = frames.latest() else {
-        return Err("image content is not ready".to_owned());
+    let snapshot_source = if action_request.region.is_some() {
+        let Some(frame) = frames.latest() else {
+            return Err("image content is not ready".to_owned());
+        };
+        let pyramid = frame.image.pyramid.as_ref().map(|levels| {
+            levels
+                .iter()
+                .map(|level| (level.width, level.height, level.rgba8.clone()))
+                .collect::<Vec<_>>()
+        });
+        Some(viewer_core::plugin_host::FrameSnapshotSource::new(
+            frame.image.width,
+            frame.image.height,
+            frame.image.rgba8.clone(),
+            pyramid,
+        ))
+    } else {
+        None
     };
-    let pyramid = frame.image.pyramid.as_ref().map(|levels| {
-        levels
-            .iter()
-            .map(|level| (level.width, level.height, level.rgba8.clone()))
-            .collect::<Vec<_>>()
-    });
-    let source = viewer_core::plugin_host::FrameSnapshotSource::new(
-        frame.image.width,
-        frame.image.height,
-        frame.image.rgba8.clone(),
-        pyramid,
-    );
-    let result = core.run_region_job_blocking(&job_request, &source)?;
+    let result = core.run_plugin_action_blocking(
+        &action_request,
+        snapshot_source
+            .as_ref()
+            .map(|s| s as &dyn viewer_core::plugin_host::RegionSnapshotSource),
+    )?;
     let final_state = core.state().clone();
     Ok(serde_json::json!({
         "status": "done",
         "path": path_str,
+        "plugin_id": action_request.plugin_id,
+        "action_id": action_request.action_id,
         "virtual_entry": journal_entry.virtual_entry,
         "checksum": journal_entry.checksum(),
         "journal": journal_entry,
         "plugin_catalog": catalog,
         "result": result,
-        "region_job": final_state.region_job,
+        "active_plugin_job": final_state.active_plugin_job,
+        "plugin_panels": final_state.plugin_panels,
         "revision": final_state.revision,
         "content_generation": final_state.content_generation,
     }))

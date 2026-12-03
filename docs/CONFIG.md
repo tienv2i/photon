@@ -162,18 +162,11 @@ chứ không crash, và trường `version`/`config_version` được ghi lại 
 | | `manga_cover_separate` | `true` | — |
 | | `manga_page_gap_pt` | `8` | 0 – 64 |
 | | `manhwa_fit_mode` | `auto` | `auto` · `width` · `original` |
-| `region` | `translate_enabled` | `true` | — (`target_language = "--none--"` tương đương tắt dịch) |
-| | `source_language` / `target_language` | `auto` / `vi` | — |
-| | `model` | `auto` | model ID theo manifest plugin |
-| | `preferred_plugin` / `translation_plugin` | `""` | plugin OCR / Translate ưu tiên (rỗng = auto) |
-| | `job_timeout_s` | `120` | 5 – 900 |
-| | `max_region_pt` | `4096` | 64 – 16 384 |
-| | `show_ocr_overlay` / `show_translation_overlay` | `true` / `true` | — |
-| | `translate_live` | `auto` | `auto` · `always` · `never` |
-| | `fit_text_to_box` | `false` | — |
-| `quick_actions` | `active` | 19 mục mặc định (xem §3.4) | phần tử ∈ `ViewerQuickActionId` |
+| `quick_actions` | `active` | 19 mục mặc định (xem §3.4) | phần tử ∈ `ExtensibleQuickActionId<ViewerQuickActionId>` (gồm slot plugin `"plugin:<plugin_id>:<contrib_id>"`) |
 | | `pinned` | `["nav_group","quick_edit","edit","back_to_manager"]` | — |
 | `apps` | `manager.mode`, `editor.mode` | `photon_built_in` | `photon_built_in` · `system_default` · `custom`; mỗi mục có `custom_command` (chỉ dùng khi `custom`) |
+
+> **Cấu hình plugin (tách khỏi `ViewerConfig`)**: `ViewerConfig` không còn nhánh `region` chuyên biệt cho OCR/Translate. Danh sách plugin bật/tắt và tham số riêng của từng plugin (`mode`, `source_language`, `target_language`, `ocr_model`, `show_ocr_overlay`, v.v.) do `fw-shell` lưu trong `plugins_state.json` theo app; danh sách panel plugin đang mở lưu trong `ViewerUiState::open_plugin_panels` (`ui_state.json`).
 
 ### 3.2 Manager — `ManagerConfig` (`config_version: 1`)
 

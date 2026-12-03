@@ -210,7 +210,7 @@ pub enum PluginModelRuntime {
 }
 
 /// Lazy lifecycle policy declared by a plugin.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct PluginRuntime {
     #[serde(default = "default_true")]
     pub lazy_init: bool,
@@ -218,6 +218,8 @@ pub struct PluginRuntime {
     pub keep_warm: bool,
     #[serde(default = "default_idle_shutdown_ms")]
     pub idle_shutdown_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_group: Option<String>,
 }
 
 impl Default for PluginRuntime {
@@ -226,6 +228,7 @@ impl Default for PluginRuntime {
             lazy_init: true,
             keep_warm: true,
             idle_shutdown_ms: default_idle_shutdown_ms(),
+            runtime_group: None,
         }
     }
 }
@@ -252,6 +255,53 @@ pub enum PluginParamKind {
     Language,
 }
 
+/// Condition checked against sibling parameter values to enable or show a parameter.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PluginParamCondition {
+    pub key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub equals: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_equals: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub one_of: Vec<String>,
+}
+
+impl PluginParamCondition {
+    /// Evaluate this condition against serialized JSON parameter values.
+    pub fn matches(&self, params: &BTreeMap<String, serde_json::Value>) -> bool {
+        let actual = params
+            .get(&self.key)
+            .map(|v| match v {
+                serde_json::Value::Null => String::new(),
+                serde_json::Value::Bool(b) => if *b { "true" } else { "false" }.to_owned(),
+                serde_json::Value::String(s) => s.clone(),
+                serde_json::Value::Number(n) => n.to_string(),
+                other => other.to_string(),
+            })
+            .unwrap_or_default();
+        if let Some(expected) = &self.equals
+            && actual != *expected
+        {
+            return false;
+        }
+        if let Some(forbidden) = &self.not_equals
+            && actual == *forbidden
+        {
+            return false;
+        }
+        self.one_of.is_empty() || self.one_of.iter().any(|v| v == &actual)
+    }
+}
+
+fn default_show_in_settings() -> bool {
+    true
+}
+
+fn is_true(v: &bool) -> bool {
+    *v
+}
+
 /// One declarative plugin parameter.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct PluginParamSpec {
@@ -261,8 +311,22 @@ pub struct PluginParamSpec {
     pub kind: PluginParamKind,
     #[serde(default)]
     pub options: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub option_labels: BTreeMap<String, String>,
+    #[serde(default)]
+    pub options_from_models: bool,
     #[serde(default)]
     pub default: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled_when: Option<PluginParamCondition>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visible_when: Option<PluginParamCondition>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swap_with: Option<String>,
+    #[serde(default)]
+    pub invalidates_active_job: bool,
+    #[serde(default = "default_show_in_settings", skip_serializing_if = "is_true")]
+    pub show_in_settings: bool,
 }
 
 /// One downloadable AI model declared in `plugin.json` (`models: [...]`).
@@ -280,6 +344,27 @@ pub struct PluginModelSpec {
     pub filename: String,
     #[serde(default)]
     pub sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub languages: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_ram_mib: Option<u32>,
+}
+
+/// Optional per-application manifest overrides so one plugin can declare distinct
+/// hooks, required/optional capabilities, and default parameters per Photon app.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct PluginAppProfile {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hooks: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requires: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub optional: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub default_params: BTreeMap<String, serde_json::Value>,
 }
 
 /// Persisted per-plugin user state (enabled/disabled toggle + configured parameters).
@@ -290,6 +375,8 @@ pub struct PluginUserEntryConfig {
     pub enabled: bool,
     #[serde(default)]
     pub params: BTreeMap<String, serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub python_bin: Option<String>,
 }
 
 impl Default for PluginUserEntryConfig {
@@ -297,6 +384,7 @@ impl Default for PluginUserEntryConfig {
         Self {
             enabled: true,
             params: BTreeMap::new(),
+            python_bin: None,
         }
     }
 }
@@ -306,6 +394,9 @@ impl Default for PluginUserEntryConfig {
 #[serde(default)]
 pub struct PluginsUserConfig {
     pub plugins: BTreeMap<String, PluginUserEntryConfig>,
+    /// Optional global Python interpreter path shared across Python plugins (`None` = auto/shared venv).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub python_bin: Option<String>,
 }
 
 impl PluginsUserConfig {
@@ -329,6 +420,29 @@ impl PluginsUserConfig {
 
     pub fn set_params(&mut self, plugin_id: &str, params: BTreeMap<String, serde_json::Value>) {
         self.plugins.entry(plugin_id.to_owned()).or_default().params = params;
+    }
+
+    pub fn python_bin_for(&self, plugin_id: &str) -> Option<&str> {
+        self.plugins
+            .get(plugin_id)
+            .and_then(|e| e.python_bin.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    pub fn set_python_bin(&mut self, python_bin: Option<String>) {
+        self.python_bin = python_bin
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+    }
+
+    pub fn set_plugin_python_bin(&mut self, plugin_id: &str, python_bin: Option<String>) {
+        self.plugins
+            .entry(plugin_id.to_owned())
+            .or_default()
+            .python_bin = python_bin
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
     }
 }
 
@@ -409,6 +523,28 @@ pub struct PluginPanelActionSpec {
     pub requires_target: PluginActionTargetRequirement,
 }
 
+/// Optional manifest-declared UI labels and overlay parameter bindings for a region-tool panel.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct PluginRegionLabelsSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_placeholder: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_placeholder: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub regions_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub show_primary_overlay_param: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub show_secondary_overlay_param: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fit_text_param: Option<String>,
+}
+
 /// Declarative sidebar panel contributed by a plugin.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct PluginSidebarPanelSpec {
@@ -428,6 +564,10 @@ pub struct PluginSidebarPanelSpec {
     pub tool_mode: PluginPanelToolMode,
     #[serde(default)]
     pub result_layout: PluginResultLayout,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region_action_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region_labels: Option<PluginRegionLabelsSpec>,
     #[serde(default)]
     pub param_keys: Vec<String>,
     #[serde(default)]
@@ -469,6 +609,17 @@ pub enum PluginContextTarget {
     EditorLayer,
 }
 
+/// Placement of a plugin context-menu action inside the host context menu.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginContextPlacement {
+    /// Placed directly in the context menu's dedicated plugin quick-action section.
+    QuickAction,
+    /// Placed inside the context menu's `Plugins` submenu (default).
+    #[default]
+    PluginsSubmenu,
+}
+
 /// Declarative context menu entry contributed by a plugin.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct PluginContextMenuSpec {
@@ -482,6 +633,8 @@ pub struct PluginContextMenuSpec {
     pub apps: Vec<PluginTargetApp>,
     #[serde(default)]
     pub targets: Vec<PluginContextTarget>,
+    #[serde(default)]
+    pub placement: PluginContextPlacement,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub submenu: Option<String>,
     pub trigger: PluginActionTrigger,
@@ -534,6 +687,10 @@ pub struct PluginOptionsMenuSpec {
     #[serde(default)]
     pub surfaces: Vec<PluginOptionsSurface>,
     pub kind: PluginOptionsMenuKind,
+    #[serde(default)]
+    pub separator_before: bool,
+    #[serde(default)]
+    pub danger: bool,
 }
 
 /// Declarative UI extensions declared in `plugin.json` (`contributions`).
@@ -571,8 +728,12 @@ pub struct PluginManifest {
     pub params: Vec<PluginParamSpec>,
     #[serde(default)]
     pub models: Vec<PluginModelSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub python_packages: Vec<String>,
     #[serde(default)]
     pub contributions: PluginContributions,
+    #[serde(default)]
+    pub app_profiles: BTreeMap<PluginTargetApp, PluginAppProfile>,
     #[serde(default)]
     pub runtime: PluginRuntime,
     #[serde(default)]
@@ -684,8 +845,10 @@ pub struct TranslationSegment {
 }
 
 /// Complete region job result.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
 pub struct RegionJobResult {
+    #[serde(default)]
     pub operation: RegionOperation,
     #[serde(default)]
     pub ocr_blocks: Vec<OcrBlock>,
@@ -831,6 +994,14 @@ pub struct PluginActionResult {
     pub param_patches: BTreeMap<String, serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub region_result: Option<RegionJobResult>,
+    #[serde(default)]
+    pub clear_regions: bool,
+    /// Request the host app to reload the currently active file from disk (e.g. after in-place save).
+    #[serde(default)]
+    pub reload_active_file: bool,
+    /// Request the host app to immediately open the first path in `open_paths` (e.g. after Save Alongside).
+    #[serde(default)]
+    pub auto_open_output: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -879,6 +1050,24 @@ pub enum PluginRequest {
         schema_version: u32,
         job_id: String,
     },
+    Warmup {
+        #[serde(default = "default_schema_version")]
+        schema_version: u32,
+        job_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        panel_id: Option<String>,
+        #[serde(default)]
+        granted_capabilities: Vec<String>,
+        #[serde(default)]
+        params: serde_json::Value,
+    },
+    Unload {
+        #[serde(default = "default_schema_version")]
+        schema_version: u32,
+        job_id: String,
+        #[serde(default)]
+        model_ids: Vec<String>,
+    },
 }
 
 impl PluginRequest {
@@ -886,7 +1075,9 @@ impl PluginRequest {
         match self {
             Self::Run { job_id, .. }
             | Self::InvokeAction { job_id, .. }
-            | Self::Cancel { job_id, .. } => job_id,
+            | Self::Cancel { job_id, .. }
+            | Self::Warmup { job_id, .. }
+            | Self::Unload { job_id, .. } => job_id,
         }
     }
 }
@@ -1161,12 +1352,27 @@ mod tests {
         assert_eq!(rich.contributions.quick_actions.len(), 1);
         assert_eq!(rich.contributions.context_menus.len(), 1);
         assert_eq!(
+            rich.contributions.context_menus[0].placement,
+            PluginContextPlacement::PluginsSubmenu
+        );
+        assert_eq!(
             rich.contributions.context_menus[0].targets,
             vec![
                 PluginContextTarget::ViewerCanvas,
                 PluginContextTarget::ManagerImage
             ]
         );
+
+        let quick_ctx: PluginContextMenuSpec = serde_json::from_str(
+            r#"{
+                "id": "ctx_quick",
+                "label": "Quick Action",
+                "placement": "quick_action",
+                "trigger": { "type": "toggle_panel", "panel_id": "p" }
+            }"#,
+        )
+        .expect("quick_action placement parses");
+        assert_eq!(quick_ctx.placement, PluginContextPlacement::QuickAction);
         assert_eq!(rich.contributions.options_menus.len(), 1);
     }
 
@@ -1233,11 +1439,67 @@ mod tests {
                 }),
                 param_patches: BTreeMap::from([("last_run".to_owned(), serde_json::json!("ok"))]),
                 region_result: None,
+                clear_regions: false,
+                reload_active_file: true,
+                auto_open_output: false,
             }),
         };
         let encoded_ev = serde_json::to_string(&ev).unwrap();
         let decoded_ev: PluginEvent = serde_json::from_str(&encoded_ev).unwrap();
         assert_eq!(decoded_ev, ev);
         assert_eq!(decoded_ev.job_id(), "act-1");
+    }
+
+    #[test]
+    fn warmup_unload_and_app_profiles_round_trip() {
+        let warmup = PluginRequest::Warmup {
+            schema_version: PLUGIN_SCHEMA_VERSION,
+            job_id: "warm-1".to_owned(),
+            panel_id: Some("ocr_translate".to_owned()),
+            granted_capabilities: vec![CAP_FILE_PATH.to_owned()],
+            params: serde_json::json!({"ocr_model": "manga_ocr"}),
+        };
+        let decoded_warm: PluginRequest =
+            serde_json::from_str(&serde_json::to_string(&warmup).unwrap()).unwrap();
+        assert_eq!(decoded_warm, warmup);
+        assert_eq!(decoded_warm.job_id(), "warm-1");
+
+        let unload = PluginRequest::Unload {
+            schema_version: PLUGIN_SCHEMA_VERSION,
+            job_id: "unload-1".to_owned(),
+            model_ids: vec!["manga_ocr".to_owned()],
+        };
+        let decoded_unload: PluginRequest =
+            serde_json::from_str(&serde_json::to_string(&unload).unwrap()).unwrap();
+        assert_eq!(decoded_unload, unload);
+        assert_eq!(decoded_unload.job_id(), "unload-1");
+
+        let manifest: PluginManifest = serde_json::from_str(
+            r#"{
+                "id": "photon.rembg",
+                "name": "Remove Background",
+                "version": "0.1.0",
+                "entrypoint": "./run-plugin",
+                "apps": ["viewer", "manager", "editor"],
+                "app_profiles": {
+                    "viewer": {
+                        "hooks": ["viewer.image_action"],
+                        "requires": ["photon.cap.file_path.v1"],
+                        "default_params": {"output_mode": "preview"}
+                    },
+                    "editor": {
+                        "hooks": ["editor.document_action.v1"],
+                        "requires": ["photon.cap.import_layer.v1"],
+                        "default_params": {"output_mode": "import_layer"}
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(manifest.app_profiles.len(), 2);
+        assert_eq!(
+            manifest.app_profiles[&PluginTargetApp::Editor].requires,
+            vec![CAP_IMPORT_LAYER.to_owned()]
+        );
     }
 }

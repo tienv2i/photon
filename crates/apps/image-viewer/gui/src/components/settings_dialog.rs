@@ -9,22 +9,27 @@ use comp_egui_kit::{
     AppearanceSectionOptions, ColorPresetOption, CompanionAppField, DEFAULT_SETTINGS_WIDTH,
     DesignTokens, DialogFooterSpec, FontChoice, Icon, OrganizerHeight, OrganizerItem,
     PluginAvailabilityBadge, PluginManagementEntry, PluginModelDownloadState, PluginModelUiItem,
-    PluginParamField, PluginParamKind, PluginsTabControllerOutcome, ScrubberSpec, SegmentOption,
-    active_palette, appearance_settings_section, collect_settings_semantic_items,
-    color_picker_dialog, companion_apps_section, dual_list_organizer_with_priority,
-    labeled_scrubber, render_plugin_detail_modal_step, render_plugins_tab_step, section_heading,
-    segmented_control_sized, setting_dimensions_row, setting_row, setting_toggle_row,
-    settings_dialog,
+    PluginParamField, PluginParamKind, PluginParamRule, PluginPythonEnvUi, PluginPythonTaskLogUi,
+    PluginsTabControllerOutcome, ScrubberSpec, SegmentOption, active_palette,
+    appearance_settings_section, collect_settings_semantic_items, color_picker_dialog,
+    companion_apps_section, dual_list_organizer_with_priority, labeled_scrubber,
+    plugins_python_env_section, render_plugin_detail_modal_step_with_log, render_plugins_tab_step,
+    section_heading, segmented_control_sized, setting_dimensions_row, setting_row,
+    setting_toggle_row, settings_dialog,
 };
 use comp_egui_viewport::{SemanticCollector, ViewportSemanticNode};
 use egui::{ComboBox, Context, Id};
 use fw_protocol::CompanionAppMode;
-use fw_shell::plugin::{ModelDownloadProgress, PluginSettingsHost};
+use fw_protocol::plugin::PluginTargetApp;
+use fw_shell::plugin::{
+    ModelDownloadProgress, PluginExtensionCatalog, PluginSettingsHost, spawn_create_shared_venv,
+    spawn_install_plugin_packages, spawn_refresh_python_packages,
+};
 use viewer_protocol::plugin::VIEWER_HOST_CAPABILITIES;
 use viewer_protocol::{
     HudAnchor, HudVisibility, IoModeSetting, StartupOpenMode, StartupWindowFitMode,
-    ToolbarIconSize, ToolbarPlacement, ViewerConfig, ViewerQuickActionId, ViewportBackground,
-    WindowInstanceMode,
+    ToolbarIconSize, ToolbarPlacement, ViewerConfig, ViewerQuickActionId, ViewerQuickSlot,
+    ViewportBackground, WindowInstanceMode,
 };
 
 use crate::ui_prefs::ViewerUiPrefs;
@@ -38,7 +43,14 @@ fn viewer_plugins_host(ctx: &Context) -> Arc<Mutex<PluginSettingsHost>> {
         .iter()
         .map(|s| (*s).to_owned())
         .collect();
-    let host = Arc::new(Mutex::new(PluginSettingsHost::new(None, caps)));
+    let profile = fw_storage::Profile::resolve(None, None, "PHOTON_VIEWER")
+        .ok()
+        .and_then(|p| matches!(p, fw_storage::Profile::Dev).then_some("dev"));
+    let host = Arc::new(Mutex::new(PluginSettingsHost::new_for_app(
+        profile,
+        Some(PluginTargetApp::Viewer),
+        caps,
+    )));
     ctx.data_mut(|d| d.insert_temp(host_id, Arc::clone(&host)));
     host
 }
@@ -105,9 +117,25 @@ fn plugin_entries_from_host(
                     };
                     PluginParamField::new(p.key, p.label, kind, p.value)
                         .with_options(p.options)
+                        .with_option_labels(p.option_labels)
                         .with_default(p.default_value)
+                        .with_enabled_rule(p.enabled_when.map(|c| PluginParamRule {
+                            key: c.key,
+                            equals: c.equals,
+                            not_equals: c.not_equals,
+                            one_of: c.one_of,
+                        }))
+                        .with_visible_rule(p.visible_when.map(|c| PluginParamRule {
+                            key: c.key,
+                            equals: c.equals,
+                            not_equals: c.not_equals,
+                            one_of: c.one_of,
+                        }))
+                        .with_show_in_settings(p.show_in_settings)
                 })
                 .collect(),
+            python_bin_override: r.python_bin_override,
+            python_packages: r.python_packages,
         })
         .collect();
     (entries, rejected, notice)
@@ -115,51 +143,112 @@ fn plugin_entries_from_host(
 
 fn dispatch_plugins_outcome(
     ctx: &Context,
-    host: &mut PluginSettingsHost,
+    host_arc: &Arc<Mutex<PluginSettingsHost>>,
     out: &PluginsTabControllerOutcome,
-) -> (bool, bool) {
+) -> (bool, bool, bool) {
     let mut changed = false;
-    if out.refresh_clicked {
-        host.ensure_discovered(true);
-    }
-    if let Some((ref pid, enabled)) = out.toggled_plugin {
-        host.set_enabled(pid, enabled);
-        changed = true;
-    }
-    if let Some(ref pid) = out.remove_plugin {
-        if let Err(err) = host.uninstall(pid) {
-            host.last_notice = Some(err);
-        } else {
-            changed = true;
-        }
-    }
-    if let Some((ref pid, ref pairs)) = out.save_plugin_params {
-        host.save_param_pairs(pid, pairs.clone());
-        host.last_notice = Some(format!("Saved settings for '{pid}'"));
-        changed = true;
-    }
-    if let Some((ref pid, ref mid)) = out.download_model {
+    let mut need_async_refresh = false;
+    let repaint_cb: Arc<dyn Fn() + Send + Sync> = {
         let repaint_ctx = ctx.clone();
-        if let Err(err) =
-            host.start_model_download(pid, mid, Arc::new(move || repaint_ctx.request_repaint()))
-        {
-            host.last_notice = Some(err);
-        }
-    }
-    if let Some((ref pid, ref mid)) = out.cancel_model_download {
-        host.cancel_model_download(pid, mid);
-    }
-    if let Some((ref pid, ref mid)) = out.delete_model {
-        if let Err(err) = host.delete_model(pid, mid) {
-            host.last_notice = Some(err);
-        } else {
+        Arc::new(move || repaint_ctx.request_repaint())
+    };
+    {
+        let mut host = host_arc.lock().unwrap_or_else(|p| p.into_inner());
+        if out.refresh_clicked {
+            host.ensure_discovered(true);
+            need_async_refresh = true;
             changed = true;
         }
+        if let Some((ref pid, enabled)) = out.toggled_plugin {
+            host.set_enabled(pid, enabled);
+            changed = true;
+        }
+        if let Some(ref pid) = out.remove_plugin {
+            if let Err(err) = host.uninstall(pid) {
+                host.last_notice = Some(err);
+            } else {
+                changed = true;
+            }
+        }
+        if let Some((ref pid, ref pairs)) = out.save_plugin_params {
+            host.save_param_pairs(pid, pairs.clone());
+            host.last_notice = Some(format!("Saved settings for '{pid}'"));
+            changed = true;
+        }
+        if let Some((ref pid, ref mid)) = out.download_model {
+            let repaint_ctx = ctx.clone();
+            if let Err(err) =
+                host.start_model_download(pid, mid, Arc::new(move || repaint_ctx.request_repaint()))
+            {
+                host.last_notice = Some(err);
+            }
+        }
+        if let Some((ref pid, ref mid)) = out.cancel_model_download {
+            host.cancel_model_download(pid, mid);
+        }
+        if let Some((ref pid, ref mid)) = out.delete_model {
+            if let Err(err) = host.delete_model(pid, mid) {
+                host.last_notice = Some(err);
+            } else {
+                changed = true;
+            }
+        }
+        if let Some(ref global_py) = out.save_global_python_bin {
+            host.set_global_python_bin(global_py.clone());
+            need_async_refresh = true;
+            changed = true;
+        }
+        if let Some((ref pid, ref py_override)) = out.save_plugin_python_bin {
+            host.set_plugin_python_bin(pid, py_override.clone());
+            need_async_refresh = true;
+            changed = true;
+        }
+        if out.dismiss_python_log_clicked {
+            host.clear_python_task_log();
+            changed = true;
+        }
+        if out.cancel_python_task_clicked {
+            host.cancel_python_task();
+            changed = true;
+        }
+    }
+    if need_async_refresh {
+        spawn_refresh_python_packages(Arc::clone(host_arc), Arc::clone(&repaint_cb));
+    }
+    if out.create_shared_venv_clicked {
+        spawn_create_shared_venv(Arc::clone(host_arc), Arc::clone(&repaint_cb));
+        changed = true;
+    }
+    if let Some((ref pid, ref pkgs)) = out.install_plugin_packages {
+        spawn_install_plugin_packages(
+            Arc::clone(host_arc),
+            pid.clone(),
+            pkgs.clone(),
+            Arc::clone(&repaint_cb),
+        );
+        changed = true;
     }
     if changed {
         ctx.request_repaint();
     }
-    (out.install_clicked, changed)
+    (
+        out.install_clicked,
+        out.browse_global_python_clicked,
+        changed,
+    )
+}
+
+/// Persist a global Python interpreter chosen via the OS file picker.
+pub fn apply_picked_global_python_bin(ctx: &Context, path: &std::path::Path) {
+    let host_arc = viewer_plugins_host(ctx);
+    {
+        let mut host = host_arc.lock().unwrap_or_else(|p| p.into_inner());
+        host.ensure_discovered(false);
+        host.set_global_python_bin(Some(path.to_string_lossy().into_owned()));
+    }
+    let repaint_ctx = ctx.clone();
+    spawn_refresh_python_packages(host_arc, Arc::new(move || repaint_ctx.request_repaint()));
+    ctx.request_repaint();
 }
 
 /// Install a plugin folder chosen via the OS folder picker into the shared user plugins directory.
@@ -279,6 +368,7 @@ pub struct SettingsRenderOutcome {
     pub browse_companion_role: Option<ViewerCompanionRole>,
     pub browse_custom_font: bool,
     pub browse_install_plugin: bool,
+    pub browse_global_python: bool,
     pub plugins_changed: bool,
 }
 
@@ -348,7 +438,7 @@ pub fn render_settings_dialog(
     let draft_id = Id::unique("viewer_settings_draft_state");
     if !prefs.show_settings_dialog {
         let mut noop = PluginsTabControllerOutcome::default();
-        render_plugin_detail_modal_step(ctx, false, &[], &mut noop);
+        render_plugin_detail_modal_step_with_log(ctx, false, &[], None, &mut noop);
         ctx.data_mut(|d| {
             d.insert_temp(picker_open_id, false);
             d.remove::<ViewerSettingsDraft>(draft_id);
@@ -359,6 +449,7 @@ pub fn render_settings_dialog(
             browse_companion_role: None,
             browse_custom_font: false,
             browse_install_plugin: false,
+            browse_global_python: false,
             plugins_changed: false,
         };
     }
@@ -377,20 +468,66 @@ pub fn render_settings_dialog(
     let mut browse_companion_role: Option<ViewerCompanionRole> = None;
     let mut browse_custom_font = false;
     let mut plugins_out = PluginsTabControllerOutcome::default();
-    let (plugin_entries, plugin_rejected, plugin_notice, plugins_active) = {
+    let (
+        plugin_entries,
+        plugin_rejected,
+        plugin_notice,
+        plugin_extensions,
+        plugin_python_env,
+        plugins_active,
+        need_initial_probe,
+    ) = {
         let host_arc = viewer_plugins_host(ctx);
         let mut host = host_arc.lock().unwrap_or_else(|p| p.into_inner());
-        let active = tab_idx == 4 || host.registry().is_some();
+        let active = tab_idx == 2 || tab_idx == 4 || host.registry().is_some();
         if active {
+            let was_none = host.registry().is_none();
             host.ensure_discovered(false);
             let (entries, rejected, notice) = plugin_entries_from_host(&host);
-            (entries, rejected, notice, true)
+            let ext = host.project_extensions(PluginTargetApp::Viewer);
+            let (eff_py, cfg_py, venv_ok, venv_dir) = host.python_env_status();
+            let raw_log = host.python_task_log();
+            let task_log_ui = PluginPythonTaskLogUi {
+                active: raw_log.active,
+                title: raw_log.title,
+                lines: raw_log.lines,
+                finished_ok: raw_log.finished_ok,
+                summary: raw_log.summary,
+            };
+            let py_env = PluginPythonEnvUi {
+                effective_python: eff_py,
+                configured_python: cfg_py,
+                shared_venv_exists: venv_ok,
+                shared_venv_path: venv_dir,
+                busy: host.is_python_task_busy(),
+                task_log: task_log_ui.should_show().then_some(task_log_ui),
+            };
+            (entries, rejected, notice, ext, py_env, true, was_none)
         } else {
-            (Vec::new(), None, None, false)
+            (
+                Vec::new(),
+                None,
+                None,
+                PluginExtensionCatalog::empty(PluginTargetApp::Viewer),
+                PluginPythonEnvUi::default(),
+                false,
+                false,
+            )
         }
     };
+    if need_initial_probe {
+        let host_arc = viewer_plugins_host(ctx);
+        let repaint_ctx = ctx.clone();
+        spawn_refresh_python_packages(host_arc, Arc::new(move || repaint_ctx.request_repaint()));
+    }
     if plugins_active {
-        render_plugin_detail_modal_step(ctx, true, &plugin_entries, &mut plugins_out);
+        render_plugin_detail_modal_step_with_log(
+            ctx,
+            true,
+            &plugin_entries,
+            plugin_python_env.task_log.as_ref(),
+            &mut plugins_out,
+        );
     }
     let pal = active_palette(ctx);
     let mut custom_picker_open = ctx
@@ -887,45 +1024,56 @@ pub fn render_settings_dialog(
                         .color(pal.text_muted),
                     );
                     ui.add_space(6.0);
-                    let all_items: Vec<OrganizerItem<'_>> = ViewerQuickActionId::ALL
+                    struct ViewerOrgCatalogEntry {
+                        slot: ViewerQuickSlot,
+                        id: String,
+                        label: String,
+                        icon: Option<Icon>,
+                        repeatable: bool,
+                    }
+
+                    let builtin_id = |id: ViewerQuickActionId| match id {
+                        ViewerQuickActionId::Separator => "qa-separator",
+                        ViewerQuickActionId::Spring => "qa-spring",
+                        ViewerQuickActionId::OpenFile => "qa-open-file",
+                        ViewerQuickActionId::OpenFolder => "qa-open-folder",
+                        ViewerQuickActionId::Refresh => "qa-refresh",
+                        ViewerQuickActionId::ZoomGroup => "qa-zoom-group",
+                        ViewerQuickActionId::ZoomIn => "qa-zoom-in",
+                        ViewerQuickActionId::ZoomOut => "qa-zoom-out",
+                        ViewerQuickActionId::ActualSize => "qa-actual-size",
+                        ViewerQuickActionId::FitWindow => "qa-fit-window",
+                        ViewerQuickActionId::ActionGroup => "qa-action-group",
+                        ViewerQuickActionId::FlipH => "qa-flip-h",
+                        ViewerQuickActionId::FlipV => "qa-flip-v",
+                        ViewerQuickActionId::NavGroup => "qa-nav-group",
+                        ViewerQuickActionId::Prev => "qa-prev",
+                        ViewerQuickActionId::Fullscreen => "qa-fullscreen",
+                        ViewerQuickActionId::Next => "qa-next",
+                        ViewerQuickActionId::RotateLeft => "qa-rotate-left",
+                        ViewerQuickActionId::RotateRight => "qa-rotate-right",
+                        ViewerQuickActionId::ResetRotate => "qa-reset-rotate",
+                        ViewerQuickActionId::ViewModeGroup => "qa-view-mode-group",
+                        ViewerQuickActionId::ViewSingle => "qa-view-single",
+                        ViewerQuickActionId::ViewDual => "qa-view-dual",
+                        ViewerQuickActionId::ViewManhwa => "qa-view-manhwa",
+                        ViewerQuickActionId::ReaderOptions => "qa-reader-options",
+                        ViewerQuickActionId::Filmstrip => "qa-filmstrip",
+                        ViewerQuickActionId::ColorAdjust => "qa-color",
+                        ViewerQuickActionId::Info => "qa-info",
+                        ViewerQuickActionId::Inspector => "qa-inspector",
+                        ViewerQuickActionId::Edit => "qa-edit",
+                        ViewerQuickActionId::QuickEdit => "qa-quick-edit",
+                        ViewerQuickActionId::Print => "qa-print",
+                        ViewerQuickActionId::BackToManager => "qa-back-manager",
+                    };
+
+                    let mut catalog: Vec<ViewerOrgCatalogEntry> = ViewerQuickActionId::ALL
                         .iter()
-                        .map(|&id| OrganizerItem {
-                            id: match id {
-                                ViewerQuickActionId::Separator => "qa-separator",
-                                ViewerQuickActionId::Spring => "qa-spring",
-                                ViewerQuickActionId::OpenFile => "qa-open-file",
-                                ViewerQuickActionId::OpenFolder => "qa-open-folder",
-                                ViewerQuickActionId::Refresh => "qa-refresh",
-                                ViewerQuickActionId::ZoomGroup => "qa-zoom-group",
-                                ViewerQuickActionId::ZoomIn => "qa-zoom-in",
-                                ViewerQuickActionId::ZoomOut => "qa-zoom-out",
-                                ViewerQuickActionId::ActualSize => "qa-actual-size",
-                                ViewerQuickActionId::FitWindow => "qa-fit-window",
-                                ViewerQuickActionId::ActionGroup => "qa-action-group",
-                                ViewerQuickActionId::FlipH => "qa-flip-h",
-                                ViewerQuickActionId::FlipV => "qa-flip-v",
-                                ViewerQuickActionId::NavGroup => "qa-nav-group",
-                                ViewerQuickActionId::Prev => "qa-prev",
-                                ViewerQuickActionId::Fullscreen => "qa-fullscreen",
-                                ViewerQuickActionId::Next => "qa-next",
-                                ViewerQuickActionId::RotateLeft => "qa-rotate-left",
-                                ViewerQuickActionId::RotateRight => "qa-rotate-right",
-                                ViewerQuickActionId::ResetRotate => "qa-reset-rotate",
-                                ViewerQuickActionId::ViewModeGroup => "qa-view-mode-group",
-                                ViewerQuickActionId::ViewSingle => "qa-view-single",
-                                ViewerQuickActionId::ViewDual => "qa-view-dual",
-                                ViewerQuickActionId::ViewManhwa => "qa-view-manhwa",
-                                ViewerQuickActionId::ReaderOptions => "qa-reader-options",
-                                ViewerQuickActionId::Filmstrip => "qa-filmstrip",
-                                ViewerQuickActionId::ColorAdjust => "qa-color",
-                                ViewerQuickActionId::Info => "qa-info",
-                                ViewerQuickActionId::Inspector => "qa-inspector",
-                                ViewerQuickActionId::Edit => "qa-edit",
-                                ViewerQuickActionId::QuickEdit => "qa-quick-edit",
-                                ViewerQuickActionId::Print => "qa-print",
-                                ViewerQuickActionId::BackToManager => "qa-back-manager",
-                            },
-                            label: id.short_label(),
+                        .map(|&id| ViewerOrgCatalogEntry {
+                            slot: ViewerQuickSlot::Builtin(id),
+                            id: builtin_id(id).to_owned(),
+                            label: id.short_label().to_owned(),
                             icon: Some(viewer_quick_icon(id)),
                             repeatable: matches!(
                                 id,
@@ -933,17 +1081,64 @@ pub fn render_settings_dialog(
                             ),
                         })
                         .collect();
+                    for qa in &plugin_extensions.quick_actions {
+                        let slot = ViewerQuickSlot::Plugin(qa.slot_token.clone());
+                        if !catalog.iter().any(|c| c.slot == slot) {
+                            catalog.push(ViewerOrgCatalogEntry {
+                                slot,
+                                id: format!("qa-{}", qa.unique_id),
+                                label: format!("{} ({})", qa.spec.label, qa.plugin_name),
+                                icon: Some(
+                                    qa.spec
+                                        .icon
+                                        .as_deref()
+                                        .and_then(Icon::from_token)
+                                        .unwrap_or(Icon::Grid),
+                                ),
+                                repeatable: false,
+                            });
+                        }
+                    }
+                    for slot in config
+                        .quick_actions
+                        .active
+                        .iter()
+                        .chain(config.quick_actions.pinned.iter())
+                    {
+                        if let ViewerQuickSlot::Plugin(tok) = slot
+                            && !catalog.iter().any(|c| &c.slot == slot)
+                        {
+                            let tok_str = tok.to_token_string();
+                            catalog.push(ViewerOrgCatalogEntry {
+                                slot: slot.clone(),
+                                id: format!("qa-{tok_str}"),
+                                label: tok_str,
+                                icon: Some(Icon::Grid),
+                                repeatable: false,
+                            });
+                        }
+                    }
+
+                    let all_items: Vec<OrganizerItem<'_>> = catalog
+                        .iter()
+                        .map(|entry| OrganizerItem {
+                            id: entry.id.as_str(),
+                            label: entry.label.as_str(),
+                            icon: entry.icon,
+                            repeatable: entry.repeatable,
+                        })
+                        .collect();
                     let mut active_indices: Vec<usize> = config
                         .quick_actions
                         .active
                         .iter()
-                        .filter_map(|id| ViewerQuickActionId::ALL.iter().position(|c| c == id))
+                        .filter_map(|slot| catalog.iter().position(|c| &c.slot == slot))
                         .collect();
                     let mut pinned_indices: Vec<usize> = config
                         .quick_actions
                         .pinned
                         .iter()
-                        .filter_map(|id| ViewerQuickActionId::ALL.iter().position(|c| c == id))
+                        .filter_map(|slot| catalog.iter().position(|c| &c.slot == slot))
                         .collect();
                     if dual_list_organizer_with_priority(
                         ui,
@@ -957,11 +1152,11 @@ pub fn render_settings_dialog(
                     ) {
                         config.quick_actions.active = active_indices
                             .into_iter()
-                            .filter_map(|i| ViewerQuickActionId::ALL.get(i).copied())
+                            .filter_map(|i| catalog.get(i).map(|c| c.slot.clone()))
                             .collect();
                         config.quick_actions.pinned = pinned_indices
                             .into_iter()
-                            .filter_map(|i| ViewerQuickActionId::ALL.get(i).copied())
+                            .filter_map(|i| catalog.get(i).map(|c| c.slot.clone()))
                             .collect();
                     }
                 }
@@ -1043,6 +1238,7 @@ pub fn render_settings_dialog(
                     config.cache.gpu_tile_budget_mib = tile_mib.round().clamp(32.0, 256.0) as u16;
                 }
                 4 => {
+                    plugins_python_env_section(ui, &plugin_python_env, &mut plugins_out);
                     render_plugins_tab_step(
                         ctx,
                         ui,
@@ -1147,10 +1343,9 @@ pub fn render_settings_dialog(
         }
     }
 
-    let (browse_install_plugin, plugins_changed) = {
+    let (browse_install_plugin, browse_global_python, plugins_changed) = {
         let host_arc = viewer_plugins_host(ctx);
-        let mut host = host_arc.lock().unwrap_or_else(|p| p.into_inner());
-        dispatch_plugins_outcome(ctx, &mut host, &plugins_out)
+        dispatch_plugins_outcome(ctx, &host_arc, &plugins_out)
     };
 
     SettingsRenderOutcome {
@@ -1159,6 +1354,7 @@ pub fn render_settings_dialog(
         browse_companion_role,
         browse_custom_font,
         browse_install_plugin,
+        browse_global_python,
         plugins_changed,
     }
 }
@@ -1203,6 +1399,7 @@ mod tests {
                 browse_companion_role: None,
                 browse_custom_font: false,
                 browse_install_plugin: false,
+                browse_global_python: false,
                 plugins_changed: false,
             };
             let mut raw = ctx.run_ui(

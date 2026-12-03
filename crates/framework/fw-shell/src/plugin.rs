@@ -76,6 +76,11 @@ pub struct DiscoveredPlugin {
 }
 
 impl DiscoveredPlugin {
+    /// Plugins declare target apps (`viewer`, `manager`, `editor`); an empty list targets all apps.
+    pub fn supports_app(&self, app: PluginTargetApp) -> bool {
+        self.manifest.apps.is_empty() || self.manifest.apps.contains(&app)
+    }
+
     /// Plugins declare hooks by string; check for an exact hook match.
     pub fn supports_hook(&self, hook: PluginHook) -> bool {
         self.manifest
@@ -86,14 +91,61 @@ impl DiscoveredPlugin {
 
     /// Executable spec for this plugin's entrypoint.
     pub fn process_spec(&self) -> PluginProcessSpec {
+        let mut env = BTreeMap::new();
+        let profile_hint = self
+            .dir
+            .to_string_lossy()
+            .contains("photon-dev")
+            .then_some("dev");
+        env.insert("PHOTON_PLUGIN_ID".to_owned(), self.manifest.id.clone());
+        env.insert(
+            "PHOTON_SHARED_MODELS_DIR".to_owned(),
+            shared_models_dir(profile_hint)
+                .to_string_lossy()
+                .into_owned(),
+        );
+        env.insert(
+            "PHOTON_AI_RUNTIME_DIR".to_owned(),
+            shared_ai_runtime_dir(profile_hint)
+                .to_string_lossy()
+                .into_owned(),
+        );
+        env.insert(
+            "PHOTON_SHARED_VENV_DIR".to_owned(),
+            shared_ai_venv_dir(profile_hint)
+                .to_string_lossy()
+                .into_owned(),
+        );
         PluginProcessSpec {
             program: self.entrypoint.clone(),
             args: Vec::new(),
             current_dir: self.dir.clone(),
-            env: BTreeMap::new(),
+            env,
             timeout: Duration::from_secs(30),
         }
     }
+}
+
+/// Resolve app-specific manifest overrides (`app_profiles[app]`) before capability negotiation.
+pub fn resolve_manifest_for_app(manifest: &PluginManifest, app: PluginTargetApp) -> PluginManifest {
+    let mut resolved = manifest.clone();
+    if let Some(profile) = manifest.app_profiles.get(&app) {
+        if !profile.hooks.is_empty() {
+            resolved.hooks = profile.hooks.clone();
+        }
+        if !profile.requires.is_empty() {
+            resolved.requires = profile.requires.clone();
+        }
+        if !profile.optional.is_empty() {
+            resolved.optional = profile.optional.clone();
+        }
+        for (key, default_val) in &profile.default_params {
+            if let Some(param) = resolved.params.iter_mut().find(|p| &p.key == key) {
+                param.default = Some(default_val.clone());
+            }
+        }
+    }
+    resolved
 }
 
 /// Discovery result: usable plugins plus rejected manifests, in priority order.
@@ -107,13 +159,22 @@ pub struct PluginRegistry {
 impl PluginRegistry {
     /// Discover plugins from `dirs` in priority order (first directory wins per id).
     pub fn discover(dirs: Vec<PathBuf>, host_capabilities: &[String]) -> Self {
+        Self::discover_for_app(dirs, host_capabilities, None)
+    }
+
+    /// Discover plugins from `dirs`, applying `app_profiles[app]` overrides when `app` is set.
+    pub fn discover_for_app(
+        dirs: Vec<PathBuf>,
+        host_capabilities: &[String],
+        app: Option<PluginTargetApp>,
+    ) -> Self {
         let mut plugins: Vec<DiscoveredPlugin> = Vec::new();
         let mut rejected = Vec::new();
         for dir in &dirs {
             let mut entries = scan_manifest_paths(dir);
             entries.sort();
             for manifest_path in entries {
-                match load_manifest(&manifest_path, host_capabilities) {
+                match load_manifest_for_app(&manifest_path, host_capabilities, app) {
                     Ok(plugin) => {
                         if plugins
                             .iter()
@@ -235,6 +296,14 @@ fn load_manifest(
     manifest_path: &Path,
     host_capabilities: &[String],
 ) -> Result<DiscoveredPlugin, RejectedPlugin> {
+    load_manifest_for_app(manifest_path, host_capabilities, None)
+}
+
+fn load_manifest_for_app(
+    manifest_path: &Path,
+    host_capabilities: &[String],
+    app: Option<PluginTargetApp>,
+) -> Result<DiscoveredPlugin, RejectedPlugin> {
     let reject = |code: &str, message: String| RejectedPlugin {
         manifest_path: manifest_path.to_path_buf(),
         code: code.to_owned(),
@@ -254,25 +323,29 @@ fn load_manifest(
     }
     let text = std::fs::read_to_string(manifest_path)
         .map_err(|err| reject("manifest_unreadable", err.to_string()))?;
-    let manifest: PluginManifest =
+    let raw_manifest: PluginManifest =
         serde_json::from_str(&text).map_err(|err| reject("invalid_json", err.to_string()))?;
 
-    validate_manifest(&manifest).map_err(|code| {
+    validate_manifest(&raw_manifest).map_err(|code| {
         let message = match code {
             "unsupported_api_version" => format!(
                 "manifest api_version '{}' is not compatible with '{PLUGIN_API_VERSION}'",
-                manifest.api_version
+                raw_manifest.api_version
             ),
-            "invalid_id" => format!("plugin id '{}' is not a valid identifier", manifest.id),
+            "invalid_id" => format!("plugin id '{}' is not a valid identifier", raw_manifest.id),
             "entrypoint_escape" => "entrypoint escapes the plugin directory".to_owned(),
             "entrypoint_missing" => {
-                format!("entrypoint '{}' does not exist", manifest.entrypoint)
+                format!("entrypoint '{}' does not exist", raw_manifest.entrypoint)
             }
             other => other.to_owned(),
         };
         reject(code, message)
     })?;
 
+    let manifest = match app {
+        Some(target) => resolve_manifest_for_app(&raw_manifest, target),
+        None => raw_manifest,
+    };
     let dir = manifest_path
         .parent()
         .map(Path::to_path_buf)
@@ -476,6 +549,37 @@ impl PluginProcess {
             .stderr(Stdio::null());
         for (key, value) in &spec.env {
             command.env(key, value);
+        }
+        if let Some(plugin_id) = spec.env.get("PHOTON_PLUGIN_ID") {
+            let profile_hint = spec
+                .env
+                .get("PHOTON_SHARED_VENV_DIR")
+                .is_some_and(|p| p.contains("photon-dev"))
+                .then_some("dev");
+            let state_path = resolve_plugins_state_path(profile_hint);
+            let user_cfg = load_plugins_user_config(Some(&state_path));
+            let global_py = user_cfg
+                .python_bin
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or_else(|| {
+                    let venv_py = venv_python_path(&shared_ai_venv_dir(profile_hint));
+                    venv_py
+                        .is_file()
+                        .then(|| venv_py.to_string_lossy().into_owned())
+                });
+            if let Some(py) = global_py
+                && !spec.env.contains_key("PHOTON_PYTHON_BIN")
+            {
+                command.env("PHOTON_PYTHON_BIN", py);
+            }
+            if let Some(override_py) = user_cfg.python_bin_for(plugin_id)
+                && !spec.env.contains_key("PHOTON_PLUGIN_PYTHON")
+            {
+                command.env("PHOTON_PLUGIN_PYTHON", override_py);
+            }
         }
         configure_child_lifetime(&mut command);
 
@@ -862,6 +966,429 @@ pub fn user_plugin_dir(profile: Option<&str>) -> PathBuf {
     data_home().join(format!("photon{suffix}")).join("plugins")
 }
 
+/// Shared AI model cache directory (`~/.local/share/photon[-dev]/models`).
+pub fn shared_models_dir(profile: Option<&str>) -> PathBuf {
+    let suffix = match profile {
+        Some("dev") => "-dev",
+        _ => "",
+    };
+    data_home().join(format!("photon{suffix}")).join("models")
+}
+
+/// Shared out-of-process AI runtime directory (`~/.local/share/photon[-dev]/ai-runtime`).
+pub fn shared_ai_runtime_dir(profile: Option<&str>) -> PathBuf {
+    let suffix = match profile {
+        Some("dev") => "-dev",
+        _ => "",
+    };
+    data_home()
+        .join(format!("photon{suffix}"))
+        .join("ai-runtime")
+}
+
+/// Shared Python virtual environment directory (`~/.local/share/photon[-dev]/ai-venv`).
+pub fn shared_ai_venv_dir(profile: Option<&str>) -> PathBuf {
+    let suffix = match profile {
+        Some("dev") => "-dev",
+        _ => "",
+    };
+    data_home().join(format!("photon{suffix}")).join("ai-venv")
+}
+
+/// Expected Python interpreter path inside a virtual environment directory.
+pub fn venv_python_path(venv_dir: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        venv_dir.join("Scripts").join("python.exe")
+    }
+    #[cfg(not(windows))]
+    {
+        venv_dir.join("bin").join("python")
+    }
+}
+
+/// True when `python_bin` points inside a virtual environment (`pyvenv.cfg` present).
+pub fn is_python_venv(python_bin: &str) -> bool {
+    let path = Path::new(python_bin.trim());
+    let Some(bin_dir) = path.parent() else {
+        return false;
+    };
+    if bin_dir.join("pyvenv.cfg").is_file() {
+        return true;
+    }
+    bin_dir
+        .parent()
+        .is_some_and(|root| root.join("pyvenv.cfg").is_file())
+}
+
+/// Resolve effective Python interpreter for global settings or a specific plugin.
+pub fn resolve_effective_python_bin(
+    profile: Option<&str>,
+    cfg: &PluginsUserConfig,
+    plugin_id: Option<&str>,
+) -> String {
+    if let Some(pid) = plugin_id
+        && let Some(override_py) = cfg.python_bin_for(pid)
+    {
+        return override_py.to_owned();
+    }
+    if let Some(global_py) = cfg
+        .python_bin
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return global_py.to_owned();
+    }
+    let venv_py = venv_python_path(&shared_ai_venv_dir(profile));
+    if venv_py.is_file() {
+        return venv_py.to_string_lossy().into_owned();
+    }
+    #[cfg(windows)]
+    {
+        "python".to_owned()
+    }
+    #[cfg(not(windows))]
+    {
+        "python3".to_owned()
+    }
+}
+
+fn push_task_log_line(log: &Arc<Mutex<PythonTaskLog>>, line: &str) {
+    let trimmed = line.trim_end();
+    if trimmed.is_empty() {
+        return;
+    }
+    let mut guard = log.lock().unwrap_or_else(PoisonError::into_inner);
+    guard.lines.push(trimmed.to_owned());
+    if guard.lines.len() > 200 {
+        let excess = guard.lines.len() - 200;
+        guard.lines.drain(0..excess);
+    }
+}
+
+fn run_command_streaming(
+    cmd: &mut Command,
+    log: &Arc<Mutex<PythonTaskLog>>,
+    cancel: &Arc<AtomicBool>,
+    on_line: &Arc<dyn Fn() + Send + Sync>,
+) -> Result<(), String> {
+    use std::io::{BufRead, BufReader};
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to spawn command: {e}"))?;
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+
+    let log_out = Arc::clone(log);
+    let cb_out = Arc::clone(on_line);
+    let t_out = stdout.map(|s| {
+        std::thread::spawn(move || {
+            for line in BufReader::new(s).lines().map_while(Result::ok) {
+                push_task_log_line(&log_out, &line);
+                cb_out();
+            }
+        })
+    });
+
+    let log_err = Arc::clone(log);
+    let cb_err = Arc::clone(on_line);
+    let t_err = stderr.map(|s| {
+        std::thread::spawn(move || {
+            for line in BufReader::new(s).lines().map_while(Result::ok) {
+                push_task_log_line(&log_err, &line);
+                cb_err();
+            }
+        })
+    });
+
+    let status = loop {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            if let Some(h) = t_out {
+                let _ = h.join();
+            }
+            if let Some(h) = t_err {
+                let _ = h.join();
+            }
+            return Err("Cancelled by user.".to_owned());
+        }
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => std::thread::sleep(Duration::from_millis(80)),
+            Err(e) => return Err(format!("failed waiting for command: {e}")),
+        }
+    };
+    if let Some(h) = t_out {
+        let _ = h.join();
+    }
+    if let Some(h) = t_err {
+        let _ = h.join();
+    }
+    if status.success() {
+        Ok(())
+    } else {
+        let last_err = log
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .lines
+            .last()
+            .cloned()
+            .unwrap_or_else(|| format!("exit status {status}"));
+        Err(last_err)
+    }
+}
+
+struct PythonTaskGuard {
+    busy: Arc<AtomicBool>,
+    log: Arc<Mutex<PythonTaskLog>>,
+    on_done: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl Drop for PythonTaskGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.log.lock() {
+            guard.active = false;
+        }
+        self.busy.store(false, Ordering::SeqCst);
+        (self.on_done)();
+    }
+}
+
+fn create_shared_ai_venv_streaming(
+    profile: Option<&str>,
+    log: &Arc<Mutex<PythonTaskLog>>,
+    cancel: &Arc<AtomicBool>,
+    on_line: &Arc<dyn Fn() + Send + Sync>,
+) -> Result<PathBuf, String> {
+    let venv_dir = shared_ai_venv_dir(profile);
+    if let Some(parent) = venv_dir.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+    }
+    let has_uv = Command::new("uv")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    let mut cmd = if has_uv {
+        push_task_log_line(log, &format!("$ uv venv {}", venv_dir.display()));
+        on_line();
+        let mut c = Command::new("uv");
+        c.arg("venv").arg(&venv_dir);
+        c
+    } else {
+        #[cfg(windows)]
+        let sys_py = "python";
+        #[cfg(not(windows))]
+        let sys_py = "python3";
+        push_task_log_line(log, &format!("$ {sys_py} -m venv {}", venv_dir.display()));
+        on_line();
+        let mut c = Command::new(sys_py);
+        c.args(["-m", "venv"]).arg(&venv_dir);
+        c
+    };
+    run_command_streaming(&mut cmd, log, cancel, on_line)?;
+    let py = venv_python_path(&venv_dir);
+    if py.is_file() {
+        Ok(py)
+    } else {
+        Err(format!(
+            "venv created but python not found at {}",
+            py.display()
+        ))
+    }
+}
+
+fn install_python_packages_streaming(
+    python_bin: &str,
+    packages: &[String],
+    log: &Arc<Mutex<PythonTaskLog>>,
+    cancel: &Arc<AtomicBool>,
+    on_line: &Arc<dyn Fn() + Send + Sync>,
+) -> Result<String, String> {
+    if packages.is_empty() {
+        return Ok("No packages to install.".to_owned());
+    }
+    if !is_python_venv(python_bin) {
+        return Err(
+            "Refusing to pip-install into system Python. Create/select a Python venv first."
+                .to_owned(),
+        );
+    }
+    let has_uv = Command::new("uv")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    let mut cmd = if has_uv {
+        push_task_log_line(
+            log,
+            &format!(
+                "$ uv pip install --python {python_bin} {}",
+                packages.join(" ")
+            ),
+        );
+        on_line();
+        let mut c = Command::new("uv");
+        c.args(["pip", "install", "--python", python_bin])
+            .args(packages);
+        c
+    } else {
+        push_task_log_line(
+            log,
+            &format!("$ {python_bin} -m pip install {}", packages.join(" ")),
+        );
+        on_line();
+        let mut c = Command::new(python_bin);
+        c.args(["-m", "pip", "install"]).args(packages);
+        c
+    };
+    run_command_streaming(&mut cmd, log, cancel, on_line)?;
+    Ok(format!("Installed {} package(s).", packages.len()))
+}
+
+/// Create (or repair) the shared Python virtual environment (`~/.local/share/photon[-dev]/ai-venv`).
+pub fn create_shared_ai_venv(profile: Option<&str>) -> Result<PathBuf, String> {
+    let venv_dir = shared_ai_venv_dir(profile);
+    if let Some(parent) = venv_dir.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+    }
+    let output = if Command::new("uv")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        Command::new("uv")
+            .arg("venv")
+            .arg(&venv_dir)
+            .output()
+            .map_err(|e| format!("failed to run uv venv: {e}"))?
+    } else {
+        #[cfg(windows)]
+        let sys_py = "python";
+        #[cfg(not(windows))]
+        let sys_py = "python3";
+        Command::new(sys_py)
+            .args(["-m", "venv"])
+            .arg(&venv_dir)
+            .output()
+            .map_err(|e| format!("failed to run {sys_py} -m venv: {e}"))?
+    };
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        return Err(format!(
+            "venv creation failed: {}",
+            if stderr.trim().is_empty() {
+                stdout.trim()
+            } else {
+                stderr.trim()
+            }
+        ));
+    }
+    let py = venv_python_path(&venv_dir);
+    if py.is_file() {
+        Ok(py)
+    } else {
+        Err(format!(
+            "venv created but python not found at {}",
+            py.display()
+        ))
+    }
+}
+
+fn python_module_for_package(pkg: &str) -> &str {
+    let base = pkg
+        .split(['=', '<', '>', '[', ' '])
+        .next()
+        .unwrap_or(pkg)
+        .trim();
+    match base {
+        "pillow" | "Pillow" => "PIL",
+        "opencv-python" | "opencv-python-headless" => "cv2",
+        "manga-ocr" => "manga_ocr",
+        "rapidocr-onnxruntime" => "rapidocr_onnxruntime",
+        "scikit-image" => "skimage",
+        other => other,
+    }
+}
+
+/// Probe which declared pip packages are importable in `python_bin`.
+pub fn check_python_packages(python_bin: &str, packages: &[String]) -> Vec<(String, bool)> {
+    if packages.is_empty() {
+        return Vec::new();
+    }
+    let modules: Vec<String> = packages
+        .iter()
+        .map(|p| python_module_for_package(p).replace('-', "_"))
+        .collect();
+    let Ok(mods_json) = serde_json::to_string(&modules) else {
+        return packages.iter().map(|p| (p.clone(), false)).collect();
+    };
+    let script = format!(
+        "import importlib.util, json; mods={mods_json}; print(json.dumps([importlib.util.find_spec(m) is not None for m in mods]))"
+    );
+    let Ok(out) = Command::new(python_bin).args(["-c", &script]).output() else {
+        return packages.iter().map(|p| (p.clone(), false)).collect();
+    };
+    if !out.status.success() {
+        return packages.iter().map(|p| (p.clone(), false)).collect();
+    }
+    let Ok(flags) = serde_json::from_slice::<Vec<bool>>(&out.stdout) else {
+        return packages.iter().map(|p| (p.clone(), false)).collect();
+    };
+    packages
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (p.clone(), flags.get(i).copied().unwrap_or(false)))
+        .collect()
+}
+
+/// Install `packages` into a virtual environment `python_bin`. Refuses non-venv system Python.
+pub fn install_python_packages(python_bin: &str, packages: &[String]) -> Result<String, String> {
+    if packages.is_empty() {
+        return Ok("No packages to install.".to_owned());
+    }
+    if !is_python_venv(python_bin) {
+        return Err(
+            "Refusing to pip-install into system Python. Create/select a Python venv first."
+                .to_owned(),
+        );
+    }
+    let output = if Command::new("uv")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        Command::new("uv")
+            .args(["pip", "install", "--python", python_bin])
+            .args(packages)
+            .output()
+            .map_err(|e| format!("failed to run uv pip install: {e}"))?
+    } else {
+        Command::new(python_bin)
+            .args(["-m", "pip", "install"])
+            .args(packages)
+            .output()
+            .map_err(|e| format!("failed to run {python_bin} -m pip install: {e}"))?
+    };
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        return Err(format!(
+            "package install failed: {}",
+            if stderr.trim().is_empty() {
+                stdout.trim()
+            } else {
+                stderr.trim()
+            }
+        ));
+    }
+    Ok(format!("Installed {} package(s).", packages.len()))
+}
+
 /// Persisted user settings path (`plugins_state.json`) shared across Viewer / Manager / Editor.
 pub fn resolve_plugins_state_path(profile: Option<&str>) -> PathBuf {
     let suffix = match profile {
@@ -1242,10 +1769,21 @@ pub fn download_plugin_model_blocking(
 type DownloadProgressMap = Arc<Mutex<BTreeMap<(String, String), ModelDownloadProgress>>>;
 type DownloadCancelMap = Arc<Mutex<BTreeMap<(String, String), Arc<AtomicBool>>>>;
 
+/// Live output log for background Python venv / package install tasks.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PythonTaskLog {
+    pub active: bool,
+    pub title: String,
+    pub lines: Vec<String>,
+    pub finished_ok: Option<bool>,
+    pub summary: String,
+}
+
 /// Shared non-GUI controller powering the unified Settings `Plugins` tab and per-plugin modal
 /// across Viewer, Manager, and Editor (`L1 fw-shell`).
 pub struct PluginSettingsHost {
     profile: Option<String>,
+    target_app: Option<PluginTargetApp>,
     host_capabilities: Vec<String>,
     plugins_root: PathBuf,
     state_path: PathBuf,
@@ -1253,15 +1791,28 @@ pub struct PluginSettingsHost {
     registry: Option<PluginRegistry>,
     downloads: DownloadProgressMap,
     cancels: DownloadCancelMap,
+    python_packages_cache: BTreeMap<String, Vec<(String, bool)>>,
+    python_task_busy: Arc<AtomicBool>,
+    python_task_cancel: Arc<AtomicBool>,
+    python_task_log: Arc<Mutex<PythonTaskLog>>,
     pub last_notice: Option<String>,
 }
 
 impl PluginSettingsHost {
     pub fn new(profile: Option<&str>, host_capabilities: Vec<String>) -> Self {
+        Self::new_for_app(profile, None, host_capabilities)
+    }
+
+    pub fn new_for_app(
+        profile: Option<&str>,
+        target_app: Option<PluginTargetApp>,
+        host_capabilities: Vec<String>,
+    ) -> Self {
         let state_path = resolve_plugins_state_path(profile);
         let plugins_root = user_plugin_dir(profile);
         Self {
             profile: profile.map(str::to_owned),
+            target_app,
             host_capabilities,
             plugins_root,
             user_config: PluginsUserConfig::default(),
@@ -1269,6 +1820,10 @@ impl PluginSettingsHost {
             registry: None,
             downloads: Arc::new(Mutex::new(BTreeMap::new())),
             cancels: Arc::new(Mutex::new(BTreeMap::new())),
+            python_packages_cache: BTreeMap::new(),
+            python_task_busy: Arc::new(AtomicBool::new(false)),
+            python_task_cancel: Arc::new(AtomicBool::new(false)),
+            python_task_log: Arc::new(Mutex::new(PythonTaskLog::default())),
             last_notice: None,
         }
     }
@@ -1280,11 +1835,139 @@ impl PluginSettingsHost {
         self.user_config = load_plugins_user_config(Some(&self.state_path));
         let env_value = std::env::var(ENV_PLUGIN_DIRS).ok();
         let dirs = resolve_plugin_dirs(env_value.as_deref(), self.profile.as_deref());
-        self.registry = Some(PluginRegistry::discover(dirs, &self.host_capabilities));
+        self.registry = Some(PluginRegistry::discover_for_app(
+            dirs,
+            &self.host_capabilities,
+            self.target_app,
+        ));
+    }
+
+    pub fn is_python_task_busy(&self) -> bool {
+        self.python_task_busy.load(Ordering::Relaxed)
+    }
+
+    pub fn python_task_log(&self) -> PythonTaskLog {
+        self.python_task_log
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    pub fn clear_python_task_log(&mut self) {
+        let mut guard = self
+            .python_task_log
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !guard.active {
+            *guard = PythonTaskLog::default();
+        }
+    }
+
+    pub fn cancel_python_task(&mut self) {
+        self.python_task_cancel.store(true, Ordering::SeqCst);
+    }
+
+    pub fn snapshot_python_probe_inputs(&self) -> Vec<(String, String, Vec<String>)> {
+        let Some(registry) = self.registry.as_ref() else {
+            return Vec::new();
+        };
+        registry
+            .plugins()
+            .iter()
+            .filter(|p| !p.manifest.python_packages.is_empty())
+            .map(|p| {
+                let py = resolve_effective_python_bin(
+                    self.profile.as_deref(),
+                    &self.user_config,
+                    Some(&p.manifest.id),
+                );
+                (
+                    p.manifest.id.clone(),
+                    py,
+                    p.manifest.python_packages.clone(),
+                )
+            })
+            .collect()
+    }
+
+    pub fn apply_python_packages_cache(&mut self, cache: BTreeMap<String, Vec<(String, bool)>>) {
+        self.python_packages_cache = cache;
+    }
+
+    pub fn refresh_python_packages_cache(&mut self) {
+        let inputs = self.snapshot_python_probe_inputs();
+        let mut cache = BTreeMap::new();
+        for (pid, py, pkgs) in inputs {
+            cache.insert(pid, check_python_packages(&py, &pkgs));
+        }
+        self.python_packages_cache = cache;
+    }
+
+    pub fn python_env_status(&self) -> (String, Option<String>, bool, String) {
+        let effective =
+            resolve_effective_python_bin(self.profile.as_deref(), &self.user_config, None);
+        let venv_dir = shared_ai_venv_dir(self.profile.as_deref());
+        let venv_exists = venv_python_path(&venv_dir).is_file();
+        (
+            effective,
+            self.user_config.python_bin.clone(),
+            venv_exists,
+            venv_dir.to_string_lossy().into_owned(),
+        )
+    }
+
+    pub fn set_global_python_bin(&mut self, bin: Option<String>) {
+        self.user_config.set_python_bin(bin);
+        if let Err(err) = save_plugins_user_config(&self.user_config, Some(&self.state_path)) {
+            self.last_notice = Some(format!("Failed to save Python setting: {err}"));
+        } else {
+            self.last_notice = Some("Updated global Python interpreter.".to_owned());
+        }
+    }
+
+    pub fn set_plugin_python_bin(&mut self, plugin_id: &str, bin: Option<String>) {
+        self.user_config.set_plugin_python_bin(plugin_id, bin);
+        if let Err(err) = save_plugins_user_config(&self.user_config, Some(&self.state_path)) {
+            self.last_notice = Some(format!("Failed to save plugin Python override: {err}"));
+        }
+    }
+
+    pub fn create_shared_venv(&mut self) -> Result<PathBuf, String> {
+        let py = create_shared_ai_venv(self.profile.as_deref())?;
+        self.last_notice = Some(format!("Shared AI Venv ready: {}", py.display()));
+        self.refresh_python_packages_cache();
+        Ok(py)
+    }
+
+    pub fn install_plugin_packages(
+        &mut self,
+        plugin_id: &str,
+        packages: &[String],
+    ) -> Result<String, String> {
+        let mut py = resolve_effective_python_bin(
+            self.profile.as_deref(),
+            &self.user_config,
+            Some(plugin_id),
+        );
+        if !is_python_venv(&py) && self.user_config.python_bin_for(plugin_id).is_none() {
+            let venv_py = create_shared_ai_venv(self.profile.as_deref())?;
+            py = venv_py.to_string_lossy().into_owned();
+        }
+        let msg = install_python_packages(&py, packages)?;
+        self.last_notice = Some(msg.clone());
+        self.refresh_python_packages_cache();
+        Ok(msg)
     }
 
     pub fn registry(&self) -> Option<&PluginRegistry> {
         self.registry.as_ref()
+    }
+
+    pub fn project_extensions(&self, app: PluginTargetApp) -> PluginExtensionCatalog {
+        let Some(registry) = self.registry.as_ref() else {
+            return PluginExtensionCatalog::empty(app);
+        };
+        PluginExtensionCatalog::project(registry, &self.user_config, app)
     }
 
     pub fn user_config(&self) -> &PluginsUserConfig {
@@ -1461,11 +2144,29 @@ impl PluginSettingsHost {
             .iter()
             .map(|plugin| {
                 let saved = self.user_config.params_for(&plugin.manifest.id);
-                let (compatible, availability_detail) = match &plugin.availability {
+                let (cap_ok, cap_detail) = match &plugin.availability {
                     PluginAvailability::Available => (true, String::new()),
                     PluginAvailability::Incompatible { missing } => {
                         (false, format!("Missing: {}", missing.join(", ")))
                     }
+                };
+                let app_ok = self.target_app.is_none_or(|app| plugin.supports_app(app));
+                let compatible = cap_ok && app_ok;
+                let availability_detail = if !app_ok {
+                    let allowed = plugin
+                        .manifest
+                        .apps
+                        .iter()
+                        .map(|a| a.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    if cap_detail.is_empty() {
+                        format!("Only available for: {allowed}")
+                    } else {
+                        format!("Only available for: {allowed}; {cap_detail}")
+                    }
+                } else {
+                    cap_detail
                 };
                 let runtime_label = match plugin.manifest.model_runtime {
                     fw_protocol::plugin::PluginModelRuntime::Local => "Local AI",
@@ -1492,15 +2193,17 @@ impl PluginSettingsHost {
                     .params
                     .iter()
                     .map(|p| {
-                        let def_val = json_scalar_to_string(p.default.as_ref(), p.kind);
+                        let resolved = resolve_param_spec_with_models(p, &plugin.manifest.models);
+                        let def_val =
+                            json_scalar_to_string(resolved.default.as_ref(), resolved.kind);
                         let cur_val = saved
-                            .get(&p.key)
-                            .map(|v| json_scalar_to_string(Some(v), p.kind))
+                            .get(&resolved.key)
+                            .map(|v| json_scalar_to_string(Some(v), resolved.kind))
                             .unwrap_or_else(|| def_val.clone());
                         PluginParamViewRow {
-                            key: p.key.clone(),
-                            label: p.label.clone(),
-                            kind: match p.kind {
+                            key: resolved.key,
+                            label: resolved.label,
+                            kind: match resolved.kind {
                                 fw_protocol::plugin::PluginParamKind::Bool => "bool",
                                 fw_protocol::plugin::PluginParamKind::Int => "int",
                                 fw_protocol::plugin::PluginParamKind::Float => "float",
@@ -1510,9 +2213,13 @@ impl PluginSettingsHost {
                                 fw_protocol::plugin::PluginParamKind::Path => "path",
                                 fw_protocol::plugin::PluginParamKind::Language => "language",
                             },
-                            options: p.options.clone(),
+                            options: resolved.options,
+                            option_labels: resolved.option_labels,
                             value: cur_val,
                             default_value: def_val,
+                            enabled_when: resolved.enabled_when,
+                            visible_when: resolved.visible_when,
+                            show_in_settings: resolved.show_in_settings,
                         }
                     })
                     .collect();
@@ -1530,6 +2237,15 @@ impl PluginSettingsHost {
                     install_path: plugin.dir.to_string_lossy().into_owned(),
                     models,
                     params,
+                    python_bin_override: self
+                        .user_config
+                        .python_bin_for(&plugin.manifest.id)
+                        .map(str::to_owned),
+                    python_packages: self
+                        .python_packages_cache
+                        .get(&plugin.manifest.id)
+                        .cloned()
+                        .unwrap_or_default(),
                 }
             })
             .collect();
@@ -1543,6 +2259,215 @@ impl PluginSettingsHost {
         });
         (rows, rejected_summary, self.last_notice.clone())
     }
+}
+
+/// Probe declared Python packages for all plugins on a background thread without holding `host_arc`.
+pub fn spawn_refresh_python_packages(
+    host_arc: Arc<Mutex<PluginSettingsHost>>,
+    on_done: Arc<dyn Fn() + Send + Sync>,
+) {
+    let inputs = {
+        let host = host_arc.lock().unwrap_or_else(PoisonError::into_inner);
+        host.snapshot_python_probe_inputs()
+    };
+    if inputs.is_empty() {
+        return;
+    }
+    std::thread::spawn(move || {
+        let mut cache = BTreeMap::new();
+        for (pid, py, pkgs) in inputs {
+            cache.insert(pid, check_python_packages(&py, &pkgs));
+        }
+        {
+            let mut host = host_arc.lock().unwrap_or_else(PoisonError::into_inner);
+            host.apply_python_packages_cache(cache);
+        }
+        on_done();
+    });
+}
+
+/// Create the shared AI Python venv in the background without holding `host_arc` across I/O.
+pub fn spawn_create_shared_venv(
+    host_arc: Arc<Mutex<PluginSettingsHost>>,
+    on_done: Arc<dyn Fn() + Send + Sync>,
+) {
+    let (profile, busy_flag, cancel_flag, task_log) = {
+        let mut host = host_arc.lock().unwrap_or_else(PoisonError::into_inner);
+        if host
+            .python_task_busy
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+        host.python_task_cancel.store(false, Ordering::SeqCst);
+        {
+            let mut log = host
+                .python_task_log
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            *log = PythonTaskLog {
+                active: true,
+                title: "Creating Shared AI Venv".to_owned(),
+                lines: Vec::new(),
+                finished_ok: None,
+                summary: "Initializing...".to_owned(),
+            };
+        }
+        host.last_notice = Some("Creating Shared AI Venv...".to_owned());
+        (
+            host.profile.clone(),
+            Arc::clone(&host.python_task_busy),
+            Arc::clone(&host.python_task_cancel),
+            Arc::clone(&host.python_task_log),
+        )
+    };
+    on_done();
+    std::thread::spawn(move || {
+        let _guard = PythonTaskGuard {
+            busy: busy_flag,
+            log: Arc::clone(&task_log),
+            on_done: Arc::clone(&on_done),
+        };
+        let result =
+            create_shared_ai_venv_streaming(profile.as_deref(), &task_log, &cancel_flag, &on_done);
+        let probe_inputs = {
+            let host = host_arc.lock().unwrap_or_else(PoisonError::into_inner);
+            host.snapshot_python_probe_inputs()
+        };
+        let mut cache = BTreeMap::new();
+        for (pid, py, pkgs) in probe_inputs {
+            cache.insert(pid, check_python_packages(&py, &pkgs));
+        }
+        {
+            let mut log = task_log.lock().unwrap_or_else(PoisonError::into_inner);
+            log.active = false;
+            match &result {
+                Ok(py) => {
+                    log.finished_ok = Some(true);
+                    log.summary = format!("Ready: {}", py.display());
+                }
+                Err(err) => {
+                    log.finished_ok = Some(false);
+                    log.summary = err.clone();
+                }
+            }
+        }
+        {
+            let mut host = host_arc.lock().unwrap_or_else(PoisonError::into_inner);
+            match result {
+                Ok(py) => {
+                    host.last_notice = Some(format!("Shared AI Venv ready: {}", py.display()));
+                }
+                Err(err) => {
+                    host.last_notice = Some(err);
+                }
+            }
+            host.apply_python_packages_cache(cache);
+        }
+    });
+}
+
+/// Install Python packages for `plugin_id` in the background without holding `host_arc` across I/O.
+pub fn spawn_install_plugin_packages(
+    host_arc: Arc<Mutex<PluginSettingsHost>>,
+    plugin_id: String,
+    packages: Vec<String>,
+    on_done: Arc<dyn Fn() + Send + Sync>,
+) {
+    let (profile, initial_py, has_override, busy_flag, cancel_flag, task_log) = {
+        let mut host = host_arc.lock().unwrap_or_else(PoisonError::into_inner);
+        if host
+            .python_task_busy
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+        host.python_task_cancel.store(false, Ordering::SeqCst);
+        let py = resolve_effective_python_bin(
+            host.profile.as_deref(),
+            &host.user_config,
+            Some(&plugin_id),
+        );
+        let has_override = host.user_config.python_bin_for(&plugin_id).is_some();
+        {
+            let mut log = host
+                .python_task_log
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            *log = PythonTaskLog {
+                active: true,
+                title: format!("Installing packages for {plugin_id}"),
+                lines: Vec::new(),
+                finished_ok: None,
+                summary: format!("Installing {} package(s)...", packages.len()),
+            };
+        }
+        host.last_notice = Some(format!(
+            "Installing {} package(s) for '{plugin_id}'...",
+            packages.len()
+        ));
+        (
+            host.profile.clone(),
+            py,
+            has_override,
+            Arc::clone(&host.python_task_busy),
+            Arc::clone(&host.python_task_cancel),
+            Arc::clone(&host.python_task_log),
+        )
+    };
+    on_done();
+    std::thread::spawn(move || {
+        let _guard = PythonTaskGuard {
+            busy: busy_flag,
+            log: Arc::clone(&task_log),
+            on_done: Arc::clone(&on_done),
+        };
+        let mut py = initial_py;
+        let outcome: Result<String, String> = (|| {
+            if !is_python_venv(&py) && !has_override {
+                let venv_py = create_shared_ai_venv_streaming(
+                    profile.as_deref(),
+                    &task_log,
+                    &cancel_flag,
+                    &on_done,
+                )?;
+                py = venv_py.to_string_lossy().into_owned();
+            }
+            install_python_packages_streaming(&py, &packages, &task_log, &cancel_flag, &on_done)
+        })();
+        let probe_inputs = {
+            let host = host_arc.lock().unwrap_or_else(PoisonError::into_inner);
+            host.snapshot_python_probe_inputs()
+        };
+        let mut cache = BTreeMap::new();
+        for (pid, probe_py, pkgs) in probe_inputs {
+            cache.insert(pid, check_python_packages(&probe_py, &pkgs));
+        }
+        {
+            let mut log = task_log.lock().unwrap_or_else(PoisonError::into_inner);
+            log.active = false;
+            match &outcome {
+                Ok(msg) => {
+                    log.finished_ok = Some(true);
+                    log.summary = msg.clone();
+                }
+                Err(err) => {
+                    log.finished_ok = Some(false);
+                    log.summary = err.clone();
+                }
+            }
+        }
+        {
+            let mut host = host_arc.lock().unwrap_or_else(PoisonError::into_inner);
+            match outcome {
+                Ok(msg) => host.last_notice = Some(msg),
+                Err(err) => host.last_notice = Some(err),
+            }
+            host.apply_python_packages_cache(cache);
+        }
+    });
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1563,8 +2488,12 @@ pub struct PluginParamViewRow {
     pub label: String,
     pub kind: &'static str,
     pub options: Vec<String>,
+    pub option_labels: BTreeMap<String, String>,
     pub value: String,
     pub default_value: String,
+    pub enabled_when: Option<fw_protocol::plugin::PluginParamCondition>,
+    pub visible_when: Option<fw_protocol::plugin::PluginParamCondition>,
+    pub show_in_settings: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1582,6 +2511,8 @@ pub struct PluginViewRow {
     pub install_path: String,
     pub models: Vec<PluginModelViewRow>,
     pub params: Vec<PluginParamViewRow>,
+    pub python_bin_override: Option<String>,
+    pub python_packages: Vec<(String, bool)>,
 }
 
 fn json_scalar_to_string(
@@ -1607,6 +2538,33 @@ fn json_scalar_to_string(
 // ---------------------------------------------------------------------------
 // Declarative extension catalog projection (Viewer / Manager / Editor)
 // ---------------------------------------------------------------------------
+
+/// Expand `options_from_models` on a [`PluginParamSpec`] using the plugin's declared models.
+pub fn resolve_param_spec_with_models(
+    param: &PluginParamSpec,
+    models: &[PluginModelSpec],
+) -> PluginParamSpec {
+    let mut out = param.clone();
+    if out.options_from_models {
+        if !out.options.iter().any(|o| o.is_empty()) {
+            out.options.insert(0, String::new());
+        }
+        out.option_labels
+            .entry(String::new())
+            .or_insert_with(|| "Auto".to_owned());
+        for model in models {
+            if !out.options.iter().any(|o| o == &model.id) {
+                out.options.push(model.id.clone());
+            }
+            if !model.name.trim().is_empty() {
+                out.option_labels
+                    .entry(model.id.clone())
+                    .or_insert_with(|| model.name.clone());
+            }
+        }
+    }
+    out
+}
 
 /// Build the globally unique contribution identifier `"plugin:<plugin_id>:<contrib_id>"`.
 pub fn plugin_contrib_id(plugin_id: &str, contrib_id: &str) -> String {
@@ -1765,15 +2723,18 @@ impl PluginExtensionCatalog {
                     if !seen_panels.insert(unique_id.clone()) {
                         continue;
                     }
+                    let resolved_params: Vec<PluginParamSpec> = plugin
+                        .manifest
+                        .params
+                        .iter()
+                        .map(|p| resolve_param_spec_with_models(p, &plugin.manifest.models))
+                        .collect();
                     let params = if spec.param_keys.is_empty() {
-                        plugin.manifest.params.clone()
+                        resolved_params
                     } else {
-                        plugin
-                            .manifest
-                            .params
-                            .iter()
+                        resolved_params
+                            .into_iter()
                             .filter(|p| spec.param_keys.iter().any(|k| k == &p.key))
-                            .cloned()
                             .collect()
                     };
                     let default_hook = spec
@@ -1922,6 +2883,149 @@ impl PluginExtensionCatalog {
     }
 }
 
+/// Lightweight, lazy plugin bridge for Photon apps (`Manager`, `Editor`, etc.) that combines
+/// per-app discovery, `PluginExtensionCatalog` projection, and [`PluginActionRunner`].
+pub struct AppPluginBridge {
+    app: PluginTargetApp,
+    profile: Option<String>,
+    host_capabilities: Vec<String>,
+    registry: Option<PluginRegistry>,
+    catalog: Option<PluginExtensionCatalog>,
+    runner: Option<PluginActionRunner>,
+    next_job: u64,
+}
+
+impl AppPluginBridge {
+    pub fn new(
+        app: PluginTargetApp,
+        profile: Option<String>,
+        host_capabilities: Vec<String>,
+    ) -> Self {
+        Self {
+            app,
+            profile,
+            host_capabilities,
+            registry: None,
+            catalog: None,
+            runner: None,
+            next_job: 0,
+        }
+    }
+
+    pub fn ensure_discovered(&mut self, refresh: bool) -> &PluginExtensionCatalog {
+        if self.catalog.is_none() || refresh {
+            let env_value = std::env::var(ENV_PLUGIN_DIRS).ok();
+            let dirs = resolve_plugin_dirs(env_value.as_deref(), self.profile.as_deref());
+            let registry =
+                PluginRegistry::discover_for_app(dirs, &self.host_capabilities, Some(self.app));
+            let user_cfg = load_plugins_user_config(Some(&resolve_plugins_state_path(
+                self.profile.as_deref(),
+            )));
+            let catalog = PluginExtensionCatalog::project(&registry, &user_cfg, self.app);
+            self.registry = Some(registry);
+            self.catalog = Some(catalog);
+        }
+        self.catalog.as_ref().expect("catalog initialized")
+    }
+
+    fn ensure_runner(&mut self, repaint_hook: Arc<dyn Fn() + Send + Sync>) -> &PluginActionRunner {
+        self.runner
+            .get_or_insert_with(|| PluginActionRunner::new(repaint_hook))
+    }
+
+    fn merged_params(&self, plugin: &DiscoveredPlugin) -> serde_json::Value {
+        let mut merged = BTreeMap::new();
+        for p in &plugin.manifest.params {
+            if let Some(def) = &p.default {
+                merged.insert(p.key.clone(), def.clone());
+            }
+        }
+        let user_cfg =
+            load_plugins_user_config(Some(&resolve_plugins_state_path(self.profile.as_deref())));
+        for (k, v) in user_cfg.params_for(&plugin.manifest.id) {
+            merged.insert(k, v);
+        }
+        serde_json::to_value(merged).unwrap_or_default()
+    }
+
+    pub fn invoke_context_menu_action(
+        &mut self,
+        unique_id: &str,
+        context: PluginActionContext,
+        repaint_hook: Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<String, String> {
+        let item = self
+            .ensure_discovered(false)
+            .find_context_menu(unique_id)
+            .cloned()
+            .ok_or_else(|| format!("unknown plugin context menu item '{unique_id}'"))?;
+        let plugin = self
+            .registry
+            .as_ref()
+            .and_then(|r| r.find(&item.plugin_id))
+            .cloned()
+            .ok_or_else(|| format!("plugin '{}' not found", item.plugin_id))?;
+        let (action_id, panel_id, hook) = match &item.spec.trigger {
+            fw_protocol::plugin::PluginActionTrigger::RunAction { action_id, hook } => (
+                action_id.clone(),
+                None,
+                hook.clone()
+                    .or_else(|| plugin.manifest.hooks.first().cloned())
+                    .unwrap_or_else(|| HOOK_PHOTON_ACTION.to_owned()),
+            ),
+            fw_protocol::plugin::PluginActionTrigger::TogglePanel { panel_id } => (
+                item.spec.id.clone(),
+                Some(panel_id.clone()),
+                plugin
+                    .manifest
+                    .hooks
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| HOOK_PHOTON_ACTION.to_owned()),
+            ),
+            fw_protocol::plugin::PluginActionTrigger::OpenSettings => {
+                return Err("settings trigger cannot be invoked as a background action".to_owned());
+            }
+        };
+        let params = self.merged_params(&plugin);
+        self.next_job += 1;
+        let job_id = format!("{}-{}-{}", self.app.as_str(), item.plugin_id, self.next_job);
+        let req = PluginActionJobRequest::invoke_action(
+            job_id.clone(),
+            &plugin,
+            hook,
+            self.app,
+            action_id,
+            panel_id,
+            params,
+            context,
+        )
+        .with_timeout(Duration::from_secs(120));
+        self.ensure_runner(repaint_hook)
+            .submit(req)
+            .map_err(|e| e.message)?;
+        Ok(job_id)
+    }
+
+    pub fn drain_events(&self) -> Vec<PluginActionEvent> {
+        self.runner
+            .as_ref()
+            .map_or_else(Vec::new, PluginActionRunner::drain_events)
+    }
+
+    pub fn reap_idle_workers(&self) -> usize {
+        self.runner
+            .as_ref()
+            .map_or(0, PluginActionRunner::reap_idle_workers)
+    }
+
+    pub fn is_busy(&self) -> bool {
+        self.runner
+            .as_ref()
+            .is_some_and(PluginActionRunner::is_busy)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Generic background plugin action runner
 // ---------------------------------------------------------------------------
@@ -1932,6 +3036,8 @@ pub const DEFAULT_ACTION_WORKERS: usize = 2;
 pub const DEFAULT_ACTION_QUEUE_CAPACITY: usize = 32;
 /// Default bounded event queue depth for [`PluginActionRunner`].
 pub const DEFAULT_ACTION_EVENT_CAPACITY: usize = 128;
+/// Default global RAM budget (MiB) across all keep-warm AI plugin workers.
+pub const DEFAULT_AI_RAM_BUDGET_MIB: u32 = 2048;
 
 /// Submission descriptor for [`PluginActionRunner::submit`].
 #[derive(Debug, Clone)]
@@ -1941,6 +3047,9 @@ pub struct PluginActionJobRequest {
     pub process_spec: PluginProcessSpec,
     pub request: PluginRequest,
     pub timeout: Option<Duration>,
+    pub keep_warm: bool,
+    pub idle_shutdown_ms: u64,
+    pub memory_hint_mib: u32,
 }
 
 impl PluginActionJobRequest {
@@ -1971,6 +3080,56 @@ impl PluginActionJobRequest {
                 context: Box::new(context),
             },
             timeout: None,
+            keep_warm: plugin.manifest.runtime.keep_warm,
+            idle_shutdown_ms: plugin.manifest.runtime.idle_shutdown_ms,
+            memory_hint_mib: plugin.manifest.memory_hint_mib,
+            job_id,
+        }
+    }
+
+    pub fn warmup(
+        job_id: impl Into<String>,
+        plugin: &DiscoveredPlugin,
+        panel_id: Option<String>,
+        params: serde_json::Value,
+    ) -> Self {
+        let job_id = job_id.into();
+        Self {
+            plugin_id: plugin.manifest.id.clone(),
+            process_spec: plugin.process_spec(),
+            request: PluginRequest::Warmup {
+                schema_version: PLUGIN_SCHEMA_VERSION,
+                job_id: job_id.clone(),
+                panel_id,
+                granted_capabilities: plugin.granted_capabilities.clone(),
+                params,
+            },
+            timeout: None,
+            keep_warm: plugin.manifest.runtime.keep_warm,
+            idle_shutdown_ms: plugin.manifest.runtime.idle_shutdown_ms,
+            memory_hint_mib: plugin.manifest.memory_hint_mib,
+            job_id,
+        }
+    }
+
+    pub fn unload(
+        job_id: impl Into<String>,
+        plugin: &DiscoveredPlugin,
+        model_ids: Vec<String>,
+    ) -> Self {
+        let job_id = job_id.into();
+        Self {
+            plugin_id: plugin.manifest.id.clone(),
+            process_spec: plugin.process_spec(),
+            request: PluginRequest::Unload {
+                schema_version: PLUGIN_SCHEMA_VERSION,
+                job_id: job_id.clone(),
+                model_ids,
+            },
+            timeout: None,
+            keep_warm: false,
+            idle_shutdown_ms: 0,
+            memory_hint_mib: 0,
             job_id,
         }
     }
@@ -2001,15 +3160,222 @@ struct QueuedActionJob {
     cancel: Arc<AtomicBool>,
 }
 
+struct WarmWorkerEntry {
+    process: PluginProcess,
+    memory_hint_mib: u32,
+    idle_shutdown_ms: u64,
+    last_used_at: Instant,
+}
+
+#[derive(Default)]
+struct WarmWorkerPool {
+    entries: BTreeMap<String, WarmWorkerEntry>,
+    ram_budget_mib: u32,
+}
+
+impl WarmWorkerPool {
+    fn new(ram_budget_mib: u32) -> Self {
+        Self {
+            entries: BTreeMap::new(),
+            ram_budget_mib: ram_budget_mib.max(1),
+        }
+    }
+
+    fn take(&mut self, plugin_id: &str) -> Option<PluginProcess> {
+        let mut entry = self.entries.remove(plugin_id)?;
+        match entry.process.child.try_wait() {
+            Ok(None) => Some(entry.process),
+            _ => None,
+        }
+    }
+
+    fn total_memory_mib(&self) -> u32 {
+        self.entries
+            .values()
+            .fold(0u32, |acc, e| acc.saturating_add(e.memory_hint_mib))
+    }
+
+    fn evict_for_budget(&mut self, incoming_mib: u32) -> Vec<PluginProcess> {
+        let mut evicted = Vec::new();
+        while !self.entries.is_empty()
+            && self.total_memory_mib().saturating_add(incoming_mib) > self.ram_budget_mib
+        {
+            let Some(lru_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, e)| e.last_used_at)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            if let Some(entry) = self.entries.remove(&lru_key) {
+                evicted.push(entry.process);
+            }
+        }
+        evicted
+    }
+
+    fn park(&mut self, plugin_id: String, entry: WarmWorkerEntry) -> Vec<PluginProcess> {
+        let mut evicted = self.evict_for_budget(entry.memory_hint_mib);
+        if let Some(old) = self.entries.insert(plugin_id, entry) {
+            evicted.push(old.process);
+        }
+        evicted
+    }
+
+    fn reap_idle(&mut self) -> Vec<PluginProcess> {
+        let now = Instant::now();
+        let expired: Vec<String> = self
+            .entries
+            .iter_mut()
+            .filter_map(|(id, entry)| {
+                let dead = !matches!(entry.process.child.try_wait(), Ok(None));
+                let expired = entry.idle_shutdown_ms > 0
+                    && now.duration_since(entry.last_used_at).as_millis() as u64
+                        >= entry.idle_shutdown_ms;
+                (dead || expired).then(|| id.clone())
+            })
+            .collect();
+        expired
+            .into_iter()
+            .filter_map(|id| self.entries.remove(&id).map(|e| e.process))
+            .collect()
+    }
+
+    fn drain_all(&mut self) -> Vec<PluginProcess> {
+        std::mem::take(&mut self.entries)
+            .into_values()
+            .map(|e| e.process)
+            .collect()
+    }
+}
+
+/// Thread-safe keep-warm plugin worker pool with global LRU RAM budget and idle reclamation.
+#[derive(Clone)]
+pub struct SharedWarmWorkerPool {
+    inner: Arc<Mutex<WarmWorkerPool>>,
+}
+
+impl Default for SharedWarmWorkerPool {
+    fn default() -> Self {
+        Self::new(DEFAULT_AI_RAM_BUDGET_MIB)
+    }
+}
+
+impl SharedWarmWorkerPool {
+    pub fn new(ram_budget_mib: u32) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(WarmWorkerPool::new(ram_budget_mib))),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_job<F>(
+        &self,
+        plugin_id: &str,
+        spec: &PluginProcessSpec,
+        request: &PluginRequest,
+        keep_warm: bool,
+        idle_shutdown_ms: u64,
+        memory_hint_mib: u32,
+        cancel: Option<&AtomicBool>,
+        on_progress: F,
+    ) -> PluginActionOutcome
+    where
+        F: FnMut(JobProgress),
+    {
+        if is_cancelled(cancel) {
+            return PluginActionOutcome::Cancelled;
+        }
+        let reused = lock_unpoisoned(&self.inner).take(plugin_id);
+        let proc_result = match reused {
+            Some(mut proc_handle) => {
+                proc_handle.timeout = spec.timeout;
+                Ok(proc_handle)
+            }
+            None => {
+                if keep_warm {
+                    let evicted = lock_unpoisoned(&self.inner).evict_for_budget(memory_hint_mib);
+                    for mut old_proc in evicted {
+                        old_proc.terminate(DEFAULT_CANCEL_GRACE);
+                    }
+                }
+                PluginProcess::spawn(spec)
+            }
+        };
+        let mut process = match proc_result {
+            Ok(p) => p,
+            Err(err) => {
+                return PluginActionOutcome::Failed {
+                    code: err.code.to_owned(),
+                    message: err.message,
+                };
+            }
+        };
+        let outcome = process.run_action_job(request, cancel, on_progress);
+        let healthy_for_reuse = matches!(
+            outcome,
+            PluginActionOutcome::ActionResult(_) | PluginActionOutcome::RegionResult(_)
+        );
+        let child_alive = matches!(process.child.try_wait(), Ok(None));
+        if keep_warm && healthy_for_reuse && child_alive {
+            let evicted = lock_unpoisoned(&self.inner).park(
+                plugin_id.to_owned(),
+                WarmWorkerEntry {
+                    process,
+                    memory_hint_mib,
+                    idle_shutdown_ms,
+                    last_used_at: Instant::now(),
+                },
+            );
+            for mut old_proc in evicted {
+                old_proc.terminate(DEFAULT_CANCEL_GRACE);
+            }
+        } else {
+            process.terminate(DEFAULT_CANCEL_GRACE);
+        }
+        outcome
+    }
+
+    pub fn reap_idle_workers(&self) -> usize {
+        let expired = lock_unpoisoned(&self.inner).reap_idle();
+        let count = expired.len();
+        for mut proc_handle in expired {
+            proc_handle.terminate(DEFAULT_CANCEL_GRACE);
+        }
+        count
+    }
+
+    pub fn warm_worker_count(&self) -> usize {
+        lock_unpoisoned(&self.inner).entries.len()
+    }
+
+    pub fn warm_worker_ids(&self) -> Vec<String> {
+        lock_unpoisoned(&self.inner)
+            .entries
+            .keys()
+            .cloned()
+            .collect()
+    }
+
+    pub fn shutdown(&self) {
+        let warm = lock_unpoisoned(&self.inner).drain_all();
+        for mut proc_handle in warm {
+            proc_handle.terminate(DEFAULT_CANCEL_GRACE);
+        }
+    }
+}
+
 /// Non-blocking, lazily spawned worker pool for running plugin actions out-of-process with
 /// bounded `mpsc` channels, cooperative [`AtomicBool`] cancellation, timeouts, crash isolation,
-/// and repaint notifications.
+/// keep-warm reuse with global LRU RAM budget, and repaint notifications.
 pub struct PluginActionRunner {
     job_tx: Mutex<Option<SyncSender<QueuedActionJob>>>,
     job_rx: Arc<Mutex<Receiver<QueuedActionJob>>>,
     event_tx: SyncSender<PluginActionEvent>,
     event_rx: Mutex<Receiver<PluginActionEvent>>,
     active_cancels: Arc<Mutex<BTreeMap<String, Arc<AtomicBool>>>>,
+    warm_pool: Arc<Mutex<WarmWorkerPool>>,
     workers: Mutex<Vec<JoinHandle<()>>>,
     max_workers: usize,
     shutting_down: Arc<AtomicBool>,
@@ -2039,6 +3405,22 @@ impl PluginActionRunner {
         queue_capacity: usize,
         event_capacity: usize,
     ) -> Self {
+        Self::with_budgets(
+            repaint_hook,
+            max_workers,
+            queue_capacity,
+            event_capacity,
+            DEFAULT_AI_RAM_BUDGET_MIB,
+        )
+    }
+
+    pub fn with_budgets(
+        repaint_hook: Arc<dyn Fn() + Send + Sync>,
+        max_workers: usize,
+        queue_capacity: usize,
+        event_capacity: usize,
+        ai_ram_budget_mib: u32,
+    ) -> Self {
         let (job_tx, job_rx) = mpsc::sync_channel(queue_capacity.max(1));
         let (event_tx, event_rx) = mpsc::sync_channel(event_capacity.max(2));
         Self {
@@ -2047,11 +3429,34 @@ impl PluginActionRunner {
             event_tx,
             event_rx: Mutex::new(event_rx),
             active_cancels: Arc::new(Mutex::new(BTreeMap::new())),
+            warm_pool: Arc::new(Mutex::new(WarmWorkerPool::new(ai_ram_budget_mib))),
             workers: Mutex::new(Vec::new()),
             max_workers: max_workers.max(1),
             shutting_down: Arc::new(AtomicBool::new(false)),
             repaint_hook,
         }
+    }
+
+    /// Evict any idle keep-warm worker processes whose `idle_shutdown_ms` has elapsed.
+    pub fn reap_idle_workers(&self) -> usize {
+        let expired = lock_unpoisoned(&self.warm_pool).reap_idle();
+        let count = expired.len();
+        for mut proc_handle in expired {
+            proc_handle.terminate(DEFAULT_CANCEL_GRACE);
+        }
+        count
+    }
+
+    pub fn warm_worker_count(&self) -> usize {
+        lock_unpoisoned(&self.warm_pool).entries.len()
+    }
+
+    pub fn warm_worker_ids(&self) -> Vec<String> {
+        lock_unpoisoned(&self.warm_pool)
+            .entries
+            .keys()
+            .cloned()
+            .collect()
     }
 
     pub fn repaint_hook(&self) -> &Arc<dyn Fn() + Send + Sync> {
@@ -2126,6 +3531,7 @@ impl PluginActionRunner {
         let job_rx = Arc::clone(&self.job_rx);
         let event_tx = self.event_tx.clone();
         let active_cancels = Arc::clone(&self.active_cancels);
+        let warm_pool = Arc::clone(&self.warm_pool);
         let shutting_down = Arc::clone(&self.shutting_down);
         let repaint_hook = Arc::clone(&self.repaint_hook);
         let handle = thread::Builder::new()
@@ -2135,6 +3541,7 @@ impl PluginActionRunner {
                     job_rx,
                     event_tx,
                     active_cancels,
+                    warm_pool,
                     shutting_down,
                     repaint_hook,
                 );
@@ -2199,7 +3606,7 @@ impl PluginActionRunner {
         lock_unpoisoned(&self.event_rx).recv_timeout(timeout).ok()
     }
 
-    /// Cancel active jobs, close the submission queue, and join worker threads.
+    /// Cancel active jobs, close the submission queue, join worker threads, and terminate warm workers.
     pub fn shutdown(&self) {
         self.shutting_down.store(true, Ordering::Release);
         self.cancel_all();
@@ -2207,6 +3614,10 @@ impl PluginActionRunner {
         let handles: Vec<JoinHandle<()>> = lock_unpoisoned(&self.workers).drain(..).collect();
         for handle in handles {
             let _ = handle.join();
+        }
+        let warm = lock_unpoisoned(&self.warm_pool).drain_all();
+        for mut proc_handle in warm {
+            proc_handle.terminate(DEFAULT_CANCEL_GRACE);
         }
     }
 }
@@ -2221,6 +3632,7 @@ fn action_worker_loop(
     job_rx: Arc<Mutex<Receiver<QueuedActionJob>>>,
     event_tx: SyncSender<PluginActionEvent>,
     active_cancels: Arc<Mutex<BTreeMap<String, Arc<AtomicBool>>>>,
+    warm_pool: Arc<Mutex<WarmWorkerPool>>,
     shutting_down: Arc<AtomicBool>,
     repaint_hook: Arc<dyn Fn() + Send + Sync>,
 ) {
@@ -2238,7 +3650,13 @@ fn action_worker_loop(
         let job_id = queued.job.job_id.clone();
         let plugin_id = queued.job.plugin_id.clone();
         let res = catch_unwind(AssertUnwindSafe(|| {
-            execute_queued_action(queued, &event_tx, &active_cancels, &repaint_hook);
+            execute_queued_action(
+                queued,
+                &event_tx,
+                &active_cancels,
+                &warm_pool,
+                &repaint_hook,
+            );
         }));
         if let Err(payload) = res {
             lock_unpoisoned(&active_cancels).remove(&job_id);
@@ -2264,13 +3682,14 @@ fn execute_queued_action(
     queued: QueuedActionJob,
     event_tx: &SyncSender<PluginActionEvent>,
     active_cancels: &Arc<Mutex<BTreeMap<String, Arc<AtomicBool>>>>,
+    warm_pool: &Arc<Mutex<WarmWorkerPool>>,
     repaint_hook: &Arc<dyn Fn() + Send + Sync>,
 ) {
     let QueuedActionJob { job, cancel } = queued;
     let job_id = job.job_id.clone();
     let plugin_id = job.plugin_id.clone();
 
-    let mut spawned_process: Option<PluginProcess> = None;
+    let mut active_process: Option<PluginProcess> = None;
     let outcome = if cancel.load(Ordering::Acquire) {
         PluginActionOutcome::Cancelled
     } else {
@@ -2278,7 +3697,23 @@ fn execute_queued_action(
         if let Some(timeout) = job.timeout {
             spec.timeout = timeout;
         }
-        match PluginProcess::spawn(&spec) {
+        let reused = lock_unpoisoned(warm_pool).take(&plugin_id);
+        let proc_result = match reused {
+            Some(mut proc_handle) => {
+                proc_handle.timeout = spec.timeout;
+                Ok(proc_handle)
+            }
+            None => {
+                if job.keep_warm {
+                    let evicted = lock_unpoisoned(warm_pool).evict_for_budget(job.memory_hint_mib);
+                    for mut old_proc in evicted {
+                        old_proc.terminate(DEFAULT_CANCEL_GRACE);
+                    }
+                }
+                PluginProcess::spawn(&spec)
+            }
+        };
+        match proc_result {
             Ok(mut process) => {
                 let outcome = process.run_action_job(&job.request, Some(&cancel), |progress| {
                     let _ = event_tx.try_send(PluginActionEvent::Progress {
@@ -2288,7 +3723,7 @@ fn execute_queued_action(
                     });
                     repaint_hook();
                 });
-                spawned_process = Some(process);
+                active_process = Some(process);
                 outcome
             }
             Err(err) => PluginActionOutcome::Failed {
@@ -2298,16 +3733,36 @@ fn execute_queued_action(
         }
     };
 
+    let healthy_for_reuse = matches!(
+        outcome,
+        PluginActionOutcome::ActionResult(_) | PluginActionOutcome::RegionResult(_)
+    );
     lock_unpoisoned(active_cancels).remove(&job_id);
     let _ = event_tx.send(PluginActionEvent::Finished {
         job_id,
-        plugin_id,
+        plugin_id: plugin_id.clone(),
         outcome,
     });
     repaint_hook();
 
-    if let Some(mut process) = spawned_process {
-        process.terminate(DEFAULT_CANCEL_GRACE);
+    if let Some(mut process) = active_process {
+        let child_alive = matches!(process.child.try_wait(), Ok(None));
+        if job.keep_warm && healthy_for_reuse && child_alive {
+            let evicted = lock_unpoisoned(warm_pool).park(
+                plugin_id,
+                WarmWorkerEntry {
+                    process,
+                    memory_hint_mib: job.memory_hint_mib,
+                    idle_shutdown_ms: job.idle_shutdown_ms,
+                    last_used_at: Instant::now(),
+                },
+            );
+            for mut old_proc in evicted {
+                old_proc.terminate(DEFAULT_CANCEL_GRACE);
+            }
+        } else {
+            process.terminate(DEFAULT_CANCEL_GRACE);
+        }
     }
 }
 
@@ -2432,11 +3887,13 @@ mod tests {
             optional: vec![CAP_PROGRESS_CANCEL.to_owned()],
             params: Vec::new(),
             models: Vec::new(),
+            python_packages: Vec::new(),
             description: String::new(),
             runtime: Default::default(),
             model_runtime: Default::default(),
             apps: Vec::new(),
             contributions: Default::default(),
+            app_profiles: BTreeMap::new(),
             network_required: false,
             memory_hint_mib: 0,
         };
@@ -2870,6 +4327,21 @@ printf '{"type":"result","schema_version":1,"job_id":"%s","result":{"operation":
         assert_eq!(disabled_cat.panels[0].plugin_id, "org.photon.panel-only");
         assert!(disabled_cat.quick_actions.is_empty());
 
+        // PluginSettingsHost::new_for_app marks Viewer-only plugins incompatible in Manager.
+        let mut mgr_settings = PluginSettingsHost::new_for_app(
+            None,
+            Some(PluginTargetApp::Manager),
+            host_caps.clone(),
+        );
+        mgr_settings.registry = Some(registry);
+        let (mgr_rows, _, _) = mgr_settings.ui_rows();
+        let panel_only_row = mgr_rows
+            .iter()
+            .find(|r| r.id == "org.photon.panel-only")
+            .unwrap();
+        assert!(!panel_only_row.compatible);
+        assert!(panel_only_row.availability_detail.contains("viewer"));
+
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -3007,6 +4479,155 @@ printf '{"type":"action_result","schema_version":1,"job_id":"%s","result":{"noti
             } => assert_eq!(code, "job_timeout"),
             other => panic!("expected job_timeout failure, got {other:?}"),
         }
+
+        runner.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn app_profiles_negotiate_per_app_and_warm_worker_pool_reuses_and_evicts_lru() {
+        use fw_protocol::plugin::{
+            CAP_FILE_PATH, CAP_IMPORT_LAYER, CAP_SELECTION_PATHS, HOOK_EDITOR_DOCUMENT_ACTION,
+            HOOK_IMAGE_ACTION, HOOK_MANAGER_ENTRY_ACTION,
+        };
+        let root = temp_root("warm-pool");
+        let multi_manifest = serde_json::json!({
+            "id": "org.photon.multi-ai",
+            "name": "Multi App AI",
+            "version": "0.1.0",
+            "entrypoint": "./run-plugin",
+            "apps": ["viewer", "manager", "editor"],
+            "memory_hint_mib": 600,
+            "runtime": { "lazy_init": true, "keep_warm": true, "idle_shutdown_ms": 60000 },
+            "app_profiles": {
+                "viewer": {
+                    "hooks": [HOOK_IMAGE_ACTION],
+                    "requires": [CAP_FILE_PATH]
+                },
+                "manager": {
+                    "hooks": [HOOK_MANAGER_ENTRY_ACTION],
+                    "requires": [CAP_SELECTION_PATHS]
+                },
+                "editor": {
+                    "hooks": [HOOK_EDITOR_DOCUMENT_ACTION],
+                    "requires": [CAP_IMPORT_LAYER]
+                }
+            }
+        })
+        .to_string();
+
+        let keep_warm_script = r#"#!/usr/bin/env python3
+import json, os, sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    jid = req.get("job_id", "")
+    if req.get("type") == "unload":
+        break
+    print(json.dumps({"type": "action_result", "schema_version": 1, "job_id": jid, "result": {"notice": {"message": f"pid={os.getpid()}", "tone": "info"}}}), flush=True)
+"#;
+        write_plugin(
+            &root,
+            "org.photon.multi-ai",
+            &multi_manifest,
+            keep_warm_script,
+        );
+        let mut second_manifest =
+            serde_json::from_str::<serde_json::Value>(&multi_manifest).unwrap();
+        second_manifest["id"] = serde_json::json!("org.photon.multi-ai-2");
+        write_plugin(
+            &root,
+            "org.photon.multi-ai-2",
+            &second_manifest.to_string(),
+            keep_warm_script,
+        );
+
+        // Manager grants CAP_SELECTION_PATHS (not CAP_IMPORT_LAYER): app_profiles lets it pass!
+        let mgr_reg = PluginRegistry::discover_for_app(
+            vec![root.clone()],
+            &[CAP_SELECTION_PATHS.to_owned()],
+            Some(PluginTargetApp::Manager),
+        );
+        let mgr_plugin = mgr_reg.find("org.photon.multi-ai").unwrap();
+        assert!(mgr_plugin.availability.is_available());
+        assert!(mgr_plugin.supports_hook(PluginHook::ManagerEntryAction));
+
+        // Viewer without CAP_FILE_PATH is unavailable for viewer profile.
+        let vwr_reg = PluginRegistry::discover_for_app(
+            vec![root.clone()],
+            &[CAP_SELECTION_PATHS.to_owned()],
+            Some(PluginTargetApp::Viewer),
+        );
+        assert!(
+            !vwr_reg
+                .find("org.photon.multi-ai")
+                .unwrap()
+                .availability
+                .is_available()
+        );
+
+        // Budget = 900 MiB, each plugin = 600 MiB -> second plugin evicts first (LRU).
+        let runner = PluginActionRunner::with_budgets(Arc::new(|| {}), 1, 8, 16, 900);
+        let p1 = mgr_reg.find("org.photon.multi-ai").unwrap();
+        let p2 = mgr_reg.find("org.photon.multi-ai-2").unwrap();
+
+        runner
+            .submit(PluginActionJobRequest::warmup(
+                "w1",
+                p1,
+                None,
+                serde_json::json!({}),
+            ))
+            .unwrap();
+        let pid1 = match runner.recv_timeout(Duration::from_secs(3)).unwrap() {
+            PluginActionEvent::Finished {
+                outcome: PluginActionOutcome::ActionResult(res),
+                ..
+            } => res.notice.unwrap().message,
+            other => panic!("unexpected warmup outcome: {other:?}"),
+        };
+
+        runner
+            .submit(PluginActionJobRequest::invoke_action(
+                "j1",
+                p1,
+                HOOK_MANAGER_ENTRY_ACTION,
+                PluginTargetApp::Manager,
+                "run",
+                None,
+                serde_json::json!({}),
+                PluginActionContext::default(),
+            ))
+            .unwrap();
+        let pid1_again = match runner.recv_timeout(Duration::from_secs(3)).unwrap() {
+            PluginActionEvent::Finished {
+                outcome: PluginActionOutcome::ActionResult(res),
+                ..
+            } => res.notice.unwrap().message,
+            other => panic!("unexpected action outcome: {other:?}"),
+        };
+        assert_eq!(
+            pid1, pid1_again,
+            "keep_warm must reuse the exact same worker PID"
+        );
+        assert_eq!(runner.warm_worker_count(), 1);
+
+        // Now run p2 (600 + 600 > 900 MiB): p1 must be LRU-evicted.
+        runner
+            .submit(PluginActionJobRequest::warmup(
+                "w2",
+                p2,
+                None,
+                serde_json::json!({}),
+            ))
+            .unwrap();
+        let _ = runner.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(
+            runner.warm_worker_ids(),
+            vec!["org.photon.multi-ai-2".to_owned()]
+        );
 
         runner.shutdown();
         let _ = std::fs::remove_dir_all(&root);

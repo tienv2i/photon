@@ -8,17 +8,21 @@ use comp_egui_kit::{
     AppearanceSectionOptions, CompanionAppField, DEFAULT_SETTINGS_WIDTH, DesignTokens,
     DialogFooterSpec, FontChoice, Icon, InputActionSizing, MinWindowFields, OrganizerHeight,
     OrganizerItem, PluginAvailabilityBadge, PluginManagementEntry, PluginModelDownloadState,
-    PluginModelUiItem, PluginParamField, PluginParamKind, PluginsTabControllerOutcome,
-    ScrubberSpec, SegmentOption, active_palette, appearance_settings_section,
-    collect_settings_semantic_items, companion_apps_section, dual_list_organizer_with_priority,
-    labeled_scrubber, render_plugin_detail_modal_step, render_plugins_tab_step, section_heading,
-    segmented_control_sized, setting_input_action_row, setting_row, setting_toggle_row,
-    settings_dialog,
+    PluginModelUiItem, PluginParamField, PluginParamKind, PluginParamRule,
+    PluginsTabControllerOutcome, ScrubberSpec, SegmentOption, active_palette,
+    appearance_settings_section, collect_settings_semantic_items, companion_apps_section,
+    dual_list_organizer_with_priority, labeled_scrubber, render_plugin_detail_modal_step,
+    render_plugins_tab_step, section_heading, segmented_control_sized, setting_input_action_row,
+    setting_row, setting_toggle_row, settings_dialog,
 };
 use comp_egui_viewport::SemanticCollector;
 use egui::{ComboBox, Context, Id};
 use fw_protocol::CompanionAppMode;
-use fw_protocol::plugin::{CAP_FILE_PATH, CAP_INSPECTOR_KV, CAP_OPEN_OUTPUT, CAP_PROGRESS_CANCEL};
+use fw_protocol::plugin::{
+    CAP_FILE_PATH, CAP_INSPECTOR_KV, CAP_OPEN_OUTPUT, CAP_PROGRESS_CANCEL, CAP_SELECTION_PATHS,
+    CAP_UI_CONTEXT_MENU, CAP_UI_OPTIONS_MENU, CAP_UI_QUICK_ACTION, CAP_UI_SIDEBAR_PANEL,
+    PluginTargetApp,
+};
 use fw_shell::plugin::{ModelDownloadProgress, PluginSettingsHost};
 use manager_protocol::{
     IoModeSetting, ManagerConfig, ManagerQuickActionId, ManagerSortField, ManagerSortOrder,
@@ -34,11 +38,23 @@ fn manager_plugins_host(ctx: &Context) -> Arc<Mutex<PluginSettingsHost>> {
     }
     let caps = vec![
         CAP_FILE_PATH.to_owned(),
+        CAP_SELECTION_PATHS.to_owned(),
         CAP_PROGRESS_CANCEL.to_owned(),
         CAP_OPEN_OUTPUT.to_owned(),
         CAP_INSPECTOR_KV.to_owned(),
+        CAP_UI_SIDEBAR_PANEL.to_owned(),
+        CAP_UI_QUICK_ACTION.to_owned(),
+        CAP_UI_CONTEXT_MENU.to_owned(),
+        CAP_UI_OPTIONS_MENU.to_owned(),
     ];
-    let host = Arc::new(Mutex::new(PluginSettingsHost::new(None, caps)));
+    let profile = fw_storage::Profile::resolve(None, None, "PHOTON_MANAGER")
+        .ok()
+        .and_then(|p| matches!(p, fw_storage::Profile::Dev).then_some("dev"));
+    let host = Arc::new(Mutex::new(PluginSettingsHost::new_for_app(
+        profile,
+        Some(PluginTargetApp::Manager),
+        caps,
+    )));
     ctx.data_mut(|d| d.insert_temp(host_id, Arc::clone(&host)));
     host
 }
@@ -105,9 +121,25 @@ fn plugin_entries_from_host(
                     };
                     PluginParamField::new(p.key, p.label, kind, p.value)
                         .with_options(p.options)
+                        .with_option_labels(p.option_labels)
                         .with_default(p.default_value)
+                        .with_enabled_rule(p.enabled_when.map(|c| PluginParamRule {
+                            key: c.key,
+                            equals: c.equals,
+                            not_equals: c.not_equals,
+                            one_of: c.one_of,
+                        }))
+                        .with_visible_rule(p.visible_when.map(|c| PluginParamRule {
+                            key: c.key,
+                            equals: c.equals,
+                            not_equals: c.not_equals,
+                            one_of: c.one_of,
+                        }))
+                        .with_show_in_settings(p.show_in_settings)
                 })
                 .collect(),
+            python_bin_override: r.python_bin_override,
+            python_packages: r.python_packages,
         })
         .collect();
     (entries, rejected, notice)

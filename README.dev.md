@@ -395,7 +395,7 @@ cần GUI** — công cụ tái hiện bug:
 *ctl journal replay --input session.jsonl [--stop-on-error]
 ```
 
-Lệnh không replayable (`viewer_plugins`, `viewer_region_job`, `cancel`, …) được đánh dấu và bị bỏ qua
+Lệnh không replayable (`viewer_plugins`, `viewer_plugin_action`, `cancel`, …) được đánh dấu và bị bỏ qua
 khi replay. Bất biến khi thêm lệnh mới: **journal không chứa pixel hay payload lớn** — chỉ descriptor
 và checksum `fnv1a64:<16 hex>`.
 
@@ -407,7 +407,7 @@ photon-image-viewerctl-dev mcp         # stdio JSON-RPC 2.0, protocol 2024-11-05
 
 | App | Tool |
 |---|---|
-| Viewer (16) | `status`, `capabilities`, `query`, `dispatch`, `filmstrip`, `screenshot`, `ui_tree`, `resize_window`, `window_control`, `diagnostics`, `plugins`, `region_job`, `edit`, `export`, `print`, `printers` (tiền tố `viewer_`) |
+| Viewer (16) | `status`, `capabilities`, `query`, `dispatch`, `filmstrip`, `screenshot`, `ui_tree`, `resize_window`, `window_control`, `diagnostics`, `plugins`, `plugin_action`, `edit`, `export`, `print`, `printers` (tiền tố `viewer_`) |
 | Manager (9) | `status`, `query`, `dispatch`, `screenshot`, `ui_tree`, `resize_window`, `window_control`, `diagnostics`, `config` (tiền tố `manager_`) |
 | Editor (7) | `status`, `state`, `diagnostics`, `dispatch`, `resize_window`, `window_control`, `config` (tiền tố `editor_`) |
 

@@ -18,12 +18,13 @@ use std::time::{Duration, Instant};
 use clap::{Parser, ValueEnum};
 use comp_egui_kit::{
     ActiveFontInfo, ClipboardService, CompanionAppLaunchSpec, CompanionLaunchMode, DesignTokens,
-    DpiController, FileFilterSpec, FloatingPanelPlacement, FontManager, Icon,
-    PendingActivationTokenSlot, PendingDialog, PopupMenuEntry, PopupMenuItem, PopupMenuOptions,
-    SegmentOption, SidebarDockState, SidebarDockStyle, SidebarPanelOutcome, SidebarPanelSpec,
-    SidebarSide, ThemeController, ThemeMode, WindowFocusHelper, confirm_dialog, copy_file_to_dir,
-    delete_file_permanently, floating_panel, launch_companion_app_with_activation,
-    move_file_to_dir, move_to_trash, poll_file_drop, popup_menu, popup_menu_with_options,
+    DpiController, FileFilterSpec, FloatingPanelPlacement, FontManager, Icon, OwnedPopupMenuEntry,
+    OwnedPopupMenuItem, PendingActivationTokenSlot, PendingDialog, PopupMenuEntry, PopupMenuItem,
+    PopupMenuOptions, SegmentOption, SidebarDockState, SidebarDockStyle, SidebarPanelOutcome,
+    SidebarPanelSpec, SidebarSide, ThemeController, ThemeMode, WindowFocusHelper, confirm_dialog,
+    copy_file_to_dir, delete_file_permanently, floating_panel,
+    launch_companion_app_with_activation, move_file_to_dir, move_to_trash,
+    owned_popup_menu_with_options, poll_file_drop, popup_menu_with_options,
     render_modal_lock_scrim_with_rect, sidebar_container_side_styled, sidebar_panel,
     sidebar_splitter_styled,
 };
@@ -40,7 +41,10 @@ use comp_image::{
 use comp_open::{VirtualEntryRef, decode_uri_or_path, viewer_dialog_filter_groups};
 use components::{
     ViewerUiIntent,
-    canvas_stage::{CanvasStageCtx, ManhwaScrollMetrics, ReaderTextureCache, render_canvas_stage},
+    canvas_stage::{
+        ActivePluginRegionTool, CanvasStageCtx, ManhwaScrollMetrics, ReaderTextureCache,
+        render_canvas_stage,
+    },
     color_panel::render_color_body,
     export_dialog::{self, ExportDialogDraft, ExportMode, render_export_dialog},
     filmstrip::{
@@ -48,22 +52,29 @@ use components::{
         render_filmstrip_panel,
     },
     inspector_panel::{InspectorPanelCtx, render_info_body, render_inspector_body},
+    plugin_panel::{
+        PluginOptionsPopoverCtx, ViewerPluginPanelDesc, active_job_stage_label,
+        build_viewer_plugin_context_menu_sections, collect_plugin_context_menus,
+        collect_plugin_options_menus, collect_sidebar_plugin_panels, find_plugin_shortcut_intent,
+        options_item_to_intent, render_plugin_options_popover, render_plugin_panel_contents,
+        resolve_active_region_tool, trigger_to_intent,
+    },
     quick_edit_panel::{
         CropDragMode, QuickEditDraft, QuickEditPanelCtx, QuickEditTab, apply_crop_canvas_drag,
         hit_test_crop_handle, paint_crop_overlay, render_quick_edit_panel,
     },
     region_mapper::SourceRegion,
     region_overlay::{hit_test_region_id, layout_overlay, paint_overlay},
-    region_panel::{RegionPanelCtx, render_region_panel},
     region_tool::RegionSelection,
     settings_dialog::{
         ViewerCompanionRole, apply_picked_companion_command_to_draft,
-        apply_picked_custom_font_to_draft, apply_picked_plugin_install, render_settings_dialog,
+        apply_picked_custom_font_to_draft, apply_picked_global_python_bin,
+        apply_picked_plugin_install, render_settings_dialog,
     },
     status_bar::render_status_bar,
     top_bar::{
-        ToolbarMetrics, ToolbarZoneLayout, compute_toolbar_zone, hud_pointer_near_anchor,
-        render_top_bar,
+        ToolbarMetrics, ToolbarZoneLayout, collect_plugin_toolbar_items, compute_toolbar_zone,
+        hud_pointer_near_anchor, render_top_bar,
     },
 };
 use egui::{Key, PointerButton};
@@ -313,6 +324,7 @@ struct ViewerEguiApp {
     companion_app_dialog: PendingDialog<Option<PathBuf>>,
     custom_font_dialog: PendingDialog<Option<PathBuf>>,
     install_plugin_dialog: PendingDialog<Option<PathBuf>>,
+    python_bin_dialog: PendingDialog<Option<PathBuf>>,
     pending_companion_role: Option<ViewerCompanionRole>,
     pending_copy_src: Option<PathBuf>,
     pending_move_src: Option<PathBuf>,
@@ -384,16 +396,15 @@ struct ViewerEguiApp {
     startup_fit_attempts: u8,
     startup_fit_done: bool,
     close_sent: bool,
-    /// OCR & Translate sidebar visibility (session state, opened from the View menu).
-    show_region_panel: bool,
-    /// `false` = default `Region` marquee draw mode; `true` = `Pointer` pan/select mode.
-    ocr_pointer_mode: bool,
-    /// Secondary popover toggle state on the OCR & Translate panel tool strip.
-    ocr_options_menu_open: bool,
-    /// Plugin parameter values (key → JSON) edited in Tool Options.
-    region_params: std::collections::BTreeMap<String, serde_json::Value>,
-    /// Last committed selection (normalized source rect + canvas rect) for `Retry`.
-    last_region_rect: Option<RegionSelection>,
+    /// Open declarative plugin sidebar panel IDs (`"plugin:<plugin_id>:<panel_id>"`).
+    open_plugin_panels: Vec<String>,
+    /// Active secondary popover state for one declarative plugin panel (`(unique_id, anchor, trigger_rect)`).
+    plugin_panel_options_open: Option<(String, egui::Pos2, egui::Rect)>,
+    /// Deferred shortcut waiting for first lazy plugin discovery to finish.
+    pending_plugin_shortcut: Option<String>,
+    /// Last committed region selection `(panel_unique_id, selection)` used by retry actions.
+    last_plugin_region: Option<(String, RegionSelection)>,
+    last_overlay_toolbar_rect: Option<egui::Rect>,
     /// Quick Edit sidebar visibility (session state, opened from View → Quick Edit).
     show_quick_edit_panel: bool,
     /// Staged (unapplied) Quick Edit draft; `Apply` turns it into `ApplyEdits`.
@@ -762,30 +773,177 @@ impl ViewerEguiApp {
                         .refresh_suggested_path(&self.state_rx.borrow().clone());
                     self.export_dialog_open = true;
                 }
-                ViewerUiIntent::ToggleRegionPanel => {
-                    self.show_region_panel = !self.show_region_panel;
-                    self.sidebar_dock.set_floating("region_ocr", false);
-                    if self.show_region_panel {
-                        self.sidebar_dock.set_collapsed("region_ocr", false);
-                        self.ocr_pointer_mode = false;
-                        // Lazy: discovering plugins is the first thing that touches disk.
-                        self.submit_command(ViewerCommand::PluginList { refresh: false });
-                        let tool_kind = if self.config.region.translate_enabled {
-                            viewer_protocol::RegionToolKind::Both
-                        } else {
-                            viewer_protocol::RegionToolKind::Ocr
-                        };
-                        self.submit_command(ViewerCommand::SetRegionTool {
-                            tool: Some(tool_kind),
-                        });
+                ViewerUiIntent::TogglePluginPanel(unique_id) => {
+                    if let Some(pos) = self
+                        .open_plugin_panels
+                        .iter()
+                        .position(|id| id == &unique_id)
+                    {
+                        self.open_plugin_panels.remove(pos);
+                        if self
+                            .plugin_panel_options_open
+                            .as_ref()
+                            .is_some_and(|(id, ..)| id == &unique_id)
+                        {
+                            self.plugin_panel_options_open = None;
+                        }
+                        if self.state_rx.borrow().region_tool.panel_unique_id()
+                            == Some(unique_id.as_str())
+                        {
+                            self.submit_command(ViewerCommand::CancelPluginJob {
+                                job_id: None,
+                                plugin_id: None,
+                            });
+                            self.submit_command(ViewerCommand::SetPluginPanelTool {
+                                panel_unique_id: unique_id,
+                                pointer_mode: true,
+                            });
+                        }
                     } else {
-                        self.ocr_options_menu_open = false;
-                        self.submit_command(ViewerCommand::CancelRegionJob { job_id: None });
-                        if !self.state_rx.borrow().region_tool.is_inactive() {
-                            self.submit_command(ViewerCommand::SetRegionTool { tool: None });
+                        self.open_plugin_panels.push(unique_id.clone());
+                        self.sidebar_dock.set_floating(&unique_id, false);
+                        self.sidebar_dock.set_collapsed(&unique_id, false);
+                        if self.state_rx.borrow().plugin_catalog.is_none() {
+                            self.submit_command(ViewerCommand::PluginList { refresh: false });
+                        }
+                        if let Some((pid, panel_id)) = unique_id
+                            .strip_prefix("plugin:")
+                            .and_then(|rest| rest.split_once(':'))
+                        {
+                            self.submit_command(ViewerCommand::PluginWarmup {
+                                plugin_id: pid.to_owned(),
+                                panel_id: Some(panel_id.to_owned()),
+                            });
+                        }
+                        let is_region_panel = self
+                            .state_rx
+                            .borrow()
+                            .plugin_catalog
+                            .as_ref()
+                            .and_then(|c| c.find_panel(&unique_id))
+                            .is_some_and(|(_, spec)| {
+                                spec.tool_mode
+                                    == fw_protocol::plugin::PluginPanelToolMode::RegionSelect
+                            });
+                        if is_region_panel {
+                            self.submit_command(ViewerCommand::SetPluginPanelTool {
+                                panel_unique_id: unique_id,
+                                pointer_mode: false,
+                            });
                         }
                     }
+                    self.prefs.open_plugin_panels = self.open_plugin_panels.clone();
                     ctx.request_repaint();
+                }
+                ViewerUiIntent::TogglePluginPanelOptions {
+                    unique_id,
+                    anchor,
+                    button_rect,
+                } => {
+                    if self
+                        .plugin_panel_options_open
+                        .as_ref()
+                        .is_some_and(|(id, ..)| id == &unique_id)
+                    {
+                        self.plugin_panel_options_open = None;
+                    } else {
+                        self.plugin_panel_options_open = Some((unique_id, anchor, button_rect));
+                    }
+                    ctx.request_repaint();
+                }
+                ViewerUiIntent::SetPluginPanelToolMode {
+                    unique_id,
+                    pointer_mode,
+                } => {
+                    self.submit_command(ViewerCommand::SetPluginPanelTool {
+                        panel_unique_id: unique_id,
+                        pointer_mode,
+                    });
+                    ctx.request_repaint();
+                }
+                ViewerUiIntent::UpdatePluginParams {
+                    plugin_id,
+                    params,
+                    cancel_active,
+                } => {
+                    self.submit_command(ViewerCommand::SetPluginParams {
+                        plugin_id,
+                        params,
+                        cancel_active,
+                    });
+                }
+                ViewerUiIntent::InvokePluginQuickAction {
+                    plugin_id,
+                    action_id,
+                    hook,
+                    panel_id,
+                } => {
+                    let state_snap = self.state_rx.borrow().clone();
+                    if state_snap.plugin_catalog.is_none() {
+                        self.submit_command(ViewerCommand::PluginList { refresh: false });
+                    }
+                    let req = viewer_protocol::ViewerPluginActionRequest {
+                        plugin_id,
+                        action_id,
+                        hook,
+                        panel_id,
+                        params: Default::default(),
+                        region: None,
+                        target_region_id: None,
+                        preview: false,
+                    };
+                    self.submit_command(ViewerCommand::InvokePluginAction { request: req });
+                }
+                ViewerUiIntent::RetryPluginRegion {
+                    panel_unique_id,
+                    region_id,
+                } => {
+                    let state_snap = self.state_rx.borrow().clone();
+                    let panel_state = state_snap.plugin_panels.get(&panel_unique_id);
+                    let rid = region_id
+                        .or_else(|| panel_state.and_then(|p| p.selected_region_id.clone()));
+                    let selection = rid
+                        .as_deref()
+                        .and_then(|id| {
+                            panel_state.and_then(|p| p.regions.iter().find(|e| e.region_id == id))
+                        })
+                        .map(RegionSelection::from_entry)
+                        .or_else(|| {
+                            self.last_plugin_region
+                                .as_ref()
+                                .filter(|(uid, _)| uid == &panel_unique_id)
+                                .map(|(_, sel)| *sel)
+                        });
+                    if let Some((sel, (summary, panel_spec))) = selection.zip(
+                        state_snap
+                            .plugin_catalog
+                            .as_ref()
+                            .and_then(|c| c.find_panel(&panel_unique_id)),
+                    ) {
+                        let action_id = panel_spec.region_action_id.as_deref().unwrap_or("run");
+                        let hook = panel_spec
+                            .actions
+                            .iter()
+                            .find(|a| a.id == action_id)
+                            .and_then(|a| a.hook.as_deref())
+                            .or(Some(fw_protocol::plugin::HOOK_IMAGE_REGION_ACTION));
+                        let request = sel.action_request(
+                            &summary.id,
+                            action_id,
+                            hook,
+                            Some(&panel_spec.id),
+                            &summary.effective_params(),
+                            rid,
+                        );
+                        self.submit_command(ViewerCommand::InvokePluginAction { request });
+                    } else {
+                        self.set_notice("No region to retry");
+                    }
+                }
+                ViewerUiIntent::OpenPluginOutputPath(path) => {
+                    if !path.trim().is_empty() {
+                        self.submit_command(ViewerCommand::Open { path });
+                    }
                 }
                 ViewerUiIntent::ToggleAppearance => {
                     self.prefs.show_settings_dialog = !self.prefs.show_settings_dialog;
@@ -814,6 +972,9 @@ impl ViewerEguiApp {
                     self.prefs.show_inspector = false;
                     self.prefs.show_filmstrip = false;
                     self.show_color_panel = false;
+                    self.open_plugin_panels.clear();
+                    self.plugin_panel_options_open = None;
+                    self.prefs.open_plugin_panels.clear();
                     self.sidebar_dock = SidebarDockState::new(VIEWER_SIDEBAR_PANELS);
                 }
                 ViewerUiIntent::EditImageRequested => {
@@ -850,14 +1011,7 @@ impl ViewerEguiApp {
                         self.set_notice(e);
                     }
                 }
-                ViewerUiIntent::RegionToolToggled(_disarmed) => {
-                    ctx.request_repaint();
-                }
-                ViewerUiIntent::SetOcrPointerMode(pointer_mode) => {
-                    self.ocr_pointer_mode = pointer_mode;
-                    ctx.request_repaint();
-                }
-                ViewerUiIntent::OpenOcrPluginSettings(plugin_id) => {
+                ViewerUiIntent::OpenPluginSettings(plugin_id) => {
                     self.prefs.settings_tab = 4;
                     self.prefs.show_settings_dialog = true;
                     if let Some(pid) = plugin_id
@@ -866,56 +1020,6 @@ impl ViewerEguiApp {
                         comp_egui_kit::request_open_plugin_settings_modal(ctx, pid);
                     }
                     ctx.request_repaint();
-                }
-                ViewerUiIntent::ApplyRegionOptions(cfg) => {
-                    self.config.region = cfg.clone().sanitized();
-                    self.prefs
-                        .sync_into_config_and_save(&mut self.config, &self.config_file_path);
-                    self.submit_command(ViewerCommand::SetRegionOptions { config: Some(cfg) });
-                }
-                ViewerUiIntent::ToggleRegionOverlay { ocr, translation } => {
-                    let mut cfg = self.config.region.clone();
-                    if let Some(v) = ocr {
-                        cfg.show_ocr_overlay = v;
-                    }
-                    if let Some(v) = translation {
-                        cfg.show_translation_overlay = v;
-                    }
-                    self.config.region = cfg.clone().sanitized();
-                    self.prefs
-                        .sync_into_config_and_save(&mut self.config, &self.config_file_path);
-                    self.submit_command(ViewerCommand::SetRegionOptions { config: Some(cfg) });
-                }
-                ViewerUiIntent::RetryRegionEntry(target_id) => {
-                    let state_snap = self.state_rx.borrow().clone();
-                    let rid = target_id.or_else(|| state_snap.selected_region_id.clone());
-                    let selection = rid
-                        .as_deref()
-                        .and_then(|id| state_snap.region_entries.iter().find(|e| e.region_id == id))
-                        .map(RegionSelection::from_entry)
-                        .or(self.last_region_rect);
-                    if let Some(sel) = selection {
-                        let preferred = self.config.region.preferred_plugin.trim().to_owned();
-                        let op = if self.config.region.translate_enabled {
-                            viewer_protocol::ViewerRegionOperation::OcrTranslate
-                        } else {
-                            viewer_protocol::ViewerRegionOperation::Ocr
-                        };
-                        let request = sel.request_for_region(
-                            op,
-                            if preferred.is_empty() {
-                                None
-                            } else {
-                                Some(preferred)
-                            },
-                            &self.config.region,
-                            &self.region_params,
-                            rid,
-                        );
-                        self.submit_command(ViewerCommand::RunRegionJob { request });
-                    } else {
-                        self.set_notice("No region to retry");
-                    }
                 }
                 ViewerUiIntent::CopyText(text) => {
                     if text.trim().is_empty() {
@@ -930,12 +1034,7 @@ impl ViewerEguiApp {
                     self.set_notice("Selection is too small — drag a larger region");
                 }
                 ViewerUiIntent::RegionSelectionUnsupported => {
-                    self.set_notice("Region OCR is available in Single page view");
-                }
-                ViewerUiIntent::RegionNoPluginInstalled => {
-                    self.set_notice(
-                        "No OCR plugin installed. Open Settings → Plugins to install one.",
-                    );
+                    self.set_notice("Region selection is available in Single page view");
                 }
                 ViewerUiIntent::QuitRequested => {
                     self.thumb_coord.shutdown();
@@ -1564,6 +1663,9 @@ impl eframe::App for ViewerEguiApp {
         {
             self.submit_command(ViewerCommand::PluginList { refresh: true });
         }
+        if let Some(Some(py_path)) = self.python_bin_dialog.poll() {
+            apply_picked_global_python_bin(&ctx, &py_path);
+        }
 
         if let Some((_, expires)) = &self.status_notice
             && Instant::now() >= *expires
@@ -1579,7 +1681,8 @@ impl eframe::App for ViewerEguiApp {
             || self.move_to_dialog.is_open()
             || self.companion_app_dialog.is_open()
             || self.custom_font_dialog.is_open()
-            || self.install_plugin_dialog.is_open();
+            || self.install_plugin_dialog.is_open()
+            || self.python_bin_dialog.is_open();
         let ui_locked = system_dialog_open
             || self.prefs.show_settings_dialog
             || self.confirm_open
@@ -1701,8 +1804,6 @@ impl eframe::App for ViewerEguiApp {
                     intents.push(ViewerUiIntent::EditImageRequested);
                 } else if input.key_pressed(Key::F) && no_mods {
                     intents.push(ViewerUiIntent::ToggleFilmstrip);
-                } else if input.key_pressed(Key::T) && no_mods {
-                    intents.push(ViewerUiIntent::ToggleRegionPanel);
                 } else if input.key_pressed(Key::Q) && no_mods && !self.prefs.show_settings_dialog {
                     intents.push(ViewerUiIntent::ToggleQuickEditPanel);
                 } else if cmd && shift && !alt && input.key_pressed(Key::E) {
@@ -1762,16 +1863,62 @@ impl eframe::App for ViewerEguiApp {
                     intents.push(ViewerUiIntent::ToggleFullscreen);
                 } else if input.key_pressed(Key::Escape)
                     && (self.show_color_panel
-                        || self.show_region_panel
+                        || !self.open_plugin_panels.is_empty()
                         || self.show_quick_edit_panel)
                 {
                     self.show_color_panel = false;
-                    self.show_region_panel = false;
+                    self.open_plugin_panels.clear();
+                    self.plugin_panel_options_open = None;
+                    self.prefs.open_plugin_panels.clear();
                     self.show_quick_edit_panel = false;
                 } else if input.key_pressed(Key::Escape) {
                     intents.push(ViewerUiIntent::QuitRequested);
+                } else if no_mods && !self.prefs.show_settings_dialog {
+                    let pressed_letter = input.events.iter().find_map(|ev| match ev {
+                        egui::Event::Key {
+                            key,
+                            pressed: true,
+                            repeat: false,
+                            modifiers,
+                            ..
+                        } if !modifiers.command
+                            && !modifiers.ctrl
+                            && !modifiers.shift
+                            && !modifiers.alt
+                            && *key >= Key::A
+                            && *key <= Key::Z =>
+                        {
+                            Some(key.name().to_owned())
+                        }
+                        _ => None,
+                    });
+                    if let Some(key_name) = pressed_letter {
+                        let state_ref = self.state_rx.borrow();
+                        if state_ref.plugin_catalog.is_some() {
+                            if let Some(intent) = find_plugin_shortcut_intent(&state_ref, &key_name)
+                            {
+                                intents.push(intent);
+                            }
+                        } else {
+                            self.pending_plugin_shortcut = Some(key_name);
+                            intents.push(ViewerUiIntent::Domain(ViewerCommand::PluginList {
+                                refresh: false,
+                            }));
+                        }
+                    }
                 }
             });
+        }
+
+        if let Some(pending_key) = self.pending_plugin_shortcut.take() {
+            let state_ref = self.state_rx.borrow();
+            if state_ref.plugin_catalog.is_some() {
+                if let Some(intent) = find_plugin_shortcut_intent(&state_ref, &pending_key) {
+                    intents.push(intent);
+                }
+            } else {
+                self.pending_plugin_shortcut = Some(pending_key);
+            }
         }
 
         let state = self.state_rx.borrow().clone();
@@ -1834,12 +1981,14 @@ impl eframe::App for ViewerEguiApp {
                         _ => egui::Vec2::new(1280.0, 820.0),
                     };
                 let mon = reported_mon.unwrap_or(fallback_mon);
+                let extra_panels: Vec<&str> =
+                    self.open_plugin_panels.iter().map(String::as_str).collect();
                 let chrome_size_pt = viewer_startup_chrome_size_with_toolbar_pt(
                     self.prefs.show_info,
                     self.prefs.show_inspector,
                     self.show_color_panel,
-                    self.show_region_panel,
                     self.show_quick_edit_panel,
+                    &extra_panels,
                     &mut self.sidebar_dock,
                     self.prefs.show_filmstrip,
                     self.config.filmstrip.overlay,
@@ -1943,17 +2092,29 @@ impl eframe::App for ViewerEguiApp {
         });
         let bottom_hovered =
             ptr_pos.is_some_and(|p| status_zone.expand2(egui::vec2(0.0, 4.0)).contains(p));
+        let plugin_panels: Vec<ViewerPluginPanelDesc> = collect_sidebar_plugin_panels(&state);
+        let mut active_panel_ids: Vec<&str> =
+            Vec::with_capacity(VIEWER_SIDEBAR_PANELS.len() + self.open_plugin_panels.len());
+        if self.prefs.show_info {
+            active_panel_ids.push("info");
+        }
+        if self.prefs.show_inspector {
+            active_panel_ids.push("inspector");
+        }
+        if self.show_color_panel {
+            active_panel_ids.push("color_adjust");
+        }
+        if self.show_quick_edit_panel {
+            active_panel_ids.push("quick_edit");
+        }
+        for open_uid in &self.open_plugin_panels {
+            if let Some(desc) = plugin_panels.iter().find(|p| &p.unique_id == open_uid) {
+                active_panel_ids.push(desc.unique_id.as_str());
+            }
+        }
         let floating_hovered = ptr_pos.is_some_and(|p| {
-            [
-                ("info", self.prefs.show_info),
-                ("inspector", self.prefs.show_inspector),
-                ("color_adjust", self.show_color_panel),
-                ("region_ocr", self.show_region_panel),
-            ]
-            .into_iter()
-            .any(|(pid, visible)| {
-                visible
-                    && self.sidebar_dock.is_floating(pid)
+            active_panel_ids.iter().copied().any(|pid| {
+                self.sidebar_dock.is_floating(pid)
                     && self
                         .sidebar_dock
                         .floating_rect(pid)
@@ -2010,25 +2171,13 @@ impl eframe::App for ViewerEguiApp {
             }
 
             let mut region_intents: Vec<ViewerUiIntent> = Vec::new();
-            let mut active_panel_ids: Vec<&'static str> =
-                Vec::with_capacity(VIEWER_SIDEBAR_PANELS.len());
-            if self.prefs.show_info {
-                active_panel_ids.push("info");
-            }
-            if self.prefs.show_inspector {
-                active_panel_ids.push("inspector");
-            }
-            if self.show_color_panel {
-                active_panel_ids.push("color_adjust");
-            }
-            if self.show_region_panel {
-                active_panel_ids.push("region_ocr");
-            }
-            if self.show_quick_edit_panel {
-                active_panel_ids.push("quick_edit");
-            }
             if !self.show_color_panel {
                 self.color_options_open = false;
+            }
+            if let Some((ref puid, ..)) = self.plugin_panel_options_open
+                && !self.open_plugin_panels.iter().any(|open| open == puid)
+            {
+                self.plugin_panel_options_open = None;
             }
 
             const VIEWER_ALLOW_FLOATING_PANELS: bool = true;
@@ -2061,10 +2210,8 @@ impl eframe::App for ViewerEguiApp {
                     bot_tb_factor * toolbar_metrics.bar_height
                 };
 
-            let docked_ids: Vec<&'static str> =
-                self.sidebar_dock.docked_visible_ids(&active_panel_ids);
-            let floating_ids: Vec<&'static str> =
-                self.sidebar_dock.floating_visible_ids(&active_panel_ids);
+            let docked_ids: Vec<&str> = self.sidebar_dock.docked_visible_ids(&active_panel_ids);
+            let floating_ids: Vec<&str> = self.sidebar_dock.floating_visible_ids(&active_panel_ids);
             let mut docked_sidebar_rect: Option<egui::Rect> = None;
 
             if !docked_ids.is_empty() {
@@ -2079,11 +2226,11 @@ impl eframe::App for ViewerEguiApp {
                     top_inset,
                     bot_inset,
                     VIEWER_DEFAULT_SIDEBAR_WIDTH_PT,
-                    268.0..=420.0,
+                    248.0..=300.0,
                     |ui| {
-                        let mut panel_rects: Vec<(&'static str, egui::Rect)> =
+                        let mut panel_rects: Vec<(&str, egui::Rect)> =
                             Vec::with_capacity(docked_ids.len());
-                        let mut dragged_dropped: Option<(&'static str, egui::Pos2)> = None;
+                        let mut dragged_dropped: Option<(&str, egui::Pos2)> = None;
                         let total_vis = docked_ids.len();
                         let dock_avail_h = ui.available_height().max(90.0);
                         let expanded_count = docked_ids
@@ -2192,39 +2339,6 @@ impl eframe::App for ViewerEguiApp {
                                         }
                                     },
                                 ),
-                                "region_ocr" => sidebar_panel(
-                                    ui,
-                                    SidebarPanelSpec {
-                                        id: pid,
-                                        title: "OCR & Translate",
-                                        icon: Some(Icon::SelectRect),
-                                        has_options: false,
-                                        pinned: is_pinned,
-                                        allow_floating: VIEWER_ALLOW_FLOATING_PANELS,
-                                        floating: false,
-                                        max_height_pt,
-                                        ..Default::default()
-                                    },
-                                    &mut collapsed,
-                                    can_up,
-                                    can_down,
-                                    |ui| {
-                                        let catalog = state.plugin_catalog.clone();
-                                        render_region_panel(
-                                            ui,
-                                            RegionPanelCtx {
-                                                state: &state,
-                                                catalog: catalog.as_ref(),
-                                                params: &mut self.region_params,
-                                                config: &self.config.region,
-                                                ocr_pointer_mode: self.ocr_pointer_mode,
-                                                options_menu_open: &mut self.ocr_options_menu_open,
-                                            },
-                                            &mut region_intents,
-                                            &mut self.semantics,
-                                        );
-                                    },
-                                ),
                                 "quick_edit" => sidebar_panel(
                                     ui,
                                     SidebarPanelSpec {
@@ -2268,7 +2382,50 @@ impl eframe::App for ViewerEguiApp {
                                         );
                                     },
                                 ),
-                                _ => continue,
+                                _ => {
+                                    let Some(desc) =
+                                        plugin_panels.iter().find(|p| p.unique_id == pid)
+                                    else {
+                                        continue;
+                                    };
+                                    let opts_open = self
+                                        .plugin_panel_options_open
+                                        .as_ref()
+                                        .is_some_and(|(id, ..)| id == pid);
+                                    sidebar_panel(
+                                        ui,
+                                        SidebarPanelSpec {
+                                            id: pid,
+                                            title: &desc.panel.title,
+                                            icon: desc
+                                                .panel
+                                                .icon
+                                                .as_deref()
+                                                .and_then(Icon::from_token)
+                                                .or(Some(Icon::Grid)),
+                                            has_options: false,
+                                            pinned: is_pinned,
+                                            allow_floating: VIEWER_ALLOW_FLOATING_PANELS,
+                                            floating: false,
+                                            max_height_pt,
+                                            ..Default::default()
+                                        },
+                                        &mut collapsed,
+                                        can_up,
+                                        can_down,
+                                        |ui| {
+                                            render_plugin_panel_contents(
+                                                ui,
+                                                &state,
+                                                desc,
+                                                state.plugin_panels.get(pid),
+                                                opts_open,
+                                                &mut self.semantics,
+                                                &mut region_intents,
+                                            );
+                                        },
+                                    )
+                                }
                             };
 
                             self.sidebar_dock.set_collapsed(pid, collapsed);
@@ -2339,24 +2496,22 @@ impl eframe::App for ViewerEguiApp {
                                         }),
                                     );
                                 }
-                                "region_ocr" => {
-                                    self.semantics.record_response(
-                                        pid,
-                                        "region",
-                                        "OCR & Translate",
-                                        &outcome.response,
-                                        true,
-                                        Some(match &state.region_job {
-                                            Some(viewer_protocol::RegionJobStatus::Running {
-                                                stage,
-                                                ..
-                                            }) => stage.clone(),
-                                            Some(_) => "busy".to_owned(),
-                                            None => "idle".to_owned(),
-                                        }),
-                                    );
+                                _ => {
+                                    if let Some(desc) =
+                                        plugin_panels.iter().find(|p| p.unique_id == pid)
+                                    {
+                                        self.semantics.record_response(
+                                            pid,
+                                            "region",
+                                            &desc.panel.title,
+                                            &outcome.response,
+                                            true,
+                                            Some(active_job_stage_label(
+                                                state.plugin_panels.get(pid),
+                                            )),
+                                        );
+                                    }
                                 }
-                                _ => {}
                             }
 
                             if outcome.close_clicked {
@@ -2366,11 +2521,14 @@ impl eframe::App for ViewerEguiApp {
                                     "color_adjust" => {
                                         intents.push(ViewerUiIntent::ToggleColorPanel)
                                     }
-                                    "region_ocr" => intents.push(ViewerUiIntent::ToggleRegionPanel),
                                     "quick_edit" => {
                                         intents.push(ViewerUiIntent::ToggleQuickEditPanel)
                                     }
-                                    _ => {}
+                                    _ => {
+                                        intents.push(ViewerUiIntent::TogglePluginPanel(
+                                            pid.to_owned(),
+                                        ));
+                                    }
                                 }
                             }
                             if outcome.float_toggle_clicked {
@@ -2588,37 +2746,6 @@ impl eframe::App for ViewerEguiApp {
                                 }
                             },
                         ),
-                        "region_ocr" => floating_panel(
-                            &ctx,
-                            SidebarPanelSpec {
-                                id: pid,
-                                title: "OCR & Translate",
-                                icon: Some(Icon::SelectRect),
-                                has_options: false,
-                                allow_floating: VIEWER_ALLOW_FLOATING_PANELS,
-                                floating: true,
-                                ..Default::default()
-                            },
-                            placement,
-                            Some(&mut rect_slot),
-                            &mut collapsed,
-                            |ui| {
-                                let catalog = state.plugin_catalog.clone();
-                                render_region_panel(
-                                    ui,
-                                    RegionPanelCtx {
-                                        state: &state,
-                                        catalog: catalog.as_ref(),
-                                        params: &mut self.region_params,
-                                        config: &self.config.region,
-                                        ocr_pointer_mode: self.ocr_pointer_mode,
-                                        options_menu_open: &mut self.ocr_options_menu_open,
-                                    },
-                                    &mut region_intents,
-                                    &mut self.semantics,
-                                );
-                            },
-                        ),
                         "quick_edit" => floating_panel(
                             &ctx,
                             SidebarPanelSpec {
@@ -2656,7 +2783,47 @@ impl eframe::App for ViewerEguiApp {
                                 self.quick_edit_draft = draft;
                             },
                         ),
-                        _ => continue,
+                        _ => {
+                            let Some(desc) = plugin_panels.iter().find(|p| p.unique_id == pid)
+                            else {
+                                continue;
+                            };
+                            let opts_open = self
+                                .plugin_panel_options_open
+                                .as_ref()
+                                .is_some_and(|(id, ..)| id == pid);
+                            floating_panel(
+                                &ctx,
+                                SidebarPanelSpec {
+                                    id: pid,
+                                    title: &desc.panel.title,
+                                    icon: desc
+                                        .panel
+                                        .icon
+                                        .as_deref()
+                                        .and_then(Icon::from_token)
+                                        .or(Some(Icon::Grid)),
+                                    has_options: false,
+                                    allow_floating: VIEWER_ALLOW_FLOATING_PANELS,
+                                    floating: true,
+                                    ..Default::default()
+                                },
+                                placement,
+                                Some(&mut rect_slot),
+                                &mut collapsed,
+                                |ui| {
+                                    render_plugin_panel_contents(
+                                        ui,
+                                        &state,
+                                        desc,
+                                        state.plugin_panels.get(pid),
+                                        opts_open,
+                                        &mut self.semantics,
+                                        &mut region_intents,
+                                    );
+                                },
+                            )
+                        }
                     };
 
                     self.sidebar_dock.set_collapsed(pid, collapsed);
@@ -2727,17 +2894,18 @@ impl eframe::App for ViewerEguiApp {
                                 }),
                             );
                         }
-                        "region_ocr" => {
-                            self.semantics.record_response(
-                                pid,
-                                "region",
-                                "OCR & Translate",
-                                &outcome.response,
-                                true,
-                                Some("idle".to_owned()),
-                            );
+                        _ => {
+                            if let Some(desc) = plugin_panels.iter().find(|p| p.unique_id == pid) {
+                                self.semantics.record_response(
+                                    pid,
+                                    "region",
+                                    &desc.panel.title,
+                                    &outcome.response,
+                                    true,
+                                    Some(active_job_stage_label(state.plugin_panels.get(pid))),
+                                );
+                            }
                         }
-                        _ => {}
                     }
 
                     if outcome.close_clicked {
@@ -2745,9 +2913,8 @@ impl eframe::App for ViewerEguiApp {
                             "info" => intents.push(ViewerUiIntent::ToggleInfo),
                             "inspector" => intents.push(ViewerUiIntent::ToggleInspector),
                             "color_adjust" => intents.push(ViewerUiIntent::ToggleColorPanel),
-                            "region_ocr" => intents.push(ViewerUiIntent::ToggleRegionPanel),
                             "quick_edit" => intents.push(ViewerUiIntent::ToggleQuickEditPanel),
-                            _ => {}
+                            _ => intents.push(ViewerUiIntent::TogglePluginPanel(pid.to_owned())),
                         }
                     }
                     if outcome.float_toggle_clicked {
@@ -2947,11 +3114,14 @@ impl eframe::App for ViewerEguiApp {
             } else {
                 0.0
             };
+            let plugin_toolbar_items =
+                collect_plugin_toolbar_items(&state, &self.open_plugin_panels);
             let tb_layout: ToolbarZoneLayout = compute_toolbar_zone(
                 screen_rect,
                 toolbar_metrics,
                 &self.prefs.toolbar,
                 &self.config.quick_actions,
+                &plugin_toolbar_items,
                 docked_sidebar_rect.map(|r| r.left()),
                 overlay_filmstrip_rect.map(|r| r.top()),
                 docked_fs_h,
@@ -2983,7 +3153,10 @@ impl eframe::App for ViewerEguiApp {
                 || self.toolbar_overflow_open
                 || self.reader_options_open
                 || self.workspace_menu_open
-                || self.canvas_context_menu_open;
+                || self.canvas_context_menu_open
+                || self
+                    .last_overlay_toolbar_rect
+                    .is_some_and(|r| ptr_pos.is_some_and(|p| r.expand(2.0).contains(p)));
 
             let active_color_lut = if self.color_params.is_identity() {
                 None
@@ -3018,6 +3191,10 @@ impl eframe::App for ViewerEguiApp {
             let canvas_bg = self
                 .prefs
                 .resolved_viewport_bg(comp_egui_kit::active_palette(&ctx).bg_canvas);
+            let active_tool_opt = resolve_active_region_tool(&state, &self.open_plugin_panels);
+            let fit_text_to_box = active_tool_opt
+                .as_ref()
+                .is_none_or(|tool| tool.fit_text_to_box);
             let stage_out = render_canvas_stage(
                 ui,
                 CanvasStageCtx {
@@ -3045,10 +3222,17 @@ impl eframe::App for ViewerEguiApp {
                     quick_edit_preview: &mut self.quick_edit_preview,
                     crop_mode_active: self.show_quick_edit_panel
                         && self.quick_edit_draft.active_tab == QuickEditTab::Crop,
-                    ocr_mode_active: self.show_region_panel,
-                    ocr_pointer_mode: self.ocr_pointer_mode,
-                    ocr_config: &self.config.region,
-                    ocr_params: &self.region_params,
+                    active_plugin_tool: active_tool_opt.as_ref().map(|tool| {
+                        ActivePluginRegionTool {
+                            plugin_id: tool.plugin_id.as_str(),
+                            panel_id: tool.panel_id.as_str(),
+                            panel_unique_id: tool.panel_unique_id.as_str(),
+                            action_id: tool.action_id.as_str(),
+                            hook: tool.hook.as_deref(),
+                            pointer_mode: tool.pointer_mode,
+                            params: &tool.params,
+                        }
+                    }),
                 },
                 &mut self.semantics,
                 &mut intents,
@@ -3078,12 +3262,9 @@ impl eframe::App for ViewerEguiApp {
             let mut region_layout =
                 layout_overlay(&state, stage_out.page_transform.as_ref()).unwrap_or_default();
             if let Some((a, b)) = stage_out.region_drag {
-                // In-progress marquee (state only flips to `Dragging` after commit).
                 region_layout.selection = Some(egui::Rect::from_two_pos(a, b));
             }
-            // Marquee (armed/dragging or a live drag) or any committed layer needs a paint
-            // pass; an empty layout with no badge draws nothing.
-            if state.region_tool.is_capturing()
+            let selected_overlay_anchor = if state.region_tool.is_capturing()
                 || region_layout.selection.is_some()
                 || region_layout.badge.is_some()
                 || !region_layout.frames.is_empty()
@@ -3094,8 +3275,203 @@ impl eframe::App for ViewerEguiApp {
                     ui.painter(),
                     &region_layout,
                     ctx.pixels_per_point(),
-                    self.config.region.fit_text_to_box,
-                );
+                    fit_text_to_box,
+                )
+            } else {
+                None
+            };
+            self.last_overlay_toolbar_rect = None;
+            if !ui_locked
+                && let Some(anchor_rect) = selected_overlay_anchor
+                && let Some(active_puid) = state
+                    .active_region_panel_id
+                    .as_ref()
+                    .or_else(|| active_tool_opt.as_ref().map(|t| &t.panel_unique_id))
+                    .cloned()
+                && let Some(panel_state) = state.plugin_panels.get(&active_puid)
+                && let Some(selected_entry) = panel_state
+                    .selected_region_id
+                    .as_deref()
+                    .and_then(|rid| panel_state.regions.iter().find(|r| r.region_id == rid))
+                && selected_entry.visible
+            {
+                let catalog_entry = state
+                    .plugin_catalog
+                    .as_ref()
+                    .and_then(|c| c.find(&panel_state.plugin_id));
+                let show_translated =
+                    catalog_entry.is_some_and(|s| s.param_bool("show_translation_overlay", true));
+                let target_lang = catalog_entry
+                    .and_then(|s| {
+                        s.effective_params()
+                            .get("target_language")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_owned)
+                    })
+                    .unwrap_or_else(|| "none".to_owned());
+                let res_ref = selected_entry.result.as_ref();
+                let has_translations = res_ref.is_some_and(|r| !r.translations.is_empty());
+                let source_text = res_ref
+                    .map(|r| {
+                        r.ocr_blocks
+                            .iter()
+                            .map(|b| b.text.as_str())
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    })
+                    .unwrap_or_default();
+                let target_text = res_ref
+                    .map(|r| {
+                        r.translations
+                            .iter()
+                            .map(|t| t.translated_text.as_str())
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    })
+                    .unwrap_or_default();
+                let copy_text = if show_translated && !target_text.trim().is_empty() {
+                    target_text.clone()
+                } else {
+                    source_text.clone()
+                };
+
+                let bar_h = 26.0_f32;
+                let est_w = 128.0_f32;
+                let max_x = (screen_rect.right() - est_w - 4.0).max(screen_rect.left() + 4.0);
+                let pos_x = anchor_rect.left().clamp(screen_rect.left() + 4.0, max_x);
+                let pos_y = (anchor_rect.top() - bar_h - 4.0).max(screen_rect.top() + 4.0);
+
+                let pal = comp_egui_kit::active_palette(&ctx);
+                let area_resp = egui::Area::new(egui::Id::unique("ocr_overlay_mini_toolbar"))
+                    .order(egui::Order::Foreground)
+                    .fixed_pos(egui::pos2(pos_x, pos_y))
+                    .show(&ctx, |ui| {
+                        egui::Frame::NONE
+                            .fill(pal.bg_elevated)
+                            .stroke(egui::Stroke::new(1.0, pal.border_strong))
+                            .corner_radius(egui::CornerRadius::same(4))
+                            .inner_margin(egui::Margin::symmetric(4, 2))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 2.0;
+                                    let btn_side = 20.0;
+                                    let rid = selected_entry.region_id.clone();
+
+                                    if comp_egui_kit::toolbar_icon_button(
+                                        ui,
+                                        comp_egui_kit::Icon::Refresh,
+                                        false,
+                                        true,
+                                        "Retry OCR / Translate",
+                                        btn_side,
+                                    )
+                                    .clicked()
+                                    {
+                                        intents.push(ViewerUiIntent::RetryPluginRegion {
+                                            panel_unique_id: active_puid.clone(),
+                                            region_id: Some(rid.clone()),
+                                        });
+                                    }
+
+                                    if comp_egui_kit::toolbar_icon_button(
+                                        ui,
+                                        comp_egui_kit::Icon::Text,
+                                        target_lang != "none",
+                                        true,
+                                        if target_lang == "none" {
+                                            "Translate region (enable VI)"
+                                        } else {
+                                            "Re-translate region"
+                                        },
+                                        btn_side,
+                                    )
+                                    .clicked()
+                                    {
+                                        if target_lang == "none" {
+                                            let mut params = std::collections::BTreeMap::new();
+                                            params.insert(
+                                                "target_language".to_owned(),
+                                                serde_json::json!("vi"),
+                                            );
+                                            params.insert(
+                                                "show_translation_overlay".to_owned(),
+                                                serde_json::json!(true),
+                                            );
+                                            intents.push(ViewerUiIntent::UpdatePluginParams {
+                                                plugin_id: panel_state.plugin_id.clone(),
+                                                params,
+                                                cancel_active: false,
+                                            });
+                                        }
+                                        intents.push(ViewerUiIntent::RetryPluginRegion {
+                                            panel_unique_id: active_puid.clone(),
+                                            region_id: Some(rid.clone()),
+                                        });
+                                    }
+
+                                    if comp_egui_kit::toolbar_icon_button(
+                                        ui,
+                                        comp_egui_kit::Icon::SwapColors,
+                                        show_translated && has_translations,
+                                        has_translations,
+                                        "Toggle Original / Translated",
+                                        btn_side,
+                                    )
+                                    .clicked()
+                                        && has_translations
+                                    {
+                                        let mut params = std::collections::BTreeMap::new();
+                                        params.insert(
+                                            "show_translation_overlay".to_owned(),
+                                            serde_json::json!(!show_translated),
+                                        );
+                                        params.insert(
+                                            "show_ocr_overlay".to_owned(),
+                                            serde_json::json!(true),
+                                        );
+                                        intents.push(ViewerUiIntent::UpdatePluginParams {
+                                            plugin_id: panel_state.plugin_id.clone(),
+                                            params,
+                                            cancel_active: false,
+                                        });
+                                    }
+
+                                    let can_copy = !copy_text.trim().is_empty();
+                                    if comp_egui_kit::toolbar_icon_button(
+                                        ui,
+                                        comp_egui_kit::Icon::Copy,
+                                        false,
+                                        can_copy,
+                                        "Copy text",
+                                        btn_side,
+                                    )
+                                    .clicked()
+                                        && can_copy
+                                    {
+                                        intents.push(ViewerUiIntent::CopyText(copy_text));
+                                    }
+
+                                    if comp_egui_kit::toolbar_icon_button(
+                                        ui,
+                                        comp_egui_kit::Icon::Trash,
+                                        false,
+                                        true,
+                                        "Delete region",
+                                        btn_side,
+                                    )
+                                    .clicked()
+                                    {
+                                        intents.push(ViewerUiIntent::Domain(
+                                            ViewerCommand::RemovePluginRegion {
+                                                panel_unique_id: active_puid.clone(),
+                                                region_id: rid,
+                                            },
+                                        ));
+                                    }
+                                });
+                            });
+                    });
+                self.last_overlay_toolbar_rect = Some(area_resp.response.rect);
             }
             if self.show_quick_edit_panel
                 && self.quick_edit_draft.crop.enabled
@@ -3162,34 +3538,46 @@ impl eframe::App for ViewerEguiApp {
             } else {
                 self.crop_drag_session = None;
             }
-            // Click an OCR/Translation overlay frame or box on the canvas to select its region in the sidebar.
-            if (!state.region_entries.is_empty() || state.region_result.is_some())
+            // Click a region overlay frame/box on canvas to select its region in the owning plugin panel.
+            if let Some(active_puid) = state
+                .active_region_panel_id
+                .as_ref()
+                .or_else(|| active_tool_opt.as_ref().map(|t| &t.panel_unique_id))
+                .cloned()
+                && state
+                    .plugin_panels
+                    .get(&active_puid)
+                    .is_some_and(|p| !p.regions.is_empty())
                 && !ui_locked
                 && !block_canvas_pointer
                 && let Some(pos) = ctx.input(|i| i.pointer.interact_pos())
                 && ctx.input(|i| i.pointer.primary_clicked())
                 && let Some(rid) = hit_test_region_id(&region_layout, pos)
             {
-                if state.region_entries.iter().any(|e| e.region_id == rid) {
-                    intents.push(ViewerUiIntent::Domain(ViewerCommand::SelectRegionEntry {
-                        region_id: rid.to_owned(),
-                    }));
-                }
-                if !self.show_region_panel {
-                    intents.push(ViewerUiIntent::ToggleRegionPanel);
+                intents.push(ViewerUiIntent::Domain(ViewerCommand::SelectPluginRegion {
+                    panel_unique_id: active_puid.clone(),
+                    region_id: rid.to_owned(),
+                }));
+                if !self.open_plugin_panels.iter().any(|p| p == &active_puid) {
+                    intents.push(ViewerUiIntent::TogglePluginPanel(active_puid));
                 }
             }
 
             self.rendered_generation = stage_out.painted_generation;
-            if let Some(ViewerCommand::RunRegionJob { request }) =
+            if let Some(ViewerCommand::InvokePluginAction { request }) =
                 intents.iter().rev().find_map(|intent| match intent {
-                    ViewerUiIntent::Domain(cmd @ ViewerCommand::RunRegionJob { .. }) => {
+                    ViewerUiIntent::Domain(cmd @ ViewerCommand::InvokePluginAction { .. }) => {
                         Some(cmd.clone())
                     }
                     _ => None,
                 })
+                && let Some(region) = request.region.as_ref()
+                && let Some(panel_id) = request.panel_id.as_deref()
             {
-                self.last_region_rect = Some(RegionSelection::from_request(&request));
+                self.last_plugin_region = Some((
+                    viewer_protocol::plugin_contrib_id(&request.plugin_id, panel_id),
+                    RegionSelection::from_wire(region),
+                ));
             }
             self.last_pending_more_tiles = stage_out.pending_more_tiles;
             self.last_effective_pixel_scale = stage_out.effective_pixel_scale;
@@ -3312,6 +3700,7 @@ impl eframe::App for ViewerEguiApp {
                 &state,
                 &self.prefs,
                 &self.config.quick_actions,
+                &plugin_toolbar_items,
                 self.show_color_panel,
                 self.reader_options_open,
                 self.workspace_menu_open,
@@ -3358,8 +3747,40 @@ impl eframe::App for ViewerEguiApp {
                 &mut self.semantics,
             );
 
+            if let Some((opt_puid, opt_anchor, opt_trigger_rect)) =
+                self.plugin_panel_options_open.clone()
+                && !any_dialog_open
+            {
+                if let Some(desc) = plugin_panels.iter().find(|p| p.unique_id == opt_puid) {
+                    let mut open_flag = true;
+                    render_plugin_options_popover(
+                        &ctx,
+                        PluginOptionsPopoverCtx {
+                            state: &state,
+                            desc,
+                            anchor: opt_anchor,
+                            trigger_rect: Some(opt_trigger_rect),
+                            open_panels: &self.open_plugin_panels,
+                            open: &mut open_flag,
+                            semantics: &mut self.semantics,
+                            intents: &mut intents,
+                        },
+                    );
+                    if !open_flag {
+                        self.plugin_panel_options_open = None;
+                    }
+                } else {
+                    self.plugin_panel_options_open = None;
+                }
+            }
+
             if self.reader_options_open && !any_dialog_open {
-                let r_entries = [
+                if state.plugin_catalog.is_none() {
+                    intents.push(ViewerUiIntent::Domain(ViewerCommand::PluginList {
+                        refresh: false,
+                    }));
+                }
+                let base_r = [
                     PopupMenuEntry::Item(PopupMenuItem {
                         id: "ro-rtl",
                         label: "Manga Direction: Right-to-Left (RTL)",
@@ -3435,7 +3856,28 @@ impl eframe::App for ViewerEguiApp {
                         active: state.manhwa_fit_mode == ManhwaFitMode::Original,
                     }),
                 ];
-                let r_out = popup_menu_with_options(
+                let mut r_entries: Vec<OwnedPopupMenuEntry> =
+                    base_r.iter().map(OwnedPopupMenuEntry::from).collect();
+                let plugin_ro = collect_plugin_options_menus(
+                    &state,
+                    &fw_protocol::plugin::PluginOptionsSurface::ReaderOptions,
+                    &self.open_plugin_panels,
+                );
+                if !plugin_ro.is_empty() {
+                    r_entries.push(OwnedPopupMenuEntry::Separator);
+                    for item in &plugin_ro {
+                        let mut row = OwnedPopupMenuItem::new(&item.unique_id, &item.spec.label)
+                            .with_enabled(item.enabled)
+                            .with_danger(item.spec.danger)
+                            .with_active(item.active);
+                        if let Some(sc) = &item.spec.shortcut {
+                            row = row.with_shortcut(sc);
+                        }
+                        row.icon = item.spec.icon.as_deref().and_then(Icon::from_token);
+                        r_entries.push(OwnedPopupMenuEntry::item(row));
+                    }
+                }
+                let r_out = owned_popup_menu_with_options(
                     &ctx,
                     "viewer_reader_options",
                     self.reader_options_anchor,
@@ -3448,64 +3890,75 @@ impl eframe::App for ViewerEguiApp {
                     },
                 );
                 if let Some(clicked) = r_out.clicked_id {
-                    let cmd = match clicked.as_str() {
-                        "ro-rtl" => Some(ViewerCommand::SetReaderOptions {
-                            manga_rtl: Some(!state.manga_rtl),
-                            manga_cover_separate: None,
-                            manga_page_gap_pt: None,
-                            manhwa_fit_mode: None,
-                        }),
-                        "ro-cover" => Some(ViewerCommand::SetReaderOptions {
-                            manga_rtl: None,
-                            manga_cover_separate: Some(!state.manga_cover_separate),
-                            manga_page_gap_pt: None,
-                            manhwa_fit_mode: None,
-                        }),
-                        "ro-gap-0" => Some(ViewerCommand::SetReaderOptions {
-                            manga_rtl: None,
-                            manga_cover_separate: None,
-                            manga_page_gap_pt: Some(0),
-                            manhwa_fit_mode: None,
-                        }),
-                        "ro-gap-8" => Some(ViewerCommand::SetReaderOptions {
-                            manga_rtl: None,
-                            manga_cover_separate: None,
-                            manga_page_gap_pt: Some(8),
-                            manhwa_fit_mode: None,
-                        }),
-                        "ro-gap-16" => Some(ViewerCommand::SetReaderOptions {
-                            manga_rtl: None,
-                            manga_cover_separate: None,
-                            manga_page_gap_pt: Some(16),
-                            manhwa_fit_mode: None,
-                        }),
-                        "ro-mw-auto" => Some(ViewerCommand::SetReaderOptions {
-                            manga_rtl: None,
-                            manga_cover_separate: None,
-                            manga_page_gap_pt: None,
-                            manhwa_fit_mode: Some(ManhwaFitMode::Auto),
-                        }),
-                        "ro-mw-width" => Some(ViewerCommand::SetReaderOptions {
-                            manga_rtl: None,
-                            manga_cover_separate: None,
-                            manga_page_gap_pt: None,
-                            manhwa_fit_mode: Some(ManhwaFitMode::Width),
-                        }),
-                        "ro-mw-orig" => Some(ViewerCommand::SetReaderOptions {
-                            manga_rtl: None,
-                            manga_cover_separate: None,
-                            manga_page_gap_pt: None,
-                            manhwa_fit_mode: Some(ManhwaFitMode::Original),
-                        }),
-                        _ => None,
-                    };
-                    if let Some(c) = cmd {
-                        intents.push(ViewerUiIntent::Domain(c));
+                    if let Some(item) = plugin_ro.iter().find(|i| i.unique_id == clicked)
+                        && let Some(intent) = options_item_to_intent(&state, item)
+                    {
+                        intents.push(intent);
+                    } else {
+                        let cmd = match clicked.as_str() {
+                            "ro-rtl" => Some(ViewerCommand::SetReaderOptions {
+                                manga_rtl: Some(!state.manga_rtl),
+                                manga_cover_separate: None,
+                                manga_page_gap_pt: None,
+                                manhwa_fit_mode: None,
+                            }),
+                            "ro-cover" => Some(ViewerCommand::SetReaderOptions {
+                                manga_rtl: None,
+                                manga_cover_separate: Some(!state.manga_cover_separate),
+                                manga_page_gap_pt: None,
+                                manhwa_fit_mode: None,
+                            }),
+                            "ro-gap-0" => Some(ViewerCommand::SetReaderOptions {
+                                manga_rtl: None,
+                                manga_cover_separate: None,
+                                manga_page_gap_pt: Some(0),
+                                manhwa_fit_mode: None,
+                            }),
+                            "ro-gap-8" => Some(ViewerCommand::SetReaderOptions {
+                                manga_rtl: None,
+                                manga_cover_separate: None,
+                                manga_page_gap_pt: Some(8),
+                                manhwa_fit_mode: None,
+                            }),
+                            "ro-gap-16" => Some(ViewerCommand::SetReaderOptions {
+                                manga_rtl: None,
+                                manga_cover_separate: None,
+                                manga_page_gap_pt: Some(16),
+                                manhwa_fit_mode: None,
+                            }),
+                            "ro-mw-auto" => Some(ViewerCommand::SetReaderOptions {
+                                manga_rtl: None,
+                                manga_cover_separate: None,
+                                manga_page_gap_pt: None,
+                                manhwa_fit_mode: Some(ManhwaFitMode::Auto),
+                            }),
+                            "ro-mw-width" => Some(ViewerCommand::SetReaderOptions {
+                                manga_rtl: None,
+                                manga_cover_separate: None,
+                                manga_page_gap_pt: None,
+                                manhwa_fit_mode: Some(ManhwaFitMode::Width),
+                            }),
+                            "ro-mw-orig" => Some(ViewerCommand::SetReaderOptions {
+                                manga_rtl: None,
+                                manga_cover_separate: None,
+                                manga_page_gap_pt: None,
+                                manhwa_fit_mode: Some(ManhwaFitMode::Original),
+                            }),
+                            _ => None,
+                        };
+                        if let Some(c) = cmd {
+                            intents.push(ViewerUiIntent::Domain(c));
+                        }
                     }
                 }
             }
 
             if self.workspace_menu_open && !any_dialog_open {
+                if state.plugin_catalog.is_none() {
+                    intents.push(ViewerUiIntent::Domain(ViewerCommand::PluginList {
+                        refresh: false,
+                    }));
+                }
                 let theme_modes = [ThemeMode::Dark, ThemeMode::Light, ThemeMode::System];
                 let theme_segs = [
                     SegmentOption {
@@ -3531,7 +3984,7 @@ impl eframe::App for ViewerEguiApp {
                     .iter()
                     .position(|&m| m == self.prefs.theme_mode)
                     .unwrap_or(0);
-                let ws_specs: [(&'static str, &'static str, &'static str, Icon, bool); 9] = [
+                let ws_specs: [(&'static str, &'static str, &'static str, Icon, bool); 8] = [
                     (
                         "ws-panel-info",
                         "Info",
@@ -3552,13 +4005,6 @@ impl eframe::App for ViewerEguiApp {
                         "A",
                         Icon::ColorTune,
                         self.show_color_panel,
-                    ),
-                    (
-                        "ws-panel-region",
-                        "OCR & Translate",
-                        "T",
-                        Icon::SelectRect,
-                        self.show_region_panel,
                     ),
                     (
                         "ws-panel-quick-edit",
@@ -3596,90 +4042,131 @@ impl eframe::App for ViewerEguiApp {
                         false,
                     ),
                 ];
-                let ws_item = |idx: usize| {
+                let ws_item = |idx: usize| -> OwnedPopupMenuEntry {
                     let (id, label, shortcut, icon, active) = ws_specs[idx];
-                    PopupMenuEntry::Item(PopupMenuItem {
-                        id,
-                        label,
-                        shortcut,
-                        icon: Some(icon),
-                        enabled: true,
-                        danger: false,
-                        active,
-                    })
+                    OwnedPopupMenuEntry::item(
+                        OwnedPopupMenuItem::new(id, label)
+                            .with_shortcut(shortcut)
+                            .with_icon(Some(icon))
+                            .with_active(active),
+                    )
                 };
-                let ws_more_tools = [
-                    PopupMenuEntry::Item(PopupMenuItem {
-                        id: "ws-more-edit",
-                        label: "Open in Image Editor",
-                        shortcut: "E",
-                        icon: Some(Icon::Edit),
-                        enabled: state.current_path.is_some(),
-                        danger: false,
-                        active: false,
-                    }),
-                    PopupMenuEntry::Item(PopupMenuItem {
-                        id: "ws-more-open-with",
-                        label: "Open With…",
-                        shortcut: "",
-                        icon: Some(Icon::ExternalOpen),
-                        enabled: state.current_path.is_some(),
-                        danger: false,
-                        active: false,
-                    }),
-                    PopupMenuEntry::Separator,
-                    PopupMenuEntry::Item(PopupMenuItem {
-                        id: "ws-more-fullscreen",
-                        label: "Toggle Fullscreen",
-                        shortcut: "F11",
-                        icon: Some(if is_fullscreen_now {
-                            Icon::FullscreenExit
-                        } else {
-                            Icon::Fullscreen
-                        }),
-                        enabled: true,
-                        danger: false,
-                        active: is_fullscreen_now,
-                    }),
-                    PopupMenuEntry::Item(PopupMenuItem {
-                        id: "ws-more-back-manager",
-                        label: "Back to Manager",
-                        shortcut: "",
-                        icon: Some(Icon::Folder),
-                        enabled: true,
-                        danger: false,
-                        active: false,
-                    }),
+                let ws_more_tools = vec![
+                    OwnedPopupMenuEntry::item(
+                        OwnedPopupMenuItem::new("ws-more-edit", "Open in Image Editor")
+                            .with_shortcut("E")
+                            .with_icon(Some(Icon::Edit))
+                            .with_enabled(state.current_path.is_some()),
+                    ),
+                    OwnedPopupMenuEntry::item(
+                        OwnedPopupMenuItem::new("ws-more-open-with", "Open With…")
+                            .with_icon(Some(Icon::ExternalOpen))
+                            .with_enabled(state.current_path.is_some()),
+                    ),
+                    OwnedPopupMenuEntry::Separator,
+                    OwnedPopupMenuEntry::item(
+                        OwnedPopupMenuItem::new("ws-more-fullscreen", "Toggle Fullscreen")
+                            .with_shortcut("F11")
+                            .with_icon(Some(if is_fullscreen_now {
+                                Icon::FullscreenExit
+                            } else {
+                                Icon::Fullscreen
+                            }))
+                            .with_active(is_fullscreen_now),
+                    ),
+                    OwnedPopupMenuEntry::item(
+                        OwnedPopupMenuItem::new("ws-more-back-manager", "Back to Manager")
+                            .with_icon(Some(Icon::Folder)),
+                    ),
                 ];
-                let ws_entries = [
-                    PopupMenuEntry::Segmented {
-                        items: &theme_segs,
+                let plugin_ws_opts = collect_plugin_options_menus(
+                    &state,
+                    &fw_protocol::plugin::PluginOptionsSurface::WorkspaceMenu,
+                    &self.open_plugin_panels,
+                );
+                let mut ws_entries: Vec<OwnedPopupMenuEntry> = vec![
+                    OwnedPopupMenuEntry::Segmented {
+                        items: theme_segs
+                            .iter()
+                            .map(|s| comp_egui_kit::OwnedSegmentOption {
+                                id: s.id.to_owned(),
+                                label: s.label.to_owned(),
+                                icon: s.icon,
+                                tooltip: s.tooltip.to_owned(),
+                            })
+                            .collect(),
                         selected: theme_sel,
                     },
-                    PopupMenuEntry::Separator,
+                    OwnedPopupMenuEntry::Separator,
                     // Panels (multi-select toggles).
                     ws_item(0),
                     ws_item(1),
                     ws_item(2),
                     ws_item(3),
-                    ws_item(4),
-                    PopupMenuEntry::Separator,
-                    // Actions.
-                    ws_item(5),
-                    PopupMenuEntry::Separator,
-                    ws_item(6),
-                    ws_item(7),
-                    PopupMenuEntry::Submenu {
-                        id: "ws-more-tools",
-                        label: "More Tools",
-                        icon: Some(Icon::Settings),
-                        enabled: true,
-                        items: &ws_more_tools,
-                    },
-                    PopupMenuEntry::Separator,
-                    ws_item(8),
                 ];
-                let ws_out = popup_menu_with_options(
+                let mut dynamic_panel_meta: Vec<(String, String, bool)> = Vec::new();
+                for desc in &plugin_panels {
+                    let is_open = self
+                        .open_plugin_panels
+                        .iter()
+                        .any(|open| open == &desc.unique_id);
+                    let item_id = format!("ws-plugin-panel:{}", desc.unique_id);
+                    let shortcut =
+                        desc.summary
+                            .contributions
+                            .quick_actions
+                            .iter()
+                            .find_map(|qa| match &qa.trigger {
+                                fw_protocol::plugin::PluginActionTrigger::TogglePanel {
+                                    panel_id,
+                                } if panel_id == &desc.panel.id => qa.shortcut.as_deref(),
+                                _ => None,
+                            })
+                            .unwrap_or("");
+                    let icon = desc
+                        .panel
+                        .icon
+                        .as_deref()
+                        .and_then(Icon::from_token)
+                        .unwrap_or(Icon::Grid);
+                    ws_entries.push(OwnedPopupMenuEntry::item(
+                        OwnedPopupMenuItem::new(&item_id, &desc.panel.title)
+                            .with_shortcut(shortcut)
+                            .with_icon(Some(icon))
+                            .with_active(is_open),
+                    ));
+                    dynamic_panel_meta.push((item_id, desc.unique_id.clone(), is_open));
+                }
+                for opt in &plugin_ws_opts {
+                    if opt.spec.separator_before {
+                        ws_entries.push(OwnedPopupMenuEntry::Separator);
+                    }
+                    let mut row = OwnedPopupMenuItem::new(&opt.unique_id, &opt.spec.label)
+                        .with_enabled(opt.enabled)
+                        .with_danger(opt.spec.danger)
+                        .with_active(opt.active);
+                    if let Some(sc) = &opt.spec.shortcut {
+                        row = row.with_shortcut(sc);
+                    }
+                    row.icon = opt.spec.icon.as_deref().and_then(Icon::from_token);
+                    ws_entries.push(OwnedPopupMenuEntry::item(row));
+                }
+                ws_entries.push(OwnedPopupMenuEntry::Separator);
+                ws_entries.push(ws_item(4));
+                ws_entries.push(OwnedPopupMenuEntry::Separator);
+                ws_entries.push(ws_item(5));
+                ws_entries.push(ws_item(6));
+                ws_entries.push(OwnedPopupMenuEntry::submenu(
+                    "ws-more-tools",
+                    "More Tools",
+                    Some(Icon::Settings),
+                    true,
+                    ws_more_tools,
+                ));
+                ws_entries.push(OwnedPopupMenuEntry::Separator);
+                ws_entries.push(ws_item(7));
+
+                let ws_out = owned_popup_menu_with_options(
                     &ctx,
                     "viewer_workspace_popup",
                     self.workspace_menu_anchor,
@@ -3705,6 +4192,20 @@ impl eframe::App for ViewerEguiApp {
                             visible: true,
                             value: None,
                         });
+                    } else if let Some((_, puid, active)) =
+                        dynamic_panel_meta.iter().find(|(sid, ..)| sid == id)
+                        && let Some(desc) = plugin_panels.iter().find(|p| &p.unique_id == puid)
+                    {
+                        self.semantics.push(ViewportSemanticNode {
+                            id: id.clone(),
+                            role: "menuitem".to_owned(),
+                            label: desc.panel.title.clone(),
+                            rect: Some(*rect),
+                            enabled: true,
+                            selected: *active,
+                            visible: true,
+                            value: None,
+                        });
                     } else if let Some((s_idx, seg)) = theme_segs
                         .iter()
                         .enumerate()
@@ -3723,34 +4224,43 @@ impl eframe::App for ViewerEguiApp {
                     }
                 }
                 if let Some(clicked) = ws_out.clicked_id {
-                    match clicked.as_str() {
-                        "ws-theme-dark" => {
-                            intents.push(ViewerUiIntent::SetThemeMode(ThemeMode::Dark))
+                    if let Some(puid) = clicked.strip_prefix("ws-plugin-panel:") {
+                        intents.push(ViewerUiIntent::TogglePluginPanel(puid.to_owned()));
+                    } else if let Some(opt) = plugin_ws_opts.iter().find(|i| i.unique_id == clicked)
+                        && let Some(intent) = options_item_to_intent(&state, opt)
+                    {
+                        intents.push(intent);
+                    } else {
+                        match clicked.as_str() {
+                            "ws-theme-dark" => {
+                                intents.push(ViewerUiIntent::SetThemeMode(ThemeMode::Dark))
+                            }
+                            "ws-theme-light" => {
+                                intents.push(ViewerUiIntent::SetThemeMode(ThemeMode::Light))
+                            }
+                            "ws-theme-system" => {
+                                intents.push(ViewerUiIntent::SetThemeMode(ThemeMode::System))
+                            }
+                            "ws-panel-info" => intents.push(ViewerUiIntent::ToggleInfo),
+                            "ws-panel-inspector" => intents.push(ViewerUiIntent::ToggleInspector),
+                            "ws-panel-color" => intents.push(ViewerUiIntent::ToggleColorPanel),
+                            "ws-panel-quick-edit" => {
+                                intents.push(ViewerUiIntent::ToggleQuickEditPanel)
+                            }
+                            "ws-export" => intents.push(ViewerUiIntent::OpenExportDialog),
+                            "ws-panel-filmstrip" => intents.push(ViewerUiIntent::ToggleFilmstrip),
+                            "ws-reset-layout" => intents.push(ViewerUiIntent::ResetLayoutRequested),
+                            "ws-more-edit" => intents.push(ViewerUiIntent::EditImageRequested),
+                            "ws-more-open-with" => {
+                                intents.push(ViewerUiIntent::OpenWithDialogRequested)
+                            }
+                            "ws-more-fullscreen" => intents.push(ViewerUiIntent::ToggleFullscreen),
+                            "ws-more-back-manager" => {
+                                intents.push(ViewerUiIntent::BackToManagerRequested)
+                            }
+                            "ws-open-settings" => intents.push(ViewerUiIntent::ToggleAppearance),
+                            _ => {}
                         }
-                        "ws-theme-light" => {
-                            intents.push(ViewerUiIntent::SetThemeMode(ThemeMode::Light))
-                        }
-                        "ws-theme-system" => {
-                            intents.push(ViewerUiIntent::SetThemeMode(ThemeMode::System))
-                        }
-                        "ws-panel-info" => intents.push(ViewerUiIntent::ToggleInfo),
-                        "ws-panel-inspector" => intents.push(ViewerUiIntent::ToggleInspector),
-                        "ws-panel-color" => intents.push(ViewerUiIntent::ToggleColorPanel),
-                        "ws-panel-region" => intents.push(ViewerUiIntent::ToggleRegionPanel),
-                        "ws-panel-quick-edit" => intents.push(ViewerUiIntent::ToggleQuickEditPanel),
-                        "ws-export" => intents.push(ViewerUiIntent::OpenExportDialog),
-                        "ws-panel-filmstrip" => intents.push(ViewerUiIntent::ToggleFilmstrip),
-                        "ws-reset-layout" => intents.push(ViewerUiIntent::ResetLayoutRequested),
-                        "ws-more-edit" => intents.push(ViewerUiIntent::EditImageRequested),
-                        "ws-more-open-with" => {
-                            intents.push(ViewerUiIntent::OpenWithDialogRequested)
-                        }
-                        "ws-more-fullscreen" => intents.push(ViewerUiIntent::ToggleFullscreen),
-                        "ws-more-back-manager" => {
-                            intents.push(ViewerUiIntent::BackToManagerRequested)
-                        }
-                        "ws-open-settings" => intents.push(ViewerUiIntent::ToggleAppearance),
-                        _ => {}
                     }
                 }
             }
@@ -3758,6 +4268,11 @@ impl eframe::App for ViewerEguiApp {
 
         // Shared Canvas Right-Click Context Menu
         if self.canvas_context_menu_open && !ui_locked {
+            if state.plugin_catalog.is_none() {
+                intents.push(ViewerUiIntent::Domain(ViewerCommand::PluginList {
+                    refresh: false,
+                }));
+            }
             let ctx_path = self.context_or_active_path();
             let has_path = ctx_path.is_some();
             let is_virtual = ctx_path.as_deref().is_some_and(VirtualEntryRef::is_virtual);
@@ -3767,181 +4282,155 @@ impl eframe::App for ViewerEguiApp {
                 .and_then(|tid| self.reader_hub.get_frame(state.collection_epoch, tid))
                 .is_some()
                 || active_frame.is_some();
-            let ctx_entries = [
-                PopupMenuEntry::Item(PopupMenuItem {
-                    id: "ctx-open",
-                    label: "Open...",
-                    shortcut: "Ctrl+O",
-                    icon: Some(Icon::ImageFile),
-                    enabled: true,
-                    danger: false,
-                    active: false,
-                }),
-                PopupMenuEntry::Item(PopupMenuItem {
-                    id: "ctx-edit",
-                    label: "Edit Image",
-                    shortcut: "E",
-                    icon: Some(Icon::Edit),
-                    enabled: has_path,
-                    danger: false,
-                    active: false,
-                }),
-                PopupMenuEntry::Item(PopupMenuItem {
-                    id: "ctx-open-with",
-                    label: "Open With...",
-                    shortcut: "",
-                    icon: Some(Icon::ExternalOpen),
-                    enabled: has_path,
-                    danger: false,
-                    active: false,
-                }),
-                PopupMenuEntry::Submenu {
-                    id: "ctx-more-tools",
-                    label: "More Tools",
-                    icon: Some(Icon::Settings),
-                    enabled: true,
-                    items: &[
-                        PopupMenuEntry::Item(PopupMenuItem {
-                            id: "ctx-more-quick-edit",
-                            label: "Quick Edit",
-                            shortcut: "Q",
-                            icon: Some(Icon::Edit),
-                            enabled: has_path,
-                            danger: false,
-                            active: self.show_quick_edit_panel,
-                        }),
-                        PopupMenuEntry::Item(PopupMenuItem {
-                            id: "ctx-more-color",
-                            label: "Color & Light",
-                            shortcut: "A",
-                            icon: Some(Icon::ColorTune),
-                            enabled: true,
-                            danger: false,
-                            active: self.show_color_panel,
-                        }),
-                        PopupMenuEntry::Item(PopupMenuItem {
-                            id: "ctx-more-ocr",
-                            label: "OCR & Translate",
-                            shortcut: "T",
-                            icon: Some(Icon::SelectRect),
-                            enabled: true,
-                            danger: false,
-                            active: self.show_region_panel,
-                        }),
-                        PopupMenuEntry::Separator,
-                        PopupMenuEntry::Item(PopupMenuItem {
-                            id: "ctx-more-export",
-                            label: "Export / Print…",
-                            shortcut: "Ctrl+Shift+E",
-                            icon: Some(Icon::Print),
-                            enabled: has_path,
-                            danger: false,
-                            active: false,
-                        }),
-                        PopupMenuEntry::Item(PopupMenuItem {
-                            id: "ctx-more-print",
-                            label: "Print…",
-                            shortcut: "Ctrl+P",
-                            icon: Some(Icon::Print),
-                            enabled: has_path,
-                            danger: false,
-                            active: false,
-                        }),
-                        PopupMenuEntry::Item(PopupMenuItem {
-                            id: "ctx-more-open-folder",
-                            label: "Open Folder…",
-                            shortcut: "Ctrl+Shift+O",
-                            icon: Some(Icon::FolderOpen),
-                            enabled: true,
-                            danger: false,
-                            active: false,
-                        }),
-                    ],
-                },
-                PopupMenuEntry::Separator,
-                PopupMenuEntry::Item(PopupMenuItem {
-                    id: "ctx-copy-image",
-                    label: "Copy Image Content",
-                    shortcut: "Ctrl+C",
-                    icon: Some(Icon::Copy),
-                    enabled: has_frame,
-                    danger: false,
-                    active: false,
-                }),
-                PopupMenuEntry::Item(PopupMenuItem {
-                    id: "ctx-copy-path",
-                    label: "Copy Path",
-                    shortcut: "Ctrl+Shift+C",
-                    icon: Some(Icon::CopyPath),
-                    enabled: has_path,
-                    danger: false,
-                    active: false,
-                }),
-                PopupMenuEntry::Separator,
-                PopupMenuEntry::Item(PopupMenuItem {
-                    id: "ctx-copy-to",
-                    label: "Copy To...",
-                    shortcut: "",
-                    icon: Some(Icon::CopyTo),
-                    enabled: file_ops_enabled,
-                    danger: false,
-                    active: false,
-                }),
-                PopupMenuEntry::Item(PopupMenuItem {
-                    id: "ctx-move-to",
-                    label: "Move To...",
-                    shortcut: "",
-                    icon: Some(Icon::MoveTo),
-                    enabled: file_ops_enabled,
-                    danger: false,
-                    active: false,
-                }),
-                PopupMenuEntry::Separator,
-                PopupMenuEntry::Item(PopupMenuItem {
-                    id: "ctx-trash",
-                    label: "Move to Trash",
-                    shortcut: "Del",
-                    icon: Some(Icon::Trash),
-                    enabled: file_ops_enabled,
-                    danger: false,
-                    active: false,
-                }),
-                PopupMenuEntry::Item(PopupMenuItem {
-                    id: "ctx-delete-perm",
-                    label: "Delete Permanent",
-                    shortcut: "Shift+Del",
-                    icon: Some(Icon::DeleteForever),
-                    enabled: file_ops_enabled,
-                    danger: true,
-                    active: false,
-                }),
+            let plugin_ctx_items = collect_plugin_context_menus(&state, &self.open_plugin_panels);
+            let plugin_sections = build_viewer_plugin_context_menu_sections(&plugin_ctx_items);
+            let more_tools_items = vec![
+                OwnedPopupMenuEntry::item(
+                    OwnedPopupMenuItem::new("ctx-more-quick-edit", "Quick Edit")
+                        .with_shortcut("Q")
+                        .with_icon(Some(Icon::Edit))
+                        .with_enabled(has_path)
+                        .with_active(self.show_quick_edit_panel),
+                ),
+                OwnedPopupMenuEntry::item(
+                    OwnedPopupMenuItem::new("ctx-more-color", "Color & Light")
+                        .with_shortcut("A")
+                        .with_icon(Some(Icon::ColorTune))
+                        .with_active(self.show_color_panel),
+                ),
+                OwnedPopupMenuEntry::Separator,
+                OwnedPopupMenuEntry::item(
+                    OwnedPopupMenuItem::new("ctx-more-export", "Export / Print…")
+                        .with_shortcut("Ctrl+Shift+E")
+                        .with_icon(Some(Icon::Print))
+                        .with_enabled(has_path),
+                ),
+                OwnedPopupMenuEntry::item(
+                    OwnedPopupMenuItem::new("ctx-more-print", "Print…")
+                        .with_shortcut("Ctrl+P")
+                        .with_icon(Some(Icon::Print))
+                        .with_enabled(has_path),
+                ),
+                OwnedPopupMenuEntry::item(
+                    OwnedPopupMenuItem::new("ctx-more-open-folder", "Open Folder…")
+                        .with_shortcut("Ctrl+Shift+O")
+                        .with_icon(Some(Icon::FolderOpen)),
+                ),
             ];
-            if let Some(clicked) = popup_menu(
+
+            let mut ctx_entries = vec![
+                OwnedPopupMenuEntry::item(
+                    OwnedPopupMenuItem::new("ctx-open", "Open...")
+                        .with_shortcut("Ctrl+O")
+                        .with_icon(Some(Icon::ImageFile)),
+                ),
+                OwnedPopupMenuEntry::item(
+                    OwnedPopupMenuItem::new("ctx-edit", "Edit Image")
+                        .with_shortcut("E")
+                        .with_icon(Some(Icon::Edit))
+                        .with_enabled(has_path),
+                ),
+                OwnedPopupMenuEntry::item(
+                    OwnedPopupMenuItem::new("ctx-open-with", "Open With...")
+                        .with_icon(Some(Icon::ExternalOpen))
+                        .with_enabled(has_path),
+                ),
+                OwnedPopupMenuEntry::submenu(
+                    "ctx-more-tools",
+                    "More Tools",
+                    Some(Icon::Settings),
+                    true,
+                    more_tools_items,
+                ),
+            ];
+            if !plugin_sections.quick_actions.is_empty()
+                || plugin_sections.plugins_submenu.is_some()
+            {
+                ctx_entries.push(OwnedPopupMenuEntry::Separator);
+                ctx_entries.extend(plugin_sections.quick_actions);
+                if let Some(plugins_sub) = plugin_sections.plugins_submenu {
+                    ctx_entries.push(plugins_sub);
+                }
+            }
+            ctx_entries.extend([
+                OwnedPopupMenuEntry::Separator,
+                OwnedPopupMenuEntry::item(
+                    OwnedPopupMenuItem::new("ctx-copy-image", "Copy Image Content")
+                        .with_shortcut("Ctrl+C")
+                        .with_icon(Some(Icon::Copy))
+                        .with_enabled(has_frame),
+                ),
+                OwnedPopupMenuEntry::item(
+                    OwnedPopupMenuItem::new("ctx-copy-path", "Copy Path")
+                        .with_shortcut("Ctrl+Shift+C")
+                        .with_icon(Some(Icon::CopyPath))
+                        .with_enabled(has_path),
+                ),
+                OwnedPopupMenuEntry::Separator,
+                OwnedPopupMenuEntry::item(
+                    OwnedPopupMenuItem::new("ctx-copy-to", "Copy To...")
+                        .with_icon(Some(Icon::CopyTo))
+                        .with_enabled(file_ops_enabled),
+                ),
+                OwnedPopupMenuEntry::item(
+                    OwnedPopupMenuItem::new("ctx-move-to", "Move To...")
+                        .with_icon(Some(Icon::MoveTo))
+                        .with_enabled(file_ops_enabled),
+                ),
+                OwnedPopupMenuEntry::Separator,
+                OwnedPopupMenuEntry::item(
+                    OwnedPopupMenuItem::new("ctx-trash", "Move to Trash")
+                        .with_shortcut("Del")
+                        .with_icon(Some(Icon::Trash))
+                        .with_enabled(file_ops_enabled),
+                ),
+                OwnedPopupMenuEntry::item(
+                    OwnedPopupMenuItem::new("ctx-delete-perm", "Delete Permanent")
+                        .with_shortcut("Shift+Del")
+                        .with_icon(Some(Icon::DeleteForever))
+                        .with_danger(true)
+                        .with_enabled(file_ops_enabled),
+                ),
+            ]);
+            let ctx_out = owned_popup_menu_with_options(
                 &ctx,
                 "canvas_context_menu",
                 self.canvas_context_anchor,
                 &ctx_entries,
                 &mut self.canvas_context_menu_open,
-            ) {
-                match clicked.as_str() {
-                    "ctx-open" => intents.push(ViewerUiIntent::OpenDialogRequested),
-                    "ctx-edit" => intents.push(ViewerUiIntent::EditImageRequested),
-                    "ctx-open-with" => intents.push(ViewerUiIntent::OpenWithDialogRequested),
-                    "ctx-more-quick-edit" => intents.push(ViewerUiIntent::ToggleQuickEditPanel),
-                    "ctx-more-color" => intents.push(ViewerUiIntent::ToggleColorPanel),
-                    "ctx-more-ocr" => intents.push(ViewerUiIntent::ToggleRegionPanel),
-                    "ctx-more-export" => intents.push(ViewerUiIntent::OpenExportDialog),
-                    "ctx-more-print" => intents.push(ViewerUiIntent::OpenPrintDialog),
-                    "ctx-more-open-folder" => {
-                        intents.push(ViewerUiIntent::OpenFolderDialogRequested)
+                PopupMenuOptions {
+                    trigger_rect: None,
+                    trailing_check: true,
+                    stay_open_ids: &[],
+                },
+            );
+            if let Some(clicked) = ctx_out.clicked_id {
+                if let Some(pitem) = plugin_ctx_items.iter().find(|i| i.unique_id == clicked) {
+                    intents.push(trigger_to_intent(
+                        &pitem.plugin_id,
+                        &pitem.spec.id,
+                        &pitem.spec.trigger,
+                    ));
+                } else {
+                    match clicked.as_str() {
+                        "ctx-open" => intents.push(ViewerUiIntent::OpenDialogRequested),
+                        "ctx-edit" => intents.push(ViewerUiIntent::EditImageRequested),
+                        "ctx-open-with" => intents.push(ViewerUiIntent::OpenWithDialogRequested),
+                        "ctx-more-quick-edit" => intents.push(ViewerUiIntent::ToggleQuickEditPanel),
+                        "ctx-more-color" => intents.push(ViewerUiIntent::ToggleColorPanel),
+                        "ctx-more-export" => intents.push(ViewerUiIntent::OpenExportDialog),
+                        "ctx-more-print" => intents.push(ViewerUiIntent::OpenPrintDialog),
+                        "ctx-more-open-folder" => {
+                            intents.push(ViewerUiIntent::OpenFolderDialogRequested)
+                        }
+                        "ctx-copy-image" => intents.push(ViewerUiIntent::CopyImageContentRequested),
+                        "ctx-copy-path" => intents.push(ViewerUiIntent::CopyPathRequested),
+                        "ctx-copy-to" => intents.push(ViewerUiIntent::CopyToRequested),
+                        "ctx-move-to" => intents.push(ViewerUiIntent::MoveToRequested),
+                        "ctx-trash" => intents.push(ViewerUiIntent::MoveToTrashRequested),
+                        "ctx-delete-perm" => intents.push(ViewerUiIntent::DeletePermanentRequested),
+                        _ => {}
                     }
-                    "ctx-copy-image" => intents.push(ViewerUiIntent::CopyImageContentRequested),
-                    "ctx-copy-path" => intents.push(ViewerUiIntent::CopyPathRequested),
-                    "ctx-copy-to" => intents.push(ViewerUiIntent::CopyToRequested),
-                    "ctx-move-to" => intents.push(ViewerUiIntent::MoveToRequested),
-                    "ctx-trash" => intents.push(ViewerUiIntent::MoveToTrashRequested),
-                    "ctx-delete-perm" => intents.push(ViewerUiIntent::DeletePermanentRequested),
-                    _ => {}
                 }
             }
         } else if ui_locked {
@@ -3959,6 +4448,7 @@ impl eframe::App for ViewerEguiApp {
                 || self.copy_to_dialog.is_open()
                 || self.move_to_dialog.is_open()
                 || self.install_plugin_dialog.is_open()
+                || self.python_bin_dialog.is_open()
             {
                 "Waiting for system folder dialog..."
             } else if self.open_with_dialog.is_open() {
@@ -4193,6 +4683,11 @@ impl eframe::App for ViewerEguiApp {
                     None,
                 );
             }
+            if outcome.browse_global_python {
+                let _ =
+                    self.python_bin_dialog
+                        .pick_executable(&ctx, "Select Python Interpreter", None);
+            }
             if outcome.plugins_changed && self.state_rx.borrow().plugin_catalog.is_some() {
                 self.submit_command(ViewerCommand::PluginList { refresh: true });
             }
@@ -4258,7 +4753,7 @@ impl eframe::App for ViewerEguiApp {
         self.prefs.show_info = false;
         self.prefs.show_inspector = false;
         self.prefs.show_color_panel = false;
-        self.prefs.show_region_panel = false;
+        self.prefs.open_plugin_panels.clear();
         self.prefs.show_quick_edit_panel = false;
         self.prefs.sidebar_order.clear();
         self.prefs.sidebar_collapsed.clear();
@@ -4471,7 +4966,7 @@ fn main() -> ExitCode {
     initial_prefs.show_info = false;
     initial_prefs.show_inspector = false;
     initial_prefs.show_color_panel = false;
-    initial_prefs.show_region_panel = false;
+    initial_prefs.open_plugin_panels.clear();
     initial_prefs.show_quick_edit_panel = false;
     let init_show_color_panel = false;
     let mut init_sidebar_dock = SidebarDockState::new(VIEWER_SIDEBAR_PANELS);
@@ -4515,8 +5010,8 @@ fn main() -> ExitCode {
                     initial_prefs.show_info,
                     initial_prefs.show_inspector,
                     init_show_color_panel,
-                    initial_prefs.show_region_panel,
                     false,
+                    &[],
                     &mut init_sidebar_dock,
                     initial_prefs.show_filmstrip,
                     app_config.filmstrip.overlay,
@@ -4631,6 +5126,7 @@ fn main() -> ExitCode {
                 companion_app_dialog: PendingDialog::new(),
                 custom_font_dialog: PendingDialog::new(),
                 install_plugin_dialog: PendingDialog::new(),
+                python_bin_dialog: PendingDialog::new(),
                 pending_companion_role: None,
                 pending_copy_src: None,
                 pending_move_src: None,
@@ -4701,11 +5197,11 @@ fn main() -> ExitCode {
                 // Always verify AutoFit once mapped so Wayland's real monitor_size & PPP apply.
                 startup_fit_done: init_startup_fit_done,
                 close_sent: false,
-                show_region_panel: false,
-                ocr_pointer_mode: false,
-                ocr_options_menu_open: false,
-                region_params: std::collections::BTreeMap::new(),
-                last_region_rect: None,
+                open_plugin_panels: Vec::new(),
+                plugin_panel_options_open: None,
+                pending_plugin_shortcut: None,
+                last_plugin_region: None,
+                last_overlay_toolbar_rect: None,
                 show_quick_edit_panel: false,
                 quick_edit_draft: QuickEditDraft::default(),
                 crop_drag_session: None,
@@ -4799,14 +5295,8 @@ fn launch_viewer_companion_manager(
     )
 }
 
-const VIEWER_SIDEBAR_PANELS: &[&str] = &[
-    "info",
-    "inspector",
-    "color_adjust",
-    "region_ocr",
-    "quick_edit",
-];
-const VIEWER_DEFAULT_SIDEBAR_WIDTH_PT: f32 = 296.0;
+const VIEWER_SIDEBAR_PANELS: &[&str] = &["info", "inspector", "color_adjust", "quick_edit"];
+const VIEWER_DEFAULT_SIDEBAR_WIDTH_PT: f32 = 268.0;
 
 /// Working image size for Quick Edit (`preview_size` after `edit.stack`, or original `image_info`
 /// when no edits are stacked yet).
@@ -4872,26 +5362,26 @@ fn viewer_startup_chrome_size_with_toolbar_pt(
     show_info: bool,
     show_inspector: bool,
     show_color_panel: bool,
-    show_region_panel: bool,
     show_quick_edit_panel: bool,
+    extra_panel_ids: &[&str],
     sidebar_dock: &mut SidebarDockState,
     show_filmstrip: bool,
     filmstrip_overlay: bool,
     tile_height_pt: u16,
     toolbar_bar_height_pt: f32,
 ) -> [f32; 2] {
-    let active_panel_ids: Vec<_> = VIEWER_SIDEBAR_PANELS
+    let mut active_panel_ids: Vec<&str> = VIEWER_SIDEBAR_PANELS
         .iter()
         .copied()
         .zip([
             show_info,
             show_inspector,
             show_color_panel,
-            show_region_panel,
             show_quick_edit_panel,
         ])
         .filter_map(|(id, visible)| visible.then_some(id))
         .collect();
+    active_panel_ids.extend_from_slice(extra_panel_ids);
     let sidebar_w = if sidebar_dock
         .docked_visible_ids(&active_panel_ids)
         .is_empty()
@@ -4931,7 +5421,7 @@ mod tests {
                 true,
                 false,
                 false,
-                false,
+                &[],
                 &mut dock,
                 true,
                 true,
@@ -4951,7 +5441,7 @@ mod tests {
                 true,
                 false,
                 false,
-                false,
+                &[],
                 &mut dock,
                 true,
                 false,
@@ -4973,7 +5463,7 @@ mod tests {
             false,
             false,
             false,
-            false,
+            &[],
             &mut dock,
             false,
             false,
@@ -4987,7 +5477,7 @@ mod tests {
             false,
             false,
             false,
-            false,
+            &[],
             &mut dock,
             false,
             false,
@@ -5012,7 +5502,7 @@ mod tests {
             false,
             false,
             false,
-            false,
+            &[],
             &mut dock,
             false,
             false,

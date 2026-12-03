@@ -166,18 +166,21 @@ photon-image-viewerctl printers [--refresh]
 
 **PDF flags**: `--paper a4|letter|fit-to-image`, `--pdf-fit contain|cover|stretch`, `--pdf-margin <pt>`.
 
-### 2.8 Region plugin (OCR / Translate)
+### 2.8 Plugin engine (NDJSON declaratively contributed)
 
 ```bash
 photon-image-viewerctl plugin list [--refresh]
-photon-image-viewerctl region-ocr run <ocr|translate|ocr-translate> --rect 0.1,0.1,0.4,0.3 \
-    [--plugin <ID>] [--source-lang auto] [--target-lang vi] [--no-wait]
-photon-image-viewerctl region-ocr cancel [--job-id <ID>]
+photon-image-viewerctl plugin run <PLUGIN_ID> [--action <ACTION_ID>] [--hook <HOOK>] [--panel <PANEL_ID>] \
+    [--rect 0.1,0.1,0.4,0.3] [--param key=value]... [--target-region-id <ID>] [--no-wait]
+photon-image-viewerctl plugin cancel [--job-id <ID>] [--plugin <PLUGIN_ID>]
 ```
 
-Contract: plugin **không bao giờ** nhận đường dẫn nguồn — Viewer crop ảnh (đã áp EXIF orientation)
-thành PNG snapshot + descriptor. Kết quả trả các block chuẩn hoá `0..1`, vẽ overlay, **không**
-ghi vào pixel. Journal chỉ lưu checksum `fnv1a64:<16 hex>` trên descriptor, không chứa pixel.
+Contract: với action vùng (`--rect`), Viewer crop ảnh (đã áp EXIF orientation) thành PNG snapshot
+(≤ 8192 px) và **không** lộ `file_path` cho entry ảo (`.cbz`/`.zip`/`.pdf`) hoặc khi chưa cấp
+`photon.cap.file_path.v1`. Plugin khai báo UI (sidebar panel, quick action toolbar, context menu,
+options popover, tham số động `enabled_when`/`visible_when`/`swap_with`/`options_from_models`) và
+`"apps": ["viewer"]` ngay trong `plugin.json` (ví dụ [`plugins/ocr-translate/`](../plugins/ocr-translate/plugin.json)).
+Journal chỉ lưu checksum `fnv1a64:<16 hex>` trên descriptor (`PluginActionJournalEntry`), không chứa pixel.
 
 Thư mục plugin: `$PHOTON_PLUGIN_DIRS` → `~/.local/share/photon[-dev]/plugins`.
 Khởi động **không** quét thư mục plugin, **không** đọc `plugin.json`, **không** spawn tiến trình.
@@ -230,8 +233,8 @@ photon-image-viewerctl quit
 
 ```bash
 photon-image-viewer-headless <PATH>... [--export out.png] [--print] [quick-edit flags] [pdf flags]
-photon-image-viewer-headless <PATH> --region-operation ocr-translate --region-rect 0.1,0.1,0.4,0.3 \
-    [--region-plugin <ID>] [--region-source-lang auto] [--region-target-lang vi]
+photon-image-viewer-headless <PATH> --plugin <PLUGIN_ID> [--plugin-action <ID>] [--plugin-hook <HOOK>] \
+    [--plugin-panel <PANEL_ID>] [--region-rect 0.1,0.1,0.4,0.3] [--plugin-param key=value]...
 ```
 
 ### 2.13 MCP server — 16 tool
@@ -252,8 +255,8 @@ photon-image-viewerctl mcp      # stdio JSON-RPC 2.0, protocol 2024-11-05
 | `viewer_resize_window` | resize an toàn qua Wayland/X11 (`width`, `height`, `unit`, `unmaximize`, `allow_below_min`) |
 | `viewer_window_control` | `wake_up` / `restore` / `unmaximize` / `maximize` / `minimize` |
 | `viewer_diagnostics` | runtime, IPC, readiness milestones, lỗi gần nhất |
-| `viewer_plugins` | liệt kê plugin vùng đã phát hiện (`refresh: true`) |
-| `viewer_region_job` | chạy/huỷ job OCR/Translate (`action`, `operation`, `rect`, `plugin_id`, `params`) |
+| `viewer_plugins` | liệt kê plugin hướng Viewer đã phát hiện (`refresh: true`) |
+| `viewer_plugin_action` | chạy/huỷ action plugin bất kỳ (`action: run\|cancel`, `plugin_id`, `action_id`, `hook`, `panel_id`, `rect`, `params`, `target_region_id`, `job_id`) |
 | `viewer_edit` | thao tác Quick Edit stack |
 | `viewer_export` | xuất ảnh/PDF (`data = { journal, checksum }`) |
 | `viewer_print` | in qua CUPS |

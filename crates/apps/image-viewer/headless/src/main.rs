@@ -10,33 +10,15 @@ use clap::{Parser, ValueEnum};
 use comp_image::DecodeLimits;
 use fw_observe::DebugRouter;
 use viewer_host::{
-    HeadlessExportRequest, HeadlessPrintRequest, HeadlessRegionRequest, HostLaunchConfig,
-    StartedViewerHost, replay_journal_file, run_export_headless, run_print_destinations_headless,
-    run_print_headless, run_region_job_headless,
+    HeadlessExportRequest, HeadlessPluginActionRequest, HeadlessPrintRequest, HostLaunchConfig,
+    StartedViewerHost, replay_journal_file, run_export_headless, run_plugin_action_headless,
+    run_print_destinations_headless, run_print_headless,
 };
 use viewer_protocol::{
     IoModeSetting, ViewerEditOp, ViewerEditRequest, ViewerExportFormat, ViewerExportOptions,
     ViewerExportRequest, ViewerPdfFit, ViewerPdfLayout, ViewerPdfPaper, ViewerPrintRequest,
-    ViewerRegionOperation, ViewerResample,
+    ViewerResample,
 };
-
-#[derive(Debug, Clone, Copy, ValueEnum)]
-enum CliRegionOperation {
-    Ocr,
-    Translate,
-    #[value(name = "ocr-translate", alias = "both")]
-    OcrTranslate,
-}
-
-impl From<CliRegionOperation> for ViewerRegionOperation {
-    fn from(v: CliRegionOperation) -> Self {
-        match v {
-            CliRegionOperation::Ocr => Self::Ocr,
-            CliRegionOperation::Translate => Self::Translate,
-            CliRegionOperation::OcrTranslate => Self::OcrTranslate,
-        }
-    }
-}
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum CliIoMode {
@@ -181,25 +163,29 @@ struct Cli {
     #[arg(long)]
     replay: Option<PathBuf>,
 
-    /// Run one OCR/Translate job on `--region-rect` and print a JSON report (no IPC server).
-    #[arg(long, value_enum, requires = "region_rect")]
-    region_operation: Option<CliRegionOperation>,
+    /// Run one plugin action cleanly in-memory and print a JSON report (no IPC server).
+    #[arg(long)]
+    plugin: Option<String>,
 
-    /// Normalized source rectangle for `--region-operation`, as `x,y,w,h` (`0..1`).
+    /// Action id to execute on `--plugin` (default: `run`).
+    #[arg(long, default_value = "run")]
+    plugin_action: String,
+
+    /// Optional explicit plugin hook override for `--plugin`.
+    #[arg(long)]
+    plugin_hook: Option<String>,
+
+    /// Optional plugin panel id associated with `--plugin`.
+    #[arg(long)]
+    plugin_panel: Option<String>,
+
+    /// Normalized source rectangle for a region plugin action, as `x,y,w,h` (`0..1`).
     #[arg(long)]
     region_rect: Option<String>,
 
-    /// Preferred plugin id for the one-shot region job.
-    #[arg(long)]
-    region_plugin: Option<String>,
-
-    /// Target language for the one-shot region job.
-    #[arg(long)]
-    region_target_lang: Option<String>,
-
-    /// Source language for the one-shot region job (`auto` = detect).
-    #[arg(long)]
-    region_source_lang: Option<String>,
+    /// Parameter override passed to `--plugin` as `key=value` (value parses as JSON or string).
+    #[arg(long = "plugin-param", value_name = "KEY=VALUE")]
+    plugin_params: Vec<String>,
 
     /// Export the first image to this path instead of starting IPC (format from extension).
     #[arg(long)]
@@ -516,58 +502,63 @@ fn main() -> ExitCode {
         );
     }
 
-    if let Some(operation) = cli.region_operation {
-        let Some(raw_rect) = cli.region_rect.as_deref() else {
-            eprintln!(
-                "{}",
-                serde_json::json!({
-                    "code": "invalid_region_rect",
-                    "message": "--region-operation requires --region-rect x,y,w,h"
-                })
-            );
-            return ExitCode::FAILURE;
-        };
-        let rect = match parse_region_rect(raw_rect) {
-            Ok(rect) => rect,
-            Err(err) => {
-                eprintln!(
-                    "{}",
-                    serde_json::json!({ "code": "invalid_region_rect", "message": err })
-                );
-                return ExitCode::FAILURE;
+    if let Some(plugin_id) = cli.plugin {
+        let rect = if let Some(raw_rect) = cli.region_rect.as_deref() {
+            match parse_region_rect(raw_rect) {
+                Ok(rect) => Some(rect),
+                Err(err) => {
+                    eprintln!(
+                        "{}",
+                        serde_json::json!({ "code": "invalid_region_rect", "message": err })
+                    );
+                    return ExitCode::FAILURE;
+                }
             }
+        } else {
+            None
         };
         let Some(path) = cli.files.first() else {
             eprintln!(
                 "{}",
                 serde_json::json!({
                     "code": "missing_input",
-                    "message": "--region-operation needs one image path"
+                    "message": "--plugin needs one image path"
                 })
             );
             return ExitCode::FAILURE;
         };
         let mut params = std::collections::BTreeMap::new();
-        if let Some(lang) = cli.region_source_lang {
-            params.insert("source_language".to_owned(), serde_json::json!(lang));
-        }
-        if let Some(lang) = cli.region_target_lang {
-            params.insert("target_language".to_owned(), serde_json::json!(lang));
+        for raw_param in &cli.plugin_params {
+            let Some((k, v)) = raw_param.split_once('=') else {
+                eprintln!(
+                    "{}",
+                    serde_json::json!({
+                        "code": "invalid_plugin_param",
+                        "message": format!("expected KEY=VALUE, got '{raw_param}'")
+                    })
+                );
+                return ExitCode::FAILURE;
+            };
+            let parsed_val = serde_json::from_str::<serde_json::Value>(v)
+                .unwrap_or_else(|_| serde_json::Value::String(v.to_owned()));
+            params.insert(k.trim().to_owned(), parsed_val);
         }
         let mut limits = DecodeLimits::default();
         if let Some(max_dim) = cli.max_dimension {
             limits.max_dimension = max_dim;
             limits.max_pixels = u64::from(max_dim) * u64::from(max_dim);
         }
-        return match run_region_job_headless(
+        return match run_plugin_action_headless(
             cli.profile.as_deref(),
             cli.sandbox_dir.clone(),
             limits,
-            HeadlessRegionRequest {
+            HeadlessPluginActionRequest {
                 path: PathBuf::from(path),
+                plugin_id,
+                action_id: cli.plugin_action,
+                hook: cli.plugin_hook,
+                panel_id: cli.plugin_panel,
                 rect,
-                operation: operation.into(),
-                plugin_id: cli.region_plugin,
                 params,
             },
         ) {
@@ -581,7 +572,7 @@ fn main() -> ExitCode {
             Err(err) => {
                 eprintln!(
                     "{}",
-                    serde_json::json!({ "code": "region_job_failed", "message": err })
+                    serde_json::json!({ "code": "plugin_action_failed", "message": err })
                 );
                 ExitCode::FAILURE
             }

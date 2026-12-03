@@ -67,7 +67,7 @@ use tokio::sync::{oneshot, watch};
 use components::canvas_stage::{
     CanvasPipelineState, GuideDragState, MoveLayerDragState, render_canvas_stage,
 };
-use components::doc_tabs::render_doc_tabs;
+use components::doc_tabs::{DocTabsMenuState, render_doc_tabs};
 use components::right_panels::{LayerThumbTextureMap, LayersPanelUiState, render_right_panels};
 use components::settings_dialog::{
     EditorCompanionRole, apply_picked_companion_command_to_draft,
@@ -182,6 +182,20 @@ enum PendingUrlFetchTarget {
 }
 
 #[derive(Debug, Clone)]
+enum PendingCloseAction {
+    CloseDocs(Vec<DocumentId>),
+    QuitApp,
+}
+
+#[derive(Debug, Clone)]
+struct PendingUnsavedModal {
+    doc_id: DocumentId,
+    doc_title: String,
+    remaining_dirty: usize,
+    action: PendingCloseAction,
+}
+
+#[derive(Debug, Clone)]
 struct GridOptionsDraft {
     show_grid: bool,
     spacing_px: u32,
@@ -258,6 +272,9 @@ struct EditorEguiApp {
     canvas_ctx_doc_px: Option<[i32; 2]>,
     pending_io_path: Option<(String, bool, Option<u8>)>,
     flatten_confirm_modal: Option<PendingFlattenModal>,
+    unsaved_confirm_modal: Option<PendingUnsavedModal>,
+    pending_close_after_save: Option<(DocumentId, PendingCloseAction)>,
+    doc_tabs_menu: DocTabsMenuState,
     active_menu: Option<EditorMenuKind>,
     menu_anchors: Vec<(EditorMenuKind, Pos2, Rect)>,
     overflow_open: bool,
@@ -283,6 +300,9 @@ struct EditorEguiApp {
     new_guide_orientation: GuideOrientation,
     new_guide_unit_percent: bool,
     new_guide_position_input: String,
+    canvas_size_modal_open: bool,
+    canvas_size_width: u32,
+    canvas_size_height: u32,
     color_picker_open: bool,
     color_picker_target: ColorPickerTarget,
     color_picker_rgb: [u8; 3],
@@ -484,6 +504,61 @@ impl EditorEguiApp {
         }
     }
 
+    fn begin_close_action(
+        &mut self,
+        ctx: &egui::Context,
+        state: &EditorState,
+        action: PendingCloseAction,
+    ) {
+        match action {
+            PendingCloseAction::CloseDocs(ids) => {
+                let mut dirty_ids = Vec::new();
+                for id in ids {
+                    if let Some(doc) = state.documents.iter().find(|d| d.id == id) {
+                        if doc.dirty {
+                            dirty_ids.push(id);
+                        } else {
+                            self.dispatch_cmd(EditorCommand::CloseDocument { doc_id: id });
+                        }
+                    }
+                }
+                if let Some(&first_dirty) = dirty_ids.first()
+                    && let Some(doc) = state.documents.iter().find(|d| d.id == first_dirty)
+                {
+                    if state.active_doc_id != Some(first_dirty) {
+                        self.dispatch_cmd(EditorCommand::SelectDocument {
+                            doc_id: first_dirty,
+                        });
+                    }
+                    self.unsaved_confirm_modal = Some(PendingUnsavedModal {
+                        doc_id: first_dirty,
+                        doc_title: doc.title.clone(),
+                        remaining_dirty: dirty_ids.len(),
+                        action: PendingCloseAction::CloseDocs(dirty_ids),
+                    });
+                }
+            }
+            PendingCloseAction::QuitApp => {
+                let dirty_docs: Vec<_> = state.documents.iter().filter(|d| d.dirty).collect();
+                if let Some(first) = dirty_docs.first() {
+                    if state.active_doc_id != Some(first.id) {
+                        self.dispatch_cmd(EditorCommand::SelectDocument { doc_id: first.id });
+                    }
+                    self.unsaved_confirm_modal = Some(PendingUnsavedModal {
+                        doc_id: first.id,
+                        doc_title: first.title.clone(),
+                        remaining_dirty: dirty_docs.len(),
+                        action: PendingCloseAction::QuitApp,
+                    });
+                } else {
+                    self.close_sent = true;
+                    let _ = self.quit_tx.send(true);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
+    }
+
     fn handle_intents(
         &mut self,
         ctx: &egui::Context,
@@ -566,6 +641,40 @@ impl EditorEguiApp {
                     self.new_guide_unit_percent = true;
                     self.new_guide_position_input = "50".to_owned();
                     self.new_guide_modal_open = true;
+                }
+                EditorUiIntent::OpenCanvasSizeModal => {
+                    if let Some(doc) = state.active_document() {
+                        self.canvas_size_width = doc.width.clamp(16, 16_384);
+                        self.canvas_size_height = doc.height.clamp(16, 16_384);
+                        self.canvas_size_modal_open = true;
+                    }
+                }
+                EditorUiIntent::RequestCloseDocument { doc_id } => {
+                    self.begin_close_action(
+                        ctx,
+                        state,
+                        PendingCloseAction::CloseDocs(vec![doc_id]),
+                    );
+                }
+                EditorUiIntent::RequestCloseOtherDocuments { keep_doc_id } => {
+                    let ids: Vec<DocumentId> = state
+                        .documents
+                        .iter()
+                        .filter(|d| d.id != keep_doc_id)
+                        .map(|d| d.id)
+                        .collect();
+                    self.begin_close_action(ctx, state, PendingCloseAction::CloseDocs(ids));
+                }
+                EditorUiIntent::RequestCloseAllDocuments => {
+                    let ids: Vec<DocumentId> = state.documents.iter().map(|d| d.id).collect();
+                    self.begin_close_action(ctx, state, PendingCloseAction::CloseDocs(ids));
+                }
+                EditorUiIntent::DuplicateDocumentRequested { doc_id } => {
+                    self.dispatch_cmd(EditorCommand::DuplicateDocument {
+                        doc_id,
+                        title: None,
+                    });
+                    self.fit_requested = true;
                 }
                 EditorUiIntent::OpenNewDocModal => {
                     self.new_doc_title.clear();
@@ -728,6 +837,22 @@ impl EditorEguiApp {
                                 self.status_notice = Some(e);
                             }
                         }
+                    }
+                }
+                EditorUiIntent::PasteImageDirect {
+                    width,
+                    height,
+                    rgba8,
+                } => {
+                    if set_shared_clipboard_rgba8(&self.clipboard_slot, width, height, rgba8) {
+                        self.paste_from_slot_into_doc_or_new(
+                            state,
+                            "Pasted Image".to_owned(),
+                            width,
+                            height,
+                            Some("Clipboard Image".to_owned()),
+                            None,
+                        );
                     }
                 }
                 EditorUiIntent::PasteClipboardRequested { at_doc_pos } => {
@@ -934,9 +1059,7 @@ impl EditorEguiApp {
                     self.rename_layer_modal_open = true;
                 }
                 EditorUiIntent::QuitApp => {
-                    self.close_sent = true;
-                    let _ = self.quit_tx.send(true);
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    self.begin_close_action(ctx, state, PendingCloseAction::QuitApp);
                 }
                 EditorUiIntent::Notice(msg) => {
                     self.status_is_error = false;
@@ -964,17 +1087,31 @@ impl EditorEguiApp {
             let alt = i.modifiers.alt;
             let no_mods = !ctrl && !shift && !alt;
 
-            // Check egui's synthesized clipboard events (`Event::Copy`, `Event::Cut`, `Event::Paste`)
-            // because winit/egui on Linux often consumes Ctrl+C/X/V into these events without
-            // keeping a separate `Key::C/X/V` press!
+            // Check egui's synthesized clipboard events (`Event::Copy`, `Event::Cut`, `Event::Paste`,
+            // and `Event::PasteImage`). On Linux, `egui-winit 0.37` consumes Ctrl+V and emits
+            // `Event::Paste(text)` when clipboard holds text OR `Event::PasteImage(Arc<ColorImage>)`
+            // when clipboard holds an image without text — never forwarding `Key::V`!
             let mut has_copy_evt = false;
             let mut has_cut_evt = false;
             let mut has_paste_evt = false;
+            let mut pasted_image: Option<(u32, u32, Vec<u8>)> = None;
             for ev in &i.events {
                 match ev {
                     egui::Event::Copy => has_copy_evt = true,
                     egui::Event::Cut => has_cut_evt = true,
                     egui::Event::Paste(_) => has_paste_evt = true,
+                    egui::Event::PasteImage(img) => {
+                        let [w, h] = img.size;
+                        if w > 0 && h > 0 {
+                            let mut rgba8 = Vec::with_capacity(w * h * 4);
+                            for px in &img.pixels {
+                                rgba8.extend_from_slice(&px.to_array());
+                            }
+                            pasted_image = Some((w as u32, h as u32, rgba8));
+                        } else {
+                            has_paste_evt = true;
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -996,17 +1133,19 @@ impl EditorEguiApp {
                 intents.push(EditorUiIntent::SaveDialog);
             } else if ctrl && shift && !alt && i.key_pressed(Key::E) {
                 intents.push(EditorUiIntent::ExportDialog);
+            } else if ctrl && alt && !shift && i.key_pressed(Key::W) {
+                intents.push(EditorUiIntent::RequestCloseAllDocuments);
             } else if ctrl && !shift && !alt && i.key_pressed(Key::W) {
                 if let Some(doc_id) = state.active_doc_id {
-                    intents.push(EditorUiIntent::Command(EditorCommand::CloseDocument {
-                        doc_id,
-                    }));
+                    intents.push(EditorUiIntent::RequestCloseDocument { doc_id });
                 }
             } else if ctrl && !shift && !alt && i.key_pressed(Key::Q) {
                 intents.push(EditorUiIntent::QuitApp);
             }
-            // ── Edit / History / Clipboard (Photoshop standard) ────────────────
-            else if (ctrl && shift && !alt && i.key_pressed(Key::Z))
+            // ── Edit / History / Clipboard / Image (Photoshop standard) ────────
+            else if ctrl && alt && !shift && i.key_pressed(Key::C) {
+                intents.push(EditorUiIntent::OpenCanvasSizeModal);
+            } else if (ctrl && shift && !alt && i.key_pressed(Key::Z))
                 || (ctrl && !shift && !alt && i.key_pressed(Key::Y))
             {
                 intents.push(EditorUiIntent::Command(EditorCommand::Redo));
@@ -1020,10 +1159,19 @@ impl EditorEguiApp {
             } else if (ctrl && !shift && !alt && i.key_pressed(Key::X)) || has_cut_evt {
                 intents.push(EditorUiIntent::CutLayerRequested);
             } else if ctrl && shift && !alt && i.key_pressed(Key::V) {
+                // Photoshop: Edit > Paste Special > Paste in Place
                 intents.push(EditorUiIntent::PasteClipboardRequested {
                     at_doc_pos: Some([0, 0]),
                 });
+            } else if let Some((w, h, rgba8)) = pasted_image {
+                // Photoshop: Edit > Paste (Ctrl+V with OS image on clipboard)
+                intents.push(EditorUiIntent::PasteImageDirect {
+                    width: w,
+                    height: h,
+                    rgba8,
+                });
             } else if (ctrl && !shift && !alt && i.key_pressed(Key::V)) || has_paste_evt {
+                // Photoshop: Edit > Paste (Ctrl+V with text/URL/file:/// or internal clipboard)
                 intents.push(EditorUiIntent::PasteClipboardRequested { at_doc_pos: None });
             } else if ctrl && !shift && !alt && (i.key_pressed(Key::K) || i.key_pressed(Key::Comma))
             {
@@ -1248,6 +1396,8 @@ impl EditorEguiApp {
             || self.rename_layer_modal_open
             || self.grid_options_modal_open
             || self.new_guide_modal_open
+            || self.canvas_size_modal_open
+            || self.unsaved_confirm_modal.is_some()
             || self.color_picker_open
             || self.flatten_confirm_modal.is_some()
             || self.open_file_dialog.is_open()
@@ -1858,6 +2008,37 @@ impl eframe::App for EditorEguiApp {
         self.drain_debug_commands(&ctx);
 
         let state = self.state_rx.borrow().clone();
+
+        // Intercept OS window close button if there are unsaved documents
+        if !self.close_sent && ctx.input(|i| i.viewport().close_requested()) {
+            if state.documents.iter().any(|d| d.dirty) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                if self.unsaved_confirm_modal.is_none() {
+                    self.begin_close_action(&ctx, &state, PendingCloseAction::QuitApp);
+                }
+            } else {
+                self.close_sent = true;
+            }
+        }
+
+        // Continue pending close/quit automatically after a requested Save finishes cleanly
+        if let Some((saved_doc_id, next_action)) = self.pending_close_after_save.clone() {
+            let doc_clean = state
+                .documents
+                .iter()
+                .find(|d| d.id == saved_doc_id)
+                .is_none_or(|d| !d.dirty);
+            if doc_clean {
+                self.pending_close_after_save = None;
+                self.begin_close_action(&ctx, &state, next_action);
+            } else if !self.save_file_dialog.is_open()
+                && self.pending_io_path.is_none()
+                && self.flatten_confirm_modal.is_none()
+            {
+                // User cancelled the Save As dialog or save failed -> abort pending close
+                self.pending_close_after_save = None;
+            }
+        }
         if state.revision != self.last_seen_state_rev {
             self.last_seen_state_rev = state.revision;
             if let Some(err) = &state.last_error {
@@ -2132,7 +2313,8 @@ impl eframe::App for EditorEguiApp {
                 if changed {
                     prefs_changed = true;
                 }
-                let tab_intents = render_doc_tabs(ui, &state, &mut semantics);
+                let tab_intents =
+                    render_doc_tabs(ui, &state, &mut self.doc_tabs_menu, &mut semantics);
                 all_intents.extend(tab_intents);
             });
 
@@ -2940,6 +3122,128 @@ impl eframe::App for EditorEguiApp {
             }
         }
 
+        if self.canvas_size_modal_open {
+            let mut open = true;
+            let footer = DialogFooterSpec::ok_cancel("Resize", "Cancel");
+            let out =
+                modal_dialog_with_footer(&ctx, "Canvas Size", 360.0, &mut open, &footer, |ui| {
+                    setting_dimensions_row(
+                        ui,
+                        "Dimensions",
+                        &mut self.canvas_size_width,
+                        16..=16_384,
+                        &mut self.canvas_size_height,
+                        16..=16_384,
+                        "px",
+                    );
+                });
+            match out.as_ref().and_then(|o| o.action) {
+                Some(DialogAction::Ok) => {
+                    all_intents.push(EditorUiIntent::Command(EditorCommand::ResizeCanvas {
+                        width: self.canvas_size_width.clamp(16, 16_384),
+                        height: self.canvas_size_height.clamp(16, 16_384),
+                    }));
+                    self.canvas_size_modal_open = false;
+                }
+                Some(DialogAction::Cancel) => {
+                    self.canvas_size_modal_open = false;
+                }
+                _ if !open => {
+                    self.canvas_size_modal_open = false;
+                }
+                _ => {}
+            }
+        }
+
+        if let Some(modal) = self.unsaved_confirm_modal.take() {
+            let mut open = true;
+            let is_quit = matches!(modal.action, PendingCloseAction::QuitApp);
+            let discard_label = if is_quit && modal.remaining_dirty > 1 {
+                "Discard All & Quit"
+            } else {
+                "Don't Save"
+            };
+            let footer = DialogFooterSpec::custom(
+                vec![DialogFooterButton::new(
+                    DialogAction::Extra(1),
+                    discard_label,
+                    ButtonVariant::Danger,
+                )],
+                vec![
+                    DialogFooterButton::new(DialogAction::Ok, "Save", ButtonVariant::Primary),
+                    DialogFooterButton::new(
+                        DialogAction::Cancel,
+                        "Cancel",
+                        ButtonVariant::Secondary,
+                    ),
+                ],
+            );
+            let msg = if modal.remaining_dirty > 1 {
+                format!(
+                    "Save changes to '{}' before closing? ({} unsaved documents)",
+                    modal.doc_title, modal.remaining_dirty
+                )
+            } else {
+                format!("Save changes to '{}' before closing?", modal.doc_title)
+            };
+            let out = modal_dialog_with_footer(
+                &ctx,
+                "Unsaved Changes",
+                420.0,
+                &mut open,
+                &footer,
+                |ui| {
+                    ui.label(msg);
+                },
+            );
+            match out.as_ref().and_then(|o| o.action) {
+                Some(DialogAction::Ok) => {
+                    // Save this document first, then continue the pending close/quit once clean
+                    self.pending_close_after_save = Some((modal.doc_id, modal.action));
+                    if state.active_doc_id != Some(modal.doc_id) {
+                        self.dispatch_cmd(EditorCommand::SelectDocument {
+                            doc_id: modal.doc_id,
+                        });
+                    }
+                    if let Some(doc) = state.documents.iter().find(|d| d.id == modal.doc_id) {
+                        if let Some(save_path) = &doc.save_path {
+                            self.pending_io_path = Some((save_path.clone(), false, None));
+                            self.status_is_error = false;
+                            self.status_notice = Some("Saving document…".to_owned());
+                            self.dispatch_cmd(EditorCommand::SaveDocument { path: None });
+                        } else {
+                            self.open_save_as_dialog(&ctx, &state);
+                        }
+                    }
+                }
+                Some(DialogAction::Extra(1)) => match modal.action {
+                    PendingCloseAction::QuitApp => {
+                        self.close_sent = true;
+                        let _ = self.quit_tx.send(true);
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    PendingCloseAction::CloseDocs(mut ids) => {
+                        self.dispatch_cmd(EditorCommand::CloseDocument {
+                            doc_id: modal.doc_id,
+                        });
+                        ids.retain(|&id| id != modal.doc_id);
+                        if !ids.is_empty() {
+                            self.begin_close_action(
+                                &ctx,
+                                &state,
+                                PendingCloseAction::CloseDocs(ids),
+                            );
+                        }
+                    }
+                },
+                Some(DialogAction::Cancel) => {}
+                None if open => {
+                    self.unsaved_confirm_modal = Some(modal);
+                }
+                _ => {}
+            }
+        }
+
         if let Some(modal) = self.flatten_confirm_modal.take() {
             let mut open = true;
             let title = if modal.is_export {
@@ -3570,6 +3874,9 @@ fn main() -> ExitCode {
                 canvas_ctx_doc_px: None,
                 pending_io_path: None,
                 flatten_confirm_modal: None,
+                unsaved_confirm_modal: None,
+                pending_close_after_save: None,
+                doc_tabs_menu: DocTabsMenuState::default(),
                 active_menu: None,
                 menu_anchors: Vec::new(),
                 overflow_open: false,
@@ -3595,6 +3902,9 @@ fn main() -> ExitCode {
                 new_guide_orientation: GuideOrientation::Horizontal,
                 new_guide_unit_percent: true,
                 new_guide_position_input: "50".to_owned(),
+                canvas_size_modal_open: false,
+                canvas_size_width: 1920,
+                canvas_size_height: 1080,
                 color_picker_open: false,
                 color_picker_target: ColorPickerTarget::Foreground,
                 color_picker_rgb: [255, 255, 255],

@@ -29,6 +29,7 @@ pub fn push_semantic(
 pub enum EditorMenuKind {
     File,
     Edit,
+    Image,
     Layer,
     View,
     Window,
@@ -60,6 +61,7 @@ pub struct PasteOptionsState {
 pub enum EditorUiIntent {
     Command(EditorCommand),
     OpenNewDocModal,
+    OpenCanvasSizeModal,
     OpenGridOptionsModal,
     OpenNewGuideModal,
     OpenFileDialog,
@@ -67,6 +69,16 @@ pub enum EditorUiIntent {
     SaveDialog,
     SaveAsDialog,
     ExportDialog,
+    RequestCloseDocument {
+        doc_id: DocumentId,
+    },
+    RequestCloseOtherDocuments {
+        keep_doc_id: DocumentId,
+    },
+    RequestCloseAllDocuments,
+    DuplicateDocumentRequested {
+        doc_id: Option<DocumentId>,
+    },
     OpenSettingsDialog,
     ResetPanelLayout,
     ToggleFullscreen,
@@ -77,9 +89,18 @@ pub enum EditorUiIntent {
     CopyLayerRequested,
     CopyMergedRequested,
     CutLayerRequested,
-    PasteClipboardRequested { at_doc_pos: Option<[i32; 2]> },
+    PasteClipboardRequested {
+        at_doc_pos: Option<[i32; 2]>,
+    },
+    PasteImageDirect {
+        width: u32,
+        height: u32,
+        rgba8: Vec<u8>,
+    },
     NewDocumentFromClipboardRequested,
-    ExpandCanvasToFitLayer { layer_id: LayerId },
+    ExpandCanvasToFitLayer {
+        layer_id: LayerId,
+    },
     DismissPasteOptions,
     OpenInViewerRequested,
     RevealInManagerRequested,

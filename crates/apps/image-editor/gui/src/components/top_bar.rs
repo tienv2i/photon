@@ -13,12 +13,13 @@ use comp_egui_viewport::SemanticCollector;
 use editor_protocol::{EditorCommand, EditorQuickActionConfig, EditorQuickActionId, EditorState};
 use egui::{Align, Context, Frame, Layout, Margin, Pos2, Rect, Stroke, Ui, Vec2};
 
-use super::{EditorMenuKind, EditorUiIntent, TOOLBAR_BTN_SIZE, push_semantic};
+use super::{ColorPickerTarget, EditorMenuKind, EditorUiIntent, TOOLBAR_BTN_SIZE, push_semantic};
 use crate::ui_prefs::EditorUiPrefs;
 
-const MENU_SPECS: [(EditorMenuKind, &str, &str); 6] = [
+const MENU_SPECS: [(EditorMenuKind, &str, &str); 7] = [
     (EditorMenuKind::File, "menu-file", "File"),
     (EditorMenuKind::Edit, "menu-edit", "Edit"),
+    (EditorMenuKind::Image, "menu-image", "Image"),
     (EditorMenuKind::Layer, "menu-layer", "Layer"),
     (EditorMenuKind::View, "menu-view", "View"),
     (EditorMenuKind::Window, "menu-window", "Window"),
@@ -701,9 +702,18 @@ fn render_desktop_menu(
         EditorMenuKind::File => vec![
             PopupMenuEntry::Item(PopupMenuItem {
                 id: "new-doc",
-                label: "New Document…",
+                label: "New…",
                 shortcut: "Ctrl+N",
                 icon: Some(Icon::NewFile),
+                enabled: true,
+                active: false,
+                danger: false,
+            }),
+            PopupMenuEntry::Item(PopupMenuItem {
+                id: "new-from-clip",
+                label: "New from Clipboard",
+                shortcut: "",
+                icon: Some(Icon::Paste),
                 enabled: true,
                 active: false,
                 danger: false,
@@ -719,7 +729,7 @@ fn render_desktop_menu(
             }),
             PopupMenuEntry::Item(PopupMenuItem {
                 id: "import-layer",
-                label: "Import Image as Layer…",
+                label: "Place Embedded (Import Layer)…",
                 shortcut: "",
                 icon: Some(Icon::ImageFile),
                 enabled: has_doc,
@@ -728,8 +738,26 @@ fn render_desktop_menu(
             }),
             PopupMenuEntry::Separator,
             PopupMenuEntry::Item(PopupMenuItem {
+                id: "close-doc",
+                label: "Close",
+                shortcut: "Ctrl+W",
+                icon: Some(Icon::Close),
+                enabled: has_doc,
+                active: false,
+                danger: false,
+            }),
+            PopupMenuEntry::Item(PopupMenuItem {
+                id: "close-all",
+                label: "Close All",
+                shortcut: "Ctrl+Alt+W",
+                icon: Some(Icon::Close),
+                enabled: has_doc,
+                active: false,
+                danger: false,
+            }),
+            PopupMenuEntry::Item(PopupMenuItem {
                 id: "save",
-                label: "Save…",
+                label: "Save",
                 shortcut: "Ctrl+S",
                 icon: Some(Icon::Save),
                 enabled: has_doc,
@@ -805,8 +833,17 @@ fn render_desktop_menu(
             }),
             PopupMenuEntry::Separator,
             PopupMenuEntry::Item(PopupMenuItem {
+                id: "cut-layer",
+                label: "Cut",
+                shortcut: "Ctrl+X",
+                icon: Some(Icon::Crop),
+                enabled: has_raster_layer && active_layer.is_some_and(|l| !l.locked),
+                active: false,
+                danger: false,
+            }),
+            PopupMenuEntry::Item(PopupMenuItem {
                 id: "copy-layer",
-                label: "Copy Layer",
+                label: "Copy",
                 shortcut: "Ctrl+C",
                 icon: Some(Icon::Copy),
                 enabled: has_raster_layer,
@@ -823,15 +860,6 @@ fn render_desktop_menu(
                 danger: false,
             }),
             PopupMenuEntry::Item(PopupMenuItem {
-                id: "cut-layer",
-                label: "Cut Layer",
-                shortcut: "Ctrl+X",
-                icon: Some(Icon::Crop),
-                enabled: has_raster_layer && active_layer.is_some_and(|l| !l.locked),
-                active: false,
-                danger: false,
-            }),
-            PopupMenuEntry::Item(PopupMenuItem {
                 id: "paste",
                 label: "Paste",
                 shortcut: "Ctrl+V",
@@ -840,56 +868,240 @@ fn render_desktop_menu(
                 active: false,
                 danger: false,
             }),
+            PopupMenuEntry::Item(PopupMenuItem {
+                id: "paste-in-place",
+                label: "Paste in Place",
+                shortcut: "Ctrl+Shift+V",
+                icon: Some(Icon::Paste),
+                enabled: has_doc,
+                active: false,
+                danger: false,
+            }),
             PopupMenuEntry::Separator,
             PopupMenuEntry::Item(PopupMenuItem {
                 id: "settings",
-                label: "Settings…",
-                shortcut: "Ctrl+,",
+                label: "Preferences…",
+                shortcut: "Ctrl+K",
                 icon: Some(Icon::Settings),
                 enabled: true,
                 active: false,
                 danger: false,
             }),
         ],
-        EditorMenuKind::Layer => vec![
-            PopupMenuEntry::Item(PopupMenuItem {
-                id: "add-layer",
-                label: "New Empty Layer",
-                shortcut: "Ctrl+Shift+N",
-                icon: Some(Icon::Plus),
-                enabled: has_doc,
-                active: false,
-                danger: false,
-            }),
-            PopupMenuEntry::Item(PopupMenuItem {
-                id: "dup-layer",
-                label: "Duplicate Layer",
-                shortcut: "Ctrl+J",
-                icon: Some(Icon::Duplicate),
-                enabled: active_layer.is_some(),
-                active: false,
-                danger: false,
-            }),
-            PopupMenuEntry::Item(PopupMenuItem {
-                id: "toggle-clip",
-                label: "Toggle Clipping Mask",
-                shortcut: "",
-                icon: Some(Icon::Mask),
-                enabled: active_layer.is_some(),
-                active: active_layer.map(|l| l.clipped_to_below).unwrap_or(false),
-                danger: false,
-            }),
-            PopupMenuEntry::Separator,
-            PopupMenuEntry::Item(PopupMenuItem {
-                id: "del-layer",
-                label: "Delete Layer",
-                shortcut: "Del",
-                icon: Some(Icon::Trash),
-                enabled: doc.map(|d| d.layers.len() > 1).unwrap_or(false),
-                active: false,
-                danger: true,
-            }),
-        ],
+        EditorMenuKind::Image => {
+            let cur_bg = doc.and_then(|d| d.canvas_background);
+            let bg_vis = doc.map(|d| d.canvas_background_visible).unwrap_or(true);
+            vec![
+                PopupMenuEntry::Item(PopupMenuItem {
+                    id: "img-canvas-size",
+                    label: "Canvas Size…",
+                    shortcut: "Ctrl+Alt+C",
+                    icon: Some(Icon::Crop),
+                    enabled: has_doc,
+                    active: false,
+                    danger: false,
+                }),
+                PopupMenuEntry::Item(PopupMenuItem {
+                    id: "img-duplicate",
+                    label: "Duplicate…",
+                    shortcut: "",
+                    icon: Some(Icon::Duplicate),
+                    enabled: has_doc,
+                    active: false,
+                    danger: false,
+                }),
+                PopupMenuEntry::Separator,
+                PopupMenuEntry::Item(PopupMenuItem {
+                    id: "img-bg-transparent",
+                    label: "Background: Transparent",
+                    shortcut: "",
+                    icon: Some(Icon::Grid),
+                    enabled: has_doc,
+                    active: has_doc && cur_bg.is_none(),
+                    danger: false,
+                }),
+                PopupMenuEntry::Item(PopupMenuItem {
+                    id: "img-bg-white",
+                    label: "Background: White",
+                    shortcut: "",
+                    icon: Some(Icon::Grid),
+                    enabled: has_doc,
+                    active: has_doc && cur_bg == Some([255, 255, 255]),
+                    danger: false,
+                }),
+                PopupMenuEntry::Item(PopupMenuItem {
+                    id: "img-bg-black",
+                    label: "Background: Black",
+                    shortcut: "",
+                    icon: Some(Icon::Grid),
+                    enabled: has_doc,
+                    active: has_doc && cur_bg == Some([0, 0, 0]),
+                    danger: false,
+                }),
+                PopupMenuEntry::Item(PopupMenuItem {
+                    id: "img-bg-custom",
+                    label: "Background: Custom Color…",
+                    shortcut: "",
+                    icon: Some(Icon::Settings),
+                    enabled: has_doc,
+                    active: has_doc
+                        && cur_bg.is_some_and(|c| c != [255, 255, 255] && c != [0, 0, 0]),
+                    danger: false,
+                }),
+                PopupMenuEntry::Item(PopupMenuItem {
+                    id: "img-bg-visible",
+                    label: "Show Canvas Background",
+                    shortcut: "",
+                    icon: Some(Icon::Eye),
+                    enabled: has_doc && cur_bg.is_some(),
+                    active: has_doc && cur_bg.is_some() && bg_vis,
+                    danger: false,
+                }),
+            ]
+        }
+        EditorMenuKind::Layer => {
+            let layer_pos = doc.and_then(|d| {
+                active_layer.and_then(|al| d.layers.iter().position(|l| l.id == al.id))
+            });
+            let layer_count = doc.map(|d| d.layers.len()).unwrap_or(0);
+            let can_up = layer_pos.is_some_and(|p| p + 1 < layer_count);
+            let can_down = layer_pos.is_some_and(|p| p > 0);
+            let has_mask = active_layer.is_some_and(|l| l.has_mask);
+            vec![
+                PopupMenuEntry::Item(PopupMenuItem {
+                    id: "add-layer",
+                    label: "New Layer",
+                    shortcut: "Ctrl+Shift+N",
+                    icon: Some(Icon::Plus),
+                    enabled: has_doc,
+                    active: false,
+                    danger: false,
+                }),
+                PopupMenuEntry::Item(PopupMenuItem {
+                    id: "dup-layer",
+                    label: "Duplicate Layer",
+                    shortcut: "Ctrl+J",
+                    icon: Some(Icon::Duplicate),
+                    enabled: active_layer.is_some(),
+                    active: false,
+                    danger: false,
+                }),
+                PopupMenuEntry::Item(PopupMenuItem {
+                    id: "rename-layer",
+                    label: "Rename Layer…",
+                    shortcut: "",
+                    icon: Some(Icon::Edit),
+                    enabled: active_layer.is_some(),
+                    active: false,
+                    danger: false,
+                }),
+                PopupMenuEntry::Item(PopupMenuItem {
+                    id: "del-layer",
+                    label: "Delete Layer",
+                    shortcut: "Del",
+                    icon: Some(Icon::Trash),
+                    enabled: layer_count > 1 && active_layer.is_some_and(|l| !l.locked),
+                    active: false,
+                    danger: true,
+                }),
+                PopupMenuEntry::Separator,
+                PopupMenuEntry::Item(PopupMenuItem {
+                    id: "toggle-layer-vis",
+                    label: "Visible",
+                    shortcut: "",
+                    icon: Some(Icon::Eye),
+                    enabled: active_layer.is_some(),
+                    active: active_layer.is_some_and(|l| l.visible),
+                    danger: false,
+                }),
+                PopupMenuEntry::Item(PopupMenuItem {
+                    id: "toggle-layer-lock",
+                    label: "Lock Layer",
+                    shortcut: "Ctrl+/",
+                    icon: Some(Icon::Lock),
+                    enabled: active_layer.is_some(),
+                    active: active_layer.is_some_and(|l| l.locked),
+                    danger: false,
+                }),
+                PopupMenuEntry::Item(PopupMenuItem {
+                    id: "toggle-alpha-lock",
+                    label: "Lock Transparent Pixels",
+                    shortcut: "/",
+                    icon: Some(Icon::Lock),
+                    enabled: active_layer.is_some(),
+                    active: active_layer.is_some_and(|l| l.alpha_lock),
+                    danger: false,
+                }),
+                PopupMenuEntry::Item(PopupMenuItem {
+                    id: "toggle-clip",
+                    label: "Clipping Mask",
+                    shortcut: "Ctrl+Alt+G",
+                    icon: Some(Icon::Mask),
+                    enabled: active_layer.is_some(),
+                    active: active_layer.is_some_and(|l| l.clipped_to_below),
+                    danger: false,
+                }),
+                PopupMenuEntry::Item(PopupMenuItem {
+                    id: "toggle-layer-mask",
+                    label: if has_mask {
+                        "Remove Layer Mask"
+                    } else {
+                        "Add Layer Mask"
+                    },
+                    shortcut: "",
+                    icon: Some(Icon::Mask),
+                    enabled: active_layer.is_some(),
+                    active: has_mask,
+                    danger: false,
+                }),
+                PopupMenuEntry::Item(PopupMenuItem {
+                    id: "fit-layer-canvas",
+                    label: "Fit Layer to Canvas",
+                    shortcut: "",
+                    icon: Some(Icon::FitView),
+                    enabled: has_raster_layer && active_layer.is_some_and(|l| !l.locked),
+                    active: false,
+                    danger: false,
+                }),
+                PopupMenuEntry::Separator,
+                PopupMenuEntry::Item(PopupMenuItem {
+                    id: "arrange-front",
+                    label: "Bring to Front",
+                    shortcut: "Ctrl+Shift+]",
+                    icon: Some(Icon::ArrowUp),
+                    enabled: can_up,
+                    active: false,
+                    danger: false,
+                }),
+                PopupMenuEntry::Item(PopupMenuItem {
+                    id: "arrange-forward",
+                    label: "Bring Forward",
+                    shortcut: "Ctrl+]",
+                    icon: Some(Icon::ArrowUp),
+                    enabled: can_up,
+                    active: false,
+                    danger: false,
+                }),
+                PopupMenuEntry::Item(PopupMenuItem {
+                    id: "arrange-backward",
+                    label: "Send Backward",
+                    shortcut: "Ctrl+[",
+                    icon: Some(Icon::ArrowDown),
+                    enabled: can_down,
+                    active: false,
+                    danger: false,
+                }),
+                PopupMenuEntry::Item(PopupMenuItem {
+                    id: "arrange-back",
+                    label: "Send to Back",
+                    shortcut: "Ctrl+Shift+[",
+                    icon: Some(Icon::ArrowDown),
+                    enabled: can_down,
+                    active: false,
+                    danger: false,
+                }),
+            ]
+        }
         EditorMenuKind::View => vec![
             PopupMenuEntry::Item(PopupMenuItem {
                 id: "zoom-in",
@@ -1042,8 +1254,8 @@ fn render_desktop_menu(
         EditorMenuKind::Window => vec![
             PopupMenuEntry::Item(PopupMenuItem {
                 id: "panel-layers",
-                label: "Layers Panel",
-                shortcut: "",
+                label: "Layers",
+                shortcut: "F7",
                 icon: Some(Icon::Layers),
                 enabled: true,
                 active: prefs.show_layers_panel,
@@ -1051,17 +1263,26 @@ fn render_desktop_menu(
             }),
             PopupMenuEntry::Item(PopupMenuItem {
                 id: "panel-history",
-                label: "History Panel",
+                label: "History",
                 shortcut: "",
                 icon: Some(Icon::History),
                 enabled: true,
                 active: prefs.show_history_panel,
                 danger: false,
             }),
+            PopupMenuEntry::Item(PopupMenuItem {
+                id: "toggle-fullscreen",
+                label: "Fullscreen",
+                shortcut: "F11",
+                icon: Some(Icon::Fullscreen),
+                enabled: true,
+                active: false,
+                danger: false,
+            }),
             PopupMenuEntry::Separator,
             PopupMenuEntry::Item(PopupMenuItem {
                 id: "reset-layout",
-                label: "Reset Panel Layout",
+                label: "Reset Workspace",
                 shortcut: "",
                 icon: Some(Icon::Refresh),
                 enabled: true,
@@ -1089,7 +1310,13 @@ fn render_desktop_menu(
         &mut is_open,
         PopupMenuOptions {
             trigger_rect: Some(trigger_rect),
-            trailing_check: matches!(kind, EditorMenuKind::View | EditorMenuKind::Window),
+            trailing_check: matches!(
+                kind,
+                EditorMenuKind::Image
+                    | EditorMenuKind::Layer
+                    | EditorMenuKind::View
+                    | EditorMenuKind::Window
+            ),
             stay_open_ids: &[],
         },
     );
@@ -1097,8 +1324,15 @@ fn render_desktop_menu(
     if let Some(id) = out.clicked_id.as_deref() {
         match id {
             "new-doc" => intents.push(EditorUiIntent::OpenNewDocModal),
+            "new-from-clip" => intents.push(EditorUiIntent::NewDocumentFromClipboardRequested),
             "open-file" => intents.push(EditorUiIntent::OpenFileDialog),
             "import-layer" => intents.push(EditorUiIntent::ImportLayerDialog),
+            "close-doc" => {
+                if let Some(d) = doc {
+                    intents.push(EditorUiIntent::RequestCloseDocument { doc_id: d.id });
+                }
+            }
+            "close-all" => intents.push(EditorUiIntent::RequestCloseAllDocuments),
             "save" => intents.push(EditorUiIntent::SaveDialog),
             "save-as" => intents.push(EditorUiIntent::SaveAsDialog),
             "export" => intents.push(EditorUiIntent::ExportDialog),
@@ -1111,7 +1345,45 @@ fn render_desktop_menu(
             "copy-merged" => intents.push(EditorUiIntent::CopyMergedRequested),
             "cut-layer" => intents.push(EditorUiIntent::CutLayerRequested),
             "paste" => intents.push(EditorUiIntent::PasteClipboardRequested { at_doc_pos: None }),
+            "paste-in-place" => intents.push(EditorUiIntent::PasteClipboardRequested {
+                at_doc_pos: Some([0, 0]),
+            }),
             "settings" => intents.push(EditorUiIntent::OpenSettingsDialog),
+            "img-canvas-size" => intents.push(EditorUiIntent::OpenCanvasSizeModal),
+            "img-duplicate" => intents.push(EditorUiIntent::DuplicateDocumentRequested {
+                doc_id: doc.map(|d| d.id),
+            }),
+            "img-bg-transparent" => intents.push(EditorUiIntent::Command(
+                EditorCommand::SetCanvasBackground {
+                    color: None,
+                    visible: true,
+                },
+            )),
+            "img-bg-white" => intents.push(EditorUiIntent::Command(
+                EditorCommand::SetCanvasBackground {
+                    color: Some([255, 255, 255]),
+                    visible: true,
+                },
+            )),
+            "img-bg-black" => intents.push(EditorUiIntent::Command(
+                EditorCommand::SetCanvasBackground {
+                    color: Some([0, 0, 0]),
+                    visible: true,
+                },
+            )),
+            "img-bg-custom" => intents.push(EditorUiIntent::OpenColorPicker(
+                ColorPickerTarget::CanvasBackground,
+            )),
+            "img-bg-visible" => {
+                if let Some(d) = doc {
+                    intents.push(EditorUiIntent::Command(
+                        EditorCommand::SetCanvasBackground {
+                            color: d.canvas_background,
+                            visible: !d.canvas_background_visible,
+                        },
+                    ));
+                }
+            }
             "add-layer" => intents.push(EditorUiIntent::Command(EditorCommand::AddEmptyLayer {
                 name: None,
             })),
@@ -1119,6 +1391,35 @@ fn render_desktop_menu(
                 if let Some(l) = active_layer {
                     intents.push(EditorUiIntent::Command(EditorCommand::DuplicateLayer {
                         layer_id: l.id,
+                    }));
+                }
+            }
+            "rename-layer" => {
+                if let Some(l) = active_layer {
+                    intents.push(EditorUiIntent::StartRenameLayer(l.id, l.name.clone()));
+                }
+            }
+            "toggle-layer-vis" => {
+                if let Some(l) = active_layer {
+                    intents.push(EditorUiIntent::Command(EditorCommand::SetLayerVisibility {
+                        layer_id: l.id,
+                        visible: !l.visible,
+                    }));
+                }
+            }
+            "toggle-layer-lock" => {
+                if let Some(l) = active_layer {
+                    intents.push(EditorUiIntent::Command(EditorCommand::SetLayerLocked {
+                        layer_id: l.id,
+                        locked: !l.locked,
+                    }));
+                }
+            }
+            "toggle-alpha-lock" => {
+                if let Some(l) = active_layer {
+                    intents.push(EditorUiIntent::Command(EditorCommand::SetLayerAlphaLock {
+                        layer_id: l.id,
+                        alpha_lock: !l.alpha_lock,
                     }));
                 }
             }
@@ -1130,6 +1431,69 @@ fn render_desktop_menu(
                     }));
                 }
             }
+            "toggle-layer-mask" => {
+                if let Some(l) = active_layer {
+                    if l.has_mask {
+                        intents.push(EditorUiIntent::Command(EditorCommand::RemoveLayerMask {
+                            layer_id: l.id,
+                        }));
+                    } else {
+                        intents.push(EditorUiIntent::Command(EditorCommand::AddLayerMask {
+                            layer_id: l.id,
+                        }));
+                    }
+                }
+            }
+            "fit-layer-canvas" => {
+                if let Some(l) = active_layer {
+                    intents.push(EditorUiIntent::Command(EditorCommand::FitLayerToCanvas {
+                        layer_id: l.id,
+                    }));
+                }
+            }
+            "arrange-front" => {
+                if let Some(d) = doc
+                    && let Some(l) = active_layer
+                    && d.layers.len() > 1
+                {
+                    intents.push(EditorUiIntent::Command(EditorCommand::ReorderLayer {
+                        layer_id: l.id,
+                        new_index: d.layers.len() - 1,
+                    }));
+                }
+            }
+            "arrange-forward" => {
+                if let Some(d) = doc
+                    && let Some(l) = active_layer
+                    && let Some(pos) = d.layers.iter().position(|x| x.id == l.id)
+                    && pos + 1 < d.layers.len()
+                {
+                    intents.push(EditorUiIntent::Command(EditorCommand::ReorderLayer {
+                        layer_id: l.id,
+                        new_index: pos + 1,
+                    }));
+                }
+            }
+            "arrange-backward" => {
+                if let Some(d) = doc
+                    && let Some(l) = active_layer
+                    && let Some(pos) = d.layers.iter().position(|x| x.id == l.id)
+                    && pos > 0
+                {
+                    intents.push(EditorUiIntent::Command(EditorCommand::ReorderLayer {
+                        layer_id: l.id,
+                        new_index: pos - 1,
+                    }));
+                }
+            }
+            "arrange-back" => {
+                if let Some(l) = active_layer {
+                    intents.push(EditorUiIntent::Command(EditorCommand::ReorderLayer {
+                        layer_id: l.id,
+                        new_index: 0,
+                    }));
+                }
+            }
             "del-layer" => {
                 if let Some(l) = active_layer {
                     intents.push(EditorUiIntent::Command(EditorCommand::DeleteLayer {
@@ -1137,6 +1501,7 @@ fn render_desktop_menu(
                     }));
                 }
             }
+            "toggle-fullscreen" => intents.push(EditorUiIntent::ToggleFullscreen),
             "zoom-in" => intents.push(EditorUiIntent::ZoomIn),
             "zoom-out" => intents.push(EditorUiIntent::ZoomOut),
             "zoom-fit" => intents.push(EditorUiIntent::ZoomFit),

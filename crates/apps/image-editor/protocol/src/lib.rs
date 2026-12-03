@@ -382,6 +382,14 @@ pub enum EditorCommand {
         width: u32,
         height: u32,
     },
+    /// Duplicates an open document (or the active document if `doc_id` is `None`) using CoW
+    /// tile sharing (0 new pixel bytes allocated until edited).
+    DuplicateDocument {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        doc_id: Option<DocumentId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+    },
     CloseDocument {
         doc_id: DocumentId,
     },
@@ -561,6 +569,7 @@ impl ProtocolCommand for EditorCommand {
     fn command_name(&self) -> &'static str {
         match self {
             Self::NewDocument { .. } => "new_document",
+            Self::DuplicateDocument { .. } => "duplicate_document",
             Self::CloseDocument { .. } => "close_document",
             Self::SelectDocument { .. } => "select_document",
             Self::OpenFile { .. } => "open_file",

@@ -611,6 +611,84 @@ impl EditorCore {
                 self.state.active_doc_id = Some(doc_id);
                 self.ok_response(&env)
             }
+            EditorCommand::DuplicateDocument { doc_id, title } => {
+                let target_id = doc_id.or(self.state.active_doc_id);
+                let Some(src_id) = target_id else {
+                    return self.err_response(&env, "no_active_document", "no active document");
+                };
+                let cloned_info = self.doc_store.read().ok().and_then(|store| {
+                    let src = store.get(src_id)?;
+                    let active_idx = src
+                        .active_layer_id
+                        .and_then(|aid| src.layers.iter().position(|l| l.meta.id == aid));
+                    Some((
+                        src.title.clone(),
+                        src.canvas_width,
+                        src.canvas_height,
+                        src.background,
+                        src.background_visible,
+                        src.guides.clone(),
+                        src.layers.clone(),
+                        active_idx,
+                    ))
+                });
+                let Some((
+                    src_title,
+                    width,
+                    height,
+                    background,
+                    background_visible,
+                    src_guides,
+                    mut layers,
+                    active_idx,
+                )) = cloned_info
+                else {
+                    return self.err_response(&env, "document_not_found", "document not found");
+                };
+                for layer in &mut layers {
+                    layer.meta.id = self.alloc_layer_id();
+                }
+                let guides: Vec<Guide> = src_guides
+                    .into_iter()
+                    .map(|g| Guide {
+                        id: self.alloc_guide_id(),
+                        orientation: g.orientation,
+                        position_px: g.position_px,
+                    })
+                    .collect();
+                let new_title = title
+                    .map(|t| t.trim().to_owned())
+                    .filter(|t| !t.is_empty())
+                    .unwrap_or_else(|| format!("{src_title} copy"));
+                let new_doc_id = self.alloc_doc_id();
+                let (max_steps, max_bytes) = self.undo_budgets();
+                let mut doc = EditorDocument::new(
+                    new_doc_id,
+                    new_title,
+                    None,
+                    width,
+                    height,
+                    layers,
+                    "Duplicate Document",
+                    max_steps,
+                    max_bytes,
+                );
+                doc.background = background;
+                doc.background_visible = background_visible;
+                doc.guides = guides;
+                doc.saved_revision = None;
+                if let Some(idx) = active_idx
+                    && let Some(l) = doc.layers.get(idx)
+                {
+                    doc.active_layer_id = Some(l.meta.id);
+                    doc.selected_layer_ids = vec![l.meta.id];
+                }
+                if let Ok(mut store) = self.doc_store.write() {
+                    store.documents.push(doc);
+                }
+                self.state.active_doc_id = Some(new_doc_id);
+                self.ok_response(&env)
+            }
             EditorCommand::CloseDocument { doc_id } => {
                 let close_res = self.doc_store.write().ok().and_then(|mut store| {
                     let pos = store.documents.iter().position(|d| d.id == doc_id)?;

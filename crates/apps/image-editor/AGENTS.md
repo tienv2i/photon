@@ -18,7 +18,8 @@ Tuân thủ đồng thời `AGENTS.md` gốc và `.agents/skills/image-editor-en
    - Mọi công cụ chưa triển khai trong Phase 9 phải `disabled` / đánh dấu rõ chưa hỗ trợ, không tạo fake functionality.
 3. **Config & UI Rules**:
    - `config.json` độc lập tại `~/.config/photon-image-editor[-dev]/config.json` tách biệt với `ui_state.json`.
-   - Tuân thủ toàn bộ 9 Luật Thiết kế Giao diện Dùng Chung trong `AGENTS.md` gốc.
+   - Tuân thủ toàn bộ 14 Luật Thiết kế Giao diện Dùng Chung trong `AGENTS.md` gốc.
+   - **Menu Completeness (Chuẩn Photoshop)**: Mọi chức năng/lệnh đã triển khai trong Photon Editor (quản lý tài liệu, clipboard, thao tác ảnh/canvas, layer, vùng nhìn, lưới, guideline, snap, panel…) bắt buộc phải có mục tương ứng trong hệ thống menu top bar theo cấu trúc chuẩn Photoshop (`File`, `Edit`, `Image`, `Layer`, `View`, `Window`, `Help`) kèm phím tắt đồng bộ. Không để tính năng bị ẩn chỉ có ở nút phụ hoặc phím tắt mà thiếu trên thanh menu.
 4. **Spacing & Border Model — Seamless IDE Dock (bắt buộc cho Editor)**:
    - **Nguồn chuẩn**: primitive/style do L2 sở hữu (`photon-framework/crates/components/AGENTS.md`); mục này chỉ ghi phần áp dụng cho Editor. Không copy paint code sang L3.
    - **Docked = Seamless**: panel right dock tile sát nhau, **`0` gutter**, không border/radius/shadow ngoài, nền `bg_surface` liên tục; chỉ còn **1 hairline `1pt` dùng chung** giữa hai panel. Floating panel **luôn** quay lại `Card` chrome.

@@ -1,16 +1,27 @@
 //! Multi-document tab bar for the Editor. Context-sensitive Tool Options now lives in the
 //! right sidebar (tabbed together with History) — see `components/right_panels.rs`.
 
-use comp_egui_kit::{DesignTokens, Icon, active_palette, paint_icon, toolbar_icon_button};
+use comp_egui_kit::{
+    DesignTokens, Icon, PopupMenuEntry, PopupMenuItem, PopupMenuOptions, active_palette,
+    paint_icon, popup_menu_with_options, toolbar_icon_button,
+};
 use comp_egui_viewport::SemanticCollector;
-use editor_protocol::{EditorCommand, EditorState};
+use editor_protocol::{DocumentId, EditorCommand, EditorState};
 use egui::{CornerRadius, Frame, Margin, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 
 use super::{EditorUiIntent, TOOLBAR_BTN_SIZE, push_semantic};
 
+#[derive(Debug, Clone, Default)]
+pub struct DocTabsMenuState {
+    pub open: bool,
+    pub doc_id: Option<DocumentId>,
+    pub anchor: Pos2,
+}
+
 pub fn render_doc_tabs(
     ui: &mut Ui,
     state: &EditorState,
+    tab_menu: &mut DocTabsMenuState,
     semantics: &mut SemanticCollector,
 ) -> Vec<EditorUiIntent> {
     let mut intents = Vec::new();
@@ -77,6 +88,19 @@ pub fn render_doc_tabs(
                                         EditorCommand::SelectDocument { doc_id: doc.id },
                                     ));
                                 }
+                                if lbl.middle_clicked() {
+                                    intents.push(EditorUiIntent::RequestCloseDocument {
+                                        doc_id: doc.id,
+                                    });
+                                }
+                                if lbl.secondary_clicked() {
+                                    tab_menu.open = true;
+                                    tab_menu.doc_id = Some(doc.id);
+                                    tab_menu.anchor = lbl
+                                        .interact_pointer_pos()
+                                        .or_else(|| ui.input(|i| i.pointer.hover_pos()))
+                                        .unwrap_or_else(|| lbl.rect.left_bottom());
+                                }
                                 let (close_rect, close_resp) =
                                     ui.allocate_exact_size(Vec2::splat(14.0), Sense::click());
                                 let close_col = if close_resp.hovered() {
@@ -85,10 +109,13 @@ pub fn render_doc_tabs(
                                     pal.text_muted
                                 };
                                 paint_icon(ui.painter(), close_rect, Icon::Close, close_col);
-                                if close_resp.on_hover_text("Close document").clicked() {
-                                    intents.push(EditorUiIntent::Command(
-                                        EditorCommand::CloseDocument { doc_id: doc.id },
-                                    ));
+                                if close_resp
+                                    .on_hover_text("Close document (Ctrl+W)")
+                                    .clicked()
+                                {
+                                    intents.push(EditorUiIntent::RequestCloseDocument {
+                                        doc_id: doc.id,
+                                    });
                                 }
                             });
                         });
@@ -171,6 +198,175 @@ pub fn render_doc_tabs(
         );
     } else {
         ui.painter().hline(r.x_range(), bot_y, border_stroke);
+    }
+
+    if tab_menu.open
+        && let Some(target_id) = tab_menu.doc_id
+        && let Some(doc) = state.documents.iter().find(|d| d.id == target_id)
+    {
+        let has_path = doc.save_path.as_deref().or(doc.path.as_deref()).is_some();
+        let has_others = state.documents.len() > 1;
+        let entries = vec![
+            PopupMenuEntry::Item(PopupMenuItem {
+                id: "tab-dup",
+                label: "Duplicate Image",
+                shortcut: "",
+                icon: Some(Icon::Duplicate),
+                enabled: true,
+                active: false,
+                danger: false,
+            }),
+            PopupMenuEntry::Separator,
+            PopupMenuEntry::Item(PopupMenuItem {
+                id: "tab-save",
+                label: "Save",
+                shortcut: "Ctrl+S",
+                icon: Some(Icon::Save),
+                enabled: true,
+                active: false,
+                danger: false,
+            }),
+            PopupMenuEntry::Item(PopupMenuItem {
+                id: "tab-save-as",
+                label: "Save As…",
+                shortcut: "Ctrl+Shift+S",
+                icon: Some(Icon::Save),
+                enabled: true,
+                active: false,
+                danger: false,
+            }),
+            PopupMenuEntry::Item(PopupMenuItem {
+                id: "tab-export",
+                label: "Export…",
+                shortcut: "Ctrl+Shift+E",
+                icon: Some(Icon::Export),
+                enabled: true,
+                active: false,
+                danger: false,
+            }),
+            PopupMenuEntry::Separator,
+            PopupMenuEntry::Item(PopupMenuItem {
+                id: "tab-open-viewer",
+                label: "Open in Image Viewer",
+                shortcut: "",
+                icon: Some(Icon::Viewer),
+                enabled: has_path,
+                active: false,
+                danger: false,
+            }),
+            PopupMenuEntry::Item(PopupMenuItem {
+                id: "tab-reveal-manager",
+                label: "Reveal in File Manager",
+                shortcut: "",
+                icon: Some(Icon::FolderOpen),
+                enabled: has_path,
+                active: false,
+                danger: false,
+            }),
+            PopupMenuEntry::Separator,
+            PopupMenuEntry::Item(PopupMenuItem {
+                id: "tab-close",
+                label: "Close",
+                shortcut: "Ctrl+W",
+                icon: Some(Icon::Close),
+                enabled: true,
+                active: false,
+                danger: false,
+            }),
+            PopupMenuEntry::Item(PopupMenuItem {
+                id: "tab-close-others",
+                label: "Close Others",
+                shortcut: "",
+                icon: Some(Icon::Close),
+                enabled: has_others,
+                active: false,
+                danger: false,
+            }),
+            PopupMenuEntry::Item(PopupMenuItem {
+                id: "tab-close-all",
+                label: "Close All",
+                shortcut: "Ctrl+Alt+W",
+                icon: Some(Icon::Close),
+                enabled: true,
+                active: false,
+                danger: true,
+            }),
+        ];
+        let out = popup_menu_with_options(
+            ui.ctx(),
+            "editor_doc_tab_context_menu",
+            tab_menu.anchor,
+            &entries,
+            &mut tab_menu.open,
+            PopupMenuOptions {
+                trigger_rect: None,
+                trailing_check: false,
+                stay_open_ids: &[],
+            },
+        );
+        if let Some(id) = out.clicked_id.as_deref() {
+            match id {
+                "tab-dup" => {
+                    intents.push(EditorUiIntent::DuplicateDocumentRequested {
+                        doc_id: Some(target_id),
+                    });
+                }
+                "tab-save" => {
+                    if state.active_doc_id != Some(target_id) {
+                        intents.push(EditorUiIntent::Command(EditorCommand::SelectDocument {
+                            doc_id: target_id,
+                        }));
+                    }
+                    intents.push(EditorUiIntent::SaveDialog);
+                }
+                "tab-save-as" => {
+                    if state.active_doc_id != Some(target_id) {
+                        intents.push(EditorUiIntent::Command(EditorCommand::SelectDocument {
+                            doc_id: target_id,
+                        }));
+                    }
+                    intents.push(EditorUiIntent::SaveAsDialog);
+                }
+                "tab-export" => {
+                    if state.active_doc_id != Some(target_id) {
+                        intents.push(EditorUiIntent::Command(EditorCommand::SelectDocument {
+                            doc_id: target_id,
+                        }));
+                    }
+                    intents.push(EditorUiIntent::ExportDialog);
+                }
+                "tab-open-viewer" => {
+                    if state.active_doc_id != Some(target_id) {
+                        intents.push(EditorUiIntent::Command(EditorCommand::SelectDocument {
+                            doc_id: target_id,
+                        }));
+                    }
+                    intents.push(EditorUiIntent::OpenInViewerRequested);
+                }
+                "tab-reveal-manager" => {
+                    if state.active_doc_id != Some(target_id) {
+                        intents.push(EditorUiIntent::Command(EditorCommand::SelectDocument {
+                            doc_id: target_id,
+                        }));
+                    }
+                    intents.push(EditorUiIntent::RevealInManagerRequested);
+                }
+                "tab-close" => {
+                    intents.push(EditorUiIntent::RequestCloseDocument { doc_id: target_id });
+                }
+                "tab-close-others" => {
+                    intents.push(EditorUiIntent::RequestCloseOtherDocuments {
+                        keep_doc_id: target_id,
+                    });
+                }
+                "tab-close-all" => {
+                    intents.push(EditorUiIntent::RequestCloseAllDocuments);
+                }
+                _ => {}
+            }
+        }
+    } else if tab_menu.open {
+        tab_menu.open = false;
     }
 
     intents

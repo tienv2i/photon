@@ -2711,3 +2711,85 @@ fn fit_layer_to_canvas_and_resize_canvas_support_undo_redo() {
     let d_undone = core.state().active_document().unwrap();
     assert_eq!((d_undone.width, d_undone.height), (200, 100));
 }
+
+#[test]
+fn duplicate_document_cow_shares_tiles_and_preserves_bg_and_guides() {
+    let mut core = EditorCore::new(EditorConfig::default());
+    assert!(
+        core.dispatch_inner(env(
+            "1",
+            EditorCommand::NewDocument {
+                title: Some("Poster".to_owned()),
+                width: 600,
+                height: 400,
+            },
+        ))
+        .ok
+    );
+    let src_id = core.state().active_doc_id.unwrap();
+    {
+        let mut store = core.doc_store().write().unwrap();
+        let doc = store.get_mut(src_id).unwrap();
+        doc.layers[0]
+            .raster_surface_mut()
+            .unwrap()
+            .fill_rect(10, 10, 64, 64, [200, 50, 80, 255]);
+    }
+    assert!(
+        core.dispatch_inner(env(
+            "2",
+            EditorCommand::SetCanvasBackground {
+                color: Some([240, 240, 235]),
+                visible: true,
+            },
+        ))
+        .ok
+    );
+    assert!(
+        core.dispatch_inner(env(
+            "3",
+            EditorCommand::AddGuide {
+                orientation: editor_protocol::GuideOrientation::Vertical,
+                position_px: 300.0,
+            },
+        ))
+        .ok
+    );
+
+    let before_unique = core
+        .doc_store()
+        .read()
+        .unwrap()
+        .compute_ram_metrics()
+        .unique_layer_tiles;
+    assert!(
+        core.dispatch_inner(env(
+            "4",
+            EditorCommand::DuplicateDocument {
+                doc_id: Some(src_id),
+                title: None,
+            },
+        ))
+        .ok
+    );
+    let after_unique = core
+        .doc_store()
+        .read()
+        .unwrap()
+        .compute_ram_metrics()
+        .unique_layer_tiles;
+    assert_eq!(
+        before_unique, after_unique,
+        "CoW duplicate must allocate 0 new tiles"
+    );
+
+    let dup = core.state().active_document().unwrap();
+    assert_ne!(dup.id, src_id);
+    assert_eq!(dup.title, "Poster copy");
+    assert_eq!((dup.width, dup.height), (600, 400));
+    assert_eq!(dup.canvas_background, Some([240, 240, 235]));
+    assert!(dup.canvas_background_visible);
+    assert_eq!(dup.guides.len(), 1);
+    assert_eq!(dup.guides[0].position_px, 300.0);
+    assert!(dup.dirty);
+}

@@ -296,11 +296,9 @@ pub fn render_canvas_stage(
         let empty_out = empty_state(
             ui,
             avail,
-            &EmptyStateSpec::new(Icon::Edit, "No document open")
-                .subtitle("Open an image or project, or create a new canvas")
-                .action("Open Image…", Some(Icon::OpenFile))
-                .shortcut("Ctrl+O")
-                .hint("Press Ctrl+N for a new document or Ctrl+V to paste"),
+            &EmptyStateSpec::new(Icon::Edit, "Photon Editor")
+                .action("Open File…", Some(Icon::OpenFile))
+                .secondary_action("New File…", Some(Icon::NewFile)),
         );
         let mut intents = Vec::new();
         if empty_out.action_rect != Rect::NOTHING {
@@ -308,13 +306,26 @@ pub fn render_canvas_stage(
                 semantics,
                 "btn-empty-open-image",
                 "button",
-                "Open Image",
+                "Open File",
                 empty_out.action_rect,
+                false,
+            );
+        }
+        if empty_out.secondary_action_rect != Rect::NOTHING {
+            push_semantic(
+                semantics,
+                "btn-empty-new-doc",
+                "button",
+                "New File",
+                empty_out.secondary_action_rect,
                 false,
             );
         }
         if empty_out.action_clicked {
             intents.push(EditorUiIntent::OpenFileDialog);
+        }
+        if empty_out.secondary_action_clicked {
+            intents.push(EditorUiIntent::OpenNewDocModal);
         }
         let context_menu_click = if resp.secondary_clicked() {
             resp.interact_pointer_pos()

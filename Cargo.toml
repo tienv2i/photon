@@ -87,7 +87,7 @@ editor-host = { path = "crates/apps/image-editor/host" }
 # Direct third-party dependencies (opt-in per crate across L1/L2/L3)
 arboard = { version = "3.7", default-features = false, features = ["wayland-data-control", "image-data"] }
 clap = { version = "4", features = ["derive", "env"] }
-eframe = { version = "0.37.0", default-features = false, features = ["glow", "wayland", "x11"] }
+eframe = { version = "0.37.0", default-features = false, features = ["clipboard", "glow", "wayland", "x11"] }
 egui = { version = "0.37.0", default-features = false }
 egui_system_font_provider = "0.37.0"
 flate2 = "1"

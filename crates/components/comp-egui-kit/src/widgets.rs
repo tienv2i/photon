@@ -2152,6 +2152,9 @@ pub struct EmptyStateSpec<'a> {
     pub action_icon: Option<Icon>,
     /// Shortcut hint rendered next to the action (`Ctrl+O`), muted.
     pub action_shortcut: Option<&'a str>,
+    /// Optional secondary action button rendered beside the primary action.
+    pub secondary_action_label: Option<&'a str>,
+    pub secondary_action_icon: Option<Icon>,
     /// Optional secondary hint below the action (drag & drop, CLI, formats...).
     pub hint: Option<&'a str>,
 }
@@ -2161,6 +2164,8 @@ impl Default for EmptyStateOutcome {
         Self {
             action_clicked: false,
             action_rect: Rect::NOTHING,
+            secondary_action_clicked: false,
+            secondary_action_rect: Rect::NOTHING,
         }
     }
 }
@@ -2174,6 +2179,8 @@ impl<'a> EmptyStateSpec<'a> {
             action_label: None,
             action_icon: None,
             action_shortcut: None,
+            secondary_action_label: None,
+            secondary_action_icon: None,
             hint: None,
         }
     }
@@ -2186,6 +2193,12 @@ impl<'a> EmptyStateSpec<'a> {
     pub const fn action(mut self, label: &'a str, icon: Option<Icon>) -> Self {
         self.action_label = Some(label);
         self.action_icon = icon;
+        self
+    }
+
+    pub const fn secondary_action(mut self, label: &'a str, icon: Option<Icon>) -> Self {
+        self.secondary_action_label = Some(label);
+        self.secondary_action_icon = icon;
         self
     }
 
@@ -2207,6 +2220,10 @@ pub struct EmptyStateOutcome {
     pub action_clicked: bool,
     /// Exact rect of the action button (`Rect::NOTHING` when there is no action).
     pub action_rect: Rect,
+    /// Optional secondary call-to-action was clicked this frame.
+    pub secondary_action_clicked: bool,
+    /// Exact rect of the secondary action button (`Rect::NOTHING` when absent).
+    pub secondary_action_rect: Rect,
 }
 
 /// Centered "nothing here yet" placeholder: oversized muted glyph, title, muted subtitle, and an
@@ -2276,22 +2293,24 @@ pub fn empty_state(ui: &mut Ui, rect: Rect, spec: &EmptyStateSpec<'_>) -> EmptyS
             if let Some(label) = spec.action_label {
                 ui.add_space(DesignTokens::SPACE_MD);
                 ui.horizontal(|ui| {
-                    // Center the [button] [shortcut] pair as one group.
-                    let btn_w = ui
-                        .painter()
-                        .layout_no_wrap(
-                            label.to_owned(),
-                            FontId::proportional(DesignTokens::TEXT_CONTROL + 0.5),
-                            pal.text_primary,
-                        )
-                        .size()
-                        .x
-                        + 28.0
-                        + if spec.action_icon.is_some() {
-                            22.0
-                        } else {
-                            0.0
-                        };
+                    // Center the [primary] [secondary?] [shortcut?] group as one row.
+                    let measure_btn = |lbl: &str, has_icon: bool| -> f32 {
+                        ui.painter()
+                            .layout_no_wrap(
+                                lbl.to_owned(),
+                                FontId::proportional(DesignTokens::TEXT_CONTROL + 0.5),
+                                pal.text_primary,
+                            )
+                            .size()
+                            .x
+                            + 28.0
+                            + if has_icon { 22.0 } else { 0.0 }
+                    };
+                    let btn_w = measure_btn(label, spec.action_icon.is_some());
+                    let sec_w = spec
+                        .secondary_action_label
+                        .map(|s| measure_btn(s, spec.secondary_action_icon.is_some()))
+                        .unwrap_or(0.0);
                     let chip_w = spec
                         .action_shortcut
                         .map(|s| {
@@ -2306,13 +2325,30 @@ pub fn empty_state(ui: &mut Ui, rect: Rect, spec: &EmptyStateSpec<'_>) -> EmptyS
                                 + 12.0
                         })
                         .unwrap_or(0.0);
-                    let group_w = btn_w + if chip_w > 0.0 { chip_w + 10.0 } else { 0.0 };
+                    let group_w = btn_w
+                        + if sec_w > 0.0 { sec_w + 10.0 } else { 0.0 }
+                        + if chip_w > 0.0 { chip_w + 10.0 } else { 0.0 };
                     ui.add_space((ui.available_width() - group_w).max(0.0) * 0.5);
 
                     let resp = button(ui, label, spec.action_icon, ButtonVariant::Primary, true);
                     outcome.action_rect = resp.rect;
                     if resp.clicked() {
                         outcome.action_clicked = true;
+                    }
+
+                    if let Some(sec_label) = spec.secondary_action_label {
+                        ui.add_space(10.0);
+                        let sec_resp = button(
+                            ui,
+                            sec_label,
+                            spec.secondary_action_icon,
+                            ButtonVariant::Secondary,
+                            true,
+                        );
+                        outcome.secondary_action_rect = sec_resp.rect;
+                        if sec_resp.clicked() {
+                            outcome.secondary_action_clicked = true;
+                        }
                     }
 
                     if let Some(short) = spec.action_shortcut {

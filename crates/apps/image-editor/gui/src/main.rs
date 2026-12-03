@@ -303,6 +303,7 @@ struct EditorEguiApp {
     canvas_size_modal_open: bool,
     canvas_size_width: u32,
     canvas_size_height: u32,
+    ctrl_v_handled_on_press: bool,
     color_picker_open: bool,
     color_picker_target: ColorPickerTarget,
     color_picker_rgb: [u8; 3],
@@ -1160,11 +1161,13 @@ impl EditorEguiApp {
                 intents.push(EditorUiIntent::CutLayerRequested);
             } else if ctrl && shift && !alt && i.key_pressed(Key::V) {
                 // Photoshop: Edit > Paste Special > Paste in Place
+                self.ctrl_v_handled_on_press = true;
                 intents.push(EditorUiIntent::PasteClipboardRequested {
                     at_doc_pos: Some([0, 0]),
                 });
             } else if let Some((w, h, rgba8)) = pasted_image {
                 // Photoshop: Edit > Paste (Ctrl+V with OS image on clipboard)
+                self.ctrl_v_handled_on_press = true;
                 intents.push(EditorUiIntent::PasteImageDirect {
                     width: w,
                     height: h,
@@ -1172,7 +1175,15 @@ impl EditorEguiApp {
                 });
             } else if (ctrl && !shift && !alt && i.key_pressed(Key::V)) || has_paste_evt {
                 // Photoshop: Edit > Paste (Ctrl+V with text/URL/file:/// or internal clipboard)
+                self.ctrl_v_handled_on_press = true;
                 intents.push(EditorUiIntent::PasteClipboardRequested { at_doc_pos: None });
+            } else if i.key_released(Key::V) {
+                if self.ctrl_v_handled_on_press {
+                    self.ctrl_v_handled_on_press = false;
+                } else if ctrl && !shift && !alt {
+                    // Fallback when egui-winit swallowed Ctrl+V key-down without emitting Paste/PasteImage
+                    intents.push(EditorUiIntent::PasteClipboardRequested { at_doc_pos: None });
+                }
             } else if ctrl && !shift && !alt && (i.key_pressed(Key::K) || i.key_pressed(Key::Comma))
             {
                 intents.push(EditorUiIntent::OpenSettingsDialog);
@@ -3905,6 +3916,7 @@ fn main() -> ExitCode {
                 canvas_size_modal_open: false,
                 canvas_size_width: 1920,
                 canvas_size_height: 1080,
+                ctrl_v_handled_on_press: false,
                 color_picker_open: false,
                 color_picker_target: ColorPickerTarget::Foreground,
                 color_picker_rgb: [255, 255, 255],

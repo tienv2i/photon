@@ -10,9 +10,7 @@ use comp_egui_kit::{
     toolbar_separator_sized,
 };
 use comp_egui_viewport::SemanticCollector;
-use editor_protocol::{
-    EditorCommand, EditorQuickActionConfig, EditorQuickActionId, EditorState, GuideOrientation,
-};
+use editor_protocol::{EditorCommand, EditorQuickActionConfig, EditorQuickActionId, EditorState};
 use egui::{Align, Context, Frame, Layout, Margin, Pos2, Rect, Stroke, Ui, Vec2};
 
 use super::{EditorMenuKind, EditorUiIntent, TOOLBAR_BTN_SIZE, push_semantic};
@@ -949,19 +947,19 @@ fn render_desktop_menu(
                 danger: false,
             }),
             PopupMenuEntry::Item(PopupMenuItem {
-                id: "add-h-guide",
-                label: "Add Horizontal Center Guide",
-                shortcut: "",
-                icon: Some(Icon::Guides),
-                enabled: has_doc,
-                active: false,
+                id: "toggle-lock-guides",
+                label: "Lock Guides",
+                shortcut: "Ctrl+Alt+;",
+                icon: Some(Icon::Lock),
+                enabled: true,
+                active: state.guides_locked,
                 danger: false,
             }),
             PopupMenuEntry::Item(PopupMenuItem {
-                id: "add-v-guide",
-                label: "Add Vertical Center Guide",
+                id: "new-guide",
+                label: "New Guide…",
                 shortcut: "",
-                icon: Some(Icon::Guides),
+                icon: Some(Icon::Plus),
                 enabled: has_doc,
                 active: false,
                 danger: false,
@@ -975,13 +973,69 @@ fn render_desktop_menu(
                 active: false,
                 danger: false,
             }),
+            PopupMenuEntry::Separator,
             PopupMenuEntry::Item(PopupMenuItem {
                 id: "toggle-grid",
-                label: "Show Pixel Grid",
+                label: "Show Grid",
                 shortcut: "Ctrl+'",
                 icon: Some(Icon::Grid),
                 enabled: true,
                 active: state.show_grid,
+                danger: false,
+            }),
+            PopupMenuEntry::Item(PopupMenuItem {
+                id: "grid-options",
+                label: "Grid Options…",
+                shortcut: "",
+                icon: Some(Icon::Settings),
+                enabled: true,
+                active: false,
+                danger: false,
+            }),
+            PopupMenuEntry::Separator,
+            PopupMenuEntry::Item(PopupMenuItem {
+                id: "toggle-snap",
+                label: "Snap",
+                shortcut: "Ctrl+Shift+;",
+                icon: Some(Icon::Move),
+                enabled: true,
+                active: state.snap_enabled,
+                danger: false,
+            }),
+            PopupMenuEntry::Item(PopupMenuItem {
+                id: "snap-grid",
+                label: "Snap to Grid",
+                shortcut: "",
+                icon: Some(Icon::Grid),
+                enabled: state.snap_enabled,
+                active: state.snap_enabled && state.snap_to_grid,
+                danger: false,
+            }),
+            PopupMenuEntry::Item(PopupMenuItem {
+                id: "snap-guides",
+                label: "Snap to Guides",
+                shortcut: "",
+                icon: Some(Icon::Guides),
+                enabled: state.snap_enabled,
+                active: state.snap_enabled && state.snap_to_guides,
+                danger: false,
+            }),
+            PopupMenuEntry::Item(PopupMenuItem {
+                id: "snap-canvas",
+                label: "Snap to Canvas & Center",
+                shortcut: "",
+                icon: Some(Icon::FitView),
+                enabled: state.snap_enabled,
+                active: state.snap_enabled && state.snap_to_canvas,
+                danger: false,
+            }),
+            PopupMenuEntry::Item(PopupMenuItem {
+                id: "snap-layers",
+                label: "Snap to Layers",
+                shortcut: "",
+                icon: Some(Icon::Layers),
+                enabled: state.snap_enabled,
+                active: state.snap_enabled && state.snap_to_layers,
                 danger: false,
             }),
         ],
@@ -1089,24 +1143,46 @@ fn render_desktop_menu(
             "zoom-100" => intents.push(EditorUiIntent::ZoomActualSize),
             "toggle-rulers" => intents.push(EditorUiIntent::Command(EditorCommand::ToggleRulers)),
             "toggle-guides" => intents.push(EditorUiIntent::Command(EditorCommand::ToggleGuides)),
-            "add-h-guide" => {
-                if let Some(d) = doc {
-                    intents.push(EditorUiIntent::Command(EditorCommand::AddGuide {
-                        orientation: GuideOrientation::Horizontal,
-                        position_px: d.height as f32 * 0.5,
-                    }));
-                }
+            "toggle-lock-guides" => {
+                intents.push(EditorUiIntent::Command(EditorCommand::ToggleLockGuides))
             }
-            "add-v-guide" => {
-                if let Some(d) = doc {
-                    intents.push(EditorUiIntent::Command(EditorCommand::AddGuide {
-                        orientation: GuideOrientation::Vertical,
-                        position_px: d.width as f32 * 0.5,
-                    }));
-                }
-            }
+            "new-guide" => intents.push(EditorUiIntent::OpenNewGuideModal),
             "clear-guides" => intents.push(EditorUiIntent::Command(EditorCommand::ClearGuides)),
             "toggle-grid" => intents.push(EditorUiIntent::Command(EditorCommand::ToggleGrid)),
+            "grid-options" => intents.push(EditorUiIntent::OpenGridOptionsModal),
+            "toggle-snap" => intents.push(EditorUiIntent::Command(EditorCommand::ToggleSnap)),
+            "snap-grid" => intents.push(EditorUiIntent::Command(EditorCommand::SetSnapOptions {
+                enabled: state.snap_enabled,
+                to_grid: !state.snap_to_grid,
+                to_guides: state.snap_to_guides,
+                to_canvas: state.snap_to_canvas,
+                to_layers: state.snap_to_layers,
+                tolerance_pt: state.snap_tolerance_pt,
+            })),
+            "snap-guides" => intents.push(EditorUiIntent::Command(EditorCommand::SetSnapOptions {
+                enabled: state.snap_enabled,
+                to_grid: state.snap_to_grid,
+                to_guides: !state.snap_to_guides,
+                to_canvas: state.snap_to_canvas,
+                to_layers: state.snap_to_layers,
+                tolerance_pt: state.snap_tolerance_pt,
+            })),
+            "snap-canvas" => intents.push(EditorUiIntent::Command(EditorCommand::SetSnapOptions {
+                enabled: state.snap_enabled,
+                to_grid: state.snap_to_grid,
+                to_guides: state.snap_to_guides,
+                to_canvas: !state.snap_to_canvas,
+                to_layers: state.snap_to_layers,
+                tolerance_pt: state.snap_tolerance_pt,
+            })),
+            "snap-layers" => intents.push(EditorUiIntent::Command(EditorCommand::SetSnapOptions {
+                enabled: state.snap_enabled,
+                to_grid: state.snap_to_grid,
+                to_guides: state.snap_to_guides,
+                to_canvas: state.snap_to_canvas,
+                to_layers: !state.snap_to_layers,
+                tolerance_pt: state.snap_tolerance_pt,
+            })),
             "panel-layers" => prefs.show_layers_panel = !prefs.show_layers_panel,
             "panel-history" => prefs.show_history_panel = !prefs.show_history_panel,
             "reset-layout" => intents.push(EditorUiIntent::ResetPanelLayout),

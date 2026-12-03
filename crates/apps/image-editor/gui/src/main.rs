@@ -19,10 +19,11 @@ use comp_egui_kit::{
     DesignTokens, DialogAction, DialogFooterButton, DialogFooterSpec, DpiController,
     FileFilterSpec, FontManager, Icon, OwnedPopupMenuEntry, PendingActivationTokenSlot,
     PendingDialog, PluginContextMenuEntryView, PluginContextMenuPlacement, PopupMenuEntry,
-    PopupMenuItem, PopupMenuOptions, ScaleState, ThemeController, WindowFocusHelper,
-    apply_anti_aliasing, build_plugin_context_menu_sections, color_picker_dialog,
-    launch_companion_app_with_activation, modal_dialog_with_footer, owned_popup_menu_with_options,
-    paint_drop_overlay, poll_file_drop, render_modal_lock_scrim_with_rect, set_use_svg_icons,
+    PopupMenuItem, PopupMenuOptions, ScaleState, ScrubberSpec, SegmentOption, ThemeController,
+    WindowFocusHelper, apply_anti_aliasing, build_plugin_context_menu_sections,
+    color_picker_dialog, labeled_scrubber, launch_companion_app_with_activation,
+    modal_dialog_with_footer, owned_popup_menu_with_options, paint_drop_overlay, poll_file_drop,
+    render_modal_lock_scrim_with_rect, segmented_control_sized, set_use_svg_icons,
     setting_dimensions_row, setting_row, setting_toggle_row,
 };
 use comp_egui_viewport::{
@@ -45,8 +46,8 @@ use editor_host::{
     resolve_editor_identity, save_editor_config, try_forward_open_to_default_instance,
 };
 use editor_protocol::{
-    DocumentId, EditorCommand, EditorConfig, EditorDiagnostics, EditorState, EditorTool, LayerId,
-    LayerKind,
+    DocumentId, EditorCommand, EditorConfig, EditorDiagnostics, EditorState, EditorTool, GridStyle,
+    GuideOrientation, LayerId, LayerKind,
 };
 use eframe::egui;
 use egui::{Key, PointerButton, Pos2, Rect, TextEdit, Vec2};
@@ -63,7 +64,9 @@ use fw_runtime::CoreHandle;
 use fw_storage::{AppPaths, now_ms, write_bytes_atomically};
 use tokio::sync::{oneshot, watch};
 
-use components::canvas_stage::{CanvasPipelineState, MoveLayerDragState, render_canvas_stage};
+use components::canvas_stage::{
+    CanvasPipelineState, GuideDragState, MoveLayerDragState, render_canvas_stage,
+};
 use components::doc_tabs::render_doc_tabs;
 use components::right_panels::{LayerThumbTextureMap, LayersPanelUiState, render_right_panels};
 use components::settings_dialog::{
@@ -178,6 +181,31 @@ enum PendingUrlFetchTarget {
     ProbeNewDocModal,
 }
 
+#[derive(Debug, Clone)]
+struct GridOptionsDraft {
+    show_grid: bool,
+    spacing_px: u32,
+    subdivisions: u8,
+    style: GridStyle,
+    color: [u8; 3],
+    opacity_pct: u8,
+    snap_tolerance_pt: u8,
+}
+
+impl Default for GridOptionsDraft {
+    fn default() -> Self {
+        Self {
+            show_grid: true,
+            spacing_px: 32,
+            subdivisions: 4,
+            style: GridStyle::Lines,
+            color: [120, 160, 220],
+            opacity_pct: 35,
+            snap_tolerance_pt: 8,
+        }
+    }
+}
+
 struct EditorEguiApp {
     rt_handle: tokio::runtime::Handle,
     core: CoreHandle<editor_core::EditorCore>,
@@ -207,6 +235,7 @@ struct EditorEguiApp {
     layer_drag_reorder: Option<LayerId>,
     opacity_gesture_id: Option<String>,
     move_drag: Option<MoveLayerDragState>,
+    guide_drag: Option<GuideDragState>,
     next_gesture_seq: u64,
     open_file_dialog: PendingDialog<Vec<PathBuf>>,
     import_layer_dialog: PendingDialog<Vec<PathBuf>>,
@@ -248,6 +277,12 @@ struct EditorEguiApp {
     rename_layer_modal_open: bool,
     rename_layer_id: Option<LayerId>,
     rename_layer_input: String,
+    grid_options_modal_open: bool,
+    grid_options_draft: GridOptionsDraft,
+    new_guide_modal_open: bool,
+    new_guide_orientation: GuideOrientation,
+    new_guide_unit_percent: bool,
+    new_guide_position_input: String,
     color_picker_open: bool,
     color_picker_target: ColorPickerTarget,
     color_picker_rgb: [u8; 3],
@@ -465,7 +500,72 @@ impl EditorEguiApp {
                     {
                         self.paste_options = None;
                     }
+                    // Persist workspace grid/guide/snap preferences when changed via menu/shortcuts
+                    let mut save_cfg = false;
+                    match &cmd {
+                        EditorCommand::ToggleLockGuides => {
+                            self.config.workspace.guides_locked = !state.guides_locked;
+                            save_cfg = true;
+                        }
+                        EditorCommand::ToggleSnap => {
+                            self.config.workspace.snap_enabled = !state.snap_enabled;
+                            save_cfg = true;
+                        }
+                        EditorCommand::SetSnapOptions {
+                            enabled,
+                            to_grid,
+                            to_guides,
+                            to_canvas,
+                            to_layers,
+                            tolerance_pt,
+                        } => {
+                            self.config.workspace.snap_enabled = *enabled;
+                            self.config.workspace.snap_to_grid = *to_grid;
+                            self.config.workspace.snap_to_guides = *to_guides;
+                            self.config.workspace.snap_to_canvas = *to_canvas;
+                            self.config.workspace.snap_to_layers = *to_layers;
+                            self.config.workspace.snap_tolerance_pt = (*tolerance_pt).clamp(2, 24);
+                            save_cfg = true;
+                        }
+                        EditorCommand::SetGridOptions {
+                            spacing_px,
+                            subdivisions,
+                            style,
+                            color,
+                            opacity_pct,
+                        } => {
+                            self.config.workspace.grid_spacing_px = (*spacing_px).clamp(4, 512);
+                            self.config.workspace.grid_subdivisions = (*subdivisions).clamp(1, 16);
+                            self.config.workspace.grid_style = *style;
+                            self.config.workspace.grid_color =
+                                format!("#{:02X}{:02X}{:02X}", color[0], color[1], color[2]);
+                            self.config.workspace.grid_opacity_pct = (*opacity_pct).clamp(5, 100);
+                            save_cfg = true;
+                        }
+                        _ => {}
+                    }
+                    if save_cfg {
+                        self.save_config_now();
+                    }
                     self.dispatch_cmd(cmd);
+                }
+                EditorUiIntent::OpenGridOptionsModal => {
+                    self.grid_options_draft = GridOptionsDraft {
+                        show_grid: state.show_grid,
+                        spacing_px: state.grid_spacing_px.clamp(4, 512),
+                        subdivisions: state.grid_subdivisions.clamp(1, 16),
+                        style: state.grid_style,
+                        color: state.grid_color,
+                        opacity_pct: state.grid_opacity_pct.clamp(5, 100),
+                        snap_tolerance_pt: state.snap_tolerance_pt.clamp(2, 24),
+                    };
+                    self.grid_options_modal_open = true;
+                }
+                EditorUiIntent::OpenNewGuideModal => {
+                    self.new_guide_orientation = GuideOrientation::Horizontal;
+                    self.new_guide_unit_percent = true;
+                    self.new_guide_position_input = "50".to_owned();
+                    self.new_guide_modal_open = true;
                 }
                 EditorUiIntent::OpenNewDocModal => {
                     self.new_doc_title.clear();
@@ -824,6 +924,7 @@ impl EditorEguiApp {
                         ColorPickerTarget::NewDocBackground => {
                             self.new_doc_bg.unwrap_or([255, 255, 255])
                         }
+                        ColorPickerTarget::GridColor => self.grid_options_draft.color,
                     };
                     self.color_picker_open = true;
                 }
@@ -1065,6 +1166,10 @@ impl EditorEguiApp {
                 intents.push(EditorUiIntent::Command(EditorCommand::ToggleRulers));
             } else if ctrl && !shift && !alt && i.key_pressed(Key::Semicolon) {
                 intents.push(EditorUiIntent::Command(EditorCommand::ToggleGuides));
+            } else if ctrl && alt && !shift && i.key_pressed(Key::Semicolon) {
+                intents.push(EditorUiIntent::Command(EditorCommand::ToggleLockGuides));
+            } else if ctrl && shift && !alt && i.key_pressed(Key::Semicolon) {
+                intents.push(EditorUiIntent::Command(EditorCommand::ToggleSnap));
             } else if ctrl && !shift && !alt && i.key_pressed(Key::Quote) {
                 intents.push(EditorUiIntent::Command(EditorCommand::ToggleGrid));
             } else if ctrl && !alt && i.key_pressed(Key::Tab) {
@@ -1141,6 +1246,8 @@ impl EditorEguiApp {
         self.prefs.show_settings_dialog
             || self.new_doc_modal_open
             || self.rename_layer_modal_open
+            || self.grid_options_modal_open
+            || self.new_guide_modal_open
             || self.color_picker_open
             || self.flatten_confirm_modal.is_some()
             || self.open_file_dialog.is_open()
@@ -2101,6 +2208,7 @@ impl eframe::App for EditorEguiApp {
                     &mut self.pan,
                     &mut self.fit_requested,
                     &mut self.move_drag,
+                    &mut self.guide_drag,
                     &mut self.next_gesture_seq,
                     &mut semantics,
                 );
@@ -2445,6 +2553,351 @@ impl eframe::App for EditorEguiApp {
             }
         }
 
+        if self.grid_options_modal_open {
+            let mut open = true;
+            let draft_changed = self.grid_options_draft.show_grid != state.show_grid
+                || self.grid_options_draft.spacing_px != state.grid_spacing_px
+                || self.grid_options_draft.subdivisions != state.grid_subdivisions
+                || self.grid_options_draft.style != state.grid_style
+                || self.grid_options_draft.color != state.grid_color
+                || self.grid_options_draft.opacity_pct != state.grid_opacity_pct
+                || self.grid_options_draft.snap_tolerance_pt != state.snap_tolerance_pt;
+            let footer = DialogFooterSpec::restore_ok_cancel_apply(draft_changed);
+            let out =
+                modal_dialog_with_footer(&ctx, "Grid Options", 400.0, &mut open, &footer, |ui| {
+                    setting_toggle_row(ui, "Show Grid", &mut self.grid_options_draft.show_grid, "");
+                    let mut spacing_f = self.grid_options_draft.spacing_px as f32;
+                    labeled_scrubber(
+                        ui,
+                        &mut spacing_f,
+                        &ScrubberSpec {
+                            id_salt: "grid_opt_spacing",
+                            label: "Gridline Every",
+                            min: 4.0,
+                            max: 512.0,
+                            default_value: 32.0,
+                            step: 4.0,
+                            decimals: 0,
+                            suffix: " px",
+                        },
+                    );
+                    self.grid_options_draft.spacing_px = spacing_f.round().clamp(4.0, 512.0) as u32;
+
+                    let mut subdiv_f = f32::from(self.grid_options_draft.subdivisions);
+                    labeled_scrubber(
+                        ui,
+                        &mut subdiv_f,
+                        &ScrubberSpec {
+                            id_salt: "grid_opt_subdiv",
+                            label: "Subdivisions",
+                            min: 1.0,
+                            max: 16.0,
+                            default_value: 4.0,
+                            step: 1.0,
+                            decimals: 0,
+                            suffix: "",
+                        },
+                    );
+                    self.grid_options_draft.subdivisions = subdiv_f.round().clamp(1.0, 16.0) as u8;
+
+                    setting_row(ui, "Style", |ui, ctrl_w| {
+                        let segs = [
+                            SegmentOption {
+                                id: "grid-style-lines",
+                                label: "Lines",
+                                icon: None,
+                                tooltip: "Solid grid lines",
+                            },
+                            SegmentOption {
+                                id: "grid-style-dashed",
+                                label: "Dashed",
+                                icon: None,
+                                tooltip: "Dashed grid lines",
+                            },
+                            SegmentOption {
+                                id: "grid-style-dots",
+                                label: "Dots",
+                                icon: None,
+                                tooltip: "Dots at grid intersections",
+                            },
+                        ];
+                        let sel = GridStyle::ALL
+                            .iter()
+                            .position(|&s| s == self.grid_options_draft.style)
+                            .unwrap_or(0);
+                        let seg_out = segmented_control_sized(
+                            ui,
+                            &segs,
+                            sel,
+                            ctrl_w,
+                            DesignTokens::CONTROL_HEIGHT,
+                        );
+                        if let Some(idx) = seg_out.clicked_index {
+                            self.grid_options_draft.style = GridStyle::ALL[idx];
+                        }
+                    });
+
+                    setting_row(ui, "Color", |ui, ctrl_w| {
+                        let presets: [(&str, [u8; 3]); 6] = [
+                            ("Blue (#78A0DC)", [120, 160, 220]),
+                            ("Cyan (#38BDF8)", [56, 189, 248]),
+                            ("Light Gray (#C8C8D0)", [200, 200, 208]),
+                            ("Dark Gray (#505058)", [80, 80, 88]),
+                            ("White (#FFFFFF)", [255, 255, 255]),
+                            ("Red (#F87171)", [248, 113, 113]),
+                        ];
+                        let cur = self.grid_options_draft.color;
+                        let sel_label = presets
+                            .iter()
+                            .find(|(_, rgb)| *rgb == cur)
+                            .map(|(name, _)| (*name).to_owned())
+                            .unwrap_or_else(|| {
+                                format!("Custom #{:02X}{:02X}{:02X}", cur[0], cur[1], cur[2])
+                            });
+                        egui::ComboBox::from_id_salt("grid_opt_color_cb")
+                            .width(ctrl_w)
+                            .selected_text(sel_label)
+                            .show_ui(ui, |ui| {
+                                for &(name, rgb) in &presets {
+                                    if ui.selectable_label(cur == rgb, name).clicked() {
+                                        self.grid_options_draft.color = rgb;
+                                    }
+                                }
+                                if ui.selectable_label(false, "Custom…").clicked() {
+                                    all_intents.push(EditorUiIntent::OpenColorPicker(
+                                        ColorPickerTarget::GridColor,
+                                    ));
+                                }
+                            });
+                    });
+
+                    let mut opacity_f = f32::from(self.grid_options_draft.opacity_pct);
+                    labeled_scrubber(
+                        ui,
+                        &mut opacity_f,
+                        &ScrubberSpec {
+                            id_salt: "grid_opt_opacity",
+                            label: "Opacity",
+                            min: 5.0,
+                            max: 100.0,
+                            default_value: 35.0,
+                            step: 5.0,
+                            decimals: 0,
+                            suffix: " %",
+                        },
+                    );
+                    self.grid_options_draft.opacity_pct = opacity_f.round().clamp(5.0, 100.0) as u8;
+
+                    let mut snap_tol_f = f32::from(self.grid_options_draft.snap_tolerance_pt);
+                    labeled_scrubber(
+                        ui,
+                        &mut snap_tol_f,
+                        &ScrubberSpec {
+                            id_salt: "grid_opt_snap_tol",
+                            label: "Snap Tolerance",
+                            min: 2.0,
+                            max: 24.0,
+                            default_value: 8.0,
+                            step: 1.0,
+                            decimals: 0,
+                            suffix: " pt",
+                        },
+                    );
+                    self.grid_options_draft.snap_tolerance_pt =
+                        snap_tol_f.round().clamp(2.0, 24.0) as u8;
+                });
+
+            let apply_grid_draft =
+                |draft: &GridOptionsDraft,
+                 state: &EditorState,
+                 intents: &mut Vec<EditorUiIntent>| {
+                    if draft.show_grid != state.show_grid {
+                        intents.push(EditorUiIntent::Command(EditorCommand::ToggleGrid));
+                    }
+                    intents.push(EditorUiIntent::Command(EditorCommand::SetGridOptions {
+                        spacing_px: draft.spacing_px,
+                        subdivisions: draft.subdivisions,
+                        style: draft.style,
+                        color: draft.color,
+                        opacity_pct: draft.opacity_pct,
+                    }));
+                    if draft.snap_tolerance_pt != state.snap_tolerance_pt {
+                        intents.push(EditorUiIntent::Command(EditorCommand::SetSnapOptions {
+                            enabled: state.snap_enabled,
+                            to_grid: state.snap_to_grid,
+                            to_guides: state.snap_to_guides,
+                            to_canvas: state.snap_to_canvas,
+                            to_layers: state.snap_to_layers,
+                            tolerance_pt: draft.snap_tolerance_pt,
+                        }));
+                    }
+                };
+
+            match out.as_ref().and_then(|o| o.action) {
+                Some(DialogAction::RestoreDefault) => {
+                    self.grid_options_draft = GridOptionsDraft::default();
+                }
+                Some(DialogAction::Apply) => {
+                    apply_grid_draft(&self.grid_options_draft, &state, &mut all_intents);
+                }
+                Some(DialogAction::Ok) => {
+                    apply_grid_draft(&self.grid_options_draft, &state, &mut all_intents);
+                    self.grid_options_modal_open = false;
+                }
+                Some(DialogAction::Cancel) => {
+                    self.grid_options_modal_open = false;
+                }
+                _ if !open => {
+                    self.grid_options_modal_open = false;
+                }
+                _ => {}
+            }
+        }
+
+        if self.new_guide_modal_open {
+            let mut open = true;
+            let mut enter_confirm = false;
+            let parsed_val = self.new_guide_position_input.trim().parse::<f32>().ok();
+            let can_confirm = parsed_val.is_some() && state.active_document().is_some();
+            let footer = DialogFooterSpec::custom(
+                Vec::new(),
+                vec![
+                    DialogFooterButton::new(DialogAction::Ok, "Add Guide", ButtonVariant::Primary)
+                        .with_enabled(can_confirm),
+                    DialogFooterButton::new(
+                        DialogAction::Cancel,
+                        "Cancel",
+                        ButtonVariant::Secondary,
+                    ),
+                ],
+            );
+            let out =
+                modal_dialog_with_footer(&ctx, "New Guide", 360.0, &mut open, &footer, |ui| {
+                    setting_row(ui, "Orientation", |ui, ctrl_w| {
+                        let segs = [
+                            SegmentOption {
+                                id: "guide-orient-h",
+                                label: "Horizontal",
+                                icon: None,
+                                tooltip: "Horizontal guide (Y position)",
+                            },
+                            SegmentOption {
+                                id: "guide-orient-v",
+                                label: "Vertical",
+                                icon: None,
+                                tooltip: "Vertical guide (X position)",
+                            },
+                        ];
+                        let sel = match self.new_guide_orientation {
+                            GuideOrientation::Horizontal => 0,
+                            GuideOrientation::Vertical => 1,
+                        };
+                        let seg_out = segmented_control_sized(
+                            ui,
+                            &segs,
+                            sel,
+                            ctrl_w,
+                            DesignTokens::CONTROL_HEIGHT,
+                        );
+                        if let Some(idx) = seg_out.clicked_index {
+                            self.new_guide_orientation = if idx == 0 {
+                                GuideOrientation::Horizontal
+                            } else {
+                                GuideOrientation::Vertical
+                            };
+                        }
+                    });
+                    setting_row(ui, "Unit", |ui, ctrl_w| {
+                        let segs = [
+                            SegmentOption {
+                                id: "guide-unit-pct",
+                                label: "Percent (%)",
+                                icon: None,
+                                tooltip: "Percentage of canvas width/height",
+                            },
+                            SegmentOption {
+                                id: "guide-unit-px",
+                                label: "Pixels (px)",
+                                icon: None,
+                                tooltip: "Exact document pixel coordinate",
+                            },
+                        ];
+                        let sel = if self.new_guide_unit_percent { 0 } else { 1 };
+                        let seg_out = segmented_control_sized(
+                            ui,
+                            &segs,
+                            sel,
+                            ctrl_w,
+                            DesignTokens::CONTROL_HEIGHT,
+                        );
+                        if let Some(idx) = seg_out.clicked_index {
+                            let new_is_pct = idx == 0;
+                            if new_is_pct != self.new_guide_unit_percent {
+                                if let Some(doc) = state.active_document()
+                                    && let Ok(v) =
+                                        self.new_guide_position_input.trim().parse::<f32>()
+                                {
+                                    let dim = match self.new_guide_orientation {
+                                        GuideOrientation::Horizontal => doc.height as f32,
+                                        GuideOrientation::Vertical => doc.width as f32,
+                                    };
+                                    if dim > 0.0 {
+                                        let converted = if new_is_pct {
+                                            (v / dim) * 100.0
+                                        } else {
+                                            (v / 100.0) * dim
+                                        };
+                                        self.new_guide_position_input = format!("{converted:.0}");
+                                    }
+                                }
+                                self.new_guide_unit_percent = new_is_pct;
+                            }
+                        }
+                    });
+                    setting_row(ui, "Position", |ui, ctrl_w| {
+                        let ed = ui.add_sized(
+                            Vec2::new(ctrl_w, DesignTokens::CONTROL_HEIGHT),
+                            TextEdit::singleline(&mut self.new_guide_position_input).hint_text(
+                                if self.new_guide_unit_percent {
+                                    "50"
+                                } else {
+                                    "960"
+                                },
+                            ),
+                        );
+                        if ed.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                            enter_confirm = true;
+                        }
+                    });
+                });
+
+            let act = out.as_ref().and_then(|o| o.action);
+            if (enter_confirm || act == Some(DialogAction::Ok))
+                && let Some(val) = parsed_val
+                && let Some(doc) = state.active_document()
+            {
+                let pos_px = if self.new_guide_unit_percent {
+                    let dim = match self.new_guide_orientation {
+                        GuideOrientation::Horizontal => doc.height as f32,
+                        GuideOrientation::Vertical => doc.width as f32,
+                    };
+                    (val / 100.0) * dim
+                } else {
+                    val
+                };
+                if !state.show_guides {
+                    all_intents.push(EditorUiIntent::Command(EditorCommand::ToggleGuides));
+                }
+                all_intents.push(EditorUiIntent::Command(EditorCommand::AddGuide {
+                    orientation: self.new_guide_orientation,
+                    position_px: pos_px,
+                }));
+                self.new_guide_modal_open = false;
+            } else if act == Some(DialogAction::Cancel) || !open {
+                self.new_guide_modal_open = false;
+            }
+        }
+
         if self.color_picker_open {
             let cp_out = color_picker_dialog(
                 &ctx,
@@ -2479,6 +2932,9 @@ impl eframe::App for EditorEguiApp {
                     }
                     ColorPickerTarget::NewDocBackground => {
                         self.new_doc_bg = Some([r, g, b]);
+                    }
+                    ColorPickerTarget::GridColor => {
+                        self.grid_options_draft.color = [r, g, b];
                     }
                 }
             }
@@ -3094,6 +3550,7 @@ fn main() -> ExitCode {
                 layer_drag_reorder: None,
                 opacity_gesture_id: None,
                 move_drag: None,
+                guide_drag: None,
                 next_gesture_seq: 0,
                 open_file_dialog: PendingDialog::new(),
                 import_layer_dialog: PendingDialog::new(),
@@ -3132,6 +3589,12 @@ fn main() -> ExitCode {
                 rename_layer_modal_open: false,
                 rename_layer_id: None,
                 rename_layer_input: String::new(),
+                grid_options_modal_open: false,
+                grid_options_draft: GridOptionsDraft::default(),
+                new_guide_modal_open: false,
+                new_guide_orientation: GuideOrientation::Horizontal,
+                new_guide_unit_percent: true,
+                new_guide_position_input: "50".to_owned(),
                 color_picker_open: false,
                 color_picker_target: ColorPickerTarget::Foreground,
                 color_picker_rgb: [255, 255, 255],

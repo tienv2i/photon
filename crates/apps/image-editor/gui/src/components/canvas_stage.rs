@@ -22,9 +22,11 @@ use editor_core::{
 };
 use editor_protocol::{
     CanvasBackgroundMode, DocumentId, DocumentSummary, EditorCommand, EditorConfig, EditorState,
-    EditorTool, GuideOrientation, LayerId,
+    EditorTool, GridStyle, GuideOrientation, LayerId,
 };
-use egui::{Align2, Color32, FontId, Key, PointerButton, Pos2, Rect, Sense, Stroke, Ui, Vec2};
+use egui::{
+    Align2, Color32, CursorIcon, FontId, Key, PointerButton, Pos2, Rect, Sense, Stroke, Ui, Vec2,
+};
 
 use super::{EditorUiIntent, push_semantic};
 use crate::compositor_worker::{
@@ -32,20 +34,50 @@ use crate::compositor_worker::{
 };
 
 const RULER_THICKNESS: f32 = 20.0;
+const GUIDE_HIT_RADIUS_PT: f32 = 6.0;
 const FRAME_TIME_HISTORY_CAP: usize = 120;
 const MAX_TILE_UPLOADS_PER_FRAME_BURST: usize = 12;
 const MAX_TILE_UPLOAD_BUDGET_MS: f64 = 3.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnapKind {
+    Guide,
+    Grid,
+    CanvasEdge,
+    CanvasCenter,
+    LayerEdge,
+    LayerCenter,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ActiveSnapLine {
+    pub orientation: GuideOrientation,
+    pub position_px: f32,
+    pub kind: SnapKind,
+}
 
 #[derive(Debug, Clone)]
 pub struct MoveLayerDragState {
     pub layer_id: LayerId,
     pub start_offset_x: i32,
     pub start_offset_y: i32,
+    pub base_bounds_px: Option<[i32; 4]>,
     pub accum_dx: f32,
     pub accum_dy: f32,
     pub last_sent_x: i32,
     pub last_sent_y: i32,
     pub gesture_id: String,
+    pub active_snaps: Vec<ActiveSnapLine>,
+}
+
+#[derive(Debug, Clone)]
+pub struct GuideDragState {
+    /// `None` when dragging a brand-new guide out from a ruler; `Some(id)` when moving an existing guide.
+    pub guide_id: Option<u64>,
+    pub orientation: GuideOrientation,
+    pub position_px: f32,
+    pub inside_canvas: bool,
+    pub active_snap: Option<ActiveSnapLine>,
 }
 
 pub struct CanvasInteractionOutput {
@@ -223,6 +255,7 @@ pub fn render_canvas_stage(
     pan: &mut Vec2,
     fit_requested: &mut bool,
     move_drag: &mut Option<MoveLayerDragState>,
+    guide_drag: &mut Option<GuideDragState>,
     next_gesture_seq: &mut u64,
     semantics: &mut SemanticCollector,
 ) -> CanvasInteractionOutput {
@@ -310,9 +343,10 @@ pub fn render_canvas_stage(
     let ppp = ui.ctx().pixels_per_point().clamp(0.5, 4.0);
 
     // Phase 1: Pure Input Routing (never triggers document recomposition on pan/zoom)
-    let intents = handle_canvas_input(
+    let (intents, hovered_guide_id) = handle_canvas_input(
         ui,
         &resp,
+        avail,
         canvas_area,
         state,
         doc,
@@ -320,6 +354,7 @@ pub fn render_canvas_stage(
         pan,
         fit_requested,
         move_drag,
+        guide_drag,
         next_gesture_seq,
         ppp,
     );
@@ -350,6 +385,10 @@ pub fn render_canvas_stage(
     );
 
     // Phase 3: Crisp Overlays via egui::Painter (never passed through image AA/filters)
+    let active_snaps: &[ActiveSnapLine] = move_drag
+        .as_ref()
+        .map(|d| d.active_snaps.as_slice())
+        .unwrap_or(&[]);
     paint_canvas_overlays(
         &painter,
         &stage_painter,
@@ -364,6 +403,9 @@ pub fn render_canvas_stage(
         pal.border,
         pal.text_muted,
         ui.input(|i| i.pointer.hover_pos()),
+        hovered_guide_id,
+        guide_drag.as_ref(),
+        active_snaps,
     );
 
     // Cursor coordinates in document pixels via ViewportTransform::screen_to_image_px
@@ -401,10 +443,264 @@ pub fn render_canvas_stage(
     }
 }
 
+fn hit_test_guide(
+    pos: Pos2,
+    canvas_area: Rect,
+    doc: &DocumentSummary,
+    tf: ViewportTransform,
+) -> Option<(u64, GuideOrientation)> {
+    if !canvas_area.contains(pos) {
+        return None;
+    }
+    let mut best: Option<(f32, u64, GuideOrientation)> = None;
+    for g in &doc.guides {
+        let dist = match g.orientation {
+            GuideOrientation::Vertical => {
+                let sx = tf.image_to_screen_pos(Vec2::new(g.position_px, 0.0)).x;
+                (pos.x - sx).abs()
+            }
+            GuideOrientation::Horizontal => {
+                let sy = tf.image_to_screen_pos(Vec2::new(0.0, g.position_px)).y;
+                (pos.y - sy).abs()
+            }
+        };
+        if dist <= GUIDE_HIT_RADIUS_PT && best.is_none_or(|(bd, _, _)| dist < bd) {
+            best = Some((dist, g.id, g.orientation));
+        }
+    }
+    best.map(|(_, id, orient)| (id, orient))
+}
+
+fn effective_grid_snap_step(state: &EditorState, pt_per_px: f32) -> f32 {
+    let major = state.grid_spacing_px.max(4) as f32;
+    let subdiv = state.grid_subdivisions.max(1) as f32;
+    if subdiv > 1.0 {
+        let minor = major / subdiv;
+        if minor * pt_per_px >= 5.0 {
+            return minor;
+        }
+    }
+    major
+}
+
+fn snap_kind_priority(kind: SnapKind) -> u8 {
+    match kind {
+        SnapKind::Guide => 0,
+        SnapKind::CanvasCenter => 1,
+        SnapKind::CanvasEdge => 2,
+        SnapKind::LayerCenter => 3,
+        SnapKind::LayerEdge => 4,
+        SnapKind::Grid => 5,
+    }
+}
+
+fn collect_axis_targets(
+    state: &EditorState,
+    doc: &DocumentSummary,
+    orientation: GuideOrientation,
+    exclude_layer_id: Option<LayerId>,
+    exclude_guide_id: Option<u64>,
+) -> Vec<(f32, SnapKind)> {
+    let mut targets = Vec::new();
+    if state.snap_to_canvas {
+        let dim = match orientation {
+            GuideOrientation::Vertical => doc.width as f32,
+            GuideOrientation::Horizontal => doc.height as f32,
+        };
+        targets.push((0.0, SnapKind::CanvasEdge));
+        targets.push((dim * 0.5, SnapKind::CanvasCenter));
+        targets.push((dim, SnapKind::CanvasEdge));
+    }
+    if state.snap_to_guides && state.show_guides {
+        for g in &doc.guides {
+            if g.orientation == orientation && Some(g.id) != exclude_guide_id {
+                targets.push((g.position_px, SnapKind::Guide));
+            }
+        }
+    }
+    if state.snap_to_layers {
+        for l in &doc.layers {
+            if Some(l.id) == exclude_layer_id || !l.visible {
+                continue;
+            }
+            if let Some([lx0, ly0, lx1, ly1]) = l.bounds_px {
+                let (a, b) = match orientation {
+                    GuideOrientation::Vertical => (lx0 as f32, lx1 as f32),
+                    GuideOrientation::Horizontal => (ly0 as f32, ly1 as f32),
+                };
+                targets.push((a, SnapKind::LayerEdge));
+                targets.push(((a + b) * 0.5, SnapKind::LayerCenter));
+                targets.push((b, SnapKind::LayerEdge));
+            }
+        }
+    }
+    targets
+}
+
+fn snap_axis_anchors(
+    anchors: &[f32],
+    targets: &[(f32, SnapKind)],
+    grid_step: Option<f32>,
+    tol_px: f32,
+    orientation: GuideOrientation,
+) -> (f32, Option<ActiveSnapLine>) {
+    let mut best: Option<(f32, u8, f32, f32, SnapKind)> = None;
+    let consider = |best: &mut Option<(f32, u8, f32, f32, SnapKind)>,
+                    anchor: f32,
+                    target: f32,
+                    kind: SnapKind| {
+        let delta = target - anchor;
+        let dist = delta.abs();
+        if dist <= tol_px {
+            let prio = snap_kind_priority(kind);
+            let better = match *best {
+                None => true,
+                Some((bd, bp, _, _, _)) => {
+                    dist < bd - 0.05 || ((dist - bd).abs() <= 0.05 && prio < bp)
+                }
+            };
+            if better {
+                *best = Some((dist, prio, delta, target, kind));
+            }
+        }
+    };
+
+    for &a in anchors {
+        for &(t, kind) in targets {
+            consider(&mut best, a, t, kind);
+        }
+        if let Some(step) = grid_step {
+            let g = (a / step).round() * step;
+            consider(&mut best, a, g, SnapKind::Grid);
+        }
+    }
+
+    match best {
+        Some((_, _, delta, pos, kind)) => (
+            delta,
+            Some(ActiveSnapLine {
+                orientation,
+                position_px: pos,
+                kind,
+            }),
+        ),
+        None => (0.0, None),
+    }
+}
+
+/// Computes snapped `(offset_x, offset_y)` and active Smart Guide lines for a layer drag.
+#[allow(clippy::too_many_arguments)]
+fn compute_layer_snap(
+    state: &EditorState,
+    doc: &DocumentSummary,
+    layer_id: LayerId,
+    start_ox: i32,
+    start_oy: i32,
+    base_bounds_px: Option<[i32; 4]>,
+    raw_ox: i32,
+    raw_oy: i32,
+    pt_per_px: f32,
+) -> (i32, i32, Vec<ActiveSnapLine>) {
+    if !state.snap_enabled {
+        return (raw_ox, raw_oy, Vec::new());
+    }
+    let tol_px = (f32::from(state.snap_tolerance_pt.max(2)) / pt_per_px.max(1e-4)).max(1.0);
+    let grid_step = if state.snap_to_grid && state.show_grid {
+        Some(effective_grid_snap_step(state, pt_per_px))
+    } else {
+        None
+    };
+
+    let dx_from_start = raw_ox.saturating_sub(start_ox);
+    let dy_from_start = raw_oy.saturating_sub(start_oy);
+    let (x_anchors, y_anchors): (Vec<f32>, Vec<f32>) =
+        if let Some([bx0, by0, bx1, by1]) = base_bounds_px {
+            let x0 = (bx0.saturating_add(dx_from_start)) as f32;
+            let x1 = (bx1.saturating_add(dx_from_start)) as f32;
+            let y0 = (by0.saturating_add(dy_from_start)) as f32;
+            let y1 = (by1.saturating_add(dy_from_start)) as f32;
+            (vec![x0, (x0 + x1) * 0.5, x1], vec![y0, (y0 + y1) * 0.5, y1])
+        } else {
+            (vec![raw_ox as f32], vec![raw_oy as f32])
+        };
+
+    let x_targets =
+        collect_axis_targets(state, doc, GuideOrientation::Vertical, Some(layer_id), None);
+    let y_targets = collect_axis_targets(
+        state,
+        doc,
+        GuideOrientation::Horizontal,
+        Some(layer_id),
+        None,
+    );
+
+    let (snap_dx, snap_line_x) = snap_axis_anchors(
+        &x_anchors,
+        &x_targets,
+        grid_step,
+        tol_px,
+        GuideOrientation::Vertical,
+    );
+    let (snap_dy, snap_line_y) = snap_axis_anchors(
+        &y_anchors,
+        &y_targets,
+        grid_step,
+        tol_px,
+        GuideOrientation::Horizontal,
+    );
+
+    let mut lines = Vec::new();
+    if let Some(l) = snap_line_x {
+        lines.push(l);
+    }
+    if let Some(l) = snap_line_y {
+        lines.push(l);
+    }
+
+    (
+        raw_ox.saturating_add(snap_dx.round() as i32),
+        raw_oy.saturating_add(snap_dy.round() as i32),
+        lines,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_guide_snap(
+    state: &EditorState,
+    doc: &DocumentSummary,
+    orientation: GuideOrientation,
+    exclude_guide_id: Option<u64>,
+    raw_px: f32,
+    pt_per_px: f32,
+    shift_down: bool,
+    ctrl_down: bool,
+) -> (f32, Option<ActiveSnapLine>) {
+    if shift_down {
+        return ((raw_px / 10.0).round() * 10.0, None);
+    }
+    if !state.snap_enabled || ctrl_down {
+        return (raw_px.round(), None);
+    }
+    let tol_px = (f32::from(state.snap_tolerance_pt.max(2)) / pt_per_px.max(1e-4)).max(1.0);
+    let grid_step = if state.snap_to_grid && state.show_grid {
+        Some(effective_grid_snap_step(state, pt_per_px))
+    } else {
+        None
+    };
+    let targets = collect_axis_targets(state, doc, orientation, None, exclude_guide_id);
+    let (delta, line) = snap_axis_anchors(&[raw_px], &targets, grid_step, tol_px, orientation);
+    if let Some(l) = line {
+        (l.position_px, Some(l))
+    } else {
+        ((raw_px + delta).round(), None)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_canvas_input(
     ui: &Ui,
     resp: &egui::Response,
+    avail: Rect,
     canvas_area: Rect,
     state: &EditorState,
     doc: &DocumentSummary,
@@ -412,9 +708,10 @@ fn handle_canvas_input(
     pan: &mut Vec2,
     fit_requested: &mut bool,
     move_drag: &mut Option<MoveLayerDragState>,
+    guide_drag: &mut Option<GuideDragState>,
     next_gesture_seq: &mut u64,
     ppp: f32,
-) -> Vec<EditorUiIntent> {
+) -> (Vec<EditorUiIntent>, Option<u64>) {
     let mut intents = Vec::new();
 
     if *fit_requested {
@@ -425,6 +722,8 @@ fn handle_canvas_input(
 
     // FPS-independent scroll wheel & pinch cursor-centered zoom
     let space_down = ui.input(|i| i.key_down(Key::Space));
+    let ctrl_down = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
+    let shift_down = ui.input(|i| i.modifiers.shift);
     if resp.hovered() {
         let (raw_scroll_y, pinch_delta) = ui.input(|i| (raw_wheel_scroll_y(i), i.zoom_delta()));
         if let Some(factor) = compute_scroll_zoom_factor(raw_scroll_y, pinch_delta) {
@@ -453,9 +752,159 @@ fn handle_canvas_input(
         ui.memory_mut(|m| m.surrender_focus(focused_id));
     }
 
-    // Move tool interactive layer drag (coalesced into 1 Undo entry via gesture_id)
-    if state.active_tool == EditorTool::Move && !space_down {
+    let tf = editor_viewport_transform(canvas_area, doc.width, doc.height, *zoom, *pan, ppp);
+    let pt_per_px = ((*zoom) / ppp.clamp(0.5, 4.0)).max(1e-4);
+
+    let top_ruler_rect = Rect::from_min_max(
+        Pos2::new(avail.left() + RULER_THICKNESS, avail.top()),
+        Pos2::new(avail.right(), avail.top() + RULER_THICKNESS),
+    );
+    let left_ruler_rect = Rect::from_min_max(
+        Pos2::new(avail.left(), avail.top() + RULER_THICKNESS),
+        Pos2::new(avail.left() + RULER_THICKNESS, avail.bottom()),
+    );
+
+    // Interactive Guide creation (drag from rulers) and repositioning (drag existing guide)
+    if !space_down {
         if resp.drag_started_by(PointerButton::Primary)
+            && let Some(press_pos) = ui
+                .input(|i| i.pointer.press_origin())
+                .or_else(|| resp.interact_pointer_pos())
+        {
+            if state.show_rulers && top_ruler_rect.contains(press_pos) {
+                let img_pt = tf.screen_to_image_px(press_pos);
+                *guide_drag = Some(GuideDragState {
+                    guide_id: None,
+                    orientation: GuideOrientation::Horizontal,
+                    position_px: img_pt.y.round(),
+                    inside_canvas: false,
+                    active_snap: None,
+                });
+            } else if state.show_rulers && left_ruler_rect.contains(press_pos) {
+                let img_pt = tf.screen_to_image_px(press_pos);
+                *guide_drag = Some(GuideDragState {
+                    guide_id: None,
+                    orientation: GuideOrientation::Vertical,
+                    position_px: img_pt.x.round(),
+                    inside_canvas: false,
+                    active_snap: None,
+                });
+            } else if state.show_guides
+                && !state.guides_locked
+                && state.active_tool == EditorTool::Move
+                && let Some((gid, orient)) = hit_test_guide(press_pos, canvas_area, doc, tf)
+            {
+                let cur_pos = doc
+                    .guides
+                    .iter()
+                    .find(|g| g.id == gid)
+                    .map(|g| g.position_px)
+                    .unwrap_or(0.0);
+                *guide_drag = Some(GuideDragState {
+                    guide_id: Some(gid),
+                    orientation: orient,
+                    position_px: cur_pos,
+                    inside_canvas: true,
+                    active_snap: None,
+                });
+            }
+        }
+
+        if let Some(gd) = guide_drag.as_mut() {
+            if let Some(pos) = ui
+                .input(|i| i.pointer.interact_pos())
+                .or_else(|| resp.interact_pointer_pos())
+            {
+                let img_pt = tf.screen_to_image_px(pos);
+                let (raw_px, inside) = match gd.orientation {
+                    GuideOrientation::Horizontal => (
+                        img_pt.y,
+                        pos.y >= canvas_area.top() && pos.y <= canvas_area.bottom(),
+                    ),
+                    GuideOrientation::Vertical => (
+                        img_pt.x,
+                        pos.x >= canvas_area.left() && pos.x <= canvas_area.right(),
+                    ),
+                };
+                let (snapped_px, snap_line) = compute_guide_snap(
+                    state,
+                    doc,
+                    gd.orientation,
+                    gd.guide_id,
+                    raw_px,
+                    pt_per_px,
+                    shift_down,
+                    ctrl_down,
+                );
+                gd.position_px = snapped_px;
+                gd.inside_canvas = inside;
+                gd.active_snap = if inside { snap_line } else { None };
+            }
+            ui.ctx().set_cursor_icon(match gd.orientation {
+                GuideOrientation::Horizontal => CursorIcon::ResizeVertical,
+                GuideOrientation::Vertical => CursorIcon::ResizeHorizontal,
+            });
+            if resp.drag_stopped_by(PointerButton::Primary)
+                || !ui.input(|i| i.pointer.primary_down())
+            {
+                let finished = guide_drag.take().unwrap();
+                if finished.inside_canvas {
+                    if let Some(gid) = finished.guide_id {
+                        intents.push(EditorUiIntent::Command(EditorCommand::MoveGuide {
+                            guide_id: gid,
+                            position_px: finished.position_px,
+                        }));
+                    } else {
+                        if !state.show_guides {
+                            intents.push(EditorUiIntent::Command(EditorCommand::ToggleGuides));
+                        }
+                        intents.push(EditorUiIntent::Command(EditorCommand::AddGuide {
+                            orientation: finished.orientation,
+                            position_px: finished.position_px,
+                        }));
+                    }
+                } else if let Some(gid) = finished.guide_id {
+                    intents.push(EditorUiIntent::Command(EditorCommand::RemoveGuide {
+                        guide_id: gid,
+                    }));
+                }
+            }
+        }
+    } else if !ui.input(|i| i.pointer.primary_down()) {
+        *guide_drag = None;
+    }
+
+    // Hover feedback for rulers and existing guides when not actively dragging
+    let mut hovered_guide_id = None;
+    if guide_drag.is_none()
+        && move_drag.is_none()
+        && !space_down
+        && let Some(hpos) = ui.input(|i| i.pointer.hover_pos())
+    {
+        if state.show_rulers && top_ruler_rect.contains(hpos) {
+            ui.ctx().set_cursor_icon(CursorIcon::ResizeVertical);
+        } else if state.show_rulers && left_ruler_rect.contains(hpos) {
+            ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+        } else if state.show_guides
+            && !state.guides_locked
+            && state.active_tool == EditorTool::Move
+            && let Some((gid, orient)) = hit_test_guide(hpos, canvas_area, doc, tf)
+        {
+            hovered_guide_id = Some(gid);
+            ui.ctx().set_cursor_icon(match orient {
+                GuideOrientation::Horizontal => CursorIcon::ResizeVertical,
+                GuideOrientation::Vertical => CursorIcon::ResizeHorizontal,
+            });
+        }
+    }
+
+    // Move tool interactive layer drag (coalesced into 1 Undo entry via gesture_id, with snapping)
+    if state.active_tool == EditorTool::Move && !space_down && guide_drag.is_none() {
+        if resp.drag_started_by(PointerButton::Primary)
+            && ui
+                .input(|i| i.pointer.press_origin())
+                .or_else(|| resp.interact_pointer_pos())
+                .is_none_or(|p| canvas_area.contains(p))
             && let Some(aid) = doc.active_layer_id
             && let Some(layer) = doc.layers.iter().find(|l| l.id == aid)
             && !layer.locked
@@ -465,26 +914,43 @@ fn handle_canvas_input(
                 layer_id: layer.id,
                 start_offset_x: layer.offset_x,
                 start_offset_y: layer.offset_y,
+                base_bounds_px: layer.bounds_px,
                 accum_dx: 0.0,
                 accum_dy: 0.0,
                 last_sent_x: layer.offset_x,
                 last_sent_y: layer.offset_y,
                 gesture_id: format!("move-{}", *next_gesture_seq),
+                active_snaps: Vec::new(),
             });
         }
         if resp.dragged_by(PointerButton::Primary)
             && let Some(drag) = move_drag.as_mut()
         {
             let delta = resp.drag_delta();
-            let pt_per_px = ((*zoom) / ppp.clamp(0.5, 4.0)).max(1e-4);
             drag.accum_dx += delta.x / pt_per_px;
             drag.accum_dy += delta.y / pt_per_px;
-            let nx = drag
+            let raw_x = drag
                 .start_offset_x
                 .saturating_add(drag.accum_dx.round() as i32);
-            let ny = drag
+            let raw_y = drag
                 .start_offset_y
                 .saturating_add(drag.accum_dy.round() as i32);
+            let (nx, ny, snaps) = if ctrl_down {
+                (raw_x, raw_y, Vec::new())
+            } else {
+                compute_layer_snap(
+                    state,
+                    doc,
+                    drag.layer_id,
+                    drag.start_offset_x,
+                    drag.start_offset_y,
+                    drag.base_bounds_px,
+                    raw_x,
+                    raw_y,
+                    pt_per_px,
+                )
+            };
+            drag.active_snaps = snaps;
             if nx != drag.last_sent_x || ny != drag.last_sent_y {
                 drag.last_sent_x = nx;
                 drag.last_sent_y = ny;
@@ -512,7 +978,7 @@ fn handle_canvas_input(
         }
     }
 
-    intents
+    (intents, hovered_guide_id)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -902,6 +1368,9 @@ fn paint_canvas_overlays(
     ruler_border: Color32,
     ruler_text: Color32,
     hover_pos: Option<Pos2>,
+    hovered_guide_id: Option<u64>,
+    guide_drag: Option<&GuideDragState>,
+    active_snaps: &[ActiveSnapLine],
 ) {
     let doc_rect = tf.image_rect;
     let zoom = tf.effective_scale;
@@ -948,48 +1417,28 @@ fn paint_canvas_overlays(
         );
     }
 
-    // Pixel / Document Grid overlay
+    // Configurable Document Grid overlay (major + subdivisions + Lines / Dashed / Dots)
     if state.show_grid {
-        let step_px = state.grid_spacing_px.max(4) as f32;
-        let step_pt = step_px * zoom;
-        if step_pt >= 6.0 {
-            let grid_col = Color32::from_rgba_unmultiplied(120, 160, 220, 64);
-            let grid_stroke = Stroke::new(1.0, grid_col);
-            let mut x_px = step_px;
-            while x_px < doc.width as f32 {
-                let sx = tf.image_to_screen_pos(Vec2::new(x_px, 0.0)).x;
-                if sx >= canvas_area.left() && sx <= canvas_area.right() {
-                    stage_painter.line_segment(
-                        [
-                            Pos2::new(sx, doc_rect.top()),
-                            Pos2::new(sx, doc_rect.bottom()),
-                        ],
-                        grid_stroke,
-                    );
-                }
-                x_px += step_px;
-            }
-            let mut y_px = step_px;
-            while y_px < doc.height as f32 {
-                let sy = tf.image_to_screen_pos(Vec2::new(0.0, y_px)).y;
-                if sy >= canvas_area.top() && sy <= canvas_area.bottom() {
-                    stage_painter.line_segment(
-                        [
-                            Pos2::new(doc_rect.left(), sy),
-                            Pos2::new(doc_rect.right(), sy),
-                        ],
-                        grid_stroke,
-                    );
-                }
-                y_px += step_px;
-            }
-        }
+        paint_grid_overlay(stage_painter, canvas_area, doc, tf, state);
     }
 
-    // Guides overlay
+    // Guides overlay (with hover highlight and live drag preview)
     if state.show_guides {
-        let guide_stroke = Stroke::new(1.0, Color32::from_rgb(56, 189, 248));
+        let base_guide_col = Color32::from_rgb(56, 189, 248);
+        let hover_guide_col = Color32::from_rgb(125, 224, 255);
         for g in &doc.guides {
+            if guide_drag.and_then(|d| d.guide_id) == Some(g.id) {
+                continue;
+            }
+            let is_hovered = hovered_guide_id == Some(g.id);
+            let stroke = Stroke::new(
+                if is_hovered { 1.5 } else { 1.0 },
+                if is_hovered {
+                    hover_guide_col
+                } else {
+                    base_guide_col
+                },
+            );
             match g.orientation {
                 GuideOrientation::Vertical => {
                     let sx = tf.image_to_screen_pos(Vec2::new(g.position_px, 0.0)).x;
@@ -999,7 +1448,7 @@ fn paint_canvas_overlays(
                                 Pos2::new(sx, canvas_area.top()),
                                 Pos2::new(sx, canvas_area.bottom()),
                             ],
-                            guide_stroke,
+                            stroke,
                         );
                     }
                 }
@@ -1011,9 +1460,125 @@ fn paint_canvas_overlays(
                                 Pos2::new(canvas_area.left(), sy),
                                 Pos2::new(canvas_area.right(), sy),
                             ],
-                            guide_stroke,
+                            stroke,
                         );
                     }
+                }
+            }
+        }
+    }
+
+    // Live preview for guide currently being created from ruler or repositioned
+    if let Some(gd) = guide_drag {
+        let preview_col = if gd.inside_canvas {
+            Color32::from_rgb(125, 224, 255)
+        } else {
+            Color32::from_rgb(248, 113, 113)
+        };
+        let stroke = Stroke::new(1.5, preview_col);
+        match gd.orientation {
+            GuideOrientation::Vertical => {
+                let sx = tf.image_to_screen_pos(Vec2::new(gd.position_px, 0.0)).x;
+                stage_painter.line_segment(
+                    [
+                        Pos2::new(sx, canvas_area.top()),
+                        Pos2::new(sx, canvas_area.bottom()),
+                    ],
+                    stroke,
+                );
+            }
+            GuideOrientation::Horizontal => {
+                let sy = tf.image_to_screen_pos(Vec2::new(0.0, gd.position_px)).y;
+                stage_painter.line_segment(
+                    [
+                        Pos2::new(canvas_area.left(), sy),
+                        Pos2::new(canvas_area.right(), sy),
+                    ],
+                    stroke,
+                );
+            }
+        }
+        if let Some(hpos) = hover_pos {
+            let label = if !gd.inside_canvas {
+                if gd.guide_id.is_some() {
+                    "Release to delete".to_owned()
+                } else {
+                    "Drag onto canvas".to_owned()
+                }
+            } else {
+                match gd.orientation {
+                    GuideOrientation::Horizontal => format!("Y: {:.0} px", gd.position_px),
+                    GuideOrientation::Vertical => format!("X: {:.0} px", gd.position_px),
+                }
+            };
+            let badge_pos = Pos2::new(
+                (hpos.x + 12.0).min(canvas_area.right() - 96.0),
+                (hpos.y - 20.0).max(canvas_area.top() + 4.0),
+            );
+            let galley = stage_painter.layout_no_wrap(
+                label,
+                FontId::proportional(DesignTokens::TEXT_CAPTION),
+                Color32::WHITE,
+            );
+            let bg_rect = Rect::from_min_size(badge_pos, galley.size() + Vec2::new(10.0, 4.0));
+            stage_painter.rect_filled(
+                bg_rect,
+                3.0,
+                Color32::from_rgba_unmultiplied(20, 22, 28, 220),
+            );
+            stage_painter.rect_stroke(
+                bg_rect,
+                3.0,
+                Stroke::new(1.0, preview_col),
+                egui::StrokeKind::Inside,
+            );
+            stage_painter.galley(badge_pos + Vec2::new(5.0, 2.0), galley, Color32::WHITE);
+        }
+    }
+
+    // Smart Guide alignment lines during MoveLayer or Guide drag
+    let guide_snap_slice: [ActiveSnapLine; 1];
+    let snap_lines: &[ActiveSnapLine] = if !active_snaps.is_empty() {
+        active_snaps
+    } else if let Some(s) = guide_drag.and_then(|d| d.active_snap) {
+        guide_snap_slice = [s];
+        &guide_snap_slice
+    } else {
+        &[]
+    };
+    for snap in snap_lines {
+        let col = match snap.kind {
+            SnapKind::Guide => Color32::from_rgb(56, 220, 255),
+            SnapKind::Grid => Color32::from_rgba_unmultiplied(120, 180, 255, 200),
+            SnapKind::CanvasEdge
+            | SnapKind::CanvasCenter
+            | SnapKind::LayerEdge
+            | SnapKind::LayerCenter => Color32::from_rgb(255, 64, 168),
+        };
+        let stroke = Stroke::new(1.0, col);
+        match snap.orientation {
+            GuideOrientation::Vertical => {
+                let sx = tf.image_to_screen_pos(Vec2::new(snap.position_px, 0.0)).x;
+                if sx >= canvas_area.left() && sx <= canvas_area.right() {
+                    stage_painter.line_segment(
+                        [
+                            Pos2::new(sx, canvas_area.top()),
+                            Pos2::new(sx, canvas_area.bottom()),
+                        ],
+                        stroke,
+                    );
+                }
+            }
+            GuideOrientation::Horizontal => {
+                let sy = tf.image_to_screen_pos(Vec2::new(0.0, snap.position_px)).y;
+                if sy >= canvas_area.top() && sy <= canvas_area.bottom() {
+                    stage_painter.line_segment(
+                        [
+                            Pos2::new(canvas_area.left(), sy),
+                            Pos2::new(canvas_area.right(), sy),
+                        ],
+                        stroke,
+                    );
                 }
             }
         }
@@ -1032,6 +1597,197 @@ fn paint_canvas_overlays(
             accent,
             hover_pos,
         );
+    }
+}
+
+fn paint_dashed_segment(
+    painter: &egui::Painter,
+    a: Pos2,
+    b: Pos2,
+    dash_pt: f32,
+    gap_pt: f32,
+    stroke: Stroke,
+) {
+    let delta = b - a;
+    let len = delta.length();
+    if len <= 0.5 {
+        return;
+    }
+    let dir = delta / len;
+    let period = (dash_pt + gap_pt).max(2.0);
+    let mut t = 0.0;
+    while t < len {
+        let t1 = (t + dash_pt).min(len);
+        painter.line_segment([a + dir * t, a + dir * t1], stroke);
+        t += period;
+    }
+}
+
+fn paint_grid_overlay(
+    stage_painter: &egui::Painter,
+    canvas_area: Rect,
+    doc: &DocumentSummary,
+    tf: ViewportTransform,
+    state: &EditorState,
+) {
+    let doc_rect = tf.image_rect;
+    let visible_doc = doc_rect.intersect(canvas_area);
+    if !visible_doc.is_positive() {
+        return;
+    }
+
+    let zoom = tf.effective_scale;
+    let major_px = state.grid_spacing_px.max(4) as f32;
+    let major_pt = major_px * zoom;
+    if major_pt < 5.0 {
+        return;
+    }
+
+    let [r, g, b] = state.grid_color;
+    let major_alpha = ((f32::from(state.grid_opacity_pct.clamp(5, 100)) / 100.0) * 255.0)
+        .round()
+        .clamp(12.0, 255.0) as u8;
+    let minor_alpha = ((f32::from(major_alpha)) * 0.45).round().clamp(8.0, 255.0) as u8;
+    let major_col = Color32::from_rgba_unmultiplied(r, g, b, major_alpha);
+    let minor_col = Color32::from_rgba_unmultiplied(r, g, b, minor_alpha);
+    let major_stroke = Stroke::new(1.0, major_col);
+    let minor_stroke = Stroke::new(1.0, minor_col);
+
+    let tl_px = tf.screen_to_image_px(visible_doc.left_top());
+    let br_px = tf.screen_to_image_px(visible_doc.right_bottom());
+    let min_x = tl_px.x.max(0.0);
+    let max_x = br_px.x.min(doc.width as f32);
+    let min_y = tl_px.y.max(0.0);
+    let max_y = br_px.y.min(doc.height as f32);
+
+    let subdiv = state.grid_subdivisions.clamp(1, 16);
+    let minor_px = major_px / f32::from(subdiv);
+    let draw_minor = subdiv > 1 && (minor_px * zoom) >= 5.0;
+
+    match state.grid_style {
+        GridStyle::Dots => {
+            let step_px = if draw_minor { minor_px } else { major_px };
+            let i0 = (min_x / step_px).ceil().max(1.0) as i64;
+            let i1 = (max_x / step_px).floor() as i64;
+            let j0 = (min_y / step_px).ceil().max(1.0) as i64;
+            let j1 = (max_y / step_px).floor() as i64;
+            let count_x = (i1 - i0 + 1).max(0) as u64;
+            let count_y = (j1 - j0 + 1).max(0) as u64;
+            let use_major_only = count_x.saturating_mul(count_y) > 8_000;
+            let eff_step = if use_major_only { major_px } else { step_px };
+            let ix0 = (min_x / eff_step).ceil().max(1.0) as i64;
+            let ix1 = (max_x / eff_step).floor() as i64;
+            let iy0 = (min_y / eff_step).ceil().max(1.0) as i64;
+            let iy1 = (max_y / eff_step).floor() as i64;
+            if ((ix1 - ix0 + 1).max(0) as u64).saturating_mul((iy1 - iy0 + 1).max(0) as u64)
+                <= 10_000
+            {
+                let sub_i64 = i64::from(subdiv);
+                for ix in ix0..=ix1 {
+                    let x_px = ix as f32 * eff_step;
+                    if x_px >= doc.width as f32 {
+                        break;
+                    }
+                    let sx = tf.image_to_screen_pos(Vec2::new(x_px, 0.0)).x;
+                    let is_major_x = use_major_only || !draw_minor || ix % sub_i64 == 0;
+                    for iy in iy0..=iy1 {
+                        let y_px = iy as f32 * eff_step;
+                        if y_px >= doc.height as f32 {
+                            break;
+                        }
+                        let sy = tf.image_to_screen_pos(Vec2::new(0.0, y_px)).y;
+                        let is_major =
+                            is_major_x && (use_major_only || !draw_minor || iy % sub_i64 == 0);
+                        let sz = if is_major { 2.0 } else { 1.2 };
+                        let col = if is_major { major_col } else { minor_col };
+                        stage_painter.rect_filled(
+                            Rect::from_center_size(Pos2::new(sx, sy), Vec2::splat(sz)),
+                            0.0,
+                            col,
+                        );
+                    }
+                }
+            }
+        }
+        GridStyle::Lines | GridStyle::Dashed => {
+            let dashed = state.grid_style == GridStyle::Dashed;
+            // Draw minor subdivision lines first so major lines render crisply on top
+            if draw_minor {
+                let sub_i64 = i64::from(subdiv);
+                let ix0 = (min_x / minor_px).ceil().max(1.0) as i64;
+                let ix1 = (max_x / minor_px).floor() as i64;
+                for ix in ix0..=ix1 {
+                    if ix % sub_i64 == 0 {
+                        continue;
+                    }
+                    let x_px = ix as f32 * minor_px;
+                    if x_px >= doc.width as f32 {
+                        break;
+                    }
+                    let sx = tf.image_to_screen_pos(Vec2::new(x_px, 0.0)).x;
+                    let a = Pos2::new(sx, visible_doc.top());
+                    let b = Pos2::new(sx, visible_doc.bottom());
+                    if dashed {
+                        paint_dashed_segment(stage_painter, a, b, 2.0, 6.0, minor_stroke);
+                    } else {
+                        stage_painter.line_segment([a, b], minor_stroke);
+                    }
+                }
+                let iy0 = (min_y / minor_px).ceil().max(1.0) as i64;
+                let iy1 = (max_y / minor_px).floor() as i64;
+                for iy in iy0..=iy1 {
+                    if iy % sub_i64 == 0 {
+                        continue;
+                    }
+                    let y_px = iy as f32 * minor_px;
+                    if y_px >= doc.height as f32 {
+                        break;
+                    }
+                    let sy = tf.image_to_screen_pos(Vec2::new(0.0, y_px)).y;
+                    let a = Pos2::new(visible_doc.left(), sy);
+                    let b = Pos2::new(visible_doc.right(), sy);
+                    if dashed {
+                        paint_dashed_segment(stage_painter, a, b, 2.0, 6.0, minor_stroke);
+                    } else {
+                        stage_painter.line_segment([a, b], minor_stroke);
+                    }
+                }
+            }
+
+            // Major grid lines
+            let ix0 = (min_x / major_px).ceil().max(1.0) as i64;
+            let ix1 = (max_x / major_px).floor() as i64;
+            for ix in ix0..=ix1 {
+                let x_px = ix as f32 * major_px;
+                if x_px >= doc.width as f32 {
+                    break;
+                }
+                let sx = tf.image_to_screen_pos(Vec2::new(x_px, 0.0)).x;
+                let a = Pos2::new(sx, visible_doc.top());
+                let b = Pos2::new(sx, visible_doc.bottom());
+                if dashed {
+                    paint_dashed_segment(stage_painter, a, b, 4.0, 4.0, major_stroke);
+                } else {
+                    stage_painter.line_segment([a, b], major_stroke);
+                }
+            }
+            let iy0 = (min_y / major_px).ceil().max(1.0) as i64;
+            let iy1 = (max_y / major_px).floor() as i64;
+            for iy in iy0..=iy1 {
+                let y_px = iy as f32 * major_px;
+                if y_px >= doc.height as f32 {
+                    break;
+                }
+                let sy = tf.image_to_screen_pos(Vec2::new(0.0, y_px)).y;
+                let a = Pos2::new(visible_doc.left(), sy);
+                let b = Pos2::new(visible_doc.right(), sy);
+                if dashed {
+                    paint_dashed_segment(stage_painter, a, b, 4.0, 4.0, major_stroke);
+                } else {
+                    stage_painter.line_segment([a, b], major_stroke);
+                }
+            }
+        }
     }
 }
 
@@ -1253,5 +2009,132 @@ mod tests {
         pipeline.evict_closed_documents(&open);
         assert!(pipeline.last_doc_id.is_none());
         assert_eq!(pipeline.gpu_pool.cached_count(), 0);
+    }
+
+    #[test]
+    fn layer_snap_snaps_to_canvas_center_guides_layers_and_grid() {
+        use editor_protocol::{BlendMode, Guide, LayerKind, LayerSummary};
+
+        let make_layer = |id: u64, bounds: [i32; 4]| LayerSummary {
+            id: LayerId(id),
+            name: format!("L{id}"),
+            kind: LayerKind::Raster,
+            visible: true,
+            locked: false,
+            alpha_lock: false,
+            opacity: 1.0,
+            blend_mode: BlendMode::Normal,
+            offset_x: bounds[0],
+            offset_y: bounds[1],
+            has_mask: false,
+            mask_enabled: true,
+            clipped_to_below: false,
+            pixel_tile_count: 1,
+            bounds_px: Some(bounds),
+            thumb_revision: 1,
+        };
+
+        let doc = DocumentSummary {
+            id: DocumentId(1),
+            title: "SnapTest".to_owned(),
+            path: None,
+            save_path: None,
+            width: 1000,
+            height: 800,
+            canvas_background: None,
+            canvas_background_visible: true,
+            dirty: false,
+            active_layer_id: Some(LayerId(1)),
+            selected_layer_ids: vec![LayerId(1)],
+            layers: vec![
+                make_layer(1, [0, 0, 100, 100]),
+                make_layer(2, [200, 300, 340, 460]),
+            ],
+            history: Vec::new(),
+            history_cursor: 0,
+            can_undo: false,
+            can_redo: false,
+            guides: vec![Guide {
+                id: 1,
+                orientation: GuideOrientation::Vertical,
+                position_px: 700.0,
+            }],
+            doc_revision: 1,
+        };
+
+        let mut state = EditorState {
+            show_guides: true,
+            show_grid: false,
+            grid_spacing_px: 64,
+            grid_subdivisions: 2,
+            snap_enabled: true,
+            snap_to_grid: true,
+            snap_to_guides: true,
+            snap_to_canvas: true,
+            snap_to_layers: true,
+            snap_tolerance_pt: 8,
+            ..Default::default()
+        };
+
+        // 1. Center of 100x100 layer near canvas center (500, 400) -> raw offset (447, 353) snaps to (450, 350)
+        let (sx, sy, lines) = compute_layer_snap(
+            &state,
+            &doc,
+            LayerId(1),
+            0,
+            0,
+            Some([0, 0, 100, 100]),
+            447,
+            353,
+            1.0,
+        );
+        assert_eq!((sx, sy), (450, 350));
+        assert!(lines.iter().any(|l| l.kind == SnapKind::CanvasCenter));
+
+        // 2. Right edge of 100px layer near Vertical guide at x=700 -> raw offset 596 (right=696) snaps to 600
+        let (sx2, _, lines2) = compute_layer_snap(
+            &state,
+            &doc,
+            LayerId(1),
+            0,
+            0,
+            Some([0, 0, 100, 100]),
+            596,
+            10,
+            1.0,
+        );
+        assert_eq!(sx2, 600);
+        assert!(lines2.iter().any(|l| l.kind == SnapKind::Guide));
+
+        // 3. Left edge near Layer 2 left edge (x=200) & top near Layer 2 top (y=300)
+        let (sx3, sy3, lines3) = compute_layer_snap(
+            &state,
+            &doc,
+            LayerId(1),
+            0,
+            0,
+            Some([0, 0, 100, 100]),
+            204,
+            297,
+            1.0,
+        );
+        assert_eq!((sx3, sy3), (200, 300));
+        assert!(lines3.iter().any(|l| l.kind == SnapKind::LayerEdge));
+
+        // 4. Grid snap (subdivision step 32 px): raw offset 127 (1px from 128) snaps to 128
+        state.show_grid = true;
+        let (sx4, _, lines4) = compute_layer_snap(
+            &state,
+            &doc,
+            LayerId(1),
+            0,
+            0,
+            Some([0, 0, 100, 100]),
+            127,
+            50,
+            1.0,
+        );
+        assert_eq!(sx4, 128);
+        assert!(lines4.iter().any(|l| l.kind == SnapKind::Grid));
     }
 }

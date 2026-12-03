@@ -214,14 +214,42 @@ struct LoadedLayerStack {
     layers: Vec<Layer>,
 }
 
+fn parse_hex_rgb_or(hex: &str, fallback: [u8; 3]) -> [u8; 3] {
+    let h = hex.trim().strip_prefix('#').unwrap_or(hex.trim());
+    if h.len() != 6 {
+        return fallback;
+    }
+    let Ok(r) = u8::from_str_radix(&h[0..2], 16) else {
+        return fallback;
+    };
+    let Ok(g) = u8::from_str_radix(&h[2..4], 16) else {
+        return fallback;
+    };
+    let Ok(b) = u8::from_str_radix(&h[4..6], 16) else {
+        return fallback;
+    };
+    [r, g, b]
+}
+
 impl EditorCore {
     pub fn with_options(opts: EditorCoreOptions) -> Self {
         let cfg = opts.config.sanitized();
         let state = EditorState {
             show_rulers: cfg.workspace.show_rulers,
             show_guides: cfg.workspace.show_guides,
+            guides_locked: cfg.workspace.guides_locked,
             show_grid: cfg.workspace.show_grid,
             grid_spacing_px: cfg.workspace.grid_spacing_px,
+            grid_subdivisions: cfg.workspace.grid_subdivisions,
+            grid_style: cfg.workspace.grid_style,
+            grid_color: parse_hex_rgb_or(&cfg.workspace.grid_color, [120, 160, 220]),
+            grid_opacity_pct: cfg.workspace.grid_opacity_pct,
+            snap_enabled: cfg.workspace.snap_enabled,
+            snap_to_grid: cfg.workspace.snap_to_grid,
+            snap_to_guides: cfg.workspace.snap_to_guides,
+            snap_to_canvas: cfg.workspace.snap_to_canvas,
+            snap_to_layers: cfg.workspace.snap_to_layers,
+            snap_tolerance_pt: cfg.workspace.snap_tolerance_pt,
             ..Default::default()
         };
         Self {
@@ -866,12 +894,50 @@ impl EditorCore {
                 self.state.show_guides = !self.state.show_guides;
                 self.ok_response(&env)
             }
+            EditorCommand::ToggleLockGuides => {
+                self.state.guides_locked = !self.state.guides_locked;
+                self.ok_response(&env)
+            }
             EditorCommand::ToggleGrid => {
                 self.state.show_grid = !self.state.show_grid;
                 self.ok_response(&env)
             }
             EditorCommand::SetGridSpacing { spacing_px } => {
                 self.state.grid_spacing_px = spacing_px.clamp(4, 512);
+                self.ok_response(&env)
+            }
+            EditorCommand::SetGridOptions {
+                spacing_px,
+                subdivisions,
+                style,
+                color,
+                opacity_pct,
+            } => {
+                self.state.grid_spacing_px = spacing_px.clamp(4, 512);
+                self.state.grid_subdivisions = subdivisions.clamp(1, 16);
+                self.state.grid_style = style;
+                self.state.grid_color = color;
+                self.state.grid_opacity_pct = opacity_pct.clamp(5, 100);
+                self.ok_response(&env)
+            }
+            EditorCommand::ToggleSnap => {
+                self.state.snap_enabled = !self.state.snap_enabled;
+                self.ok_response(&env)
+            }
+            EditorCommand::SetSnapOptions {
+                enabled,
+                to_grid,
+                to_guides,
+                to_canvas,
+                to_layers,
+                tolerance_pt,
+            } => {
+                self.state.snap_enabled = enabled;
+                self.state.snap_to_grid = to_grid;
+                self.state.snap_to_guides = to_guides;
+                self.state.snap_to_canvas = to_canvas;
+                self.state.snap_to_layers = to_layers;
+                self.state.snap_tolerance_pt = tolerance_pt.clamp(2, 24);
                 self.ok_response(&env)
             }
             EditorCommand::AddGuide {
@@ -887,6 +953,24 @@ impl EditorCore {
                     });
                     doc.doc_revision += 1;
                     Ok(())
+                });
+                match res {
+                    Ok(()) => self.ok_response(&env),
+                    Err((c, m)) => self.err_response(&env, c, m),
+                }
+            }
+            EditorCommand::MoveGuide {
+                guide_id,
+                position_px,
+            } => {
+                let res = self.with_active_doc_mut(|doc| {
+                    if let Some(g) = doc.guides.iter_mut().find(|g| g.id == guide_id) {
+                        g.position_px = position_px;
+                        doc.doc_revision += 1;
+                        Ok(())
+                    } else {
+                        Err(("guide_not_found", "guide not found".to_owned()))
+                    }
                 });
                 match res {
                     Ok(()) => self.ok_response(&env),

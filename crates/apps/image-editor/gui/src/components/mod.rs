@@ -42,6 +42,7 @@ pub enum ColorPickerTarget {
     Background,
     CanvasBackground,
     NewDocBackground,
+    GridColor,
 }
 
 #[derive(Debug, Clone)]
@@ -59,6 +60,8 @@ pub struct PasteOptionsState {
 pub enum EditorUiIntent {
     Command(EditorCommand),
     OpenNewDocModal,
+    OpenGridOptionsModal,
+    OpenNewGuideModal,
     OpenFileDialog,
     ImportLayerDialog,
     SaveDialog,

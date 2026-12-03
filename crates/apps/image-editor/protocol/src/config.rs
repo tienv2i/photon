@@ -39,8 +39,45 @@ impl CanvasBackgroundMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum GridStyle {
+    #[default]
+    Lines,
+    Dashed,
+    Dots,
+}
+
+impl GridStyle {
+    pub const ALL: [Self; 3] = [Self::Lines, Self::Dashed, Self::Dots];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Lines => "Lines",
+            Self::Dashed => "Dashed",
+            Self::Dots => "Dots",
+        }
+    }
+}
+
 fn default_true() -> bool {
     true
+}
+
+fn default_grid_subdivisions() -> u8 {
+    4
+}
+
+fn default_grid_color() -> String {
+    "#78A0DC".to_owned()
+}
+
+fn default_grid_opacity_pct() -> u8 {
+    35
+}
+
+fn default_snap_tolerance_pt() -> u8 {
+    8
 }
 
 fn default_canvas_bg_custom() -> String {
@@ -241,8 +278,30 @@ pub struct EditorWorkspaceConfig {
     pub default_doc_height: u32,
     pub show_rulers: bool,
     pub show_guides: bool,
+    #[serde(default)]
+    pub guides_locked: bool,
     pub show_grid: bool,
     pub grid_spacing_px: u32,
+    #[serde(default = "default_grid_subdivisions")]
+    pub grid_subdivisions: u8,
+    #[serde(default)]
+    pub grid_style: GridStyle,
+    #[serde(default = "default_grid_color")]
+    pub grid_color: String,
+    #[serde(default = "default_grid_opacity_pct")]
+    pub grid_opacity_pct: u8,
+    #[serde(default = "default_true")]
+    pub snap_enabled: bool,
+    #[serde(default = "default_true")]
+    pub snap_to_grid: bool,
+    #[serde(default = "default_true")]
+    pub snap_to_guides: bool,
+    #[serde(default = "default_true")]
+    pub snap_to_canvas: bool,
+    #[serde(default = "default_true")]
+    pub snap_to_layers: bool,
+    #[serde(default = "default_snap_tolerance_pt")]
+    pub snap_tolerance_pt: u8,
     #[serde(default)]
     pub startup_sizing: StartupWindowMode,
     pub remember_ui_state: bool,
@@ -260,8 +319,19 @@ impl Default for EditorWorkspaceConfig {
             default_doc_height: 1080,
             show_rulers: true,
             show_guides: true,
+            guides_locked: false,
             show_grid: false,
             grid_spacing_px: 32,
+            grid_subdivisions: default_grid_subdivisions(),
+            grid_style: GridStyle::Lines,
+            grid_color: default_grid_color(),
+            grid_opacity_pct: default_grid_opacity_pct(),
+            snap_enabled: true,
+            snap_to_grid: true,
+            snap_to_guides: true,
+            snap_to_canvas: true,
+            snap_to_layers: true,
+            snap_tolerance_pt: default_snap_tolerance_pt(),
             startup_sizing: StartupWindowMode::LastState,
             remember_ui_state: true,
             backup_on_save: true,
@@ -352,6 +422,10 @@ impl EditorConfig {
         self.workspace.default_doc_width = self.workspace.default_doc_width.clamp(16, 16384);
         self.workspace.default_doc_height = self.workspace.default_doc_height.clamp(16, 16384);
         self.workspace.grid_spacing_px = self.workspace.grid_spacing_px.clamp(4, 512);
+        self.workspace.grid_subdivisions = self.workspace.grid_subdivisions.clamp(1, 16);
+        self.workspace.grid_color = sanitize_hex_color(&self.workspace.grid_color, "#78A0DC");
+        self.workspace.grid_opacity_pct = self.workspace.grid_opacity_pct.clamp(5, 100);
+        self.workspace.snap_tolerance_pt = self.workspace.snap_tolerance_pt.clamp(2, 24);
         self.workspace.min_width_pt = self.workspace.min_width_pt.clamp(640, 2560);
         self.workspace.min_height_pt = self.workspace.min_height_pt.clamp(420, 1600);
         self.workspace.right_sidebar_width = self.workspace.right_sidebar_width.clamp(220, 560);

@@ -15,7 +15,7 @@ pub use config::{
     AppearanceConfig, CanvasBackgroundMode, ConfigAntiAliasingMode, ConfigFontChoice,
     ConfigThemeMode, EDITOR_CONFIG_VERSION, EditorCompanionAppsConfig, EditorConfig,
     EditorPerformanceConfig, EditorQuickActionConfig, EditorQuickActionId, EditorWorkspaceConfig,
-    StartupWindowMode,
+    GridStyle, StartupWindowMode,
 };
 
 pub const EDITOR_APP_SLUG: &str = "photon-image-editor";
@@ -185,6 +185,22 @@ fn default_true() -> bool {
     true
 }
 
+fn default_grid_subdivisions() -> u8 {
+    4
+}
+
+fn default_grid_color_rgb() -> [u8; 3] {
+    [120, 160, 220]
+}
+
+fn default_grid_opacity_pct() -> u8 {
+    35
+}
+
+fn default_snap_tolerance_pt() -> u8 {
+    8
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct DocumentSummary {
     pub id: DocumentId,
@@ -267,8 +283,30 @@ pub struct EditorState {
     pub bg_color: [u8; 4],
     pub show_rulers: bool,
     pub show_guides: bool,
+    #[serde(default)]
+    pub guides_locked: bool,
     pub show_grid: bool,
     pub grid_spacing_px: u32,
+    #[serde(default = "default_grid_subdivisions")]
+    pub grid_subdivisions: u8,
+    #[serde(default)]
+    pub grid_style: GridStyle,
+    #[serde(default = "default_grid_color_rgb")]
+    pub grid_color: [u8; 3],
+    #[serde(default = "default_grid_opacity_pct")]
+    pub grid_opacity_pct: u8,
+    #[serde(default = "default_true")]
+    pub snap_enabled: bool,
+    #[serde(default = "default_true")]
+    pub snap_to_grid: bool,
+    #[serde(default = "default_true")]
+    pub snap_to_guides: bool,
+    #[serde(default = "default_true")]
+    pub snap_to_canvas: bool,
+    #[serde(default = "default_true")]
+    pub snap_to_layers: bool,
+    #[serde(default = "default_snap_tolerance_pt")]
+    pub snap_tolerance_pt: u8,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<ProtocolError>,
     #[serde(default)]
@@ -286,8 +324,19 @@ impl Default for EditorState {
             bg_color: [24, 24, 28, 255],
             show_rulers: true,
             show_guides: true,
+            guides_locked: false,
             show_grid: false,
             grid_spacing_px: 32,
+            grid_subdivisions: default_grid_subdivisions(),
+            grid_style: GridStyle::Lines,
+            grid_color: default_grid_color_rgb(),
+            grid_opacity_pct: default_grid_opacity_pct(),
+            snap_enabled: true,
+            snap_to_grid: true,
+            snap_to_guides: true,
+            snap_to_canvas: true,
+            snap_to_layers: true,
+            snap_tolerance_pt: default_snap_tolerance_pt(),
             last_error: None,
             focus_request_seq: 0,
         }
@@ -376,12 +425,33 @@ pub enum EditorCommand {
     ResetColors,
     ToggleRulers,
     ToggleGuides,
+    ToggleLockGuides,
     ToggleGrid,
     SetGridSpacing {
         spacing_px: u32,
     },
+    SetGridOptions {
+        spacing_px: u32,
+        subdivisions: u8,
+        style: GridStyle,
+        color: [u8; 3],
+        opacity_pct: u8,
+    },
+    ToggleSnap,
+    SetSnapOptions {
+        enabled: bool,
+        to_grid: bool,
+        to_guides: bool,
+        to_canvas: bool,
+        to_layers: bool,
+        tolerance_pt: u8,
+    },
     AddGuide {
         orientation: GuideOrientation,
+        position_px: f32,
+    },
+    MoveGuide {
+        guide_id: u64,
         position_px: f32,
     },
     RemoveGuide {
@@ -505,9 +575,14 @@ impl ProtocolCommand for EditorCommand {
             Self::ResetColors => "reset_colors",
             Self::ToggleRulers => "toggle_rulers",
             Self::ToggleGuides => "toggle_guides",
+            Self::ToggleLockGuides => "toggle_lock_guides",
             Self::ToggleGrid => "toggle_grid",
             Self::SetGridSpacing { .. } => "set_grid_spacing",
+            Self::SetGridOptions { .. } => "set_grid_options",
+            Self::ToggleSnap => "toggle_snap",
+            Self::SetSnapOptions { .. } => "set_snap_options",
             Self::AddGuide { .. } => "add_guide",
+            Self::MoveGuide { .. } => "move_guide",
             Self::RemoveGuide { .. } => "remove_guide",
             Self::ClearGuides => "clear_guides",
             Self::AddEmptyLayer { .. } => "add_empty_layer",

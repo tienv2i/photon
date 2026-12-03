@@ -101,15 +101,29 @@ def main() -> int:
             bad_cli = cli_closure & (
                 FORBIDDEN_GUI_CRATES
                 | FORBIDDEN_IMAGE_CRATES
-                | {"fw-runtime", "comp-egui-viewport"}
+                | {"fw-runtime", "comp-egui-viewport", "rhai"}
                 | all_core_pkgs
                 | all_host_pkgs
                 | all_gui_pkgs
             )
             if bad_cli:
                 errors.append(
-                    f"[L3 CLI] {cli_pkg} pulls forbidden GUI/decoder/actor deps: {sorted(bad_cli)}"
+                    f"[L3 CLI] {cli_pkg} pulls forbidden GUI/decoder/actor/rhai deps: {sorted(bad_cli)}"
                 )
+
+    # 3. L1 unified MCP gateway (`fw-mcp`) must have ZERO GUI, ZERO image decoder, ZERO L2/L3 deps
+    if any(p["name"] == "fw-mcp" for p in ws_pkgs.values()):
+        mcp_closure = cargo_tree_packages("fw-mcp", "normal,build") - {"fw-mcp"}
+        bad_mcp = mcp_closure & (
+            FORBIDDEN_GUI_CRATES
+            | FORBIDDEN_IMAGE_CRATES
+            | {"fw-runtime", "comp-egui-viewport", "comp-egui-kit", "comp-dir-scan", "comp-open"}
+            | set(l3_pkgs)
+        )
+        if bad_mcp:
+            errors.append(
+                f"[L1 MCP] fw-mcp pulls forbidden GUI/decoder/L2/L3 deps: {sorted(bad_mcp)}"
+            )
 
     print("=== Photon Image Suite Dependency Gate Summary ===")
     print(f"L3 app crates ({len(l3_pkgs)}): {', '.join(l3_pkgs)}")

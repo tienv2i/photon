@@ -214,3 +214,14 @@ Lưu trữ chi tiết các giai đoạn trước của dự án.
 - **Kiểm chứng**: `[auto]` — `just check` & `cargo check --locked --workspace --all-targets` PASS.
 
 ---
+
+## Phase 10.5 — Chuẩn hoá tài liệu & Baseline `0.1.7-dev` trên `main` (`0.1.7-dev`)
+
+- **Ngày**: 2026-12-01 · **Nhánh**: `main` @ `9603a72`
+- **Mục tiêu**: Viết lại toàn bộ tài liệu cho khớp **mã nguồn thực tế**, bổ sung tài liệu cấu hình còn thiếu, và đo lại baseline kiểm thử sau khi L1/L2 được đưa về in-repo `path` dependency.
+- **Kết quả chính**:
+  1. **Baseline sạch**: `cargo clean` → `python3 scripts/app.py install-dev all --with-headless` **PASS**; `cargo test --workspace` → **283 passed / 0 failed**.
+  2. **Đính chính kiến trúc & số liệu thực tế**: L1 (`fw-*`, 8 crate) + L2 (`comp-*`, 5 crate) nối qua `path =`; `viewerctl formats` = **21 nhóm / 61 đuôi / 48 MIME**; `ViewerQuickActionId::ALL` = **32 mục**.
+  3. **Tài liệu viết lại / mới**: `README.md`, `README.dev.md`, `docs/{CONFIG,ARCHITECTURE,CLI,COMPONENTS,STATE,HANDOFF,TEST-REPORT}.md`, `docs/plans/technical-debt-and-remaining-work.md`.
+- **Kiểm chứng**: `[auto]` — `check_deps.py` + `clippy -D warnings` + `cargo test --workspace` PASS; phát hiện nợ `cargo fmt` (`T14`, đã xử lý ở đợt sau).
+

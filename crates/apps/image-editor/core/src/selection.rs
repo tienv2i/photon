@@ -219,6 +219,50 @@ impl SelectionMask {
         Self::finish(mask, w, h, None)
     }
 
+    /// Builds a [`SelectionMask`] from the R channel of a `width × height` RGBA8 buffer placed at
+    /// canvas offset `(ox, oy)`, clipped to `[0..canvas_w, 0..canvas_h]`.
+    pub fn from_rgba8_r_at_offset(
+        ox: i32,
+        oy: i32,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+        canvas_w: u32,
+        canvas_h: u32,
+    ) -> Option<Self> {
+        let expected = (width as usize)
+            .checked_mul(height as usize)?
+            .checked_mul(4)?;
+        if width == 0 || height == 0 || rgba.len() < expected {
+            return None;
+        }
+        let src_rect = [
+            ox,
+            oy,
+            ox.saturating_add(width.min(i32::MAX as u32) as i32),
+            oy.saturating_add(height.min(i32::MAX as u32) as i32),
+        ];
+        let clip = rect_isect(src_rect, canvas_rect(canvas_w, canvas_h))?;
+        let mut mask = TiledMask::with_default(0);
+        for coord in tiles_in_rect(clip) {
+            let Some(sub) = rect_isect(tile_rect(coord), clip) else {
+                continue;
+            };
+            let tr = tile_rect(coord);
+            let mut buf = vec![0u8; CPU_TILE_MASK_BYTES];
+            for y in sub[1]..sub[3] {
+                let sy = (y - oy) as usize;
+                let row_dst = ((y - tr[1]) as usize) * TSU;
+                for x in sub[0]..sub[2] {
+                    let sx = (x - ox) as usize;
+                    buf[row_dst + (x - tr[0]) as usize] = rgba[(sy * (width as usize) + sx) * 4];
+                }
+            }
+            mask.set_tile_bytes(coord, buf);
+        }
+        Self::finish(mask, canvas_w, canvas_h, None)
+    }
+
     /// Select-All: `default_value = 255`, **0 tiles**.
     pub fn select_all(w: u32, h: u32) -> Option<Self> {
         let canvas = canvas_rect(w, h);
@@ -2613,17 +2657,45 @@ impl EditorDocument {
         Ok(())
     }
 
-    fn crop_to_selection(&mut self) -> CmdResult {
+    /// Crops the document canvas to `rect` (`[x0, y0, x1_excl, y1_excl]` in canvas pixels),
+    /// clamping to `[0..canvas_width, 0..canvas_height]` and pushing an atomic
+    /// `HistoryOp::CropDocument` that shifts all layers, masks, and guides and clears any
+    /// active selection (preserving it for Undo).
+    pub fn crop_to_rect(&mut self, rect: [i32; 4]) -> CmdResult {
+        self.crop_to_rect_labeled(rect, "Crop Canvas")
+    }
+
+    fn crop_to_rect_labeled(&mut self, rect: [i32; 4], label_prefix: &str) -> CmdResult {
+        if rect[0] >= rect[2] || rect[1] >= rect[3] {
+            return Err((
+                "invalid_crop_rect",
+                format!(
+                    "crop rectangle [{}, {}, {}, {}] must have x0 < x1 and y0 < y1",
+                    rect[0], rect[1], rect[2], rect[3]
+                ),
+            ));
+        }
         let canvas = canvas_rect(self.canvas_width, self.canvas_height);
-        let b = self
-            .require_selection()?
-            .bounds_px()
-            .and_then(|b| rect_isect(b, canvas))
-            .ok_or(("no_selection", "selection is empty".to_owned()))?;
-        if b == canvas {
+        let b = rect_isect(rect, canvas).ok_or_else(|| {
+            (
+                "invalid_crop_rect",
+                format!(
+                    "crop rectangle [{}, {}, {}, {}] is empty after clamping to canvas {}×{}",
+                    rect[0], rect[1], rect[2], rect[3], self.canvas_width, self.canvas_height
+                ),
+            )
+        })?;
+        let (nw, nh) = ((b[2] - b[0]) as u32, (b[3] - b[1]) as u32);
+        let (shift_x, shift_y) = (-b[0], -b[1]);
+        if nw == self.canvas_width
+            && nh == self.canvas_height
+            && shift_x == 0
+            && shift_y == 0
+            && self.selection.is_none()
+        {
             return Ok(());
         }
-        let (nw, nh) = ((b[2] - b[0]) as u32, (b[3] - b[1]) as u32);
+        self.floating_move = None;
         let new_guides = self
             .guides
             .iter()
@@ -2641,19 +2713,32 @@ impl EditorDocument {
             old_height: self.canvas_height,
             new_width: nw,
             new_height: nh,
-            shift_x: -b[0],
-            shift_y: -b[1],
+            shift_x,
+            shift_y,
             old_guides: self.guides.clone(),
             new_guides,
             old_selection: self.selection.clone(),
         };
         self.apply_history_op(&op, true);
         self.push_history(HistoryRecord::new(
-            format!("Crop to Selection {nw}×{nh}"),
+            format!("{label_prefix} {nw}×{nh}"),
             op,
             None,
         ));
         Ok(())
+    }
+
+    fn crop_to_selection(&mut self) -> CmdResult {
+        let canvas = canvas_rect(self.canvas_width, self.canvas_height);
+        let b = self
+            .require_selection()?
+            .bounds_px()
+            .and_then(|b| rect_isect(b, canvas))
+            .ok_or(("no_selection", "selection is empty".to_owned()))?;
+        if b == canvas {
+            return Ok(());
+        }
+        self.crop_to_rect_labeled(b, "Crop to Selection")
     }
 
     /// Executes one selection / masked-edit command on this document.

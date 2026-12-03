@@ -11,18 +11,25 @@
 | Mục | Giá trị (2026-12-03) |
 |---|---|
 | Repository | `/mnt/sdd-data/Projects/photon` (symlink `~/Projects/photon`), `origin = git@github.com:tienv2i/photon` |
-| Nhánh làm việc | `main` (hoàn tất Photoshop-style Masked Layer, Layer/Tab Context Menus & Rename Tab/File/Layer) |
+| Nhánh làm việc | `main` (`HEAD` = `2543976`, đang có thay đổi Editor Crop/Brush/Eraser/Eyedropper/Image Size + docs/plans ở working tree) |
 | Phiên bản | `0.1.7-dev` · Rust edition 2024 · Toolchain `1.100.0` (MSRV 1.95) · resolver 2 |
 | Nhánh khác | `origin/feat/viewer-plugin-engine` (`179af1b`, đã gộp vào `main`), `legacy` (`8422969`, mã `iced`/`wgpu` cũ), `wip-legacy` (`db98bf6`, dirty edits cũ) |
 | L1/L2 | **in-repo** `crates/framework/*` + `crates/components/*`, nối bằng `path =`. `Cargo.lock` **không** tham chiếu `photon-framework` |
 | Sibling repo | `~/Projects/photon-framework` tồn tại song song nhưng **không** được `photon` dùng; `.cargo/config.toml` của repo này chỉ cấu hình `clang` + `lld` |
-| Working tree | Sẵn sàng commit & push sau khi hoàn tất Masked Layer chuẩn Photoshop, Layer/Tab Context Menus, Rename Tab/File/Layer (`F2`), kiểm chứng đầy đủ & đồng bộ tài liệu |
+| Working tree | Có thay đổi chưa commit: (1) Chuyển đổi sạch MCP sang **Unified Code Mode Gateway (`crates/framework/fw-mcp` → `photon-mcp`, sandbox Rhai, 3 tools: `photon_search`/`photon_execute`/`photon_screenshot`)** + gỡ MCP legacy khỏi `viewer-cli`/`manager-cli`/`editor-cli` + cập nhật `fw-shell::discover_live_instances`, `just new-app`, `scripts/app.py`, `scripts/check_deps.py`, `verify_e2e_and_bench.py`, `README*`, `docs/*` (đã PASS `check_deps.py`, `clippy -D warnings` + unit tests các crate chạm, và `verify_e2e_and_bench.py`); (2) Editor `Crop`, `Brush`, `Eraser`, `Eyedropper`, `ResizeImage`/`ResizeCanvas`/`SetCanvasBackground`, `comp-egui-kit::SizeBinding`, bộ plan kiến trúc mới (`editor-*-plan.md`) |
 
 ---
 
 ## 2. Việc đã hoàn thành (mốc gần nhất — 2026-12-03)
 
-- **Photon Editor — Masked Layer chuẩn Photoshop, Layer/Tab Context Menus & Rename Tab/File/Layer**:
+- **Chuyển đổi sạch sang Unified Code Mode MCP (`photon-mcp`, sandbox Rhai, 2026-12-04)**:
+  - **L1 (`fw-storage`, `fw-shell`, `fw-mcp`)**: Mở `fw_storage::{runtime_home, data_home}`; thêm `fw_shell::discover_live_instances` (quét `instance.json` cho `prod`/`dev`/`sandbox`, tự dọn socket chết); tạo crate mới [`crates/framework/fw-mcp`](../crates/framework/fw-mcp/Cargo.toml) (`photon-mcp`, `0%` GUI/decoder/L2/L3) với 3 tools cố định (`photon_search`, `photon_execute` dùng `rhai` sandbox `max_operations=50_000` không I/O file/mạng, `photon_screenshot` trả PNG base64) và tự nhận diện serde tag (`"type"` cho Viewer, `"op"`/`"query"` cho Manager/Editor/app mới).
+  - **L3 & Build/Scaffold**: Gỡ sạch ~950 dòng MCP legacy trùng lặp khỏi `viewer-cli`, `manager-cli`, `editor-cli`; nối `photon-mcp` / `photon-mcp-dev` vào `justfile` (`just build-mcp`), `scripts/app.py` (`build`, `install`, `install-dev`, `cmd_new_app` thêm `JsonSchema` + `AppQuery::Schema`) và `scripts/check_deps.py` (cấm `rhai` ở `*-cli`, cấm GUI/decoder/L2/L3 ở `fw-mcp`).
+  - **Kiểm chứng & Docs**: `python3 scripts/check_deps.py` PASS, `cargo fmt --all -- --check` PASS, `cargo clippy -D warnings` + `cargo test` các crate chạm (`fw-storage`, `fw-shell`, `fw-cli`, `fw-mcp`, `viewer-cli`, `manager-cli`, `editor-cli`) PASS, `just build viewer --with-headless && python3 scripts/verify_e2e_and_bench.py` PASS (`scenario_a_c_gui_and_mcp` `mcp_responses_verified=5`, `replay_divergences=0`); đồng bộ `README.md`, `README.dev.md`, `docs/{CLI,ARCHITECTURE,STATE,HANDOFF}.md`, `crates/apps/image-editor/AGENTS.md`.
+- **Đang dở ở working tree (2026-12-03, chưa chạy lại full workspace `just check`)**:
+  - **Photon Editor**: Mở khoá `Crop` (`C`), `Brush` (`B`), `Eraser` (`E`, [`brush.rs`](../crates/apps/image-editor/core/src/brush.rs)), `Eyedropper` (`I`), `ResizeImage` (`Ctrl+Alt+I`), mở rộng `ResizeCanvas` (`anchor_x`/`anchor_y`/`background`), `SetCanvasBackground`, CLI `crop-canvas`/`resize-canvas`/`resize-image`/`brush-stroke`, và nâng cấp `comp-egui-kit::SizeBinding` (`can_toggle`, `set_blank`, `set_pixels_preserving_ratio`).
+  - **Planning, Rules & Docs**: Thêm bộ kế hoạch tại `docs/plans/` ([`editor-transform-plan.md`](plans/editor-transform-plan.md), [`editor-layer-types-plan.md`](plans/editor-layer-types-plan.md), [`editor-shape-curve-tools-plan.md`](plans/editor-shape-curve-tools-plan.md), [`editor-align-and-position-plan.md`](plans/editor-align-and-position-plan.md), [`editor-filters-and-adjustments-plan.md`](plans/editor-filters-and-adjustments-plan.md)); bổ sung Luật UI #15–#16 (`auto_fit_height`, modal tinh chỉnh Editor `transparent_backdrop: true` + `Live Preview` trái cùng hàng `Apply | Cancel` + tương tác `Selection`/`Layer`) và đồng bộ `README.md`, `README.dev.md`, `docs/{WALKTHROUGH,STATE,HANDOFF,CLI,ARCHITECTURE,COMPONENTS}.md`.
+- **Photon Editor — Masked Layer chuẩn Photoshop, Layer/Tab Context Menus & Rename Tab/File/Layer (`HEAD` `2543976`)**:
   - **Protocol & Core (`editor-protocol`, `editor-core`, `editor-host`)**: Thêm `LayerMaskMode` (`RevealAll`/`HideAll`/`RevealSelection`/`HideSelection`), `LayerEditTarget` (`Pixels`/`Mask`), `AddLayerWithOptions`, `ApplyLayerMask` (CoW `TilePixelDelta` + xóa mask 1 bước Undo), `InvertLayerMask`, `SetLayerMaskLinked`, `MoveLayerMask` (gesture coalescing), `SetLayerEditTarget`, `LoadSelectionFromMask`, `TransferLayerMask` (0-byte `Arc::clone` copy & move), `SoloLayerVisibility`, `RenameDocument`, `RenameDocumentFile` (đổi tên tệp thực tế an toàn); `FillSelection`/`ClearSelectionPixels` hỗ trợ target `Mask`; `TiledMask::render_thumbnail` (`48×48` lazy) & `sample_canvas_preview_rgba` (Solo/Rubylith); chặn clip layer đáy (`cannot_clip_bottom_layer`).
   - **CLI (`editor-cli`)**: Nối đủ 12 lệnh mới (`add-mask --mode`, `add-layer-options`, `apply-mask`, `invert-mask`, `set-mask-linked`, `move-mask`, `set-edit-target`, `load-selection-from-layer/mask`, `transfer-mask`, `solo-visibility`, `rename-doc`, `rename-file`) + hỗ trợ tự động qua MCP `editor_dispatch`.
   - **GUI (`editor-gui`)**: Nâng cấp Layers Panel (`[Eye] [Layer Thumb] [Link] [Mask Thumb] [Name] [Lock]`, focus target, dấu `X` đỏ khi disable mask, thụt lề + gạch chân clip-base, `Shift+Click` range select, `Alt+Click` eye Solo / seam clipping / mask Solo, `Ctrl+Click` Layer/Mask thumb load selection, kéo-thả mask); 3 ngữ cảnh chuột phải (`Layer` + `PluginContextTarget::EditorLayer`, `Mask`, `Background`); Top Bar `Layer > New ▸` / `Layer Mask ▸` / `Arrange ▸` & `File > Rename Tab… / Rename File…`; modal `New Layer…` (`Ctrl+Shift+N`), `Rename Tab / File` & `Rename Layer` (`F2`, auto-focus); Tab Bar context menu (trên tab + vùng trống tab bar, `Close to the Right`, `Copy Path`, double-click đổi tên tab); Canvas Mask Solo / Rubylith (`\`) với `0` idle GPU uploads và Move Tool di chuyển riêng mask khi Unlinked.
@@ -58,7 +65,7 @@
 3. **Không nhân bản L2 sang L3**: widget/helper dùng chung thuộc `crates/components/comp-*`.
 4. **Cấu hình & trạng thái tách theo app + profile + instance** (`docs/CONFIG.md`); kênh dev cài
    song song qua `just install-dev`.
-5. **13 luật UI** (`AGENTS.md` §4) + **spacing model theo app**: Card cho Viewer/Manager, Seamless cho Editor.
+5. **16 luật UI** (`AGENTS.md` §4) + **spacing model theo app**: Card cho Viewer/Manager, Seamless cho Editor.
 6. **Dev-first verification**: kiểm chứng hằng ngày trên bản `dev` (`target/debug`); chỉ `--release`
    khi có yêu cầu phát hành/benchmark.
 7. **Kiểm chứng GUI**: phiên 2026-12-01 được phép chạy `verify_*.py` tự động; các bước đòi hỏi thao tác WM/OS thật ngoài script vẫn ghi `[manual]`.
@@ -106,7 +113,7 @@ just build all --with-headless                    # 3 app, 0% crate GUI ở prot
 python3 scripts/verify_<vùng>.py                  # 9/9 PASS với verify_window_guard.py
 ```
 
-- Kết quả mới nhất (`2026-12-03`): `just check` **4/4 PASS** (**54 suites / 361 passed / 0 failed**), `verify_phase9_editor.py` **PASS** trên KDE Plasma Wayland (`1.25×`).
+- Kết quả mới nhất trên `HEAD` `2543976` (`2026-12-03`): `just check` **4/4 PASS** (**54 suites / 361 passed / 0 failed**), `verify_phase9_editor.py` **PASS** trên KDE Plasma Wayland (`1.25×`). *(Working tree hiện tại cần chạy lại `just check` + `verify_phase9_editor.py` trước khi commit code.)*
 - Trên VM có cửa sổ bị WM ép nhỏ, `verify_window_guard.py` (`T12`) chạy `debug resize` trước hoặc tự chuyển `[manual]` skip nếu WM từ chối resize theo `AGENTS.md §2.1`.
 
 ---

@@ -35,6 +35,46 @@ pub struct DocumentId(pub u64);
 #[serde(transparent)]
 pub struct LayerId(pub u64);
 
+/// Resampling kernel for `ResizeImage`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum EditorResample {
+    Nearest,
+    Bilinear,
+    #[default]
+    Bicubic,
+    Gaussian,
+    Lanczos,
+}
+
+impl EditorResample {
+    pub const ALL: [Self; 5] = [
+        Self::Nearest,
+        Self::Bilinear,
+        Self::Bicubic,
+        Self::Gaussian,
+        Self::Lanczos,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Nearest => "Nearest",
+            Self::Bilinear => "Bilinear",
+            Self::Bicubic => "Bicubic",
+            Self::Gaussian => "Gaussian",
+            Self::Lanczos => "Lanczos",
+        }
+    }
+}
+
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum BlendMode {
@@ -118,6 +158,10 @@ impl EditorTool {
                 | Self::SelectPolyLasso
                 | Self::SelectMagneticLasso
                 | Self::SelectMagicWand
+                | Self::Crop
+                | Self::Brush
+                | Self::Eraser
+                | Self::Eyedropper
         )
     }
 
@@ -132,11 +176,11 @@ impl EditorTool {
             Self::SelectPolyLasso => "Polygonal Lasso (L)",
             Self::SelectMagneticLasso => "Magnetic Lasso (L)",
             Self::SelectMagicWand => "Magic Wand (W)",
-            Self::Crop => "Crop (C) — Post-Phase 9",
-            Self::Brush => "Brush (B) — Post-Phase 9",
-            Self::Eraser => "Eraser (E) — Post-Phase 9",
+            Self::Crop => "Crop (C)",
+            Self::Brush => "Brush (B)",
+            Self::Eraser => "Eraser (E)",
             Self::Gradient => "Gradient (G) — Post-Phase 9",
-            Self::Eyedropper => "Eyedropper (I) — Post-Phase 9",
+            Self::Eyedropper => "Eyedropper (I)",
             Self::Text => "Text (T) — Post-Phase 9",
             Self::Shape => "Shape (U) — Post-Phase 9",
         }
@@ -160,6 +204,42 @@ impl EditorTool {
             Self::Eyedropper => "Eyedropper",
             Self::Text => "Text",
             Self::Shape => "Shape",
+        }
+    }
+}
+
+/// Brush tool kind for [`BrushStrokeParams`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BrushKind {
+    #[default]
+    Brush,
+    Eraser,
+}
+
+/// Parameters for a deterministic Brush or Eraser stroke.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct BrushStrokeParams {
+    #[serde(default)]
+    pub kind: BrushKind,
+    pub size_px: f32,
+    pub hardness: f32,
+    pub opacity: f32,
+    pub flow: f32,
+    pub spacing: f32,
+    pub rgba: [u8; 4],
+}
+
+impl Default for BrushStrokeParams {
+    fn default() -> Self {
+        Self {
+            kind: BrushKind::Brush,
+            size_px: 24.0,
+            hardness: 0.8,
+            opacity: 1.0,
+            flow: 1.0,
+            spacing: 0.15,
+            rgba: [255, 255, 255, 255],
         }
     }
 }
@@ -425,7 +505,7 @@ impl Default for EditorState {
             documents: Vec::new(),
             active_tool: EditorTool::Move,
             fg_color: [255, 255, 255, 255],
-            bg_color: [24, 24, 28, 255],
+            bg_color: [0, 0, 0, 255],
             show_rulers: true,
             show_guides: true,
             guides_locked: false,
@@ -714,10 +794,33 @@ pub enum EditorCommand {
         #[serde(default = "default_true")]
         visible: bool,
     },
-    /// Resizes the document canvas dimensions (e.g. expanding canvas to fit a pasted image).
+    /// Resizes the document canvas dimensions, optionally anchoring existing content
+    /// (`anchor_x`, `anchor_y` in `0.0..=1.0`, default `0.0`) and setting canvas background
+    /// (`None` = keep existing, `Some(None)` = transparent, `Some(Some(rgb))` = solid).
     ResizeCanvas {
         width: u32,
         height: u32,
+        #[serde(default)]
+        anchor_x: f32,
+        #[serde(default)]
+        anchor_y: f32,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "deserialize_double_option"
+        )]
+        background: Option<Option<[u8; 3]>>,
+    },
+    /// Resamples the entire document (all raster layers, masks, guides, and selection)
+    /// to `width × height` using `resample` (exact when `pad_rgba` is `None`, or
+    /// aspect-preserving fit centered with `pad_rgba` margin fill when `Some`).
+    ResizeImage {
+        width: u32,
+        height: u32,
+        #[serde(default)]
+        resample: EditorResample,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pad_rgba: Option<[u8; 4]>,
     },
     /// Scales a raster layer proportionally to fit within the document canvas and centers it.
     FitLayerToCanvas {
@@ -838,9 +941,18 @@ pub enum EditorCommand {
     LayerViaCut,
     /// Crops the canvas to the selection bounds (single atomic Undo step).
     CropToSelection,
+    /// Crops the canvas to `rect` (`[x0, y0, x1_excl, y1_excl]` in canvas pixels, single atomic Undo step).
+    CropCanvas {
+        rect: [i32; 4],
+    },
     /// Converts the current selection into a layer mask on `layer_id`.
     AddMaskFromSelection {
         layer_id: LayerId,
+    },
+    /// Applies a Brush or Eraser stroke along canvas-space polyline `points`.
+    ApplyBrushStroke {
+        params: BrushStrokeParams,
+        points: Vec<[f32; 2]>,
     },
     Undo,
     Redo,
@@ -917,6 +1029,7 @@ impl ProtocolCommand for EditorCommand {
             Self::SetLayerClipped { .. } => "set_layer_clipped",
             Self::SetCanvasBackground { .. } => "set_canvas_background",
             Self::ResizeCanvas { .. } => "resize_canvas",
+            Self::ResizeImage { .. } => "resize_image",
             Self::FitLayerToCanvas { .. } => "fit_layer_to_canvas",
             Self::SelectAll => "select_all",
             Self::Deselect => "deselect",
@@ -941,8 +1054,10 @@ impl ProtocolCommand for EditorCommand {
             Self::LayerViaCopy => "layer_via_copy",
             Self::LayerViaCut => "layer_via_cut",
             Self::CropToSelection => "crop_to_selection",
+            Self::CropCanvas { .. } => "crop_canvas",
             Self::FillSelection { .. } => "fill_selection",
             Self::AddMaskFromSelection { .. } => "add_mask_from_selection",
+            Self::ApplyBrushStroke { .. } => "apply_brush_stroke",
             Self::Undo => "undo",
             Self::Redo => "redo",
             Self::JumpHistory { .. } => "jump_history",
@@ -1045,7 +1160,11 @@ mod tests {
         assert!(EditorTool::Move.is_implemented_phase9());
         assert!(EditorTool::Hand.is_implemented_phase9());
         assert!(EditorTool::Zoom.is_implemented_phase9());
-        assert!(!EditorTool::Brush.is_implemented_phase9());
+        assert!(EditorTool::Brush.is_implemented_phase9());
+        assert!(EditorTool::Eraser.is_implemented_phase9());
+        assert!(EditorTool::Eyedropper.is_implemented_phase9());
+        assert!(EditorTool::Crop.is_implemented_phase9());
+        assert!(!EditorTool::Gradient.is_implemented_phase9());
         assert!(EditorTool::SelectRect.is_implemented_phase9());
         assert!(EditorTool::SelectEllipse.is_implemented_phase9());
         assert!(EditorTool::SelectLasso.is_implemented_phase9());
@@ -1169,6 +1288,19 @@ mod tests {
             serde_json::from_str(r#"{"op":"move_selected_pixels","dx":12,"dy":-8}"#).unwrap();
         assert_eq!(move_sel.command_name(), "move_selected_pixels");
         assert!(move_sel.is_replayable());
+        let crop_cmd: EditorCommand =
+            serde_json::from_str(r#"{"op":"crop_canvas","rect":[10,20,310,220]}"#).unwrap();
+        assert_eq!(
+            crop_cmd,
+            EditorCommand::CropCanvas {
+                rect: [10, 20, 310, 220],
+            }
+        );
+        assert_eq!(crop_cmd.command_name(), "crop_canvas");
+        assert!(crop_cmd.is_replayable());
+        let crop_json = serde_json::to_string(&crop_cmd).unwrap();
+        let crop_back: EditorCommand = serde_json::from_str(&crop_json).unwrap();
+        assert_eq!(crop_cmd, crop_back);
     }
 
     #[test]
@@ -1253,5 +1385,99 @@ mod tests {
             let roundtrip: EditorCommand = serde_json::from_str(&back).unwrap();
             assert_eq!(cmd, roundtrip);
         }
+    }
+
+    #[test]
+    fn brush_stroke_command_roundtrips() {
+        let cmd = EditorCommand::ApplyBrushStroke {
+            params: BrushStrokeParams::default(),
+            points: vec![[10.5, 20.25], [35.0, 42.5]],
+        };
+        assert_eq!(cmd.command_name(), "apply_brush_stroke");
+        assert!(cmd.is_replayable());
+        let json = serde_json::to_string(&cmd).unwrap();
+        let back: EditorCommand = serde_json::from_str(&json).unwrap();
+        assert_eq!(cmd, back);
+
+        let eraser_raw = r#"{"op":"apply_brush_stroke","params":{"kind":"eraser","size_px":16.0,"hardness":0.5,"opacity":0.75,"flow":0.5,"spacing":0.2,"rgba":[0,0,0,255]},"points":[[1.0,2.0]]}"#;
+        let eraser_cmd: EditorCommand = serde_json::from_str(eraser_raw).unwrap();
+        assert_eq!(eraser_cmd.command_name(), "apply_brush_stroke");
+        assert!(eraser_cmd.is_replayable());
+        assert!(matches!(
+            eraser_cmd,
+            EditorCommand::ApplyBrushStroke {
+                params: BrushStrokeParams {
+                    kind: BrushKind::Eraser,
+                    ..
+                },
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn resize_canvas_and_resize_image_roundtrip_with_defaults() {
+        // Legacy ResizeCanvas JSON without anchor_x/anchor_y/background deserializes cleanly
+        let legacy: EditorCommand =
+            serde_json::from_str(r#"{"op":"resize_canvas","width":800,"height":600}"#).unwrap();
+        assert_eq!(
+            legacy,
+            EditorCommand::ResizeCanvas {
+                width: 800,
+                height: 600,
+                anchor_x: 0.0,
+                anchor_y: 0.0,
+                background: None,
+            }
+        );
+        assert_eq!(legacy.command_name(), "resize_canvas");
+        assert!(legacy.is_replayable());
+
+        // Anchored ResizeCanvas with Some(None) (transparent) and Some(Some(rgb)) roundtrip losslessly
+        for bg in [None, Some(None), Some(Some([255, 128, 32]))] {
+            let cmd = EditorCommand::ResizeCanvas {
+                width: 1024,
+                height: 768,
+                anchor_x: 0.5,
+                anchor_y: 1.0,
+                background: bg,
+            };
+            let json = serde_json::to_string(&cmd).unwrap();
+            let back: EditorCommand = serde_json::from_str(&json).unwrap();
+            assert_eq!(cmd, back);
+        }
+
+        // ResizeImage defaults to bicubic + pad_rgba = None
+        let img_default: EditorCommand =
+            serde_json::from_str(r#"{"op":"resize_image","width":1280,"height":720}"#).unwrap();
+        assert_eq!(
+            img_default,
+            EditorCommand::ResizeImage {
+                width: 1280,
+                height: 720,
+                resample: EditorResample::Bicubic,
+                pad_rgba: None,
+            }
+        );
+        assert_eq!(img_default.command_name(), "resize_image");
+        assert!(img_default.is_replayable());
+
+        for r in EditorResample::ALL {
+            let cmd = EditorCommand::ResizeImage {
+                width: 640,
+                height: 480,
+                resample: r,
+                pad_rgba: Some([10, 20, 30, 255]),
+            };
+            let json = serde_json::to_string(&cmd).unwrap();
+            let back: EditorCommand = serde_json::from_str(&json).unwrap();
+            assert_eq!(cmd, back);
+        }
+
+        assert_eq!(EditorResample::Nearest.label(), "Nearest");
+        assert_eq!(EditorResample::Bilinear.label(), "Bilinear");
+        assert_eq!(EditorResample::Bicubic.label(), "Bicubic");
+        assert_eq!(EditorResample::Gaussian.label(), "Gaussian");
+        assert_eq!(EditorResample::Lanczos.label(), "Lanczos");
     }
 }

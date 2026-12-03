@@ -1,8 +1,9 @@
-//! Lightweight CLI & MCP stdio controller (`photon-image-managerctl`) for
+//! Lightweight CLI controller (`photon-image-managerctl`) for
 //! controlling `photon-image-manager` (GUI) or `photon-image-manager-headless`,
 //! plus offline management of Manager's independent `config.json`.
 //!
 //! Zero GUI, image decoder, or actor runtime dependencies.
+//! MCP is served by the unified L1 Code Mode gateway (`photon-mcp`).
 
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
@@ -13,11 +14,7 @@ use std::time::Duration;
 use clap::{ArgAction, Parser, Subcommand, ValueEnum};
 use comp_open::{SUPPORTED_IMAGE_SPECS, all_supported_extensions};
 use fw_automation::{parse_scenario, run_scenario_over_ipc};
-use fw_cli::{
-    CommonCliArgs, McpServerConfig, McpToolDef, mcp_ipc_result, mcp_text_result, next_req_id,
-    parse_window_control_args, parse_window_resize_args, print_ipc_response, print_json,
-    serve_mcp_stdio, window_control_tool_def, window_resize_tool_def,
-};
+use fw_cli::{CommonCliArgs, next_req_id, print_ipc_response, print_json};
 use fw_ipc::{IpcRequest, IpcResponse, send_once_timeout};
 use fw_observe::{
     DebugRequest, DebugResponse, GuiActionRequest, ResizeUnit, ScreenshotRequest,
@@ -43,7 +40,7 @@ const MANAGER_LOG_PREFIX: &str = "manager.jsonl";
 #[command(
     name = "photon-image-managerctl",
     version,
-    about = "CLI & MCP controller for Photon Manager"
+    about = "CLI controller for Photon Manager (MCP served by photon-mcp)"
 )]
 struct Cli {
     #[command(flatten)]
@@ -591,7 +588,6 @@ enum SubCmd {
         #[command(subcommand)]
         sub: AutomationSub,
     },
-    Mcp,
     Quit,
 }
 
@@ -1325,7 +1321,6 @@ async fn run_cli(
                 }
             }
         },
-        SubCmd::Mcp => run_mcp_bridge(socket.to_path_buf(), cli.timeout_ms).await,
         SubCmd::Quit => {
             let resp = send_req(socket, &Req::Quit, cli.timeout_ms)
                 .await
@@ -1395,177 +1390,4 @@ fn read_jsonl_logs(
         entries = entries.split_off(entries.len() - limit);
     }
     Ok(entries)
-}
-
-async fn run_mcp_bridge(socket: PathBuf, timeout_ms: u64) -> Result<(), String> {
-    let tools = vec![
-        McpToolDef {
-            name: "manager_status".to_owned(),
-            description: "Query manager readiness, mode, revision, and capabilities".to_owned(),
-            input_schema: json!({ "type": "object", "properties": {} }),
-        },
-        McpToolDef {
-            name: "manager_query".to_owned(),
-            description: "Query manager state, normalized_state, config, thumb_diagnostics, supported_formats, or schema".to_owned(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "target": {
-                        "type": "string",
-                        "enum": ["state", "normalized_state", "config", "thumb_diagnostics", "supported_formats", "schema"]
-                    }
-                }
-            }),
-        },
-        McpToolDef {
-            name: "manager_dispatch".to_owned(),
-            description: "Dispatch a typed ManagerCommand envelope".to_owned(),
-            input_schema: json!({
-                "type": "object",
-                "required": ["command"],
-                "properties": {
-                    "command": { "type": "object" },
-                    "expected_revision": { "type": "integer" },
-                    "idempotency_key": { "type": "string" }
-                }
-            }),
-        },
-        McpToolDef {
-            name: "manager_screenshot".to_owned(),
-            description: "Capture GUI viewport screenshot".to_owned(),
-            input_schema: json!({ "type": "object", "properties": { "timeout_ms": { "type": "integer" } } }),
-        },
-        McpToolDef {
-            name: "manager_ui_tree".to_owned(),
-            description: "Inspect semantic UI tree of the GUI window".to_owned(),
-            input_schema: json!({ "type": "object", "properties": {} }),
-        },
-        McpToolDef {
-            name: "manager_diagnostics".to_owned(),
-            description: "Inspect status, recent errors, journal, and artifact paths".to_owned(),
-            input_schema: json!({ "type": "object", "properties": {} }),
-        },
-        window_resize_tool_def("manager_resize_window"),
-        window_control_tool_def("manager_window_control"),
-    ];
-
-    let config = McpServerConfig {
-        server_name: "photon-image-managerctl".to_owned(),
-        server_version: env!("CARGO_PKG_VERSION").to_owned(),
-    };
-
-    serve_mcp_stdio(config, tools, move |name, args| {
-        let sock = socket.clone();
-        async move {
-            match name.as_str() {
-                "manager_status" => mcp_ipc_result(send_req(&sock, &Req::Status, timeout_ms).await),
-                "manager_query" => {
-                    let q = match args
-                        .get("target")
-                        .and_then(Value::as_str)
-                        .unwrap_or("state")
-                    {
-                        "normalized_state" => ManagerQuery::NormalizedState,
-                        "config" => ManagerQuery::Config,
-                        "thumb_diagnostics" => ManagerQuery::ThumbDiagnostics,
-                        "supported_formats" => ManagerQuery::SupportedFormats,
-                        "schema" => ManagerQuery::Schema,
-                        _ => ManagerQuery::State,
-                    };
-                    mcp_ipc_result(send_req(&sock, &Req::Query { query: q }, timeout_ms).await)
-                }
-                "manager_dispatch" => {
-                    let Some(cmd_val) = args.get("command").cloned() else {
-                        return mcp_text_result("missing 'command' object".to_owned(), true);
-                    };
-                    let cmd: ManagerCommand = match serde_json::from_value(cmd_val) {
-                        Ok(c) => c,
-                        Err(e) => {
-                            return mcp_text_result(format!("invalid ManagerCommand: {e}"), true);
-                        }
-                    };
-                    let mut env = Envelope::new(next_req_id("mcp"), ClientKind::Mcp, cmd);
-                    env.expected_revision = args.get("expected_revision").and_then(Value::as_u64);
-                    env.idempotency_key = args
-                        .get("idempotency_key")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned);
-                    mcp_ipc_result(
-                        send_req(&sock, &Req::Dispatch { envelope: env }, timeout_ms).await,
-                    )
-                }
-                "manager_screenshot" => {
-                    let shot_timeout = args
-                        .get("timeout_ms")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(timeout_ms);
-                    let req = ScreenshotRequest {
-                        request_id: next_req_id("mcp-shot"),
-                        target_window: None,
-                        min_revision: None,
-                        min_generation: None,
-                        timeout_ms: shot_timeout,
-                    };
-                    mcp_ipc_result(
-                        send_req(
-                            &sock,
-                            &Req::Debug {
-                                request: DebugRequest::Screenshot(req),
-                            },
-                            shot_timeout.saturating_add(1_000),
-                        )
-                        .await,
-                    )
-                }
-                "manager_ui_tree" => mcp_ipc_result(
-                    send_req(
-                        &sock,
-                        &Req::Debug {
-                            request: DebugRequest::UiTree { timeout_ms },
-                        },
-                        timeout_ms.saturating_add(1_000),
-                    )
-                    .await,
-                ),
-                "manager_diagnostics" => mcp_ipc_result(
-                    send_req(
-                        &sock,
-                        &Req::Debug {
-                            request: DebugRequest::Inspect,
-                        },
-                        timeout_ms,
-                    )
-                    .await,
-                ),
-                "manager_resize_window" => {
-                    match parse_window_resize_args(next_req_id("mcp-resize"), &args, timeout_ms) {
-                        Ok(request) => mcp_ipc_result(
-                            send_req(
-                                &sock,
-                                &Req::Debug { request },
-                                timeout_ms.saturating_add(1_000),
-                            )
-                            .await,
-                        ),
-                        Err(err) => mcp_text_result(err, true),
-                    }
-                }
-                "manager_window_control" => {
-                    match parse_window_control_args(next_req_id("mcp-winctl"), &args, timeout_ms) {
-                        Ok(request) => mcp_ipc_result(
-                            send_req(
-                                &sock,
-                                &Req::Debug { request },
-                                timeout_ms.saturating_add(1_000),
-                            )
-                            .await,
-                        ),
-                        Err(err) => mcp_text_result(err, true),
-                    }
-                }
-                other => mcp_text_result(format!("unknown MCP tool: {other}"), true),
-            }
-        }
-    })
-    .await
 }

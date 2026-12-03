@@ -177,15 +177,74 @@ pub fn register_instance(
 }
 
 pub fn read_live_instance(paths: &AppPaths) -> Option<InstanceRecord> {
-    let text = fs::read_to_string(&paths.instance_file).ok()?;
+    read_live_instance_file(&paths.instance_file)
+}
+
+fn read_live_instance_file(instance_file: &Path) -> Option<InstanceRecord> {
+    let text = fs::read_to_string(instance_file).ok()?;
     let record: InstanceRecord = serde_json::from_str(&text).ok()?;
     if is_socket_alive(&record.socket_path) {
         Some(record)
     } else {
-        let _ = fs::remove_file(&paths.instance_file);
+        let _ = fs::remove_file(instance_file);
         let _ = fs::remove_file(&record.socket_path);
         None
     }
+}
+
+/// Discover all live registered instances across apps.
+///
+/// - When `sandbox_dir` is `Some(root)`, scans `<root>/*/run/instances/*/instance.json`.
+/// - Otherwise scans `<runtime_home>/*/instances/*/instance.json`.
+/// - Filters by `profile_filter` (e.g. `"prod"`, `"dev"`, `"sandbox"`) when provided.
+/// - Automatically cleans up stale records whose sockets are no longer alive.
+pub fn discover_live_instances(
+    profile_filter: Option<&str>,
+    sandbox_dir: Option<&Path>,
+) -> Vec<InstanceRecord> {
+    let (scan_root, use_sandbox_layout) = match sandbox_dir {
+        Some(root) => (root.to_path_buf(), true),
+        None => (fw_storage::runtime_home(), false),
+    };
+    let mut found = Vec::new();
+    let Ok(app_dirs) = fs::read_dir(&scan_root) else {
+        return found;
+    };
+    for app_entry in app_dirs.flatten() {
+        let app_path = app_entry.path();
+        if !app_path.is_dir() {
+            continue;
+        }
+        let instances_dir = if use_sandbox_layout {
+            app_path.join("run").join("instances")
+        } else {
+            app_path.join("instances")
+        };
+        let Ok(inst_entries) = fs::read_dir(&instances_dir) else {
+            continue;
+        };
+        for inst_entry in inst_entries.flatten() {
+            let instance_file = inst_entry.path().join("instance.json");
+            if !instance_file.is_file() {
+                continue;
+            }
+            if let Some(rec) = read_live_instance_file(&instance_file) {
+                if let Some(pf) = profile_filter
+                    && !rec.profile.eq_ignore_ascii_case(pf)
+                {
+                    continue;
+                }
+                found.push(rec);
+            }
+        }
+    }
+    found.sort_by(|a, b| {
+        a.app_id
+            .cmp(&b.app_id)
+            .then_with(|| a.profile.cmp(&b.profile))
+            .then_with(|| a.instance_id.cmp(&b.instance_id))
+    });
+    found
 }
 
 #[cfg(test)]
@@ -236,6 +295,40 @@ mod tests {
         drop(guard);
         assert!(!paths.instance_file.exists());
         assert!(!paths.socket_path.exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discover_live_instances_finds_multiple_apps_in_sandbox() {
+        use std::os::unix::net::UnixListener;
+
+        let root = std::env::temp_dir().join(format!("fw-shell-disc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+
+        let b1 = AppBranding::simple("photon-alpha", "io.test.Alpha", "Alpha", "ALPHA");
+        let id1 =
+            AppIdentity::new(b1, Profile::Sandbox(root.clone()), Some("a1"), "0.1", 1).unwrap();
+        let p1 = AppPaths::for_identity(&id1);
+        p1.ensure_runtime_dirs().unwrap();
+        let l1 = UnixListener::bind(&p1.socket_path).unwrap();
+        let g1 = register_instance(&p1, &InstanceRecord::for_identity(&id1, &p1, "gui")).unwrap();
+
+        let b2 = AppBranding::simple("photon-beta", "io.test.Beta", "Beta", "BETA");
+        let id2 =
+            AppIdentity::new(b2, Profile::Sandbox(root.clone()), Some("b1"), "0.1", 1).unwrap();
+        let p2 = AppPaths::for_identity(&id2);
+        p2.ensure_runtime_dirs().unwrap();
+        let l2 = UnixListener::bind(&p2.socket_path).unwrap();
+        let g2 =
+            register_instance(&p2, &InstanceRecord::for_identity(&id2, &p2, "headless")).unwrap();
+
+        let live = discover_live_instances(Some("sandbox"), Some(&root));
+        assert_eq!(live.len(), 2);
+        assert_eq!(live[0].app_id, "io.test.Alpha.Sandbox");
+        assert_eq!(live[1].app_id, "io.test.Beta.Sandbox");
+
+        drop((l1, l2, g1, g2));
         let _ = fs::remove_dir_all(&root);
     }
 }

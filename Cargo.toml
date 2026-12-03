@@ -8,6 +8,7 @@ members = [
     "crates/framework/fw-observe",
     "crates/framework/fw-ipc",
     "crates/framework/fw-cli",
+    "crates/framework/fw-mcp",
     "crates/framework/fw-shell",
     "crates/framework/fw-automation",
     # L2: shared components (non-GUI & direct toolkit helpers)
@@ -37,6 +38,7 @@ members = [
     "crates/apps/image-editor/gui",
 ]
 default-members = [
+    "crates/framework/fw-mcp",
     "crates/apps/image-viewer/gui",
     "crates/apps/image-viewer/cli",
     "crates/apps/image-manager/gui",
@@ -102,6 +104,7 @@ rayon = "1.12"
 regex-automata = "0.4"
 resvg = "0.45"
 rfd = "0.18"
+rhai = { version = "1", default-features = false, features = ["std", "sync", "serde"] }
 roxmltree = "0.20.0"
 schemars = "0.9"
 serde = { version = "1", features = ["derive"] }

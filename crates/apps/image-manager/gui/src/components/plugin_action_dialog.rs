@@ -160,6 +160,7 @@ pub fn render_plugin_action_dialog(
         ModalDialogOptions {
             id_salt: Some("manager_plugin_action_dialog"),
             fixed_height: Some(fixed_height),
+            ..Default::default()
         },
         |ui| {
             let mut any_changed = false;

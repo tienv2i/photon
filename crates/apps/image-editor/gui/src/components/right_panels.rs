@@ -4,10 +4,12 @@
 use std::collections::HashMap;
 
 use comp_egui_kit::sidebar::MIN_SIDEBAR_PANEL_HEIGHT;
+use comp_egui_kit::size_binding::{SizeBindingNode, width_height_ratio};
 use comp_egui_kit::{
-    DesignTokens, FloatingPanelPlacement, Icon, PanelChrome, ScrubberSpec, SidebarDockStyle,
-    SidebarPanelOutcome, SidebarPanelSpec, SidebarPanelTab, SidebarSide, active_palette,
-    floating_panel, floating_panel_tabbed, labeled_scrubber, paint_alpha_checkerboard, paint_icon,
+    ButtonVariant, DesignTokens, FloatingPanelPlacement, Icon, PanelChrome, RATIO_PRESETS,
+    ScrubberSpec, SidebarDockStyle, SidebarPanelOutcome, SidebarPanelSpec, SidebarPanelTab,
+    SidebarSide, active_palette, button, fit_ratio_to_grid, floating_panel, floating_panel_tabbed,
+    format_ratio, labeled_scrubber, lora_presets_for, paint_alpha_checkerboard, paint_icon,
     sidebar_container_side_styled, sidebar_panel, sidebar_panel_tabbed, sidebar_seamless_splitter,
     sidebar_spring, sidebar_spring_reserving, toggle_switch, toolbar_icon_button, truncated_label,
 };
@@ -23,8 +25,8 @@ use egui::{
 };
 
 use super::{
-    EditorUiIntent, LayerContextTarget, MaskViewMode, PasteOptionsState, SelectionToolOptions,
-    TOOLBAR_BTN_SIZE, push_semantic,
+    CropAnchor, CropToolState, EditorUiIntent, LayerContextTarget, MaskViewMode, PaintToolOptions,
+    PasteOptionsState, SelectionToolOptions, TOOLBAR_BTN_SIZE, push_semantic,
 };
 use crate::ui_prefs::EditorUiPrefs;
 
@@ -50,6 +52,8 @@ pub fn render_right_panels(
     layers_ui: &mut LayersPanelUiState<'_>,
     paste_opts: &mut Option<PasteOptionsState>,
     selection_opts: &mut SelectionToolOptions,
+    paint_opts: &mut PaintToolOptions,
+    crop_tool: &mut CropToolState,
     default_width: f32,
     top_inset_pt: f32,
     bottom_inset_pt: f32,
@@ -167,6 +171,8 @@ pub fn render_right_panels(
                                         zoom,
                                         paste_opts,
                                         selection_opts,
+                                        paint_opts,
+                                        crop_tool,
                                         &mut intents,
                                         semantics,
                                     );
@@ -317,6 +323,8 @@ pub fn render_right_panels(
                                 zoom,
                                 paste_opts,
                                 selection_opts,
+                                paint_opts,
+                                crop_tool,
                                 &mut intents,
                                 semantics,
                             );
@@ -414,12 +422,15 @@ fn make_panel_spec<'a>(
 }
 
 /// Body of the context-sensitive Tool Options tab in the right sidebar.
+#[allow(clippy::too_many_arguments)]
 fn render_tool_options_body(
     ui: &mut Ui,
     state: &EditorState,
     zoom: f32,
     paste_opts: &mut Option<PasteOptionsState>,
     selection_opts: &mut SelectionToolOptions,
+    paint_opts: &mut PaintToolOptions,
+    crop_tool: &mut CropToolState,
     intents: &mut Vec<EditorUiIntent>,
     semantics: &mut SemanticCollector,
 ) {
@@ -929,6 +940,151 @@ fn render_tool_options_body(
                 });
             }
         }
+        EditorTool::Brush | EditorTool::Eraser => {
+            let is_eraser = state.active_tool == EditorTool::Eraser;
+            let opts = if is_eraser {
+                &mut paint_opts.eraser
+            } else {
+                &mut paint_opts.brush
+            };
+            let mut size = opts.size_px;
+            let s_out = labeled_scrubber(
+                ui,
+                &mut size,
+                &ScrubberSpec {
+                    id_salt: if is_eraser {
+                        "editor_eraser_size"
+                    } else {
+                        "editor_brush_size"
+                    },
+                    label: "Size",
+                    min: 1.0,
+                    max: 2000.0,
+                    default_value: if is_eraser { 32.0 } else { 24.0 },
+                    step: 1.0,
+                    decimals: 0,
+                    suffix: " px",
+                },
+            );
+            if s_out.changed() {
+                opts.size_px = size.clamp(1.0, 2000.0);
+            }
+
+            let mut hardness_pct = (opts.hardness * 100.0).round();
+            let h_out = labeled_scrubber(
+                ui,
+                &mut hardness_pct,
+                &ScrubberSpec {
+                    id_salt: if is_eraser {
+                        "editor_eraser_hardness"
+                    } else {
+                        "editor_brush_hardness"
+                    },
+                    label: "Hardness",
+                    min: 0.0,
+                    max: 100.0,
+                    default_value: 80.0,
+                    step: 1.0,
+                    decimals: 0,
+                    suffix: "%",
+                },
+            );
+            if h_out.changed() {
+                opts.hardness = (hardness_pct / 100.0).clamp(0.0, 1.0);
+            }
+
+            let mut opacity_pct = (opts.opacity * 100.0).round();
+            let o_out = labeled_scrubber(
+                ui,
+                &mut opacity_pct,
+                &ScrubberSpec {
+                    id_salt: if is_eraser {
+                        "editor_eraser_opacity"
+                    } else {
+                        "editor_brush_opacity"
+                    },
+                    label: "Opacity",
+                    min: 0.0,
+                    max: 100.0,
+                    default_value: 100.0,
+                    step: 1.0,
+                    decimals: 0,
+                    suffix: "%",
+                },
+            );
+            if o_out.changed() {
+                opts.opacity = (opacity_pct / 100.0).clamp(0.0, 1.0);
+            }
+
+            let mut flow_pct = (opts.flow * 100.0).round();
+            let fl_out = labeled_scrubber(
+                ui,
+                &mut flow_pct,
+                &ScrubberSpec {
+                    id_salt: if is_eraser {
+                        "editor_eraser_flow"
+                    } else {
+                        "editor_brush_flow"
+                    },
+                    label: "Flow",
+                    min: 1.0,
+                    max: 100.0,
+                    default_value: 100.0,
+                    step: 1.0,
+                    decimals: 0,
+                    suffix: "%",
+                },
+            );
+            if fl_out.changed() {
+                opts.flow = (flow_pct / 100.0).clamp(0.01, 1.0);
+            }
+
+            let mut spacing_pct = (opts.spacing * 100.0).round();
+            let sp_out = labeled_scrubber(
+                ui,
+                &mut spacing_pct,
+                &ScrubberSpec {
+                    id_salt: if is_eraser {
+                        "editor_eraser_spacing"
+                    } else {
+                        "editor_brush_spacing"
+                    },
+                    label: "Spacing",
+                    min: 5.0,
+                    max: 200.0,
+                    default_value: 15.0,
+                    step: 1.0,
+                    decimals: 0,
+                    suffix: "%",
+                },
+            );
+            if sp_out.changed() {
+                opts.spacing = (spacing_pct / 100.0).clamp(0.05, 2.0);
+            }
+        }
+        EditorTool::Eyedropper => {
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new("Sample All Layers")
+                        .size(DesignTokens::TEXT_CAPTION)
+                        .color(pal.text_secondary),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let resp = toggle_switch(ui, &mut paint_opts.eyedropper_sample_all);
+                    push_semantic(
+                        semantics,
+                        "eyedropper-opt-sample-all",
+                        "switch",
+                        "Sample All Layers",
+                        resp.rect,
+                        paint_opts.eyedropper_sample_all,
+                    );
+                });
+            });
+        }
+        EditorTool::Crop => {
+            render_crop_options(ui, state, crop_tool, intents, semantics);
+        }
         other => {
             ui.label(
                 egui::RichText::new(format!(
@@ -943,6 +1099,403 @@ fn render_tool_options_body(
 
     // Keep the tool controls top-aligned and let the blank remainder fill the docked panel.
     sidebar_spring(ui);
+}
+
+fn render_crop_options(
+    ui: &mut Ui,
+    state: &EditorState,
+    crop_tool: &mut CropToolState,
+    intents: &mut Vec<EditorUiIntent>,
+    semantics: &mut SemanticCollector,
+) {
+    let pal = active_palette(ui.ctx());
+    let Some(doc) = state.active_document() else {
+        ui.label(
+            egui::RichText::new("No active document")
+                .size(DesignTokens::TEXT_CAPTION)
+                .color(pal.text_muted),
+        );
+        return;
+    };
+
+    let cw = doc.width.max(1);
+    let ch = doc.height.max(1);
+    let has_rect = crop_tool.rect.is_some();
+    let (x_val, y_val, w_val, h_val) = match crop_tool.rect {
+        Some([x0, y0, x1, y1]) => (x0, y0, (x1 - x0).max(1) as u32, (y1 - y0).max(1) as u32),
+        None => (0, 0, 0, 0),
+    };
+
+    let row_w = ui.available_width().max(170.0);
+    let label_w = 52.0_f32;
+    let gap = 6.0_f32;
+    let ctrl_w = (row_w - label_w - gap).max(110.0);
+
+    // 1. Position X / Y (unified with Viewer `crop_xy_row`: `X / Y` [x] / [y] px)
+    ui.horizontal(|ui| {
+        ui.set_min_width(row_w);
+        ui.set_max_width(row_w);
+        ui.spacing_mut().item_spacing.x = gap;
+        ui.add_sized(
+            Vec2::new(label_w, DesignTokens::CONTROL_HEIGHT),
+            egui::Label::new(
+                egui::RichText::new("X / Y")
+                    .small()
+                    .color(pal.text_secondary),
+            ),
+        );
+        let max_x = if has_rect {
+            (cw as i32 - w_val as i32).max(0)
+        } else {
+            0
+        };
+        let max_y = if has_rect {
+            (ch as i32 - h_val as i32).max(0)
+        } else {
+            0
+        };
+
+        ui.allocate_ui_with_layout(
+            Vec2::new(ctrl_w, DesignTokens::CONTROL_HEIGHT),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.set_min_size(Vec2::new(ctrl_w, DesignTokens::CONTROL_HEIGHT));
+                ui.set_max_size(Vec2::new(ctrl_w, DesignTokens::CONTROL_HEIGHT));
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let field_w = ((ctrl_w - 36.0) * 0.5).clamp(40.0, 74.0);
+
+                let mut cur_x = x_val;
+                let rx = ui
+                    .add_enabled_ui(has_rect && max_x > 0, |ui| {
+                        ui.add_sized(
+                            Vec2::new(field_w, DesignTokens::CONTROL_HEIGHT),
+                            egui::DragValue::new(&mut cur_x)
+                                .range(0..=max_x)
+                                .speed(1.0)
+                                .max_decimals(0),
+                        )
+                    })
+                    .inner;
+                semantics.push_node(
+                    "crop-pos-x",
+                    "spinbutton",
+                    "Crop X",
+                    Some(rx.rect),
+                    has_rect && max_x > 0,
+                    false,
+                    Some(cur_x.to_string()),
+                );
+                if rx.changed()
+                    && let Some([_, y0, _, y1]) = crop_tool.rect
+                {
+                    let nx0 = cur_x.clamp(0, max_x);
+                    crop_tool.rect = Some([nx0, y0, nx0 + w_val as i32, y1]);
+                }
+
+                ui.label(egui::RichText::new("/").small().color(pal.text_muted));
+
+                let mut cur_y = y_val;
+                let ry = ui
+                    .add_enabled_ui(has_rect && max_y > 0, |ui| {
+                        ui.add_sized(
+                            Vec2::new(field_w, DesignTokens::CONTROL_HEIGHT),
+                            egui::DragValue::new(&mut cur_y)
+                                .range(0..=max_y)
+                                .speed(1.0)
+                                .max_decimals(0),
+                        )
+                    })
+                    .inner;
+                semantics.push_node(
+                    "crop-pos-y",
+                    "spinbutton",
+                    "Crop Y",
+                    Some(ry.rect),
+                    has_rect && max_y > 0,
+                    false,
+                    Some(cur_y.to_string()),
+                );
+                if ry.changed()
+                    && let Some([x0, _, x1, _]) = crop_tool.rect
+                {
+                    let ny0 = cur_y.clamp(0, max_y);
+                    crop_tool.rect = Some([x0, ny0, x1, ny0 + h_val as i32]);
+                }
+
+                ui.label(egui::RichText::new("px").small().color(pal.text_muted));
+            },
+        );
+    });
+
+    // 2. Unified Width / Height / Ratio 2-of-3 binder (shared L2 widget with Viewer & Manager)
+    let mut size_nodes: Vec<SizeBindingNode> = Vec::new();
+    let size_changed = ui
+        .push_id("editor_crop_size", |ui| {
+            width_height_ratio(ui, &mut crop_tool.binding, &mut size_nodes)
+        })
+        .inner;
+    for node in size_nodes {
+        semantics.push_node(
+            format!("editor-crop-{}", node.id),
+            node.role,
+            node.label,
+            Some(node.rect),
+            node.enabled,
+            node.selected,
+            Some(node.value),
+        );
+    }
+    if size_changed && !crop_tool.binding.blank {
+        let [w, h] = crop_tool.binding.pixel_size();
+        crop_tool.apply_dimensions_with_anchor(w, h, cw, ch);
+    }
+
+    // 3. Preset dropdown (unified with Viewer: Free + RATIO_PRESETS + LoRA 1024 / 768 tiers)
+    let presets_1024 = lora_presets_for(1024, Some([cw, ch]));
+    let presets_768 = lora_presets_for(768, Some([cw, ch]));
+    let active_ratio = crop_tool.active_ratio_lock();
+    let preset_label = if !has_rect && active_ratio.is_none() {
+        "Free".to_owned()
+    } else if let Some(r) = active_ratio {
+        RATIO_PRESETS
+            .iter()
+            .find(|(_, pr)| (*pr - r).abs() < 1e-3)
+            .map(|(lbl, _)| format!("{lbl} · {w_val}×{h_val}"))
+            .unwrap_or_else(|| format!("{} · {w_val}×{h_val}", format_ratio(r)))
+    } else if let Some(p) = presets_1024
+        .iter()
+        .chain(presets_768.iter())
+        .find(|p| p.width == w_val && p.height == h_val)
+    {
+        format!("{} · {}×{}", p.label, p.width, p.height)
+    } else if has_rect {
+        format!("Custom · {w_val}×{h_val}")
+    } else {
+        "Free".to_owned()
+    };
+
+    ui.horizontal(|ui| {
+        ui.set_min_width(row_w);
+        ui.set_max_width(row_w);
+        ui.spacing_mut().item_spacing.x = gap;
+        ui.add_sized(
+            Vec2::new(label_w, DesignTokens::CONTROL_HEIGHT),
+            egui::Label::new(
+                egui::RichText::new("Preset")
+                    .small()
+                    .color(pal.text_secondary),
+            ),
+        );
+        let combo = ComboBox::from_id_salt("editor_crop_preset")
+            .width(ctrl_w)
+            .truncate()
+            .selected_text(&preset_label)
+            .show_ui(ui, |ui| {
+                let is_free = active_ratio.is_none();
+                if ui.selectable_label(is_free, "Free").clicked() {
+                    crop_tool.apply_ratio_preset(None, cw, ch);
+                }
+                for (lbl, r) in RATIO_PRESETS {
+                    let [pw, ph] = fit_ratio_to_grid(r, [cw, ch]);
+                    let selected = active_ratio.is_some_and(|cur| (cur - r).abs() < 1e-3);
+                    if ui
+                        .selectable_label(selected, format!("{lbl} · {pw}×{ph}"))
+                        .clicked()
+                    {
+                        crop_tool.apply_ratio_preset(Some(r), cw, ch);
+                    }
+                }
+                ui.separator();
+                ui.label(
+                    egui::RichText::new("LoRA 1024")
+                        .size(DesignTokens::TEXT_CAPTION)
+                        .color(pal.text_muted),
+                );
+                for p in &presets_1024 {
+                    let selected = p.width == w_val && p.height == h_val;
+                    if ui
+                        .selectable_label(
+                            selected,
+                            format!("{} · {}×{}", p.label, p.width, p.height),
+                        )
+                        .clicked()
+                    {
+                        crop_tool.apply_ratio_preset(None, cw, ch);
+                        crop_tool.apply_dimensions_with_anchor(p.width, p.height, cw, ch);
+                    }
+                }
+                ui.separator();
+                ui.label(
+                    egui::RichText::new("LoRA 768")
+                        .size(DesignTokens::TEXT_CAPTION)
+                        .color(pal.text_muted),
+                );
+                for p in &presets_768 {
+                    let selected = p.width == w_val && p.height == h_val;
+                    if ui
+                        .selectable_label(
+                            selected,
+                            format!("{} · {}×{}", p.label, p.width, p.height),
+                        )
+                        .clicked()
+                    {
+                        crop_tool.apply_ratio_preset(None, cw, ch);
+                        crop_tool.apply_dimensions_with_anchor(p.width, p.height, cw, ch);
+                    }
+                }
+            });
+        semantics.push_node(
+            "crop-preset-combo",
+            "combobox",
+            "Crop Preset",
+            Some(combo.response.rect),
+            true,
+            false,
+            Some(preset_label),
+        );
+    });
+
+    // 5. 3×3 Anchor Grid (pure vector Painter primitives — zero Unicode font glyphs)
+    if let Some(anchor) = anchor_3x3_grid(ui, crop_tool.anchor, label_w, gap, semantics, "crop") {
+        crop_tool.set_anchor_and_align(anchor, cw, ch);
+    }
+
+    // 6. Footer Actions (Apply + Reset)
+    ui.separator();
+    let can_apply = crop_tool.rect.is_some();
+    let can_reset = crop_tool.rect.is_some() || crop_tool.binding.locks.locked_count() > 0;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        let btn_w = ((row_w - gap) * 0.5).max(64.0);
+        let apply_resp = ui
+            .allocate_ui(Vec2::new(btn_w, DesignTokens::CONTROL_HEIGHT), |ui| {
+                ui.set_min_width(btn_w);
+                button(
+                    ui,
+                    "Apply",
+                    Some(Icon::Check),
+                    ButtonVariant::Primary,
+                    can_apply,
+                )
+            })
+            .inner;
+        semantics.push_node(
+            "btn-crop-apply",
+            "button",
+            "Apply Crop",
+            Some(apply_resp.rect),
+            can_apply,
+            false,
+            None,
+        );
+        if apply_resp.clicked() && can_apply {
+            intents.push(EditorUiIntent::ApplyCropRequested);
+        }
+
+        let reset_resp = ui
+            .allocate_ui(Vec2::new(btn_w, DesignTokens::CONTROL_HEIGHT), |ui| {
+                ui.set_min_width(btn_w);
+                button(
+                    ui,
+                    "Reset",
+                    Some(Icon::Refresh),
+                    ButtonVariant::Secondary,
+                    can_reset,
+                )
+            })
+            .inner;
+        semantics.push_node(
+            "btn-crop-reset",
+            "button",
+            "Reset Crop",
+            Some(reset_resp.rect),
+            can_reset,
+            false,
+            None,
+        );
+        if reset_resp.clicked() && can_reset {
+            intents.push(EditorUiIntent::ResetCropRequested);
+        }
+    });
+}
+
+/// Shared pure-vector 3×3 anchor selector (`egui::Painter` rects/dots, zero font glyphs).
+/// Used by both `Crop` Tool Options and `Canvas Size…` modal.
+pub fn anchor_3x3_grid(
+    ui: &mut Ui,
+    current: CropAnchor,
+    label_w: f32,
+    gap: f32,
+    semantics: &mut SemanticCollector,
+    id_prefix: &str,
+) -> Option<CropAnchor> {
+    let pal = active_palette(ui.ctx());
+    let mut clicked = None;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        ui.allocate_ui_with_layout(
+            Vec2::new(label_w, 64.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.set_min_size(Vec2::new(label_w, 64.0));
+                ui.set_max_size(Vec2::new(label_w, 64.0));
+                ui.add(egui::Label::new(
+                    egui::RichText::new("Anchor")
+                        .size(DesignTokens::TEXT_CAPTION)
+                        .color(pal.text_secondary),
+                ));
+            },
+        );
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::splat(2.0);
+            for (r_idx, row) in CropAnchor::ALL_ROWS.iter().enumerate() {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::splat(2.0);
+                    for (c_idx, &anchor) in row.iter().enumerate() {
+                        let selected = current == anchor;
+                        let (cell_rect, resp) =
+                            ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
+                        let fill = if selected {
+                            pal.accent
+                        } else if resp.hovered() {
+                            pal.bg_hover
+                        } else {
+                            pal.bg_elevated
+                        };
+                        let stroke_col = if selected { pal.accent } else { pal.border };
+                        let p = ui.painter();
+                        p.rect_filled(cell_rect, CornerRadius::same(3), fill);
+                        p.rect_stroke(
+                            cell_rect,
+                            CornerRadius::same(3),
+                            Stroke::new(1.0, stroke_col),
+                            egui::StrokeKind::Inside,
+                        );
+                        if selected {
+                            let dot = Rect::from_center_size(cell_rect.center(), Vec2::splat(6.0));
+                            p.rect_filled(dot, CornerRadius::same(1), egui::Color32::WHITE);
+                        } else {
+                            p.circle_filled(cell_rect.center(), 1.8, pal.text_muted);
+                        }
+                        let resp = resp.on_hover_text(anchor.label());
+                        semantics.push_node(
+                            format!("{id_prefix}-anchor-{r_idx}-{c_idx}"),
+                            "button",
+                            anchor.label(),
+                            Some(cell_rect),
+                            true,
+                            selected,
+                            None,
+                        );
+                        if resp.clicked() {
+                            clicked = Some(anchor);
+                        }
+                    }
+                });
+            }
+        });
+    });
+    clicked
 }
 
 /// Height of the pinned Canvas Background row + trailing divider + control row so the spring

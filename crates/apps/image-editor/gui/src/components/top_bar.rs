@@ -11,7 +11,8 @@ use comp_egui_kit::{
 };
 use comp_egui_viewport::SemanticCollector;
 use editor_protocol::{
-    EditorCommand, EditorQuickActionConfig, EditorQuickActionId, EditorState, LayerMaskMode,
+    EditorCommand, EditorQuickActionConfig, EditorQuickActionId, EditorState, EditorTool,
+    LayerMaskMode,
 };
 use egui::{Align, Context, Frame, Layout, Margin, Pos2, Rect, Stroke, Ui, Vec2};
 
@@ -1133,6 +1134,24 @@ fn render_desktop_menu(
             let bg_vis = doc.map(|d| d.canvas_background_visible).unwrap_or(true);
             vec![
                 PopupMenuEntry::Item(PopupMenuItem {
+                    id: "img-crop-tool",
+                    label: "Crop Tool",
+                    shortcut: "C",
+                    icon: Some(Icon::Crop),
+                    enabled: has_doc,
+                    active: state.active_tool == EditorTool::Crop,
+                    danger: false,
+                }),
+                PopupMenuEntry::Item(PopupMenuItem {
+                    id: "img-image-size",
+                    label: "Image Size…",
+                    shortcut: "Ctrl+Alt+I",
+                    icon: Some(Icon::ActualSize),
+                    enabled: has_doc,
+                    active: false,
+                    danger: false,
+                }),
+                PopupMenuEntry::Item(PopupMenuItem {
                     id: "img-canvas-size",
                     label: "Canvas Size…",
                     shortcut: "Ctrl+Alt+C",
@@ -1706,6 +1725,12 @@ fn render_desktop_menu(
             }),
             "paste-into" => intents.push(EditorUiIntent::PasteIntoSelectionRequested),
             "settings" => intents.push(EditorUiIntent::OpenSettingsDialog),
+            "img-crop-tool" => {
+                intents.push(EditorUiIntent::Command(EditorCommand::SetActiveTool {
+                    tool: EditorTool::Crop,
+                }))
+            }
+            "img-image-size" => intents.push(EditorUiIntent::OpenImageSizeModal),
             "img-canvas-size" => intents.push(EditorUiIntent::OpenCanvasSizeModal),
             "img-duplicate" => intents.push(EditorUiIntent::DuplicateDocumentRequested {
                 doc_id: doc.map(|d| d.id),

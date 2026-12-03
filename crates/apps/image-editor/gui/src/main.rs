@@ -14,18 +14,20 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use clap::Parser;
+use comp_egui_kit::size_binding::{SizeBindingNode, SizeField};
 use comp_egui_kit::{
-    ActiveFontInfo, ButtonVariant, ClipboardService, CompanionAppLaunchSpec, CompanionLaunchMode,
-    DesignTokens, DialogAction, DialogFooterButton, DialogFooterSpec, DpiController,
-    FileFilterSpec, FontManager, Icon, ModalDialogOptions, OwnedPopupMenuEntry,
+    ActiveFontInfo, ButtonVariant, ClipboardService, ColorPresetOption, CompanionAppLaunchSpec,
+    CompanionLaunchMode, DesignTokens, DialogAction, DialogFooterButton, DialogFooterSpec,
+    DpiController, FileFilterSpec, FontManager, Icon, ModalDialogOptions, OwnedPopupMenuEntry,
     PendingActivationTokenSlot, PendingDialog, PluginContextMenuEntryView,
-    PluginContextMenuPlacement, PopupMenuEntry, PopupMenuItem, PopupMenuOptions, ScaleState,
-    ScrubberSpec, SegmentOption, ThemeController, WindowFocusHelper, apply_anti_aliasing,
-    build_plugin_context_menu_sections, color_picker_dialog, labeled_scrubber,
-    launch_companion_app_with_activation, modal_dialog_with_footer, modal_dialog_with_footer_opts,
-    owned_popup_menu_with_options, paint_drop_overlay, poll_file_drop,
+    PluginContextMenuPlacement, PopupMenuEntry, PopupMenuItem, PopupMenuOptions, RATIO_PRESETS,
+    ScaleState, ScrubberSpec, SegmentOption, ThemeController, WindowFocusHelper, active_palette,
+    apply_anti_aliasing, build_plugin_context_menu_sections, color_picker_dialog,
+    fit_ratio_to_grid, format_ratio, labeled_scrubber, launch_companion_app_with_activation,
+    lora_presets_for, modal_dialog_with_footer, modal_dialog_with_footer_opts,
+    owned_popup_menu_with_options, paint_drop_overlay, poll_file_drop, preset_color_dropdown,
     render_modal_lock_scrim_with_rect, segmented_control_sized, set_use_svg_icons,
-    setting_dimensions_row, setting_row, setting_toggle_row,
+    setting_dimensions_row, setting_row, setting_toggle_row, width_height_ratio,
 };
 use comp_egui_viewport::{
     SemanticCollector, ViewportSemanticNode, WindowCommandController, WindowCommandOutcome,
@@ -38,7 +40,7 @@ use comp_open::{
     editor_save_extensions,
 };
 use editor_core::{
-    DiagnosticsSlot, SharedClipboardSlot, SharedDocumentStore, WindowFocusHook,
+    DiagnosticsSlot, EditorCoreCustom, SharedClipboardSlot, SharedDocumentStore, WindowFocusHook,
     copy_active_layer_to_clipboard, copy_merged_document_to_clipboard, new_shared_clipboard_slot,
     new_shared_document_store, set_shared_clipboard_rgba8,
 };
@@ -47,8 +49,9 @@ use editor_host::{
     resolve_editor_identity, save_editor_config, try_forward_open_to_default_instance,
 };
 use editor_protocol::{
-    BlendMode, DocumentId, EditorCommand, EditorConfig, EditorDiagnostics, EditorState, EditorTool,
-    GridStyle, GuideOrientation, LayerEditTarget, LayerId, LayerKind, LayerMaskMode, SelectionMode,
+    BlendMode, DocumentId, EditorCommand, EditorConfig, EditorDiagnostics, EditorResample,
+    EditorState, EditorTool, GridStyle, GuideOrientation, LayerEditTarget, LayerId, LayerKind,
+    LayerMaskMode, SelectionMode,
 };
 use eframe::egui;
 use egui::{Key, PointerButton, Pos2, Rect, TextEdit, Vec2};
@@ -66,11 +69,13 @@ use fw_storage::{AppPaths, now_ms, write_bytes_atomically};
 use tokio::sync::{oneshot, watch};
 
 use components::canvas_stage::{
-    CanvasPipelineState, GuideDragState, MoveLayerDragState, SelectionDragState,
+    BrushCanvasState, CanvasPipelineState, GuideDragState, MoveLayerDragState, SelectionDragState,
     render_canvas_stage,
 };
 use components::doc_tabs::{DocTabsMenuState, render_doc_tabs};
-use components::right_panels::{LayerThumbTextureMap, LayersPanelUiState, render_right_panels};
+use components::right_panels::{
+    LayerThumbTextureMap, LayersPanelUiState, anchor_3x3_grid, render_right_panels,
+};
 use components::settings_dialog::{
     EditorCompanionRole, apply_picked_companion_command_to_draft,
     apply_picked_custom_font_to_draft, apply_picked_plugin_install, render_editor_settings_dialog,
@@ -79,8 +84,9 @@ use components::status_bar::render_status_bar;
 use components::tool_rail::render_tool_rail;
 use components::top_bar::render_top_bar;
 use components::{
-    ColorPickerTarget, EditorMenuKind, EditorUiIntent, LayerContextTarget, MaskViewMode,
-    PasteOptionsState, SelectionToolOptions,
+    CanvasResizePreview, CanvasSizeModalState, ColorPickerTarget, CropToolState, EditorMenuKind,
+    EditorUiIntent, ImageSizeModalState, LayerContextTarget, MaskViewMode, PaintToolOptions,
+    PasteOptionsState, ResizeBackgroundChoice, SelectionToolOptions,
 };
 use ui_prefs::{EditorUiPrefs, load_editor_ui_state, save_editor_ui_state};
 
@@ -263,6 +269,10 @@ struct EditorEguiApp {
     guide_drag: Option<GuideDragState>,
     selection_drag: Option<SelectionDragState>,
     selection_opts: SelectionToolOptions,
+    paint_opts: PaintToolOptions,
+    brush_canvas: BrushCanvasState,
+    crop_tool: CropToolState,
+    opacity_digit_buf: Option<(u8, f64)>,
     next_gesture_seq: u64,
     open_file_dialog: PendingDialog<Vec<PathBuf>>,
     import_layer_dialog: PendingDialog<Vec<PathBuf>>,
@@ -340,9 +350,8 @@ struct EditorEguiApp {
     load_sel_saved_id: Option<u64>,
     load_sel_mode: editor_protocol::SelectionMode,
     load_sel_invert: bool,
-    canvas_size_modal_open: bool,
-    canvas_size_width: u32,
-    canvas_size_height: u32,
+    canvas_size_modal: CanvasSizeModalState,
+    image_size_modal: ImageSizeModalState,
     ctrl_v_handled_on_press: bool,
     color_picker_open: bool,
     color_picker_target: ColorPickerTarget,
@@ -392,6 +401,13 @@ impl EditorEguiApp {
         let env = Envelope::new(format!("gui-{}", now_ms()), ClientKind::Gui, cmd);
         self.rt_handle.spawn(async move {
             let _ = core.dispatch(env).await;
+        });
+    }
+
+    fn sync_store_state(&self) {
+        let core = self.core.clone();
+        self.rt_handle.spawn(async move {
+            let _ = core.send_custom(EditorCoreCustom::SyncStoreState).await;
         });
     }
 
@@ -729,9 +745,14 @@ impl EditorEguiApp {
                 }
                 EditorUiIntent::OpenCanvasSizeModal => {
                     if let Some(doc) = state.active_document() {
-                        self.canvas_size_width = doc.width.clamp(16, 16_384);
-                        self.canvas_size_height = doc.height.clamp(16, 16_384);
-                        self.canvas_size_modal_open = true;
+                        self.image_size_modal.open = false;
+                        self.canvas_size_modal.open_for_doc(doc);
+                    }
+                }
+                EditorUiIntent::OpenImageSizeModal => {
+                    if let Some(doc) = state.active_document() {
+                        self.canvas_size_modal.open = false;
+                        self.image_size_modal.open_for_doc(doc);
                     }
                 }
                 EditorUiIntent::RequestCloseDocument { doc_id } => {
@@ -1138,6 +1159,9 @@ impl EditorEguiApp {
                         self.dispatch_cmd(EditorCommand::ResizeCanvas {
                             width: new_w,
                             height: new_h,
+                            anchor_x: 0.0,
+                            anchor_y: 0.0,
+                            background: None,
                         });
                         if !layer.locked {
                             self.dispatch_cmd(EditorCommand::MoveLayer {
@@ -1212,6 +1236,14 @@ impl EditorEguiApp {
                             self.new_doc_bg.unwrap_or([255, 255, 255])
                         }
                         ColorPickerTarget::GridColor => self.grid_options_draft.color,
+                        ColorPickerTarget::CanvasSizeBackground => {
+                            self.canvas_size_modal.picker_open = true;
+                            self.canvas_size_modal.custom_rgb
+                        }
+                        ColorPickerTarget::ImageSizePadBackground => {
+                            self.image_size_modal.picker_open = true;
+                            self.image_size_modal.custom_rgb
+                        }
                     };
                     self.color_picker_open = true;
                 }
@@ -1248,6 +1280,32 @@ impl EditorEguiApp {
                         }
                     }
                 }
+                EditorUiIntent::LiveStrokeCommitted => {
+                    self.sync_store_state();
+                }
+                EditorUiIntent::ApplyCropRequested => {
+                    if let Some(rect) = self.crop_tool.rect {
+                        let same_full = state
+                            .active_document()
+                            .is_some_and(|doc| rect == [0, 0, doc.width as i32, doc.height as i32]);
+                        self.dispatch_cmd(EditorCommand::CropCanvas { rect });
+                        if same_full {
+                            if let Some(doc) = state.active_document() {
+                                self.crop_tool
+                                    .set_full_canvas_after_crop(doc.id, doc.width, doc.height);
+                            }
+                        } else {
+                            // Wait for cropped dimensions to arrive in state, then show full new canvas.
+                            self.crop_tool.post_crop_full = true;
+                            self.crop_tool.drag = None;
+                        }
+                    }
+                }
+                EditorUiIntent::ResetCropRequested => {
+                    if let Some(doc) = state.active_document() {
+                        self.crop_tool.reset_to_init(doc.id, doc.width, doc.height);
+                    }
+                }
                 EditorUiIntent::QuitApp => {
                     self.begin_close_action(ctx, state, PendingCloseAction::QuitApp);
                 }
@@ -1270,6 +1328,7 @@ impl EditorEguiApp {
         if self.has_modal_open() {
             return;
         }
+        let wants_kb = ctx.egui_wants_keyboard_input();
         let mut intents = Vec::new();
         ctx.input(|i| {
             let ctrl = i.modifiers.ctrl || i.modifiers.command;
@@ -1337,6 +1396,8 @@ impl EditorEguiApp {
             // ── Edit / History / Clipboard / Image (Photoshop standard) ────────
             else if ctrl && alt && !shift && i.key_pressed(Key::C) {
                 intents.push(EditorUiIntent::OpenCanvasSizeModal);
+            } else if ctrl && alt && !shift && i.key_pressed(Key::I) {
+                intents.push(EditorUiIntent::OpenImageSizeModal);
             } else if (ctrl && shift && !alt && i.key_pressed(Key::Z))
                 || (ctrl && !shift && !alt && i.key_pressed(Key::Y))
             {
@@ -1568,6 +1629,58 @@ impl EditorEguiApp {
                     }
                 }
             }
+            // ── Paint tool shortcuts: `[`/`]` (Size/Hardness) & `0..9` (Opacity/Flow) ──
+            else if !ctrl
+                && !alt
+                && matches!(state.active_tool, EditorTool::Brush | EditorTool::Eraser)
+                && (i.key_pressed(Key::OpenBracket) || i.key_pressed(Key::CloseBracket))
+            {
+                let is_close = i.key_pressed(Key::CloseBracket);
+                if let Some(opts) = self.paint_opts.active_brush_mut(state.active_tool) {
+                    if shift {
+                        let delta = if is_close { 0.10 } else { -0.10 };
+                        opts.hardness = (opts.hardness + delta).clamp(0.0, 1.0);
+                    } else {
+                        opts.step_size(is_close);
+                    }
+                    self.brush_canvas.hud_preview_until = Some(i.time + 0.6);
+                }
+            } else if !ctrl
+                && !alt
+                && matches!(state.active_tool, EditorTool::Brush | EditorTool::Eraser)
+                && let Some(digit) = [
+                    (Key::Num0, 0u8),
+                    (Key::Num1, 1),
+                    (Key::Num2, 2),
+                    (Key::Num3, 3),
+                    (Key::Num4, 4),
+                    (Key::Num5, 5),
+                    (Key::Num6, 6),
+                    (Key::Num7, 7),
+                    (Key::Num8, 8),
+                    (Key::Num9, 9),
+                ]
+                .into_iter()
+                .find_map(|(k, d)| i.key_pressed(k).then_some(d))
+            {
+                if let Some(opts) = self.paint_opts.active_brush_mut(state.active_tool) {
+                    let now = i.time;
+                    let pct = if let Some((prev_d, prev_t)) = self.opacity_digit_buf
+                        && (now - prev_t) <= 0.4
+                    {
+                        self.opacity_digit_buf = None;
+                        prev_d * 10 + digit
+                    } else {
+                        self.opacity_digit_buf = Some((digit, now));
+                        if digit == 0 { 100 } else { digit * 10 }
+                    };
+                    if shift {
+                        opts.flow = (f32::from(pct.max(1)) / 100.0).clamp(0.01, 1.0);
+                    } else {
+                        opts.opacity = (f32::from(pct) / 100.0).clamp(0.0, 1.0);
+                    }
+                }
+            }
             // ── View / Zoom / Guides (Photoshop standard: Ctrl+0/1/+/- & plain 0/1/+/-) ─
             else if (ctrl && !shift && !alt && i.key_pressed(Key::Num0))
                 || (no_mods && i.key_pressed(Key::Num0))
@@ -1637,6 +1750,22 @@ impl EditorEguiApp {
             } else if no_mods && i.key_pressed(Key::W) {
                 intents.push(EditorUiIntent::Command(EditorCommand::SetActiveTool {
                     tool: EditorTool::SelectMagicWand,
+                }));
+            } else if no_mods && !wants_kb && i.key_pressed(Key::C) {
+                intents.push(EditorUiIntent::Command(EditorCommand::SetActiveTool {
+                    tool: EditorTool::Crop,
+                }));
+            } else if no_mods && i.key_pressed(Key::B) {
+                intents.push(EditorUiIntent::Command(EditorCommand::SetActiveTool {
+                    tool: EditorTool::Brush,
+                }));
+            } else if no_mods && i.key_pressed(Key::E) {
+                intents.push(EditorUiIntent::Command(EditorCommand::SetActiveTool {
+                    tool: EditorTool::Eraser,
+                }));
+            } else if no_mods && i.key_pressed(Key::I) {
+                intents.push(EditorUiIntent::Command(EditorCommand::SetActiveTool {
+                    tool: EditorTool::Eyedropper,
                 }));
             } else if no_mods && i.key_pressed(Key::H) {
                 intents.push(EditorUiIntent::Command(EditorCommand::SetActiveTool {
@@ -1735,6 +1864,40 @@ impl EditorEguiApp {
                     }));
                 }
             }
+            // ── Crop Tool shortcuts (Enter = Apply, Esc = Reset/Exit, Arrows = Nudge) ──
+            else if state.active_tool == EditorTool::Crop && !wants_kb {
+                if no_mods && i.key_pressed(Key::Enter) {
+                    if self.crop_tool.rect.is_some() {
+                        intents.push(EditorUiIntent::ApplyCropRequested);
+                    }
+                } else if no_mods && i.key_pressed(Key::Escape) {
+                    if self.crop_tool.rect.is_some() {
+                        intents.push(EditorUiIntent::ResetCropRequested);
+                    } else {
+                        intents.push(EditorUiIntent::Command(EditorCommand::SetActiveTool {
+                            tool: EditorTool::Move,
+                        }));
+                    }
+                } else if !ctrl && !alt {
+                    let step = if shift { 10 } else { 1 };
+                    let (dx, dy) = if i.key_pressed(Key::ArrowLeft) {
+                        (-step, 0)
+                    } else if i.key_pressed(Key::ArrowRight) {
+                        (step, 0)
+                    } else if i.key_pressed(Key::ArrowUp) {
+                        (0, -step)
+                    } else if i.key_pressed(Key::ArrowDown) {
+                        (0, step)
+                    } else {
+                        (0, 0)
+                    };
+                    if (dx != 0 || dy != 0)
+                        && let Some(doc) = state.active_document()
+                    {
+                        self.crop_tool.nudge(dx, dy, doc.width, doc.height);
+                    }
+                }
+            }
         });
         self.handle_intents(ctx, frame, state, intents);
     }
@@ -1752,7 +1915,8 @@ impl EditorEguiApp {
             || self.contract_modal_open
             || self.save_sel_modal_open
             || self.load_sel_modal_open
-            || self.canvas_size_modal_open
+            || self.canvas_size_modal.open
+            || self.image_size_modal.open
             || self.unsaved_confirm_modal.is_some()
             || self.color_picker_open
             || self.flatten_confirm_modal.is_some()
@@ -1763,6 +1927,733 @@ impl EditorEguiApp {
             || self.companion_app_dialog.is_open()
             || self.custom_font_dialog.is_open()
             || self.install_plugin_dialog.is_open()
+    }
+
+    fn render_canvas_size_modal(
+        &mut self,
+        ctx: &egui::Context,
+        state: &EditorState,
+        semantics: &mut SemanticCollector,
+        all_intents: &mut Vec<EditorUiIntent>,
+    ) {
+        let Some(doc) = state.active_document() else {
+            self.canvas_size_modal.open = false;
+            return;
+        };
+        let pal = active_palette(ctx);
+        let modal = &mut self.canvas_size_modal;
+        let [pw, ph] = modal.binding.pixel_size();
+        let target_w = pw.clamp(16, 16_384);
+        let target_h = ph.clamp(16, 16_384);
+        let resolved_bg = modal.resolved_background(doc.canvas_background);
+        let can_confirm = !modal.binding.ratio_invalid
+            && ((target_w, target_h) != (doc.width, doc.height) || resolved_bg.is_some());
+
+        let live_preview = modal.live_preview;
+        let live_preview_btn = DialogFooterButton::new(
+            DialogAction::Extra(1),
+            "Live Preview",
+            ButtonVariant::Secondary,
+        )
+        .with_icon(Some(if live_preview {
+            Icon::Eye
+        } else {
+            Icon::EyeOff
+        }))
+        .with_selected(live_preview);
+        let apply_btn = DialogFooterButton::new(DialogAction::Ok, "Apply", ButtonVariant::Primary)
+            .with_enabled(can_confirm);
+        let cancel_btn =
+            DialogFooterButton::new(DialogAction::Cancel, "Cancel", ButtonVariant::Secondary);
+        let footer = DialogFooterSpec::custom(vec![live_preview_btn], vec![apply_btn, cancel_btn]);
+
+        let mut open = true;
+        let out = modal_dialog_with_footer_opts(
+            ctx,
+            "Canvas Size",
+            420.0,
+            &mut open,
+            &footer,
+            ModalDialogOptions {
+                id_salt: Some("editor_canvas_size_modal"),
+                fixed_height: None,
+                auto_fit_height: true,
+                transparent_backdrop: true,
+            },
+            |ui| {
+                setting_row(ui, "Current", |ui, _ctrl_w| {
+                    ui.label(
+                        egui::RichText::new(format!("{} × {} px", doc.width, doc.height))
+                            .color(pal.text_secondary),
+                    );
+                });
+
+                let mut size_nodes: Vec<SizeBindingNode> = Vec::new();
+                ui.push_id("editor_canvas_size_binding", |ui| {
+                    width_height_ratio(ui, &mut modal.binding, &mut size_nodes);
+                });
+                for node in size_nodes {
+                    semantics.push_node(
+                        format!("editor-canvas-size-{}", node.id),
+                        node.role,
+                        node.label,
+                        Some(node.rect),
+                        node.enabled,
+                        node.selected,
+                        Some(node.value),
+                    );
+                }
+
+                ui.add_space(4.0);
+                let src_dims = [doc.width.max(1), doc.height.max(1)];
+                let presets_1024 = lora_presets_for(1024, Some(src_dims));
+                let presets_768 = lora_presets_for(768, Some(src_dims));
+                let active_ratio = (!modal.binding.blank
+                    && modal.binding.locks.is_locked(SizeField::Ratio))
+                .then_some(modal.binding.ratio.max(1e-4));
+                let preset_label = if let Some(r) = active_ratio {
+                    RATIO_PRESETS
+                        .iter()
+                        .find(|(_, pr)| (*pr - r).abs() < 1e-3)
+                        .map(|(lbl, _)| format!("{lbl} · {target_w}×{target_h}"))
+                        .unwrap_or_else(|| format!("{} · {target_w}×{target_h}", format_ratio(r)))
+                } else if let Some(p) = presets_1024
+                    .iter()
+                    .chain(presets_768.iter())
+                    .find(|p| p.width == target_w && p.height == target_h)
+                {
+                    format!("{} · {}×{}", p.label, p.width, p.height)
+                } else if (target_w, target_h) != (doc.width, doc.height) {
+                    format!("Custom · {target_w}×{target_h}")
+                } else {
+                    "Free".to_owned()
+                };
+
+                setting_row(ui, "Preset", |ui, ctrl_w| {
+                    let combo = egui::ComboBox::from_id_salt("editor_canvas_size_preset")
+                        .width(ctrl_w)
+                        .truncate()
+                        .selected_text(&preset_label)
+                        .show_ui(ui, |ui| {
+                            let is_free = active_ratio.is_none();
+                            if ui.selectable_label(is_free, "Free").clicked()
+                                && modal.binding.locks.is_locked(SizeField::Ratio)
+                            {
+                                modal.binding.toggle_lock(SizeField::Ratio);
+                            }
+                            for (lbl, r) in RATIO_PRESETS {
+                                let [pw_r, ph_r] = fit_ratio_to_grid(r, src_dims);
+                                let selected =
+                                    active_ratio.is_some_and(|cur| (cur - r).abs() < 1e-3);
+                                if ui
+                                    .selectable_label(selected, format!("{lbl} · {pw_r}×{ph_r}"))
+                                    .clicked()
+                                {
+                                    if !modal.binding.locks.is_locked(SizeField::Ratio) {
+                                        if modal.binding.locks.locked_count() >= 2 {
+                                            modal.binding.toggle_lock(SizeField::Height);
+                                        }
+                                        modal.binding.toggle_lock(SizeField::Ratio);
+                                    }
+                                    modal.binding.set_ratio_value(r);
+                                    modal.binding.set_pixels_preserving_ratio(
+                                        pw_r.clamp(16, 16_384),
+                                        ph_r.clamp(16, 16_384),
+                                        false,
+                                    );
+                                }
+                            }
+                            ui.separator();
+                            ui.label(
+                                egui::RichText::new("LoRA 1024")
+                                    .size(DesignTokens::TEXT_CAPTION)
+                                    .color(pal.text_muted),
+                            );
+                            for p in &presets_1024 {
+                                let selected = p.width == target_w && p.height == target_h;
+                                if ui
+                                    .selectable_label(
+                                        selected,
+                                        format!("{} · {}×{}", p.label, p.width, p.height),
+                                    )
+                                    .clicked()
+                                {
+                                    if modal.binding.locks.is_locked(SizeField::Ratio) {
+                                        modal.binding.toggle_lock(SizeField::Ratio);
+                                    }
+                                    modal.binding.set_pixels(
+                                        p.width.clamp(16, 16_384),
+                                        p.height.clamp(16, 16_384),
+                                    );
+                                }
+                            }
+                            ui.separator();
+                            ui.label(
+                                egui::RichText::new("LoRA 768")
+                                    .size(DesignTokens::TEXT_CAPTION)
+                                    .color(pal.text_muted),
+                            );
+                            for p in &presets_768 {
+                                let selected = p.width == target_w && p.height == target_h;
+                                if ui
+                                    .selectable_label(
+                                        selected,
+                                        format!("{} · {}×{}", p.label, p.width, p.height),
+                                    )
+                                    .clicked()
+                                {
+                                    if modal.binding.locks.is_locked(SizeField::Ratio) {
+                                        modal.binding.toggle_lock(SizeField::Ratio);
+                                    }
+                                    modal.binding.set_pixels(
+                                        p.width.clamp(16, 16_384),
+                                        p.height.clamp(16, 16_384),
+                                    );
+                                }
+                            }
+                        });
+                    semantics.push_node(
+                        "combo-canvas-size-preset",
+                        "combobox",
+                        "Canvas Size Preset",
+                        Some(combo.response.rect),
+                        true,
+                        false,
+                        Some(preset_label),
+                    );
+                });
+
+                let row_w = ui.available_width().max(200.0);
+                let label_w = (row_w * 0.36).clamp(96.0, 156.0);
+                let gap = 8.0_f32;
+                if let Some(a) =
+                    anchor_3x3_grid(ui, modal.anchor, label_w, gap, semantics, "canvas-size")
+                {
+                    modal.anchor = a;
+                }
+                ui.add_space(4.0);
+
+                let keep_rgb = doc
+                    .canvas_background_visible
+                    .then_some(doc.canvas_background)
+                    .flatten();
+                let bg_presets = [
+                    ColorPresetOption {
+                        label: "Keep Current",
+                        swatch_rgb: keep_rgb,
+                        is_checkerboard: keep_rgb.is_none(),
+                        is_custom: false,
+                    },
+                    ColorPresetOption {
+                        label: "Transparent",
+                        swatch_rgb: None,
+                        is_checkerboard: true,
+                        is_custom: false,
+                    },
+                    ColorPresetOption {
+                        label: "White",
+                        swatch_rgb: Some([255, 255, 255]),
+                        is_checkerboard: false,
+                        is_custom: false,
+                    },
+                    ColorPresetOption {
+                        label: "Black",
+                        swatch_rgb: Some([0, 0, 0]),
+                        is_checkerboard: false,
+                        is_custom: false,
+                    },
+                    ColorPresetOption {
+                        label: "Custom…",
+                        swatch_rgb: Some(modal.custom_rgb),
+                        is_checkerboard: false,
+                        is_custom: true,
+                    },
+                ];
+                let sel_idx = match modal.bg_choice {
+                    ResizeBackgroundChoice::KeepCurrent => 0,
+                    ResizeBackgroundChoice::Transparent => 1,
+                    ResizeBackgroundChoice::White => 2,
+                    ResizeBackgroundChoice::Black => 3,
+                    ResizeBackgroundChoice::Custom => 4,
+                };
+                setting_row(ui, "Background", |ui, ctrl_w| {
+                    let dd = preset_color_dropdown(
+                        ui,
+                        "editor_canvas_size_bg",
+                        &bg_presets,
+                        sel_idx,
+                        modal.custom_rgb,
+                        ctrl_w,
+                    );
+                    if let Some(r) = dd.button_rect {
+                        semantics.push_node(
+                            "combo-canvas-size-bg",
+                            "combobox",
+                            "Canvas Size Background",
+                            Some(r),
+                            true,
+                            false,
+                            Some(bg_presets[sel_idx].label.to_owned()),
+                        );
+                    }
+                    if dd.open_custom_picker {
+                        modal.picker_open = true;
+                        all_intents.push(EditorUiIntent::OpenColorPicker(
+                            ColorPickerTarget::CanvasSizeBackground,
+                        ));
+                    }
+                    if let Some(new_idx) = dd.selected_index {
+                        modal.bg_choice = match new_idx {
+                            0 => ResizeBackgroundChoice::KeepCurrent,
+                            1 => ResizeBackgroundChoice::Transparent,
+                            2 => ResizeBackgroundChoice::White,
+                            3 => ResizeBackgroundChoice::Black,
+                            _ => ResizeBackgroundChoice::Custom,
+                        };
+                    }
+                });
+            },
+        );
+
+        if let Some(ref o) = out {
+            if let Some(dr) = o.dialog_rect {
+                semantics.push_node(
+                    "dialog-canvas-size",
+                    "dialog",
+                    "Canvas Size",
+                    Some(dr),
+                    true,
+                    false,
+                    None,
+                );
+            }
+            for (act, rect) in &o.button_rects {
+                match act {
+                    DialogAction::Extra(1) => semantics.push_node(
+                        "btn-canvas-size-live-preview",
+                        "button",
+                        "Live Preview",
+                        Some(*rect),
+                        true,
+                        modal.live_preview,
+                        None,
+                    ),
+                    DialogAction::Ok => semantics.push_node(
+                        "btn-canvas-size-apply",
+                        "button",
+                        "Apply",
+                        Some(*rect),
+                        can_confirm,
+                        false,
+                        None,
+                    ),
+                    DialogAction::Cancel => semantics.push_node(
+                        "btn-canvas-size-cancel",
+                        "button",
+                        "Cancel",
+                        Some(*rect),
+                        true,
+                        false,
+                        None,
+                    ),
+                    _ => {}
+                }
+            }
+        }
+
+        let enter_confirm = out.is_some()
+            && !self.color_picker_open
+            && !ctx.egui_wants_keyboard_input()
+            && ctx.input(|i| i.key_pressed(Key::Enter));
+
+        match out.as_ref().and_then(|o| o.action) {
+            Some(DialogAction::Extra(1)) => {
+                modal.live_preview = !modal.live_preview;
+            }
+            Some(DialogAction::Ok) if can_confirm => {
+                let (anchor_x, anchor_y) = modal.anchor.factors();
+                let [cw_px, ch_px] = modal.binding.pixel_size();
+                all_intents.push(EditorUiIntent::Command(EditorCommand::ResizeCanvas {
+                    width: cw_px.clamp(16, 16_384),
+                    height: ch_px.clamp(16, 16_384),
+                    anchor_x,
+                    anchor_y,
+                    background: modal.resolved_background(doc.canvas_background),
+                }));
+                self.fit_requested = true;
+                modal.open = false;
+            }
+            Some(DialogAction::Cancel) => {
+                modal.open = false;
+            }
+            _ if !open => {
+                modal.open = false;
+            }
+            _ if enter_confirm && can_confirm => {
+                let (anchor_x, anchor_y) = modal.anchor.factors();
+                let [cw_px, ch_px] = modal.binding.pixel_size();
+                all_intents.push(EditorUiIntent::Command(EditorCommand::ResizeCanvas {
+                    width: cw_px.clamp(16, 16_384),
+                    height: ch_px.clamp(16, 16_384),
+                    anchor_x,
+                    anchor_y,
+                    background: modal.resolved_background(doc.canvas_background),
+                }));
+                self.fit_requested = true;
+                modal.open = false;
+            }
+            _ => {}
+        }
+    }
+
+    fn render_image_size_modal(
+        &mut self,
+        ctx: &egui::Context,
+        state: &EditorState,
+        semantics: &mut SemanticCollector,
+        all_intents: &mut Vec<EditorUiIntent>,
+    ) {
+        let Some(doc) = state.active_document() else {
+            self.image_size_modal.open = false;
+            return;
+        };
+        let pal = active_palette(ctx);
+        let modal = &mut self.image_size_modal;
+        let [pw, ph] = modal.binding.pixel_size();
+        let target_w = pw.clamp(16, 16_384);
+        let target_h = ph.clamp(16, 16_384);
+        let can_confirm = !modal.binding.ratio_invalid
+            && ((target_w, target_h) != (doc.width, doc.height) || modal.pad_fill);
+
+        let live_preview = modal.live_preview;
+        let live_preview_btn = DialogFooterButton::new(
+            DialogAction::Extra(1),
+            "Live Preview",
+            ButtonVariant::Secondary,
+        )
+        .with_icon(Some(if live_preview {
+            Icon::Eye
+        } else {
+            Icon::EyeOff
+        }))
+        .with_selected(live_preview);
+        let apply_btn = DialogFooterButton::new(DialogAction::Ok, "Apply", ButtonVariant::Primary)
+            .with_enabled(can_confirm);
+        let cancel_btn =
+            DialogFooterButton::new(DialogAction::Cancel, "Cancel", ButtonVariant::Secondary);
+        let footer = DialogFooterSpec::custom(vec![live_preview_btn], vec![apply_btn, cancel_btn]);
+
+        let mut open = true;
+        let out = modal_dialog_with_footer_opts(
+            ctx,
+            "Image Size",
+            420.0,
+            &mut open,
+            &footer,
+            ModalDialogOptions {
+                id_salt: Some("editor_image_size_modal"),
+                fixed_height: None,
+                auto_fit_height: true,
+                transparent_backdrop: true,
+            },
+            |ui| {
+                setting_row(ui, "Current", |ui, _ctrl_w| {
+                    ui.label(
+                        egui::RichText::new(format!("{} × {} px", doc.width, doc.height))
+                            .color(pal.text_secondary),
+                    );
+                });
+
+                let mut size_nodes: Vec<SizeBindingNode> = Vec::new();
+                ui.push_id("editor_image_size_binding", |ui| {
+                    width_height_ratio(ui, &mut modal.binding, &mut size_nodes);
+                });
+                for node in size_nodes {
+                    semantics.push_node(
+                        format!("editor-image-size-{}", node.id),
+                        node.role,
+                        node.label,
+                        Some(node.rect),
+                        node.enabled,
+                        node.selected,
+                        Some(node.value),
+                    );
+                }
+
+                ui.add_space(4.0);
+                let src_dims = Some([doc.width.max(1), doc.height.max(1)]);
+                let mut resize_presets = lora_presets_for(1024, src_dims);
+                for p in lora_presets_for(768, src_dims) {
+                    if !resize_presets
+                        .iter()
+                        .any(|q| q.width == p.width && q.height == p.height)
+                    {
+                        resize_presets.push(p);
+                    }
+                }
+                let preset_text = resize_presets
+                    .iter()
+                    .find(|p| p.width == target_w && p.height == target_h)
+                    .map_or_else(
+                        || format!("Custom · {target_w}×{target_h}"),
+                        |p| format!("{} · {}", p.label, p.dimensions_text()),
+                    );
+                setting_row(ui, "Preset", |ui, ctrl_w| {
+                    let combo = egui::ComboBox::from_id_salt("editor_image_size_preset")
+                        .width(ctrl_w)
+                        .truncate()
+                        .selected_text(&preset_text)
+                        .show_ui(ui, |ui| {
+                            for preset in &resize_presets {
+                                let item_text =
+                                    format!("{} · {}", preset.label, preset.dimensions_text());
+                                let selected =
+                                    preset.width == target_w && preset.height == target_h;
+                                if ui.selectable_label(selected, item_text).clicked() {
+                                    modal.binding.set_pixels(
+                                        preset.width.clamp(16, 16_384),
+                                        preset.height.clamp(16, 16_384),
+                                    );
+                                }
+                            }
+                        });
+                    semantics.push_node(
+                        "combo-image-size-preset",
+                        "combobox",
+                        "Image Size Preset",
+                        Some(combo.response.rect),
+                        true,
+                        false,
+                        Some(preset_text),
+                    );
+                });
+
+                setting_row(ui, "Filter", |ui, ctrl_w| {
+                    let cur_label = modal.resample.label();
+                    let combo = egui::ComboBox::from_id_salt("editor_image_size_filter")
+                        .width(ctrl_w)
+                        .truncate()
+                        .selected_text(cur_label)
+                        .show_ui(ui, |ui| {
+                            for &mode in &EditorResample::ALL {
+                                if ui
+                                    .selectable_label(modal.resample == mode, mode.label())
+                                    .clicked()
+                                {
+                                    modal.resample = mode;
+                                }
+                            }
+                        });
+                    semantics.push_node(
+                        "combo-image-size-filter",
+                        "combobox",
+                        "Resample Filter",
+                        Some(combo.response.rect),
+                        true,
+                        false,
+                        Some(cur_label.to_owned()),
+                    );
+                });
+
+                setting_row(ui, "Mode", |ui, ctrl_w| {
+                    let mode_opts = [
+                        SegmentOption {
+                            id: "exact",
+                            label: "Exact",
+                            icon: None,
+                            tooltip: "Resize directly to target W×H",
+                        },
+                        SegmentOption {
+                            id: "pad_fill",
+                            label: "Pad Fill",
+                            icon: None,
+                            tooltip: "Keep aspect ratio inside W×H and fill margins with color",
+                        },
+                    ];
+                    let cur = usize::from(modal.pad_fill);
+                    let seg = segmented_control_sized(
+                        ui,
+                        &mode_opts,
+                        cur,
+                        ctrl_w,
+                        DesignTokens::CONTROL_HEIGHT,
+                    );
+                    if let Some(sel) = seg.clicked_index {
+                        modal.pad_fill = sel == 1;
+                    }
+                    semantics.push_node(
+                        "seg-image-size-mode",
+                        "radiogroup",
+                        "Image Resize Mode",
+                        Some(seg.response.rect),
+                        true,
+                        false,
+                        Some(if modal.pad_fill {
+                            "pad_fill".to_owned()
+                        } else {
+                            "exact".to_owned()
+                        }),
+                    );
+                });
+
+                ui.add_enabled_ui(modal.pad_fill, |ui| {
+                    let pad_presets = [
+                        ColorPresetOption {
+                            label: "Transparent",
+                            swatch_rgb: None,
+                            is_checkerboard: true,
+                            is_custom: false,
+                        },
+                        ColorPresetOption {
+                            label: "White",
+                            swatch_rgb: Some([255, 255, 255]),
+                            is_checkerboard: false,
+                            is_custom: false,
+                        },
+                        ColorPresetOption {
+                            label: "Black",
+                            swatch_rgb: Some([0, 0, 0]),
+                            is_checkerboard: false,
+                            is_custom: false,
+                        },
+                        ColorPresetOption {
+                            label: "Custom…",
+                            swatch_rgb: Some(modal.custom_rgb),
+                            is_checkerboard: false,
+                            is_custom: true,
+                        },
+                    ];
+                    let sel_idx = match modal.pad_choice {
+                        ResizeBackgroundChoice::Transparent
+                        | ResizeBackgroundChoice::KeepCurrent => 0,
+                        ResizeBackgroundChoice::White => 1,
+                        ResizeBackgroundChoice::Black => 2,
+                        ResizeBackgroundChoice::Custom => 3,
+                    };
+                    setting_row(ui, "Background", |ui, ctrl_w| {
+                        let dd = preset_color_dropdown(
+                            ui,
+                            "editor_image_size_pad_bg",
+                            &pad_presets,
+                            sel_idx,
+                            modal.custom_rgb,
+                            ctrl_w,
+                        );
+                        if let Some(r) = dd.button_rect {
+                            semantics.push_node(
+                                "combo-image-size-bg",
+                                "combobox",
+                                "Pad Fill Background",
+                                Some(r),
+                                modal.pad_fill,
+                                false,
+                                Some(pad_presets[sel_idx].label.to_owned()),
+                            );
+                        }
+                        if dd.open_custom_picker {
+                            modal.picker_open = true;
+                            all_intents.push(EditorUiIntent::OpenColorPicker(
+                                ColorPickerTarget::ImageSizePadBackground,
+                            ));
+                        }
+                        if let Some(new_idx) = dd.selected_index {
+                            modal.pad_choice = match new_idx {
+                                0 => ResizeBackgroundChoice::Transparent,
+                                1 => ResizeBackgroundChoice::White,
+                                2 => ResizeBackgroundChoice::Black,
+                                _ => ResizeBackgroundChoice::Custom,
+                            };
+                        }
+                    });
+                });
+            },
+        );
+
+        if let Some(ref o) = out {
+            if let Some(dr) = o.dialog_rect {
+                semantics.push_node(
+                    "dialog-image-size",
+                    "dialog",
+                    "Image Size",
+                    Some(dr),
+                    true,
+                    false,
+                    None,
+                );
+            }
+            for (act, rect) in &o.button_rects {
+                match act {
+                    DialogAction::Extra(1) => semantics.push_node(
+                        "btn-image-size-live-preview",
+                        "button",
+                        "Live Preview",
+                        Some(*rect),
+                        true,
+                        modal.live_preview,
+                        None,
+                    ),
+                    DialogAction::Ok => semantics.push_node(
+                        "btn-image-size-apply",
+                        "button",
+                        "Apply",
+                        Some(*rect),
+                        can_confirm,
+                        false,
+                        None,
+                    ),
+                    DialogAction::Cancel => semantics.push_node(
+                        "btn-image-size-cancel",
+                        "button",
+                        "Cancel",
+                        Some(*rect),
+                        true,
+                        false,
+                        None,
+                    ),
+                    _ => {}
+                }
+            }
+        }
+
+        let enter_confirm = out.is_some()
+            && !self.color_picker_open
+            && !ctx.egui_wants_keyboard_input()
+            && ctx.input(|i| i.key_pressed(Key::Enter));
+
+        match out.as_ref().and_then(|o| o.action) {
+            Some(DialogAction::Extra(1)) => {
+                modal.live_preview = !modal.live_preview;
+            }
+            Some(DialogAction::Ok) if can_confirm => {
+                let [iw_px, ih_px] = modal.binding.pixel_size();
+                all_intents.push(EditorUiIntent::Command(EditorCommand::ResizeImage {
+                    width: iw_px.clamp(16, 16_384),
+                    height: ih_px.clamp(16, 16_384),
+                    resample: modal.resample,
+                    pad_rgba: modal.effective_pad_rgba(),
+                }));
+                self.fit_requested = true;
+                modal.open = false;
+            }
+            Some(DialogAction::Cancel) => {
+                modal.open = false;
+            }
+            _ if !open => {
+                modal.open = false;
+            }
+            _ if enter_confirm && can_confirm => {
+                let [iw_px, ih_px] = modal.binding.pixel_size();
+                all_intents.push(EditorUiIntent::Command(EditorCommand::ResizeImage {
+                    width: iw_px.clamp(16, 16_384),
+                    height: ih_px.clamp(16, 16_384),
+                    resample: modal.resample,
+                    pad_rgba: modal.effective_pad_rgba(),
+                }));
+                self.fit_requested = true;
+                modal.open = false;
+            }
+            _ => {}
+        }
     }
 
     fn probe_clipboard_for_new_doc(&mut self) {
@@ -2584,6 +3475,25 @@ impl eframe::App for EditorEguiApp {
             }
         }
 
+        // Sync Crop Tool lifecycle with active tool and document dimensions (without touching doc.selection)
+        if state.active_tool == EditorTool::Crop {
+            if let Some(doc) = state.active_document() {
+                let dims_key = CropToolState::dims_key(doc.width, doc.height);
+                if self.crop_tool.initialized_doc != Some((doc.id, dims_key)) {
+                    self.crop_tool.init_for_document(doc);
+                }
+            } else {
+                self.crop_tool.initialized_doc = None;
+                self.crop_tool.rect = None;
+                self.crop_tool.drag = None;
+            }
+        } else {
+            self.crop_tool.initialized_doc = None;
+            self.crop_tool.post_crop_full = false;
+            self.crop_tool.rect = None;
+            self.crop_tool.drag = None;
+        }
+
         self.handle_shortcuts(&ctx, frame, &state);
 
         // Prune thumbnail textures & compositor cache for closed documents
@@ -2743,6 +3653,8 @@ impl eframe::App for EditorEguiApp {
                 &mut layers_ui,
                 &mut self.paste_options,
                 &mut self.selection_opts,
+                &mut self.paint_opts,
+                &mut self.crop_tool,
                 f32::from(self.config.workspace.right_sidebar_width),
                 0.0,
                 0.0,
@@ -2764,6 +3676,52 @@ impl eframe::App for EditorEguiApp {
             }
         }
 
+        let has_canvas_modal = self.has_modal_open()
+            || self.quick_color.open
+            || self.quick_color.picking_from_canvas
+            || self.canvas_ctx_open
+            || self.layer_ctx_open
+            || self.active_menu.is_some();
+
+        let active_resize_preview = if let Some(doc) = state.active_document() {
+            if self.canvas_size_modal.open && self.canvas_size_modal.live_preview {
+                let [pw, ph] = self.canvas_size_modal.binding.pixel_size();
+                let target_w = pw.clamp(16, 16_384);
+                let target_h = ph.clamp(16, 16_384);
+                let (bg, bg_vis) = match self
+                    .canvas_size_modal
+                    .resolved_background(doc.canvas_background)
+                {
+                    None => (doc.canvas_background, doc.canvas_background_visible),
+                    Some(c) => (c, true),
+                };
+                Some(CanvasResizePreview::CanvasSize {
+                    doc_id: doc.id,
+                    new_width: target_w,
+                    new_height: target_h,
+                    anchor: self.canvas_size_modal.anchor,
+                    background: bg,
+                    background_visible: bg_vis,
+                })
+            } else if self.image_size_modal.open && self.image_size_modal.live_preview {
+                let [pw, ph] = self.image_size_modal.binding.pixel_size();
+                let target_w = pw.clamp(16, 16_384);
+                let target_h = ph.clamp(16, 16_384);
+                Some(CanvasResizePreview::ImageSize {
+                    doc_id: doc.id,
+                    doc_revision: doc.doc_revision,
+                    new_width: target_w,
+                    new_height: target_h,
+                    resample: self.image_size_modal.resample,
+                    pad_rgba: self.image_size_modal.effective_pad_rgba(),
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ui, |ui| {
@@ -2781,7 +3739,12 @@ impl eframe::App for EditorEguiApp {
                     &mut self.guide_drag,
                     &mut self.selection_drag,
                     self.selection_opts,
+                    &mut self.paint_opts,
+                    &mut self.brush_canvas,
+                    &mut self.crop_tool,
                     self.mask_view.map(|(_, lid, mode)| (lid, mode)),
+                    active_resize_preview.as_ref(),
+                    has_canvas_modal,
                     &mut self.next_gesture_seq,
                     &mut semantics,
                 );
@@ -4149,41 +5112,28 @@ impl eframe::App for EditorEguiApp {
                     ColorPickerTarget::GridColor => {
                         self.grid_options_draft.color = [r, g, b];
                     }
+                    ColorPickerTarget::CanvasSizeBackground => {
+                        self.canvas_size_modal.custom_rgb = [r, g, b];
+                        self.canvas_size_modal.bg_choice = ResizeBackgroundChoice::Custom;
+                    }
+                    ColorPickerTarget::ImageSizePadBackground => {
+                        self.image_size_modal.custom_rgb = [r, g, b];
+                        self.image_size_modal.pad_choice = ResizeBackgroundChoice::Custom;
+                    }
                 }
             }
         }
+        if !self.color_picker_open {
+            self.canvas_size_modal.picker_open = false;
+            self.image_size_modal.picker_open = false;
+        }
 
-        if self.canvas_size_modal_open {
-            let mut open = true;
-            let footer = DialogFooterSpec::ok_cancel("Resize", "Cancel");
-            let out =
-                modal_dialog_with_footer(&ctx, "Canvas Size", 360.0, &mut open, &footer, |ui| {
-                    setting_dimensions_row(
-                        ui,
-                        "Dimensions",
-                        &mut self.canvas_size_width,
-                        16..=16_384,
-                        &mut self.canvas_size_height,
-                        16..=16_384,
-                        "px",
-                    );
-                });
-            match out.as_ref().and_then(|o| o.action) {
-                Some(DialogAction::Ok) => {
-                    all_intents.push(EditorUiIntent::Command(EditorCommand::ResizeCanvas {
-                        width: self.canvas_size_width.clamp(16, 16_384),
-                        height: self.canvas_size_height.clamp(16, 16_384),
-                    }));
-                    self.canvas_size_modal_open = false;
-                }
-                Some(DialogAction::Cancel) => {
-                    self.canvas_size_modal_open = false;
-                }
-                _ if !open => {
-                    self.canvas_size_modal_open = false;
-                }
-                _ => {}
-            }
+        if self.canvas_size_modal.open {
+            self.render_canvas_size_modal(&ctx, &state, &mut semantics, &mut all_intents);
+        }
+
+        if self.image_size_modal.open {
+            self.render_image_size_modal(&ctx, &state, &mut semantics, &mut all_intents);
         }
 
         if let Some(modal) = self.unsaved_confirm_modal.take() {
@@ -5646,6 +6596,10 @@ fn main() -> ExitCode {
                 guide_drag: None,
                 selection_drag: None,
                 selection_opts: SelectionToolOptions::default(),
+                paint_opts: PaintToolOptions::default(),
+                brush_canvas: BrushCanvasState::default(),
+                crop_tool: CropToolState::default(),
+                opacity_digit_buf: None,
                 next_gesture_seq: 0,
                 open_file_dialog: PendingDialog::new(),
                 import_layer_dialog: PendingDialog::new(),
@@ -5719,9 +6673,8 @@ fn main() -> ExitCode {
                 load_sel_saved_id: None,
                 load_sel_mode: editor_protocol::SelectionMode::Replace,
                 load_sel_invert: false,
-                canvas_size_modal_open: false,
-                canvas_size_width: 1920,
-                canvas_size_height: 1080,
+                canvas_size_modal: CanvasSizeModalState::default(),
+                image_size_modal: ImageSizeModalState::default(),
                 ctrl_v_handled_on_press: false,
                 color_picker_open: false,
                 color_picker_target: ColorPickerTarget::Foreground,

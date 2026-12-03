@@ -5,6 +5,7 @@
 //! RAM/step budgets and gesture coalescing, and image decoding via `comp-image`.
 
 pub mod blend;
+pub mod brush;
 pub mod compositor;
 pub mod document;
 pub mod history;
@@ -19,14 +20,17 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
-use comp_image::{DecodeBudget, DecodeLimits, ImageCodecError, decode_image_with_budget};
+use comp_image::{
+    DecodeBudget, DecodeLimits, EditResample, ImageCodecError, decode_image_with_budget,
+    resize_rgba8_buffer,
+};
 use comp_open::{
     SUPPORTED_IMAGE_SPECS, all_supported_extensions, is_openraster_extension, is_openraster_magic,
     sniff_format_from_magic,
 };
 use editor_protocol::{
     DocumentId, EditorCommand, EditorConfig, EditorDiagnostics, EditorEvent, EditorQuery,
-    EditorState, Guide, LayerEditTarget, LayerId, LayerMaskMode, protocol_schemas,
+    EditorResample, EditorState, Guide, LayerEditTarget, LayerId, LayerMaskMode, protocol_schemas,
 };
 use fw_protocol::{CommandResponse, CommandStatus, Envelope, ProtocolError};
 use fw_runtime::{AppCore, RuntimeContext};
@@ -36,6 +40,10 @@ pub use blend::{
     blend_channel, composite_layers_range_onto, composite_pixel_straight, composite_rect_layers,
     composite_single_layer_onto,
 };
+pub use brush::{
+    ActiveStrokeSession, StrokeTarget, append_live_brush_points, begin_live_brush_stroke,
+    build_falloff_lut, cancel_live_brush_stroke, commit_live_brush_stroke, sample_document_color,
+};
 pub use compositor::{
     CancelToken, CompositeTileKey, CpuCompositeCache, CpuCompositeStats, GPU_TILE_CONTENT_PX,
     GPU_TILE_GUARD_PX, GPU_TILE_SIZE_PX, OVERVIEW_MAX_SIDE_PX, OverviewSubrectData,
@@ -43,6 +51,7 @@ pub use compositor::{
     build_padded_gpu_tile_rgba_snapshot, build_padded_gpu_tiles_batch_snapshot,
     composite_overview_rgba, composite_overview_rgba_snapshot, composite_overview_subrect_rgba,
     composite_overview_subrect_rgba_snapshot, compute_overview_size, dirty_tiles_canvas_rect,
+    render_document_preview_rgba,
 };
 pub use document::{
     CachedLayerThumb, DirtyTileTracker, DocumentRenderSnapshot, EditorDocument,
@@ -233,6 +242,7 @@ pub fn copy_merged_document_to_clipboard(
 #[derive(Debug, Clone)]
 pub enum EditorCoreCustom {
     UiActionComplete,
+    SyncStoreState,
 }
 
 #[derive(Clone)]
@@ -396,6 +406,15 @@ impl EditorCore {
         if let Some(hook) = &self.repaint_hook {
             hook();
         }
+    }
+
+    /// Refreshes `EditorState` document summaries and diagnostics after an out-of-band
+    /// in-process store mutation (such as `commit_live_brush_stroke`), bumping `revision`
+    /// and triggering the repaint hook without re-rasterizing pixels.
+    pub fn sync_state_after_store_mutation(&mut self) {
+        self.sync_summaries_and_diagnostics();
+        self.state.revision += 1;
+        self.notify_repaint();
     }
 
     fn sync_summaries_and_diagnostics(&mut self) {
@@ -1263,7 +1282,7 @@ impl EditorCore {
             }
             EditorCommand::ResetColors => {
                 self.state.fg_color = [255, 255, 255, 255];
-                self.state.bg_color = [24, 24, 28, 255];
+                self.state.bg_color = [0, 0, 0, 255];
                 self.ok_response(&env)
             }
             EditorCommand::ToggleRulers => {
@@ -2305,30 +2324,29 @@ impl EditorCore {
                     Err((c, m)) => self.err_response(&env, c, m),
                 }
             }
-            EditorCommand::ResizeCanvas { width, height } => {
-                let new_w = width.clamp(16, 16_384);
-                let new_h = height.clamp(16, 16_384);
+            EditorCommand::ResizeCanvas {
+                width,
+                height,
+                anchor_x,
+                anchor_y,
+                background,
+            } => {
                 let res = self.with_active_doc_mut(|doc| {
-                    if doc.canvas_width == new_w && doc.canvas_height == new_h {
-                        return Ok(());
-                    }
-                    if let Some(sel) = doc.selection.take() {
-                        doc.last_selection = Some(sel);
-                        doc.install_selection(None);
-                    }
-                    let op = HistoryOp::ResizeCanvas {
-                        old_width: doc.canvas_width,
-                        old_height: doc.canvas_height,
-                        new_width: new_w,
-                        new_height: new_h,
-                    };
-                    doc.apply_history_op(&op, true);
-                    doc.push_history(HistoryRecord::new(
-                        format!("Resize Canvas {new_w}×{new_h}"),
-                        op,
-                        None,
-                    ));
-                    Ok(())
+                    resize_canvas_doc(doc, width, height, anchor_x, anchor_y, background)
+                });
+                match res {
+                    Ok(()) => self.ok_response(&env),
+                    Err((c, m)) => self.err_response(&env, c, m),
+                }
+            }
+            EditorCommand::ResizeImage {
+                width,
+                height,
+                resample,
+                pad_rgba,
+            } => {
+                let res = self.with_active_doc_mut(|doc| {
+                    resize_image_doc(doc, width, height, resample, pad_rgba)
                 });
                 match res {
                     Ok(()) => self.ok_response(&env),
@@ -2428,9 +2446,30 @@ impl EditorCore {
                     Err((c, m)) => self.err_response(&env, c, m),
                 }
             }
+            EditorCommand::CropCanvas { rect } => {
+                let res = self.with_active_doc_mut(|doc| {
+                    doc.cancel_live_stroke();
+                    doc.crop_to_rect(rect)
+                });
+                match res {
+                    Ok(()) => self.ok_response(&env),
+                    Err((c, m)) => self.err_response(&env, c, m),
+                }
+            }
+            EditorCommand::ApplyBrushStroke { params, points } => {
+                let quick_mask_mode = self.state.quick_mask_mode;
+                let res = self.with_active_doc_mut(|doc| {
+                    doc.apply_brush_stroke_atomic(params, &points, quick_mask_mode)
+                });
+                match res {
+                    Ok(()) => self.ok_response(&env),
+                    Err((c, m)) => self.err_response(&env, c, m),
+                }
+            }
             EditorCommand::Undo => {
                 let res = self.with_active_doc_mut(|doc| {
                     doc.floating_move = None;
+                    doc.cancel_live_stroke();
                     let Some(rec) = doc.history.step_undo() else {
                         return Err((
                             "nothing_to_undo",
@@ -2448,6 +2487,7 @@ impl EditorCore {
             EditorCommand::Redo => {
                 let res = self.with_active_doc_mut(|doc| {
                     doc.floating_move = None;
+                    doc.cancel_live_stroke();
                     let Some(rec) = doc.history.step_redo() else {
                         return Err((
                             "nothing_to_redo",
@@ -2465,6 +2505,7 @@ impl EditorCore {
             EditorCommand::JumpHistory { index } => {
                 let res = self.with_active_doc_mut(|doc| {
                     doc.floating_move = None;
+                    doc.cancel_live_stroke();
                     let max_idx = doc.history.entry_count().saturating_sub(1);
                     if index > max_idx {
                         return Err((
@@ -2591,7 +2632,17 @@ impl AppCore for EditorCore {
         }
     }
 
-    fn handle_custom(&mut self, _msg: Self::Custom, _ctx: &RuntimeContext<Self>) {}
+    fn handle_custom(&mut self, msg: Self::Custom, ctx: &RuntimeContext<Self>) {
+        match msg {
+            EditorCoreCustom::UiActionComplete => {}
+            EditorCoreCustom::SyncStoreState => {
+                self.sync_state_after_store_mutation();
+                ctx.emit_event(EditorEvent::StateChanged {
+                    revision: self.state.revision,
+                });
+            }
+        }
+    }
 }
 
 /// Premultiplied-alpha-safe bilinear resize for straight RGBA8 buffers (used by `FitLayerToCanvas`).
@@ -2657,4 +2708,408 @@ fn resize_rgba8_bilinear(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: 
         }
     }
     out
+}
+
+fn to_edit_resample(r: EditorResample) -> EditResample {
+    match r {
+        EditorResample::Nearest => EditResample::Nearest,
+        EditorResample::Bilinear => EditResample::Triangle,
+        EditorResample::Bicubic => EditResample::CatmullRom,
+        EditorResample::Gaussian => EditResample::Gaussian,
+        EditorResample::Lanczos => EditResample::Lanczos3,
+    }
+}
+
+fn resize_canvas_doc(
+    doc: &mut EditorDocument,
+    width: u32,
+    height: u32,
+    anchor_x: f32,
+    anchor_y: f32,
+    background: Option<Option<[u8; 3]>>,
+) -> Result<(), (&'static str, String)> {
+    let new_w = width.clamp(16, 16_384);
+    let new_h = height.clamp(16, 16_384);
+    let old_w = doc.canvas_width;
+    let old_h = doc.canvas_height;
+    if old_w == new_w
+        && old_h == new_h
+        && background.is_none_or(|b| b == doc.background && doc.background_visible)
+    {
+        return Ok(());
+    }
+    doc.cancel_live_stroke();
+    doc.floating_move = None;
+
+    let ax = if anchor_x.is_finite() {
+        anchor_x.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let ay = if anchor_y.is_finite() {
+        anchor_y.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let shift_x = ((new_w as i32 - old_w as i32) as f32 * ax).round() as i32;
+    let shift_y = ((new_h as i32 - old_h as i32) as f32 * ay).round() as i32;
+
+    let mut ops = Vec::new();
+    if shift_x != 0 || shift_y != 0 {
+        for layer in &doc.layers {
+            ops.push(HistoryOp::MoveLayer {
+                layer_id: layer.meta.id,
+                old_x: layer.meta.offset_x,
+                old_y: layer.meta.offset_y,
+                new_x: layer.meta.offset_x.saturating_add(shift_x),
+                new_y: layer.meta.offset_y.saturating_add(shift_y),
+            });
+            // `MoveLayer` already shifts `mask_offset` when `mask_linked == true`.
+            if !layer.meta.mask_linked && layer.mask.is_some() {
+                ops.push(HistoryOp::MoveLayerMask {
+                    layer_id: layer.meta.id,
+                    old_x: layer.meta.mask_offset_x,
+                    old_y: layer.meta.mask_offset_y,
+                    new_x: layer.meta.mask_offset_x.saturating_add(shift_x),
+                    new_y: layer.meta.mask_offset_y.saturating_add(shift_y),
+                });
+            }
+        }
+        if !doc.guides.is_empty() {
+            let new_guides = doc
+                .guides
+                .iter()
+                .map(|g| {
+                    let mut g = g.clone();
+                    g.position_px += match g.orientation {
+                        editor_protocol::GuideOrientation::Vertical => shift_x as f32,
+                        editor_protocol::GuideOrientation::Horizontal => shift_y as f32,
+                    };
+                    g
+                })
+                .collect();
+            ops.push(HistoryOp::SetGuides {
+                old_guides: doc.guides.clone(),
+                new_guides,
+            });
+        }
+    }
+    if old_w != new_w || old_h != new_h {
+        ops.push(HistoryOp::ResizeCanvas {
+            old_width: old_w,
+            old_height: old_h,
+            new_width: new_w,
+            new_height: new_h,
+        });
+    }
+    if let Some(sel) = &doc.selection
+        && (shift_x != 0 || shift_y != 0 || new_w < old_w || new_h < old_h)
+    {
+        let new_sel = sel.offset(shift_x, shift_y, new_w, new_h);
+        ops.push(HistoryOp::SetSelection {
+            old: Some(sel.clone()),
+            new: new_sel,
+        });
+    }
+    if let Some(next_bg) = background
+        && (doc.background != next_bg || !doc.background_visible)
+    {
+        ops.push(HistoryOp::SetCanvasBackground {
+            old_color: doc.background,
+            old_visible: doc.background_visible,
+            new_color: next_bg,
+            new_visible: true,
+        });
+    }
+    if ops.is_empty() {
+        return Ok(());
+    }
+    let op = if ops.len() == 1 {
+        ops.pop().unwrap()
+    } else {
+        HistoryOp::Batch(ops)
+    };
+    doc.apply_history_op(&op, true);
+    doc.push_history(HistoryRecord::new(
+        format!("Resize Canvas {new_w}×{new_h}"),
+        op,
+        None,
+    ));
+    Ok(())
+}
+
+fn resize_image_doc(
+    doc: &mut EditorDocument,
+    width: u32,
+    height: u32,
+    resample: EditorResample,
+    pad_rgba: Option<[u8; 4]>,
+) -> Result<(), (&'static str, String)> {
+    let new_w = width.clamp(16, 16_384);
+    let new_h = height.clamp(16, 16_384);
+    let old_w = doc.canvas_width.max(1);
+    let old_h = doc.canvas_height.max(1);
+
+    doc.cancel_live_stroke();
+    doc.floating_move = None;
+
+    if old_w == new_w && old_h == new_h && pad_rgba.is_none() {
+        return Ok(());
+    }
+
+    let l2_resample = to_edit_resample(resample);
+    let (sx, sy, pad_x, pad_y) = if pad_rgba.is_some() {
+        let s = (new_w as f32 / old_w as f32).min(new_h as f32 / old_h as f32);
+        let fit_w = (old_w as f32 * s).round().clamp(1.0, new_w as f32);
+        let fit_h = (old_h as f32 * s).round().clamp(1.0, new_h as f32);
+        (
+            fit_w / old_w as f32,
+            fit_h / old_h as f32,
+            (new_w as f32 - fit_w) * 0.5,
+            (new_h as f32 - fit_h) * 0.5,
+        )
+    } else {
+        (
+            new_w as f32 / old_w as f32,
+            new_h as f32 / old_h as f32,
+            0.0f32,
+            0.0f32,
+        )
+    };
+
+    let mut ops = Vec::new();
+    for layer in &doc.layers {
+        let lid = layer.meta.id;
+        if let Some(surf) = layer.raster_surface() {
+            if let Some((bx0, by0, lw, lh, rgba)) = surf.to_bounded_rgba8() {
+                let nlw = ((lw as f32 * sx).round() as u32).max(1);
+                let nlh = ((lh as f32 * sy).round() as u32).max(1);
+                let (out_w, out_h, out_rgba) = if nlw == lw && nlh == lh {
+                    (lw, lh, rgba)
+                } else {
+                    resize_rgba8_buffer(&rgba, lw, lh, nlw, nlh, l2_resample)
+                        .map_err(|e| ("resize_failed", e))?
+                };
+                let new_surf = TiledSurface::from_rgba8(out_w, out_h, &out_rgba);
+                let new_ox = (pad_x + (layer.meta.offset_x + bx0) as f32 * sx).round() as i32;
+                let new_oy = (pad_y + (layer.meta.offset_y + by0) as f32 * sy).round() as i32;
+                ops.push(HistoryOp::ReplaceLayerSurface {
+                    layer_id: lid,
+                    old_surface: surf.clone(),
+                    old_offset_x: layer.meta.offset_x,
+                    old_offset_y: layer.meta.offset_y,
+                    new_surface: new_surf,
+                    new_offset_x: new_ox,
+                    new_offset_y: new_oy,
+                });
+            } else {
+                let new_ox = (pad_x + layer.meta.offset_x as f32 * sx).round() as i32;
+                let new_oy = (pad_y + layer.meta.offset_y as f32 * sy).round() as i32;
+                if new_ox != layer.meta.offset_x || new_oy != layer.meta.offset_y {
+                    if layer.mask.is_some() {
+                        ops.push(HistoryOp::ReplaceLayerSurface {
+                            layer_id: lid,
+                            old_surface: surf.clone(),
+                            old_offset_x: layer.meta.offset_x,
+                            old_offset_y: layer.meta.offset_y,
+                            new_surface: TiledSurface::new(),
+                            new_offset_x: new_ox,
+                            new_offset_y: new_oy,
+                        });
+                    } else {
+                        ops.push(HistoryOp::MoveLayer {
+                            layer_id: lid,
+                            old_x: layer.meta.offset_x,
+                            old_y: layer.meta.offset_y,
+                            new_x: new_ox,
+                            new_y: new_oy,
+                        });
+                    }
+                }
+            }
+        }
+
+        if let Some(mask) = &layer.mask {
+            if mask.tile_count() == 0 {
+                let new_mox = (pad_x + layer.meta.mask_offset_x as f32 * sx).round() as i32;
+                let new_moy = (pad_y + layer.meta.mask_offset_y as f32 * sy).round() as i32;
+                if new_mox != layer.meta.mask_offset_x || new_moy != layer.meta.mask_offset_y {
+                    ops.push(HistoryOp::MoveLayerMask {
+                        layer_id: lid,
+                        old_x: layer.meta.mask_offset_x,
+                        old_y: layer.meta.mask_offset_y,
+                        new_x: new_mox,
+                        new_y: new_moy,
+                    });
+                }
+            } else if let Some([mx0, my0, mx1, my1]) = mask.bounds_px() {
+                let mw = u32::try_from(mx1.saturating_sub(mx0)).unwrap_or(0);
+                let mh = u32::try_from(my1.saturating_sub(my0)).unwrap_or(0);
+                if mw > 0 && mh > 0 {
+                    let mut mask_rgba = vec![0u8; (mw as usize) * (mh as usize) * 4];
+                    for y in 0..mh {
+                        let ly = i64::from(my0) + i64::from(y);
+                        let row_off = (y as usize) * (mw as usize) * 4;
+                        for x in 0..mw {
+                            let lx = i64::from(mx0) + i64::from(x);
+                            let v = mask.get_alpha(lx, ly);
+                            let off = row_off + (x as usize) * 4;
+                            mask_rgba[off] = v;
+                            mask_rgba[off + 1] = v;
+                            mask_rgba[off + 2] = v;
+                            mask_rgba[off + 3] = 255;
+                        }
+                    }
+                    let nmw = ((mw as f32 * sx).round() as u32).max(1);
+                    let nmh = ((mh as f32 * sy).round() as u32).max(1);
+                    let (out_mw, out_mh, out_mask_rgba) = if nmw == mw && nmh == mh {
+                        (mw, mh, mask_rgba)
+                    } else {
+                        resize_rgba8_buffer(&mask_rgba, mw, mh, nmw, nmh, l2_resample)
+                            .map_err(|e| ("resize_failed", e))?
+                    };
+                    let new_mask = TiledMask::from_rgba8_r_with_default(
+                        out_mw,
+                        out_mh,
+                        mask.default_value(),
+                        &out_mask_rgba,
+                    );
+                    let new_mox =
+                        (pad_x + (layer.meta.mask_offset_x + mx0) as f32 * sx).round() as i32;
+                    let new_moy =
+                        (pad_y + (layer.meta.mask_offset_y + my0) as f32 * sy).round() as i32;
+                    ops.push(HistoryOp::ReplaceLayerMask {
+                        layer_id: lid,
+                        old_mask: Some(mask.clone()),
+                        new_mask: Some(new_mask),
+                        old_offset_x: layer.meta.mask_offset_x,
+                        old_offset_y: layer.meta.mask_offset_y,
+                        new_offset_x: new_mox,
+                        new_offset_y: new_moy,
+                    });
+                }
+            }
+        }
+    }
+
+    if !doc.guides.is_empty() {
+        let new_guides = doc
+            .guides
+            .iter()
+            .map(|g| {
+                let mut g = g.clone();
+                g.position_px = match g.orientation {
+                    editor_protocol::GuideOrientation::Horizontal => pad_y + g.position_px * sy,
+                    editor_protocol::GuideOrientation::Vertical => pad_x + g.position_px * sx,
+                };
+                g
+            })
+            .collect();
+        ops.push(HistoryOp::SetGuides {
+            old_guides: doc.guides.clone(),
+            new_guides,
+        });
+    }
+
+    if let Some(sel) = &doc.selection {
+        let new_sel = if let Some([rx0, ry0, rx1, ry1]) = sel.rect_hint() {
+            let nx0 = (pad_x + rx0 as f32 * sx).round() as i32;
+            let ny0 = (pad_y + ry0 as f32 * sy).round() as i32;
+            let nx1 = (pad_x + rx1 as f32 * sx).round() as i32;
+            let ny1 = (pad_y + ry1 as f32 * sy).round() as i32;
+            if nx0 <= 0 && ny0 <= 0 && nx1 >= new_w as i32 && ny1 >= new_h as i32 {
+                SelectionMask::select_all(new_w, new_h)
+            } else {
+                SelectionMask::from_rect([nx0, ny0, nx1, ny1], new_w, new_h, 0.0)
+            }
+        } else if let Some([bx0, by0, bx1, by1]) = sel.bounds_px() {
+            let sw = u32::try_from(bx1.saturating_sub(bx0)).unwrap_or(0);
+            let sh = u32::try_from(by1.saturating_sub(by0)).unwrap_or(0);
+            if sw > 0 && sh > 0 {
+                let mut sel_rgba = vec![0u8; (sw as usize) * (sh as usize) * 4];
+                let mut rd = SelectionReader::new(sel);
+                for y in 0..sh {
+                    let sy_px = by0 + y as i32;
+                    let row_off = (y as usize) * (sw as usize) * 4;
+                    for x in 0..sw {
+                        let sx_px = bx0 + x as i32;
+                        let v = rd.get(sx_px, sy_px);
+                        let off = row_off + (x as usize) * 4;
+                        sel_rgba[off] = v;
+                        sel_rgba[off + 1] = v;
+                        sel_rgba[off + 2] = v;
+                        sel_rgba[off + 3] = 255;
+                    }
+                }
+                let nsw = ((sw as f32 * sx).round() as u32).max(1);
+                let nsh = ((sh as f32 * sy).round() as u32).max(1);
+                let (out_sw, out_sh, out_sel_rgba) = if nsw == sw && nsh == sh {
+                    (sw, sh, sel_rgba)
+                } else {
+                    resize_rgba8_buffer(&sel_rgba, sw, sh, nsw, nsh, l2_resample)
+                        .map_err(|e| ("resize_failed", e))?
+                };
+                let nox = (pad_x + bx0 as f32 * sx).round() as i32;
+                let noy = (pad_y + by0 as f32 * sy).round() as i32;
+                SelectionMask::from_rgba8_r_at_offset(
+                    nox,
+                    noy,
+                    out_sw,
+                    out_sh,
+                    &out_sel_rgba,
+                    new_w,
+                    new_h,
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        ops.push(HistoryOp::SetSelection {
+            old: Some(sel.clone()),
+            new: new_sel,
+        });
+    }
+
+    if let Some(pad) = pad_rgba {
+        let next_bg = if pad[3] > 0 {
+            Some([pad[0], pad[1], pad[2]])
+        } else {
+            None
+        };
+        if doc.background != next_bg || !doc.background_visible {
+            ops.push(HistoryOp::SetCanvasBackground {
+                old_color: doc.background,
+                old_visible: doc.background_visible,
+                new_color: next_bg,
+                new_visible: true,
+            });
+        }
+    }
+
+    if old_w != new_w || old_h != new_h {
+        ops.push(HistoryOp::ResizeCanvas {
+            old_width: old_w,
+            old_height: old_h,
+            new_width: new_w,
+            new_height: new_h,
+        });
+    }
+
+    if ops.is_empty() {
+        return Ok(());
+    }
+    let op = if ops.len() == 1 {
+        ops.pop().unwrap()
+    } else {
+        HistoryOp::Batch(ops)
+    };
+    doc.apply_history_op(&op, true);
+    doc.push_history(HistoryRecord::new(
+        format!("Resize Image {new_w}×{new_h}"),
+        op,
+        None,
+    ));
+    Ok(())
 }

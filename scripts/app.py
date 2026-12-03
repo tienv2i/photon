@@ -286,6 +286,8 @@ def build_apps(
     for spec in specs:
         for pkg in packages_for_role(spec, role, with_headless):
             cmd.extend(["-p", pkg])
+    if role in ("gui", "full", "cli"):
+        cmd.extend(["-p", "fw-mcp"])
     if release:
         cmd.append("--release")
     print("+", " ".join(cmd))
@@ -501,6 +503,15 @@ def cmd_install_prod(
         for key in sources:
             print(f"  {key:28} -> {targets[key]}")
 
+    # Also install unified L1 MCP gateway (`photon-mcp`) when built
+    mcp_src = rel_dir / "photon-mcp"
+    if mcp_src.is_file():
+        mcp_dst = bindir / "photon-mcp"
+        rc = install_file(mcp_src, mcp_dst, "755", needs_root)
+        if rc != 0:
+            return rc
+        print(f"Installed [mcp] (Unified Code Mode Gateway) -> {mcp_dst}")
+
     refresh_desktop_caches(prefix, needs_root)
     return 0
 
@@ -587,6 +598,29 @@ def cmd_install_dev(
         print(f"Installed [{spec.alias}] (Dev side-by-side: {dev_id}, {mode_desc}) -> {prefix}:")
         for key in sources:
             print(f"  {key:32} -> {targets[key]}")
+
+    # Also install side-by-side Dev wrapper for unified L1 MCP gateway (`photon-mcp-dev`)
+    mcp_built = build_dir / "photon-mcp"
+    if mcp_built.is_file():
+        if copy_bins:
+            mcp_exec = prefix / "libexec" / "photon-mcp-dev" / "photon-mcp"
+            rc = install_file(mcp_built, mcp_exec, "755", needs_root)
+            if rc != 0:
+                return rc
+        else:
+            mcp_exec = mcp_built
+        mcp_wrapper = stage / "photon-mcp-dev.sh"
+        mcp_wrapper.write_text(
+            "#!/bin/sh\n"
+            "# Isolated side-by-side Dev wrapper for Photon Unified Code Mode MCP Gateway\n"
+            f'exec "{mcp_exec}" --profile "${{PHOTON_MCP_PROFILE:-dev}}" "$@"\n',
+            encoding="utf-8",
+        )
+        mcp_dst = bindir / "photon-mcp-dev"
+        rc = install_file(mcp_wrapper, mcp_dst, "755", needs_root)
+        if rc != 0:
+            return rc
+        print(f"Installed [mcp] (Dev side-by-side) -> {mcp_dst}")
 
     refresh_desktop_caches(prefix, needs_root, refresh_icon_cache=full_icons)
     return 0
@@ -859,13 +893,16 @@ license.workspace = true
 
 [dependencies]
 fw-protocol = {{ workspace = true }}
+schemars = {{ workspace = true }}
 serde = {{ workspace = true }}
+serde_json = {{ workspace = true }}
 """,
     )
     _write_scaffold_file(
         app_dir / "protocol/src/lib.rs",
         f"""
 use fw_protocol::ProtocolCommand;
+use schemars::JsonSchema;
 use serde::{{Deserialize, Serialize}};
 
 pub const APP_SLUG: &str = "{slug}";
@@ -873,14 +910,14 @@ pub const APP_ID_BASE: &str = "{aid}";
 pub const APP_DISPLAY_NAME: &str = "{disp}";
 pub const APP_ENV_PREFIX: &str = "{env_pfx}";
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct AppState {{
     pub revision: u64,
     pub status_text: String,
 }}
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "cmd", rename_all = "snake_case")]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "op", rename_all = "snake_case")]
 pub enum AppCommand {{
     SetStatus {{ text: String }},
 }}
@@ -893,16 +930,26 @@ impl ProtocolCommand for AppCommand {{
     }}
 }}
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "query", rename_all = "snake_case")]
 pub enum AppQuery {{
     State,
+    Schema,
 }}
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum AppEvent {{
     Updated {{ revision: u64 }},
+}}
+
+pub fn protocol_schemas() -> serde_json::Value {{
+    serde_json::json!({{
+        "state": schemars::schema_for!(AppState),
+        "command": schemars::schema_for!(AppCommand),
+        "query": schemars::schema_for!(AppQuery),
+        "event": schemars::schema_for!(AppEvent),
+    }})
 }}
 """,
     )
@@ -926,7 +973,7 @@ serde_json = {{ workspace = true }}
     _write_scaffold_file(
         app_dir / "core/src/lib.rs",
         f"""
-use {pkg_prefix}_protocol::{{AppCommand, AppEvent, AppQuery, AppState}};
+use {pkg_prefix}_protocol::{{AppCommand, AppEvent, AppQuery, AppState, protocol_schemas}};
 use fw_protocol::{{CommandResponse, Envelope, ProtocolError}};
 use fw_runtime::AppCore;
 
@@ -964,6 +1011,7 @@ impl AppCore for CoreImpl {{
         match query {{
             AppQuery::State => serde_json::to_value(&self.state)
                 .map_err(|e| ProtocolError::new("encode_error", e.to_string())),
+            AppQuery::Schema => Ok(protocol_schemas()),
         }}
     }}
 }}

@@ -9,7 +9,7 @@ Tuân thủ đồng thời `AGENTS.md` gốc và `.agents/skills/image-editor-en
    - `editor-core`: single authoritative owner cho `EditorDocument`, sparse `256×256` CoW `TiledSurface`/`TiledMask`, incremental compositor, Undo/Redo history với memory/step budgets — `0` GUI deps.
    - `editor-host`: lifecycle, IPC, journal, config/recent persistence, sandbox replay — `0` GUI deps.
    - `editor-headless`: pure headless service & replay runner — `0` GUI deps.
-   - `editor-cli` (`photon-image-editorctl`): lightweight CLI & MCP stdio controller — `0` GUI, `0` image decoder, `0` `fw-runtime`/`editor-core`/`editor-host`.
+   - `editor-cli` (`photon-image-editorctl`): lightweight CLI controller (MCP is served by the unified L1 `photon-mcp` gateway) — `0` GUI, `0` image decoder, `0` `fw-runtime`/`editor-core`/`editor-host`/`rhai`.
    - `editor-gui` (`photon-image-editor`): `eframe/glow` + `comp-egui-kit` + `comp-egui-viewport` — chỉ giữ ephemeral UI state, interaction state và GPU tile pool.
 2. **Non-Destructive & Tiled Canvas**:
    - Không clone full document cho mỗi edit; dùng metadata transaction + tile delta.
@@ -18,8 +18,12 @@ Tuân thủ đồng thời `AGENTS.md` gốc và `.agents/skills/image-editor-en
    - Mọi công cụ chưa triển khai trong Phase 9 phải `disabled` / đánh dấu rõ chưa hỗ trợ, không tạo fake functionality.
 3. **Config & UI Rules**:
    - `config.json` độc lập tại `~/.config/photon-image-editor[-dev]/config.json` tách biệt với `ui_state.json`.
-   - Tuân thủ toàn bộ 14 Luật Thiết kế Giao diện Dùng Chung trong `AGENTS.md` gốc.
-   - **Menu Completeness (Chuẩn Photoshop)**: Mọi chức năng/lệnh đã triển khai trong Photon Editor (quản lý tài liệu, clipboard, thao tác ảnh/canvas, layer, vùng nhìn, lưới, guideline, snap, panel…) bắt buộc phải có mục tương ứng trong hệ thống menu top bar theo cấu trúc chuẩn Photoshop (`File`, `Edit`, `Image`, `Layer`, `View`, `Window`, `Help`) kèm phím tắt đồng bộ. Không để tính năng bị ẩn chỉ có ở nút phụ hoặc phím tắt mà thiếu trên thanh menu.
+   - Tuân thủ toàn bộ 16 Luật Thiết kế Giao diện Dùng Chung trong `AGENTS.md` gốc.
+   - **Menu Completeness (Chuẩn Photoshop)**: Mọi chức năng/lệnh đã triển khai trong Photon Editor (quản lý tài liệu, clipboard, thao tác ảnh/canvas, layer, vùng nhìn, lưới, guideline, snap, panel, bộ lọc/tinh chỉnh…) bắt buộc phải có mục tương ứng trong hệ thống menu top bar theo cấu trúc chuẩn Photoshop (`File`, `Edit`, `Image`, `Layer`, `Select`, `Filter`, `View`, `Window`, `Help`) kèm phím tắt đồng bộ. Không để tính năng bị ẩn chỉ có ở nút phụ hoặc phím tắt mà thiếu trên thanh menu.
+   - **Quy tắc Dialog Tinh chỉnh / Bộ lọc (`Canvas Size`, `Image Size`, `Adjustments`, `Filter`)**:
+     - Luôn dùng `modal_dialog_with_footer_opts` với `transparent_backdrop: true` (canvas giữ nguyên màu/độ sáng thật, không làm mờ scrim) và `auto_fit_height: true` (`fixed_height: None`) để tự động bung đủ chiều cao ngay khi mở ra, **không bị scroll** nếu viewport còn đủ chỗ.
+     - Footer dùng `DialogFooterSpec::custom(vec![live_preview_btn], vec![apply_btn, cancel_btn])`: nút toggle **`Live Preview`** (mặc định `true`) nằm **bên trái cùng hàng** với cụm **`Apply | Cancel`** ở **bên phải**.
+     - Mọi thao tác preview và `Apply` phải tương tác chính xác với **`SelectionMask`** (nếu có vùng chọn, chỉ tác động bên trong selection và hòa trộn theo feather/alpha của vùng chọn) và **`Layer` / `LayerEditTarget`** (`Pixels` hoặc `Mask`, tôn trọng `locked`/`alpha_lock`); chỉ ghi 1 bước Undo khi bấm `Apply`, bấm `Cancel`/`Esc` giữ nguyên `0` thay đổi.
 4. **Spacing & Border Model — Seamless IDE Dock (bắt buộc cho Editor)**:
    - **Nguồn chuẩn**: primitive/style do L2 sở hữu (`photon-framework/crates/components/AGENTS.md`); mục này chỉ ghi phần áp dụng cho Editor. Không copy paint code sang L3.
    - **Docked = Seamless**: panel right dock tile sát nhau, **`0` gutter**, không border/radius/shadow ngoài, nền `bg_surface` liên tục; chỉ còn **1 hairline `1pt` dùng chung** giữa hai panel. Floating panel **luôn** quay lại `Card` chrome.

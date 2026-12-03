@@ -11,6 +11,7 @@ use editor_protocol::{
 };
 
 use crate::blend::composite_rect_layers;
+use crate::brush::ActiveStrokeSession;
 use crate::history::{DocumentHistory, HistoryOp, HistoryRecord};
 use crate::selection::{ContourCache, FloatingMoveSession, SavedSelection, SelectionMask};
 use crate::tile::{
@@ -246,6 +247,7 @@ pub struct EditorDocument {
     pub selection_revision: u64,
     pub(crate) contour_cache: ContourCache,
     pub(crate) floating_move: Option<FloatingMoveSession>,
+    pub(crate) active_stroke: Option<ActiveStrokeSession>,
     /// Named selection channels saved on this document (persisted in `.ora`).
     pub saved_selections: Vec<SavedSelection>,
     pub(crate) next_saved_selection_id: u64,
@@ -304,6 +306,7 @@ impl EditorDocument {
             selection_revision: 0,
             contour_cache: ContourCache::default(),
             floating_move: None,
+            active_stroke: None,
             saved_selections: Vec::new(),
             next_saved_selection_id: 1,
             thumb_cache: HashMap::new(),
@@ -737,6 +740,36 @@ impl EditorDocument {
                     self.invalidate_layer_region(pos, prev_bounds);
                 }
             }
+            HistoryOp::TileMaskDelta { layer_id, tiles } => {
+                if let Some(pos) = self.layers.iter().position(|l| l.meta.id == *layer_id) {
+                    let (mox, moy) = (
+                        self.layers[pos].meta.mask_offset_x,
+                        self.layers[pos].meta.mask_offset_y,
+                    );
+                    if let Some(mask) = self.layers[pos].mask.as_mut() {
+                        for (coord, before, after) in tiles {
+                            let target = if forward {
+                                after.clone()
+                            } else {
+                                before.clone()
+                            };
+                            mask.set_tile(*coord, target);
+                        }
+                    }
+                    self.layers[pos].mask_thumb_revision += 1;
+                    let ts = CPU_TILE_SIZE as i32;
+                    for (coord, _, _) in tiles {
+                        let x0 = coord.tx.saturating_mul(ts).saturating_add(mox);
+                        let y0 = coord.ty.saturating_mul(ts).saturating_add(moy);
+                        self.dirty_tiles.mark_canvas_rect_dirty(
+                            [x0, y0, x0.saturating_add(ts), y0.saturating_add(ts)],
+                            self.canvas_width,
+                            self.canvas_height,
+                        );
+                    }
+                    self.invalidate_layer_region(pos, None);
+                }
+            }
             HistoryOp::SetCanvasBackground {
                 old_color,
                 old_visible,
@@ -860,6 +893,45 @@ impl EditorDocument {
                     self.layers[pos].thumb_revision += 1;
                     self.invalidate_layer_region(pos, prev_bounds);
                 }
+            }
+            HistoryOp::ReplaceLayerMask {
+                layer_id,
+                old_mask,
+                new_mask,
+                old_offset_x,
+                old_offset_y,
+                new_offset_x,
+                new_offset_y,
+            } => {
+                if let Some(pos) = self.layers.iter().position(|l| l.meta.id == *layer_id) {
+                    if forward {
+                        self.layers[pos].mask = new_mask.clone();
+                        self.layers[pos].meta.mask_offset_x = *new_offset_x;
+                        self.layers[pos].meta.mask_offset_y = *new_offset_y;
+                    } else {
+                        self.layers[pos].mask = old_mask.clone();
+                        self.layers[pos].meta.mask_offset_x = *old_offset_x;
+                        self.layers[pos].meta.mask_offset_y = *old_offset_y;
+                    }
+                    self.layers[pos].mask_thumb_revision += 1;
+                    if self.layers[pos].mask.is_none() {
+                        self.mask_thumb_cache.remove(layer_id);
+                        if self.active_layer_id == Some(*layer_id) {
+                            self.active_edit_target = LayerEditTarget::Pixels;
+                        }
+                    }
+                    self.invalidate_layer_region(pos, None);
+                }
+            }
+            HistoryOp::SetGuides {
+                old_guides,
+                new_guides,
+            } => {
+                self.guides = if forward {
+                    new_guides.clone()
+                } else {
+                    old_guides.clone()
+                };
             }
         }
         self.doc_revision += 1;

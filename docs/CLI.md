@@ -1,6 +1,6 @@
 # Đặc tả CLI, Cấu hình & MCP — Photon Image Suite (`CLI.md`)
 
-> Phiên bản **`0.1.7-dev`** · Đối chiếu trực tiếp từ `--help` của binary (`main` @ `9603a72`, 2026-12-01).
+> Phiên bản **`0.1.7-dev`** · Đối chiếu trực tiếp mã nguồn `main` @ `2543976` + working tree (2026-12-03).
 >
 > Ba app dùng chung cú pháp; thay `viewer` ↔ `manager` ↔ `editor` trong tên binary và lệnh.
 > Bản `-dev` (do `just install-dev` tạo) có hậu tố `-dev`, mặc định `profile = dev` và dùng config riêng.
@@ -10,13 +10,15 @@
 photon-image-viewer        photon-image-viewerctl        photon-image-viewer-headless
 photon-image-manager       photon-image-managerctl       photon-image-manager-headless
 photon-image-editor        photon-image-editorctl        photon-image-editor-headless
+photon-mcp                 (Unified L1 Code Mode MCP Gateway cho toàn bộ suite)
 ```
 
 | Binary | Vai trò | Phụ thuộc GUI? |
 |---|---|---|
 | `photon-image-<app>` | GUI (eframe + OpenGL) | Có |
-| `photon-image-<app>ctl` | CLI/JSON controller qua IPC + MCP server | **Không** |
+| `photon-image-<app>ctl` | CLI/JSON controller qua IPC | **Không** |
 | `photon-image-<app>-headless` | Chạy một lần, không cần display | **Không** |
+| `photon-mcp` | Unified Code Mode MCP server (Rhai sandbox, L1) | **Không** |
 
 ---
 
@@ -237,30 +239,9 @@ photon-image-viewer-headless <PATH> --plugin <PLUGIN_ID> [--plugin-action <ID>] 
     [--plugin-panel <PANEL_ID>] [--region-rect 0.1,0.1,0.4,0.3] [--plugin-param key=value]...
 ```
 
-### 2.13 MCP server — 16 tool
+### 2.13 MCP
 
-```bash
-photon-image-viewerctl mcp      # stdio JSON-RPC 2.0, protocol 2024-11-05
-```
-
-| Tool | Chức năng |
-|---|---|
-| `viewer_status` | readiness, metadata instance, revision |
-| `viewer_capabilities` | `CapabilitySet` thực tế |
-| `viewer_query` | `state`, `normalized_state`, `io_diagnostics`, `filmstrip_status`, `viewport_diagnostics`, `config`, `supported_formats`, `schema` |
-| `viewer_dispatch` | lệnh có kiểu (`open`, `open_files`, `select_index`, `next`, `previous`, `set_zoom`, `zoom_by`, `pan_by`, `reset_view`, `set_io_mode`…) |
-| `viewer_filmstrip` | đọc trạng thái / bật-tắt `visible` |
-| `viewer_screenshot` | chụp framebuffer OpenGL (`min_revision`, `min_generation`, `wait_thumbnails`) |
-| `viewer_ui_tree` | cây `SemanticNode` các phần tử đang hiển thị |
-| `viewer_resize_window` | resize an toàn qua Wayland/X11 (`width`, `height`, `unit`, `unmaximize`, `allow_below_min`) |
-| `viewer_window_control` | `wake_up` / `restore` / `unmaximize` / `maximize` / `minimize` |
-| `viewer_diagnostics` | runtime, IPC, readiness milestones, lỗi gần nhất |
-| `viewer_plugins` | liệt kê plugin hướng Viewer đã phát hiện (`refresh: true`) |
-| `viewer_plugin_action` | chạy/huỷ action plugin bất kỳ (`action: run\|cancel`, `plugin_id`, `action_id`, `hook`, `panel_id`, `rect`, `params`, `target_region_id`, `job_id`) |
-| `viewer_edit` | thao tác Quick Edit stack |
-| `viewer_export` | xuất ảnh/PDF (`data = { journal, checksum }`) |
-| `viewer_print` | in qua CUPS |
-| `viewer_printers` | danh sách máy in (`lpstat`) |
+MCP đã chuyển sang cổng Code Mode thống nhất `photon-mcp` — xem [§5. Unified Code Mode MCP (`photon-mcp`)](#5-unified-code-mode-mcp-photon-mcp).
 
 ---
 
@@ -299,7 +280,7 @@ photon-image-managerctl hidden true|false
 photon-image-managerctl io-mode auto|fast|conservative|manual
 ```
 
-### 3.4 Debug, journal, automation, MCP
+### 3.4 Debug, journal, automation
 
 ```bash
 photon-image-managerctl debug screenshot --output shot.png
@@ -311,16 +292,11 @@ photon-image-managerctl debug wake-up | restore | unmaximize
 photon-image-managerctl journal export --output session.jsonl
 photon-image-managerctl journal replay --input session.jsonl [--stop-on-error]
 photon-image-managerctl automation run --scenario scenarios/manager.json
-photon-image-managerctl mcp
 photon-image-managerctl quit
 ```
 
 > Manager kết thúc bằng `quit` (gửi `Shutdown` qua IPC, cần instance đang chạy) — giống Viewer.
-
-### 3.5 MCP — 9 tool
-
-`manager_status`, `manager_query`, `manager_dispatch`, `manager_screenshot`, `manager_ui_tree`,
-`manager_resize_window`, `manager_window_control`, `manager_diagnostics`, `manager_config`.
+> MCP được phục vụ qua `photon-mcp` (xem [§5](#5-unified-code-mode-mcp-photon-mcp)).
 
 ---
 
@@ -385,7 +361,11 @@ photon-image-editorctl load-selection-from-layer <ID> [--mode replace|add|subtra
 photon-image-editorctl load-selection-from-mask <ID> [--mode replace|add|subtract|intersect]
 photon-image-editorctl transfer-mask <FROM_ID> <TO_ID> [--copy]
 photon-image-editorctl set-clipped <ID> true|false
-photon-image-editorctl set-tool move|hand|zoom|select-rect|crop|brush|eraser|gradient|eyedropper|text|shape
+photon-image-editorctl set-tool move|hand|zoom|select-rect|select-ellipse|select-lasso|select-poly-lasso|select-magnetic-lasso|select-magic-wand|crop|brush|eraser|gradient|eyedropper|text|shape
+photon-image-editorctl crop-canvas <X0> <Y0> <X1> <Y1>
+photon-image-editorctl resize-canvas <W> <H> [--anchor-x 0.5] [--anchor-y 0.5] [--background transparent|#RRGGBB]
+photon-image-editorctl resize-image <W> <H> [--resample nearest|bilinear|bicubic|gaussian|lanczos] [--pad-color #RRGGBBAA]
+photon-image-editorctl brush-stroke --points 10,10 120,80 [--kind brush|eraser] [--size 24] [--hardness 0.8] [--opacity 1.0] [--flow 1.0] [--spacing 0.15] [--color #FFFFFF]
 photon-image-editorctl undo
 photon-image-editorctl redo
 photon-image-editorctl jump-history <INDEX>
@@ -394,9 +374,9 @@ photon-image-editorctl toggle-rulers | toggle-guides | toggle-grid
 
 `--gesture-id` gộp nhiều lệnh liên tiếp (kéo opacity, kéo layer, kéo mask) thành **một** bước undo.
 
-> `move` / `hand` / `zoom` và nhóm `select-*` đã hoạt động ở `0.1.7-dev`; các tool vẽ (`brush`, `eraser`, `gradient`, `crop`, `text`, `shape`) được protocol chấp nhận nhưng GUI đang vô hiệu (xem `STATE.md`).
+> `move`, `hand`, `zoom`, nhóm `select-*` và (trên working tree) `crop`, `brush`, `eraser`, `eyedropper` đã hoạt động; chỉ `gradient`, `text`, `shape` được protocol chấp nhận nhưng GUI đang vô hiệu (`T7`).
 
-### 4.4 Debug, journal, scenario, MCP
+### 4.4 Debug, journal, scenario
 
 ```bash
 photon-image-editorctl debug ui-tree
@@ -409,17 +389,40 @@ photon-image-editorctl journal export --output session.jsonl
 photon-image-editorctl journal replay --input session.jsonl [--stop-on-error]
 photon-image-editorctl run-scenario <FILE>
 photon-image-editorctl shutdown
-photon-image-editorctl mcp
 ```
 
-### 4.5 MCP — 7 tool
-
-`editor_status`, `editor_state`, `editor_diagnostics`, `editor_dispatch`, `editor_resize_window`,
-`editor_window_control`, `editor_config`.
+> MCP được phục vụ qua `photon-mcp` (xem [§5](#5-unified-code-mode-mcp-photon-mcp)).
 
 ---
 
-## 5. Protocol & mã lỗi
+## 5. Unified Code Mode MCP (`photon-mcp`)
+
+`photon-mcp` (crate L1 `crates/framework/fw-mcp`, `0%` phụ thuộc GUI/decoder/L2/L3) là máy chủ MCP
+JSON-RPC 2.0 trên stdio (`protocolVersion = "2024-11-05"`) dùng chung cho **toàn bộ** ứng dụng Photon
+(`viewer`, `manager`, `editor`, và bất kỳ app nào tạo mới qua `just new-app`).
+
+```bash
+photon-mcp [--profile prod|dev|sandbox] [--sandbox-dir <PATH>] [--app <ALIAS>] [--instance <ID>] [--timeout-ms 5000]
+photon-mcp-dev              # wrapper kênh Dev (--profile dev)
+```
+
+| Tool | Chức năng |
+|---|---|
+| `photon_search` | Khám phá instance sống (`fw_shell::discover_live_instances`), thăm dò động `Query::Schema` (tự nhận diện serde tag `"type"` vs `"op"`/`"query"`), lọc schema `commands` / `queries` và manifest `plugins/*/plugin.json` theo từ khoá (`query`, `app`, `scope`, `limit`) |
+| `photon_execute` | Chạy script **Rhai** nhiều bước trong sandbox cô lập (`max_operations = 50_000`, `0` I/O file/network) qua binding IPC: `apps()`, `status(app)`, `capabilities(app)`, `diagnostics(app)`, `query(app, target_or_map)`, `dispatch(app, cmd)`, `dispatch(app, cmd, args_map)`, `dispatch_raw(app, map)`, `dispatch_opts(app, map, opts)`, `ui_tree(app)`, `resize_window(app, w, h)`, `window_control(app, action)`, `debug(app, req_map)`, `sleep_ms(ms)` |
+| `photon_screenshot` | Chụp framebuffer GUI thực tế và trả khối MCP `image/png` (base64) + metadata (`app`, `min_revision`, `min_generation`, `wait_thumbnails`, `include_image`, `timeout_ms`) |
+
+Ví dụ kịch bản Rhai trong `photon_execute`:
+
+```rhai
+let r = dispatch("viewer", "next");
+let st = query("viewer", "state");
+#{ ok: r.response.ok, rev: r.response.revision, state: st.data }
+```
+
+---
+
+## 6. Protocol & mã lỗi
 
 - **IPC**: Unix domain socket (`control.sock`) hoặc named pipe trên Windows (`\\.\pipe\<dir>-<inst>-<hash>`).
   Payload: `Envelope<IpcRequest<C, Q>>`.
@@ -441,7 +444,7 @@ Khi lỗi, `stdout` vẫn là JSON có `ok: false` cùng trường `error`/`mess
 
 ---
 
-## 6. Ví dụ tổng hợp
+## 7. Ví dụ tổng hợp
 
 ```bash
 # 1. Đọc truyện CBZ, chế độ manga RTL, bật filmstrip

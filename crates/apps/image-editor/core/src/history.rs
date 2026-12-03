@@ -7,7 +7,9 @@ use editor_protocol::{BlendMode, HistoryEntrySummary, LayerId};
 
 use crate::document::Layer;
 use crate::selection::SelectionMask;
-use crate::tile::{CPU_TILE_MASK_BYTES, CPU_TILE_RGBA_BYTES, TileCoord, TileEntry, TiledMask};
+use crate::tile::{
+    CPU_TILE_MASK_BYTES, CPU_TILE_RGBA_BYTES, MaskTileEntry, TileCoord, TileEntry, TiledMask,
+};
 
 #[derive(Debug, Clone)]
 pub enum HistoryOp {
@@ -109,6 +111,10 @@ pub enum HistoryOp {
         layer_id: LayerId,
         tiles: Vec<(TileCoord, Option<TileEntry>, Option<TileEntry>)>,
     },
+    TileMaskDelta {
+        layer_id: LayerId,
+        tiles: Vec<(TileCoord, Option<MaskTileEntry>, Option<MaskTileEntry>)>,
+    },
     SetCanvasBackground {
         old_color: Option<[u8; 3]>,
         old_visible: bool,
@@ -129,6 +135,19 @@ pub enum HistoryOp {
         new_surface: crate::tile::TiledSurface,
         new_offset_x: i32,
         new_offset_y: i32,
+    },
+    ReplaceLayerMask {
+        layer_id: LayerId,
+        old_mask: Option<TiledMask>,
+        new_mask: Option<TiledMask>,
+        old_offset_x: i32,
+        old_offset_y: i32,
+        new_offset_x: i32,
+        new_offset_y: i32,
+    },
+    SetGuides {
+        old_guides: Vec<editor_protocol::Guide>,
+        new_guides: Vec<editor_protocol::Guide>,
     },
     /// Selection change (`None` = no selection). Cheap: masks share CoW tiles.
     SetSelection {
@@ -198,11 +217,38 @@ impl HistoryOp {
                 }
                 total
             }
+            Self::TileMaskDelta { tiles, .. } => {
+                let mut total = 64;
+                for (_, before, after) in tiles {
+                    if before.is_some() {
+                        total += CPU_TILE_MASK_BYTES;
+                    }
+                    if after.is_some() {
+                        total += CPU_TILE_MASK_BYTES;
+                    }
+                }
+                total
+            }
             Self::ReplaceLayerSurface {
                 old_surface,
                 new_surface,
                 ..
             } => 96 + (old_surface.tile_count() + new_surface.tile_count()) * CPU_TILE_RGBA_BYTES,
+            Self::ReplaceLayerMask {
+                old_mask, new_mask, ..
+            } => {
+                let a = old_mask
+                    .as_ref()
+                    .map_or(0, |m| m.tile_count() * CPU_TILE_MASK_BYTES);
+                let b = new_mask
+                    .as_ref()
+                    .map_or(0, |m| m.tile_count() * CPU_TILE_MASK_BYTES);
+                96 + a + b
+            }
+            Self::SetGuides {
+                old_guides,
+                new_guides,
+            } => 64 + (old_guides.len() + new_guides.len()) * 32,
             Self::SetSelection { old, new } => {
                 let n = |m: &Option<SelectionMask>| {
                     m.as_ref()
@@ -294,6 +340,15 @@ impl HistoryOp {
                     }
                 }
             }
+            Self::TileMaskDelta { tiles, .. } => {
+                for (_, before, after) in tiles {
+                    for e in [before.as_ref(), after.as_ref()].into_iter().flatten() {
+                        if seen_mask.insert(e.ptr_id()) {
+                            bytes += CPU_TILE_MASK_BYTES as u64;
+                        }
+                    }
+                }
+            }
             Self::ReplaceLayerSurface {
                 old_surface,
                 new_surface,
@@ -306,6 +361,26 @@ impl HistoryOp {
                         }
                     }
                 }
+            }
+            Self::ReplaceLayerMask {
+                old_mask, new_mask, ..
+            } => {
+                bytes += 96;
+                for m in [old_mask.as_ref(), new_mask.as_ref()].into_iter().flatten() {
+                    let mut tmp = HashSet::new();
+                    m.collect_unique_ptrs(&mut tmp);
+                    for p in tmp {
+                        if seen_mask.insert(p) {
+                            bytes += CPU_TILE_MASK_BYTES as u64;
+                        }
+                    }
+                }
+            }
+            Self::SetGuides {
+                old_guides,
+                new_guides,
+            } => {
+                bytes += 64 + ((old_guides.len() + new_guides.len()) * 32) as u64;
             }
             Self::SetSelection { old, new } => {
                 bytes += 96;

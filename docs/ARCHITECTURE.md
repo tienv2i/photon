@@ -1,6 +1,6 @@
 # Kiến trúc Photon Image Suite (`ARCHITECTURE.md`)
 
-> Phiên bản `0.1.7-dev` · Cập nhật 2026-12-01, đối chiếu trực tiếp `Cargo.toml` và mã nguồn.
+> Phiên bản `0.1.7-dev` · Cập nhật 2026-12-03, đối chiếu trực tiếp `Cargo.toml` và mã nguồn.
 >
 > **Đính chính so với bản tài liệu cũ**: L1 (`fw-*`) và L2 (`comp-*`) **nằm ngay trong repo này**
 > (`crates/framework/`, `crates/components/`) dưới dạng `path` dependency. Repository
@@ -18,20 +18,21 @@ L2  components/    comp-image · comp-dir-scan · comp-open
                    comp-egui-viewport · comp-egui-kit
      ▲
 L1  framework/     fw-protocol · fw-storage · fw-runtime · fw-observe
-                   fw-ipc · fw-cli · fw-shell · fw-automation
+                   fw-ipc · fw-cli · fw-mcp · fw-shell · fw-automation
 ```
 
-### 1.1 L1 — Hạ tầng miền-agnostic (8 crate, 0% GUI)
+### 1.1 L1 — Hạ tầng miền-agnostic (9 crate, 0% GUI)
 
 | Crate | Trách nhiệm | Thành phần chính |
 |---|---|---|
 | `fw-protocol` | Hợp đồng wire ổn định | `Envelope`, `PROTOCOL_VERSION`, `ClientKind`, `ProtocolError`, `CapabilitySet`, DTO plugin |
-| `fw-storage` | Danh tính & đường dẫn | `AppBranding`, `AppIdentity`, `Profile`, `AppPaths`, `write_*_atomically`, `RecentItemsFile` |
+| `fw-storage` | Danh tính & đường dẫn | `AppBranding`, `AppIdentity`, `Profile`, `AppPaths`, `runtime_home`, `data_home`, `write_*_atomically`, `RecentItemsFile` |
 | `fw-runtime` | Actor đơn tiến trình | `AppCore`, dispatch/query, journal hook, replay |
 | `fw-observe` | Quan sát | logging (`tracing`), milestones khởi động, `DebugRequest/Response`, `WindowControl*`, `ResizeUnit` |
 | `fw-ipc` | Vận chuyển | `IpcRequest`, `IpcResponse`, `send_once_timeout`, server lắng nghe unix socket / named pipe |
-| `fw-cli` | Tiện ích CLI | `McpServerConfig`, `McpToolDef`, `print_json`, `window_resize_tool_def`, helper MCP |
-| `fw-shell` | Vòng đời process | `LaunchLock` (`flock`), `InstanceRecord` (`instance.json`), `PluginRegistry`, `fw_shell::child` |
+| `fw-cli` | Tiện ích CLI | `McpServerConfig`, `McpToolDef`, `serve_mcp_stdio`, `print_json`, `window_resize_tool_def` |
+| `fw-mcp` | Unified Code Mode MCP | binary `photon-mcp` (3 tools: `photon_search`, `photon_execute` sandbox Rhai, `photon_screenshot`), `0%` L2/L3/GUI/decoder |
+| `fw-shell` | Vòng đời process | `LaunchLock` (`flock`), `InstanceRecord`, `discover_live_instances`, `PluginRegistry`, `fw_shell::child` |
 | `fw-automation` | Scenario engine | `ScenarioFile`, `ScenarioStep::{Dispatch, QueryAssert, WaitStatus, Screenshot, ResizeWindow, WindowControl}` |
 
 ### 1.2 L2 — Thư viện dùng chung (5 crate)
@@ -55,7 +56,7 @@ nên vẫn dùng được từ headless. Cổng `check_deps.py` xếp chúng và
 | `*-core` | nghiệp vụ thuần | 0% GUI; dùng `comp-image`, `comp-dir-scan`, `fw-*` |
 | `*-host` | IPC server + actor wiring | dùng `fw-ipc`, `fw-runtime`; 0% GUI |
 | `*-headless` | entry point một lần | 0% GUI; tái dùng `core`/`host` |
-| `*-cli` (`*ctl`) | điều khiển + MCP | 0% GUI, 0% decoder, 0% `fw-runtime`/`core`/`host` |
+| `*-cli` (`*ctl`) | điều khiển CLI qua IPC | 0% GUI, 0% decoder, 0% `fw-runtime`/`core`/`host`/`rhai` |
 | `*-gui` | giao diện `eframe` | được dùng tất cả |
 
 ---
@@ -70,7 +71,9 @@ kiểm tra bao đóng phụ thuộc bắc cầu:
    `comp-egui-kit`, `comp-egui-viewport`, `winit`, `glow`, `glutin*`, `wgpu`, `iced*`,
    `wayland-client`, `x11rb`, `x11-dl`, cùng mọi `*-gui` khác.
 2. **`*-cli`** → cấm thêm `FORBIDDEN_IMAGE_CRATES` (`image`, `png`, `comp-image`, `jxl-oxide`,
-   `resvg`, `usvg`, `psd`) và `fw-runtime`, `*-core`, `*-host`, `*-gui`.
+   `resvg`, `usvg`, `psd`) và `fw-runtime`, `rhai`, `*-core`, `*-host`, `*-gui`.
+3. **`fw-mcp`** → cấm `FORBIDDEN_GUI_CRATES`, `FORBIDDEN_IMAGE_CRATES`, `fw-runtime`, toàn bộ L2
+   (`comp-*`), và toàn bộ L3 (`crates/apps/*`).
 
 Fail = exit 1 kèm danh sách crate vi phạm. Chạy trong `just check` và CI.
 
@@ -281,4 +284,4 @@ mỗi lần `cargo build` là bản Dev cập nhật ngay, không cần cài l�
 2. Một số script verify GUI phụ thuộc cửa sổ đủ lớn; trên VM bị WM thu nhỏ có thể fail do
    toolbar auto-hide — là giới hạn môi trường, không phải hồi quy.
 3. `comp-image` cố ý trả `RamBudgetExceeded` thay vì tự downscale với định dạng nén khối lớn.
-4. Editor mới có 3 tool hoạt động; xem `docs/plans/technical-debt-and-remaining-work.md` (T7).
+4. Trong Editor, `Move`, `Hand`, `Zoom`, nhóm `Selection` (`Marquee`, `Lasso`, `Magic Wand`) và (trên working tree) `Crop`, `Brush`, `Eraser`, `Eyedropper` đã hoạt động; chỉ `Gradient`, `Text`, `Shape` còn vô hiệu (`docs/plans/technical-debt-and-remaining-work.md`, mục T7). Kế hoạch Transform (`Ctrl+T`) xem `docs/plans/editor-transform-plan.md`.

@@ -16,10 +16,12 @@ use fw_protocol::{ClientKind, Envelope};
 use crate::{
     CPU_TILE_RGBA_BYTES, CpuCompositeCache, DocumentHistory, EditorCore, GPU_TILE_CONTENT_PX,
     GPU_TILE_GUARD_PX, GPU_TILE_SIZE_PX, HistoryOp, HistoryRecord, Layer, TileCoord, TileEntry,
-    TiledMask, TiledSurface, build_level_dims, build_padded_gpu_tile_rgba, composite_overview_rgba,
-    composite_overview_subrect_rgba, composite_pixel_straight, composite_rect_layers,
-    compute_overview_size, fetch_layer_mask_preview, fetch_layer_mask_thumbnail,
-    fetch_layer_thumbnail,
+    TiledMask, TiledSurface, append_live_brush_points, begin_live_brush_stroke, build_level_dims,
+    build_padded_gpu_tile_rgba, cancel_live_brush_stroke, commit_live_brush_stroke,
+    composite_overview_rgba, composite_overview_subrect_rgba, composite_pixel_straight,
+    composite_rect_layers, compute_overview_size, fetch_layer_mask_preview,
+    fetch_layer_mask_thumbnail, fetch_layer_thumbnail, render_document_preview_rgba,
+    sample_document_color,
 };
 
 fn env(id: &str, cmd: EditorCommand) -> Envelope<EditorCommand> {
@@ -53,7 +55,7 @@ fn sparse_empty_layer_allocates_zero_tiles_on_16k_canvas() {
     let bad = core.dispatch_inner(env(
         "2",
         EditorCommand::SetActiveTool {
-            tool: EditorTool::Brush,
+            tool: EditorTool::Gradient,
         },
     ));
     assert!(!bad.ok);
@@ -2716,6 +2718,9 @@ fn fit_layer_to_canvas_and_resize_canvas_support_undo_redo() {
             EditorCommand::ResizeCanvas {
                 width: 400,
                 height: 400,
+                anchor_x: 0.0,
+                anchor_y: 0.0,
+                background: None,
             },
         ))
         .ok
@@ -3792,6 +3797,143 @@ mod selection_s1 {
     }
 
     #[test]
+    fn crop_canvas_shifts_layers_masks_guides_and_undoes_cleanly() {
+        let (mut core, id, lid) = red_doc(400, 300);
+        ok(
+            &mut core,
+            EditorCommand::AddGuide {
+                orientation: GuideOrientation::Vertical,
+                position_px: 150.0,
+            },
+        );
+        ok(
+            &mut core,
+            EditorCommand::AddGuide {
+                orientation: GuideOrientation::Horizontal,
+                position_px: 90.0,
+            },
+        );
+        ok(&mut core, EditorCommand::AddEmptyLayer { name: None });
+        let top = core.state().active_document().unwrap().layers[1].id;
+        {
+            let mut store = core.doc_store().write().unwrap();
+            let doc = store.get_mut(id).unwrap();
+            doc.layers[1]
+                .raster_surface_mut()
+                .unwrap()
+                .fill_rect(120, 70, 20, 20, BLUE);
+        }
+        ok(
+            &mut core,
+            EditorCommand::AddLayerMask {
+                layer_id: top,
+                mode: editor_protocol::LayerMaskMode::RevealAll,
+            },
+        );
+        ok(
+            &mut core,
+            EditorCommand::MoveLayerMask {
+                layer_id: top,
+                offset_x: 15,
+                offset_y: 25,
+                gesture_id: None,
+            },
+        );
+        sel_rect(&mut core, [80, 50, 200, 180], SelectionMode::Replace);
+
+        let composite = |core: &EditorCore, x0: i32, y0: i32| {
+            with_doc(core, id, |d| {
+                let mut out = vec![0u8; 4];
+                d.composite_rect(x0, y0, 1, 1, &mut out);
+                out
+            })
+        };
+        let before = composite(&core, 125, 75);
+        assert_eq!(before, BLUE.to_vec());
+
+        // Crop with bounds extending slightly past right/bottom to verify clamping.
+        let cursor = core.state().active_document().unwrap().history_cursor;
+        ok(
+            &mut core,
+            EditorCommand::CropCanvas {
+                rect: [100, 60, 500, 260],
+            },
+        );
+        {
+            let d = core.state().active_document().unwrap();
+            assert_eq!((d.width, d.height), (300, 200));
+            assert!(d.selection.is_none());
+            assert!(d.can_reselect);
+            assert_eq!(d.history_cursor, cursor + 1);
+            assert_eq!((d.layers[0].offset_x, d.layers[0].offset_y), (-100, -60));
+            assert_eq!((d.layers[1].offset_x, d.layers[1].offset_y), (-100, -60));
+            assert_eq!(
+                (d.layers[1].mask_offset_x, d.layers[1].mask_offset_y),
+                (-85, -35)
+            );
+            let g: Vec<f32> = d.guides.iter().map(|g| g.position_px).collect();
+            assert_eq!(g, vec![50.0, 30.0]);
+        }
+        assert_eq!(composite(&core, 25, 15), before);
+
+        // Undo restores dimensions, layer & mask offsets, guides, and selection.
+        ok(&mut core, EditorCommand::Undo);
+        {
+            let d = core.state().active_document().unwrap();
+            assert_eq!((d.width, d.height), (400, 300));
+            assert_eq!(d.history_cursor, cursor);
+            assert_eq!((d.layers[0].offset_x, d.layers[0].offset_y), (0, 0));
+            assert_eq!((d.layers[1].offset_x, d.layers[1].offset_y), (0, 0));
+            assert_eq!(
+                (d.layers[1].mask_offset_x, d.layers[1].mask_offset_y),
+                (15, 25)
+            );
+            assert_eq!(d.selection.unwrap().bounds_px, [80, 50, 200, 180]);
+            let g: Vec<f32> = d.guides.iter().map(|g| g.position_px).collect();
+            assert_eq!(g, vec![150.0, 90.0]);
+        }
+        assert_eq!(composite(&core, 125, 75), before);
+
+        // Redo reapplies crop cleanly.
+        ok(&mut core, EditorCommand::Redo);
+        {
+            let d = core.state().active_document().unwrap();
+            assert_eq!((d.width, d.height), (300, 200));
+            assert!(d.selection.is_none());
+            assert_eq!(
+                (d.layers[1].mask_offset_x, d.layers[1].mask_offset_y),
+                (-85, -35)
+            );
+        }
+
+        // Full-canvas crop with no selection is a no-op.
+        let c = core.state().active_document().unwrap().history_cursor;
+        ok(
+            &mut core,
+            EditorCommand::CropCanvas {
+                rect: [0, 0, 300, 200],
+            },
+        );
+        assert_eq!(core.state().active_document().unwrap().history_cursor, c);
+
+        // Invalid / empty / out-of-bounds rects return invalid_crop_rect.
+        for bad in [
+            [10, 10, 10, 50],
+            [50, 10, 10, 50],
+            [10, 50, 50, 10],
+            [-50, -50, 0, 0],
+            [300, 0, 400, 100],
+        ] {
+            assert_eq!(
+                err_code(&mut core, EditorCommand::CropCanvas { rect: bad }),
+                "invalid_crop_rect",
+                "expected invalid_crop_rect for {bad:?}"
+            );
+        }
+        let _ = lid;
+    }
+
+    #[test]
     fn add_mask_from_selection_with_undo_redo() {
         let (mut core, id, lid) = red_doc(200, 200);
         assert_eq!(
@@ -3946,11 +4088,15 @@ mod selection_s1 {
             EditorTool::SelectPolyLasso,
             EditorTool::SelectMagneticLasso,
             EditorTool::SelectMagicWand,
+            EditorTool::Crop,
+            EditorTool::Brush,
+            EditorTool::Eraser,
+            EditorTool::Eyedropper,
         ] {
             ok(&mut core, EditorCommand::SetActiveTool { tool: t });
             assert_eq!(core.state().active_tool, t);
         }
-        for t in [EditorTool::Crop, EditorTool::Brush] {
+        for t in [EditorTool::Gradient, EditorTool::Text, EditorTool::Shape] {
             let r = run(&mut core, EditorCommand::SetActiveTool { tool: t });
             assert!(!r.ok, "{t:?} must stay disabled post-Phase 9");
         }
@@ -5404,4 +5550,1113 @@ fn rename_document_file_renames_on_disk_and_validates_errors() {
     assert_eq!(doc.save_path.as_deref(), Some(expected_path.as_str()));
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn brush_stroke_basic_undo_redo_and_sparsity() {
+    use editor_protocol::{BrushKind, BrushStrokeParams};
+
+    let mut core = EditorCore::new(EditorConfig::default());
+    assert!(
+        core.dispatch_inner(env(
+            "1",
+            EditorCommand::NewDocument {
+                title: Some("BrushBasic".into()),
+                width: 128,
+                height: 128,
+            },
+        ))
+        .ok
+    );
+    let doc_id = core.state().active_doc_id.unwrap();
+
+    let params = BrushStrokeParams {
+        kind: BrushKind::Brush,
+        size_px: 20.0,
+        hardness: 1.0,
+        opacity: 1.0,
+        flow: 1.0,
+        spacing: 0.2,
+        rgba: [220, 40, 80, 255],
+    };
+    let res = core.dispatch_inner(env(
+        "2",
+        EditorCommand::ApplyBrushStroke {
+            params,
+            points: vec![[40.0, 40.0], [80.0, 40.0]],
+        },
+    ));
+    assert!(res.ok, "brush failed: {:?}", res.error);
+
+    let after_px = sample_document_color(core.doc_store(), doc_id, 60, 40, false).unwrap();
+    assert_eq!(after_px, [220, 40, 80, 255]);
+    assert!(
+        core.doc_store()
+            .read()
+            .unwrap()
+            .get(doc_id)
+            .unwrap()
+            .allocated_tile_count()
+            > 0
+    );
+
+    // Undo restores 0 tiles / 0 bytes on empty layer
+    assert!(core.dispatch_inner(env("3", EditorCommand::Undo)).ok);
+    {
+        let store = core.doc_store().read().unwrap();
+        let doc = store.get(doc_id).unwrap();
+        assert_eq!(doc.allocated_tile_count(), 0);
+    }
+    assert_eq!(
+        sample_document_color(core.doc_store(), doc_id, 60, 40, false).unwrap(),
+        [0, 0, 0, 0]
+    );
+
+    // Redo restores exact pixels
+    assert!(core.dispatch_inner(env("4", EditorCommand::Redo)).ok);
+    assert_eq!(
+        sample_document_color(core.doc_store(), doc_id, 60, 40, false).unwrap(),
+        [220, 40, 80, 255]
+    );
+}
+
+#[test]
+fn brush_stroke_opacity_cap_no_overlapping_blotches() {
+    use editor_protocol::{BrushKind, BrushStrokeParams};
+
+    let mut core = EditorCore::new(EditorConfig::default());
+    assert!(
+        core.dispatch_inner(env(
+            "1",
+            EditorCommand::NewDocument {
+                title: Some("OpacityCap".into()),
+                width: 128,
+                height: 128,
+            },
+        ))
+        .ok
+    );
+    let doc_id = core.state().active_doc_id.unwrap();
+
+    // Paint back-and-forth 6 times over the exact same line with opacity = 0.5
+    let params = BrushStrokeParams {
+        kind: BrushKind::Brush,
+        size_px: 20.0,
+        hardness: 1.0,
+        opacity: 0.5,
+        flow: 1.0,
+        spacing: 0.1,
+        rgba: [100, 180, 250, 255],
+    };
+    let points = vec![
+        [30.0, 64.0],
+        [90.0, 64.0],
+        [30.0, 64.0],
+        [90.0, 64.0],
+        [30.0, 64.0],
+        [90.0, 64.0],
+    ];
+    assert!(
+        core.dispatch_inner(env("2", EditorCommand::ApplyBrushStroke { params, points },))
+            .ok
+    );
+
+    // Every pixel along the stroke must have alpha <= 128 (50%), never blotching up to 255!
+    let store = core.doc_store().read().unwrap();
+    let doc = store.get(doc_id).unwrap();
+    let surf = doc.layers[0].raster_surface().unwrap();
+    let mut max_a = 0u8;
+    for y in 0..128 {
+        for x in 0..128 {
+            let px = surf.get_pixel(x, y);
+            max_a = max_a.max(px[3]);
+        }
+    }
+    assert_eq!(max_a, 128, "opacity=0.5 stroke must cap alpha at 128");
+    let center = surf.get_pixel(60, 64);
+    assert_eq!(center, [100, 180, 250, 128]);
+}
+
+#[test]
+fn brush_stroke_respects_alpha_lock() {
+    use editor_protocol::{BrushKind, BrushStrokeParams};
+
+    let mut core = EditorCore::new(EditorConfig::default());
+    assert!(
+        core.dispatch_inner(env(
+            "1",
+            EditorCommand::NewDocument {
+                title: Some("AlphaLock".into()),
+                width: 64,
+                height: 64,
+            },
+        ))
+        .ok
+    );
+    let doc_id = core.state().active_doc_id.unwrap();
+    let layer_id = core.state().active_document().unwrap().layers[0].id;
+
+    // Fill left half [0..32, 0..64] with semi-opaque blue
+    {
+        let mut store = core.doc_store().write().unwrap();
+        let doc = store.get_mut(doc_id).unwrap();
+        doc.layers[0]
+            .raster_surface_mut()
+            .unwrap()
+            .fill_rect(0, 0, 32, 64, [0, 0, 200, 180]);
+    }
+    assert!(
+        core.dispatch_inner(env(
+            "2",
+            EditorCommand::SetLayerAlphaLock {
+                layer_id,
+                alpha_lock: true,
+            },
+        ))
+        .ok
+    );
+
+    // Paint red across the boundary x=16..48
+    let params = BrushStrokeParams {
+        kind: BrushKind::Brush,
+        size_px: 16.0,
+        hardness: 1.0,
+        opacity: 1.0,
+        flow: 1.0,
+        spacing: 0.15,
+        rgba: [255, 0, 0, 255],
+    };
+    assert!(
+        core.dispatch_inner(env(
+            "3",
+            EditorCommand::ApplyBrushStroke {
+                params,
+                points: vec![[16.0, 32.0], [48.0, 32.0]],
+            },
+        ))
+        .ok
+    );
+
+    // Inside painted opaque region: RGB changed to red, alpha preserved at 180!
+    let inside = sample_document_color(core.doc_store(), doc_id, 20, 32, false).unwrap();
+    assert_eq!(inside, [255, 0, 0, 180]);
+    // Outside opaque region (transparent half): stays [0, 0, 0, 0]!
+    let outside = sample_document_color(core.doc_store(), doc_id, 44, 32, false).unwrap();
+    assert_eq!(outside, [0, 0, 0, 0]);
+
+    // Eraser with alpha_lock == true is a no-op
+    let eraser = BrushStrokeParams {
+        kind: BrushKind::Eraser,
+        ..params
+    };
+    assert!(
+        core.dispatch_inner(env(
+            "4",
+            EditorCommand::ApplyBrushStroke {
+                params: eraser,
+                points: vec![[20.0, 32.0]],
+            },
+        ))
+        .ok
+    );
+    assert_eq!(
+        sample_document_color(core.doc_store(), doc_id, 20, 32, false).unwrap(),
+        [255, 0, 0, 180]
+    );
+}
+
+#[test]
+fn brush_stroke_respects_selection_zero_bleed() {
+    use editor_protocol::{BrushKind, BrushStrokeParams, SelectionMode};
+
+    let mut core = EditorCore::new(EditorConfig::default());
+    assert!(
+        core.dispatch_inner(env(
+            "1",
+            EditorCommand::NewDocument {
+                title: Some("SelClip".into()),
+                width: 128,
+                height: 128,
+            },
+        ))
+        .ok
+    );
+    let doc_id = core.state().active_doc_id.unwrap();
+
+    // Select [30, 30, 60, 60]
+    assert!(
+        core.dispatch_inner(env(
+            "2",
+            EditorCommand::SelectRect {
+                rect: [30, 30, 60, 60],
+                mode: SelectionMode::Replace,
+                feather_px: 0.0,
+            },
+        ))
+        .ok
+    );
+
+    // Paint a huge brush across the entire canvas
+    let params = BrushStrokeParams {
+        kind: BrushKind::Brush,
+        size_px: 60.0,
+        hardness: 1.0,
+        opacity: 1.0,
+        flow: 1.0,
+        spacing: 0.2,
+        rgba: [50, 220, 90, 255],
+    };
+    assert!(
+        core.dispatch_inner(env(
+            "3",
+            EditorCommand::ApplyBrushStroke {
+                params,
+                points: vec![[10.0, 45.0], [100.0, 45.0]],
+            },
+        ))
+        .ok
+    );
+
+    let store = core.doc_store().read().unwrap();
+    let doc = store.get(doc_id).unwrap();
+    let surf = doc.layers[0].raster_surface().unwrap();
+    for y in 0..128 {
+        for x in 0..128 {
+            let px = surf.get_pixel(x, y);
+            let inside_sel = (30..60).contains(&x) && (30..60).contains(&y);
+            if !inside_sel {
+                assert_eq!(px[3], 0, "bleed outside selection at ({x}, {y})");
+            }
+        }
+    }
+    assert_eq!(surf.get_pixel(45, 45), [50, 220, 90, 255]);
+}
+
+#[test]
+fn brush_stroke_respects_canvas_bounds_with_layer_offset() {
+    use editor_protocol::{BrushKind, BrushStrokeParams};
+
+    let mut core = EditorCore::new(EditorConfig::default());
+    assert!(
+        core.dispatch_inner(env(
+            "1",
+            EditorCommand::NewDocument {
+                title: Some("CanvasClip".into()),
+                width: 64,
+                height: 64,
+            },
+        ))
+        .ok
+    );
+    let doc_id = core.state().active_doc_id.unwrap();
+    let layer_id = core.state().active_document().unwrap().layers[0].id;
+
+    // Move layer to a non-zero offset (15, -10)
+    assert!(
+        core.dispatch_inner(env(
+            "2",
+            EditorCommand::MoveLayer {
+                layer_id,
+                offset_x: 15,
+                offset_y: -10,
+                gesture_id: None,
+            },
+        ))
+        .ok
+    );
+
+    let params = BrushStrokeParams {
+        kind: BrushKind::Brush,
+        size_px: 20.0,
+        hardness: 1.0,
+        opacity: 1.0,
+        flow: 1.0,
+        spacing: 0.2,
+        rgba: [255, 200, 0, 255],
+    };
+    assert!(
+        core.dispatch_inner(env(
+            "3",
+            EditorCommand::ApplyBrushStroke {
+                params,
+                points: vec![[-20.0, 10.0], [20.0, 10.0]],
+            },
+        ))
+        .ok
+    );
+
+    let store = core.doc_store().read().unwrap();
+    let doc = store.get(doc_id).unwrap();
+    let layer = &doc.layers[0];
+    let surf = layer.raster_surface().unwrap();
+    // Canvas-space bounds must stay strictly within [0..64, 0..64]
+    let [bx0, by0, bx1, by1] = layer.canvas_bounds_px().expect("painted pixels");
+    assert!(bx0 >= 0 && by0 >= 0 && bx1 <= 64 && by1 <= 64);
+    // Pixel at canvas (-1, 10) -> local (-16, 20) must be transparent
+    assert_eq!(surf.get_pixel(-1 - 15, 10 - (-10))[3], 0);
+    // Pixel at canvas (10, 10) -> local (-5, 20) must be painted
+    assert_eq!(surf.get_pixel(10 - 15, 10 - (-10)), [255, 200, 0, 255]);
+}
+
+#[test]
+fn brush_stroke_on_layer_mask_with_tile_mask_delta_undo_redo() {
+    use editor_protocol::{BrushKind, BrushStrokeParams, LayerEditTarget, LayerMaskMode};
+
+    let mut core = EditorCore::new(EditorConfig::default());
+    assert!(
+        core.dispatch_inner(env(
+            "1",
+            EditorCommand::NewDocument {
+                title: Some("MaskBrush".into()),
+                width: 64,
+                height: 64,
+            },
+        ))
+        .ok
+    );
+    let doc_id = core.state().active_doc_id.unwrap();
+    let layer_id = core.state().active_document().unwrap().layers[0].id;
+
+    assert!(
+        core.dispatch_inner(env(
+            "2",
+            EditorCommand::AddLayerMask {
+                layer_id,
+                mode: LayerMaskMode::RevealAll,
+            },
+        ))
+        .ok
+    );
+    assert!(
+        core.dispatch_inner(env(
+            "3",
+            EditorCommand::SetLayerEditTarget {
+                layer_id,
+                target: LayerEditTarget::Mask,
+            },
+        ))
+        .ok
+    );
+
+    // Paint black (luma 0) on RevealAll mask
+    let params = BrushStrokeParams {
+        kind: BrushKind::Brush,
+        size_px: 14.0,
+        hardness: 1.0,
+        opacity: 1.0,
+        flow: 1.0,
+        spacing: 0.2,
+        rgba: [0, 0, 0, 255],
+    };
+    assert!(
+        core.dispatch_inner(env(
+            "4",
+            EditorCommand::ApplyBrushStroke {
+                params,
+                points: vec![[32.0, 32.0]],
+            },
+        ))
+        .ok
+    );
+    {
+        let store = core.doc_store().read().unwrap();
+        let mask = store.get(doc_id).unwrap().layers[0].mask.as_ref().unwrap();
+        assert_eq!(mask.get_alpha(32, 32), 0);
+        assert_eq!(mask.get_alpha(0, 0), 255);
+    }
+
+    // Undo restores RevealAll (255, 0 mask tiles)
+    assert!(core.dispatch_inner(env("5", EditorCommand::Undo)).ok);
+    {
+        let store = core.doc_store().read().unwrap();
+        let mask = store.get(doc_id).unwrap().layers[0].mask.as_ref().unwrap();
+        assert_eq!(mask.get_alpha(32, 32), 255);
+        assert_eq!(mask.tile_count(), 0);
+    }
+
+    // Redo restores black hole in mask
+    assert!(core.dispatch_inner(env("6", EditorCommand::Redo)).ok);
+    {
+        let store = core.doc_store().read().unwrap();
+        let mask = store.get(doc_id).unwrap().layers[0].mask.as_ref().unwrap();
+        assert_eq!(mask.get_alpha(32, 32), 0);
+    }
+}
+
+#[test]
+fn brush_stroke_in_quick_mask_mode_edits_selection() {
+    use editor_protocol::{BrushKind, BrushStrokeParams};
+
+    let mut core = EditorCore::new(EditorConfig::default());
+    assert!(
+        core.dispatch_inner(env(
+            "1",
+            EditorCommand::NewDocument {
+                title: Some("QuickMaskBrush".into()),
+                width: 64,
+                height: 64,
+            },
+        ))
+        .ok
+    );
+    let doc_id = core.state().active_doc_id.unwrap();
+
+    assert!(
+        core.dispatch_inner(env("2", EditorCommand::ToggleQuickMask))
+            .ok
+    );
+    assert!(core.state().quick_mask_mode);
+
+    let params = BrushStrokeParams {
+        kind: BrushKind::Brush,
+        size_px: 16.0,
+        hardness: 1.0,
+        opacity: 1.0,
+        flow: 1.0,
+        spacing: 0.2,
+        rgba: [255, 255, 255, 255],
+    };
+    assert!(
+        core.dispatch_inner(env(
+            "3",
+            EditorCommand::ApplyBrushStroke {
+                params,
+                points: vec![[32.0, 32.0]],
+            },
+        ))
+        .ok
+    );
+
+    {
+        let store = core.doc_store().read().unwrap();
+        let doc = store.get(doc_id).unwrap();
+        let sel = doc
+            .selection()
+            .expect("quick mask stroke created selection");
+        assert_eq!(sel.mask().get_alpha(32, 32), 255);
+        assert_eq!(sel.mask().get_alpha(2, 2), 0);
+        // Raster layer itself was NOT modified
+        assert_eq!(doc.allocated_tile_count(), 0);
+    }
+
+    // Undo clears selection
+    assert!(core.dispatch_inner(env("4", EditorCommand::Undo)).ok);
+    assert!(core.state().active_document().unwrap().selection.is_none());
+}
+
+#[test]
+fn eraser_reduces_alpha_and_trims_empty_tiles() {
+    use editor_protocol::{BrushKind, BrushStrokeParams};
+
+    let mut core = EditorCore::new(EditorConfig::default());
+    assert!(
+        core.dispatch_inner(env(
+            "1",
+            EditorCommand::NewDocument {
+                title: Some("EraserTrim".into()),
+                width: 64,
+                height: 64,
+            },
+        ))
+        .ok
+    );
+    let doc_id = core.state().active_doc_id.unwrap();
+
+    // Paint small 6px dot at (32, 32)
+    let brush = BrushStrokeParams {
+        kind: BrushKind::Brush,
+        size_px: 6.0,
+        hardness: 1.0,
+        opacity: 1.0,
+        flow: 1.0,
+        spacing: 0.2,
+        rgba: [255, 255, 255, 255],
+    };
+    assert!(
+        core.dispatch_inner(env(
+            "2",
+            EditorCommand::ApplyBrushStroke {
+                params: brush,
+                points: vec![[32.0, 32.0]],
+            },
+        ))
+        .ok
+    );
+    assert_eq!(
+        core.doc_store()
+            .read()
+            .unwrap()
+            .get(doc_id)
+            .unwrap()
+            .allocated_tile_count(),
+        1
+    );
+
+    // Erase completely with a larger 20px hard eraser
+    let eraser = BrushStrokeParams {
+        kind: BrushKind::Eraser,
+        size_px: 20.0,
+        hardness: 1.0,
+        opacity: 1.0,
+        flow: 1.0,
+        spacing: 0.2,
+        rgba: [0, 0, 0, 255],
+    };
+    assert!(
+        core.dispatch_inner(env(
+            "3",
+            EditorCommand::ApplyBrushStroke {
+                params: eraser,
+                points: vec![[32.0, 32.0]],
+            },
+        ))
+        .ok
+    );
+    // Fully erased tile must be trimmed back to 0 tiles / 0 bytes!
+    assert_eq!(
+        core.doc_store()
+            .read()
+            .unwrap()
+            .get(doc_id)
+            .unwrap()
+            .allocated_tile_count(),
+        0
+    );
+}
+
+#[test]
+fn live_brush_stroke_matches_atomic_bit_for_bit_and_cancel_is_clean() {
+    use editor_protocol::{BrushKind, BrushStrokeParams};
+
+    let params = BrushStrokeParams {
+        kind: BrushKind::Brush,
+        size_px: 18.0,
+        hardness: 0.4,
+        opacity: 0.75,
+        flow: 0.6,
+        spacing: 0.15,
+        rgba: [45, 160, 230, 255],
+    };
+    let points = vec![[15.25, 20.5], [42.0, 28.0], [75.5, 55.25], [90.0, 30.0]];
+
+    // Core A: atomic ApplyBrushStroke
+    let mut core_a = EditorCore::new(EditorConfig::default());
+    assert!(
+        core_a
+            .dispatch_inner(env(
+                "1",
+                EditorCommand::NewDocument {
+                    title: Some("A".into()),
+                    width: 128,
+                    height: 128,
+                },
+            ))
+            .ok
+    );
+    let doc_a = core_a.state().active_doc_id.unwrap();
+    assert!(
+        core_a
+            .dispatch_inner(env(
+                "2",
+                EditorCommand::ApplyBrushStroke {
+                    params,
+                    points: points.clone(),
+                },
+            ))
+            .ok
+    );
+
+    // Core B: live stroke (begin -> append in chunks -> commit)
+    let mut core_b = EditorCore::new(EditorConfig::default());
+    assert!(
+        core_b
+            .dispatch_inner(env(
+                "1",
+                EditorCommand::NewDocument {
+                    title: Some("B".into()),
+                    width: 128,
+                    height: 128,
+                },
+            ))
+            .ok
+    );
+    let doc_b = core_b.state().active_doc_id.unwrap();
+
+    // First test cancel_live_brush_stroke: must restore exact empty state with 0 Undo entries
+    begin_live_brush_stroke(core_b.doc_store(), doc_b, params, points[0], false).unwrap();
+    append_live_brush_points(core_b.doc_store(), doc_b, &points[1..3]);
+    assert!(cancel_live_brush_stroke(core_b.doc_store(), doc_b).is_some());
+    core_b.sync_state_after_store_mutation();
+    assert!(!core_b.state().active_document().unwrap().can_undo);
+    assert_eq!(
+        core_b
+            .doc_store()
+            .read()
+            .unwrap()
+            .get(doc_b)
+            .unwrap()
+            .allocated_tile_count(),
+        0
+    );
+
+    // Now run live stroke to commit
+    begin_live_brush_stroke(core_b.doc_store(), doc_b, params, points[0], false).unwrap();
+    append_live_brush_points(core_b.doc_store(), doc_b, &points[1..2]);
+    append_live_brush_points(core_b.doc_store(), doc_b, &points[2..]);
+    let committed = commit_live_brush_stroke(core_b.doc_store(), doc_b).unwrap();
+    assert_eq!(committed.1, points);
+    core_b.sync_state_after_store_mutation();
+    assert!(core_b.state().active_document().unwrap().can_undo);
+
+    // Compare full 128x128 composite bit-for-bit!
+    let mut buf_a = vec![0u8; 128 * 128 * 4];
+    let mut buf_b = vec![0u8; 128 * 128 * 4];
+    core_a
+        .doc_store()
+        .read()
+        .unwrap()
+        .get(doc_a)
+        .unwrap()
+        .composite_rect(0, 0, 128, 128, &mut buf_a);
+    core_b
+        .doc_store()
+        .read()
+        .unwrap()
+        .get(doc_b)
+        .unwrap()
+        .composite_rect(0, 0, 128, 128, &mut buf_b);
+    assert_eq!(
+        buf_a, buf_b,
+        "live stroke must be bit-for-bit identical to atomic"
+    );
+}
+
+#[test]
+fn sample_document_color_composite_and_active_layer() {
+    let mut core = EditorCore::new(EditorConfig::default());
+    assert!(
+        core.dispatch_inner(env(
+            "1",
+            EditorCommand::NewDocument {
+                title: Some("SampleColor".into()),
+                width: 32,
+                height: 32,
+            },
+        ))
+        .ok
+    );
+    let doc_id = core.state().active_doc_id.unwrap();
+    // Solid canvas background
+    assert!(
+        core.dispatch_inner(env(
+            "2",
+            EditorCommand::SetCanvasBackground {
+                color: Some([200, 100, 50]),
+                visible: true,
+            },
+        ))
+        .ok
+    );
+    // Active layer is empty, so single-layer sample is transparent while composite sample is background
+    assert_eq!(
+        sample_document_color(core.doc_store(), doc_id, 10, 10, false),
+        Some([0, 0, 0, 0])
+    );
+    assert_eq!(
+        sample_document_color(core.doc_store(), doc_id, 10, 10, true),
+        Some([200, 100, 50, 255])
+    );
+    // Out-of-bounds returns None
+    assert_eq!(
+        sample_document_color(core.doc_store(), doc_id, -1, 0, true),
+        None
+    );
+    assert_eq!(
+        sample_document_color(core.doc_store(), doc_id, 32, 10, true),
+        None
+    );
+}
+
+#[test]
+fn resize_canvas_anchored_shifts_layers_masks_guides_selection_and_background_atomically() {
+    let mut core = EditorCore::new(EditorConfig::default());
+    assert!(
+        core.dispatch_inner(env(
+            "1",
+            EditorCommand::NewDocument {
+                title: Some("CanvasAnchor".into()),
+                width: 100,
+                height: 80,
+            },
+        ))
+        .ok
+    );
+    let doc_id = core.state().active_doc_id.unwrap();
+    let l1 = core.state().active_document().unwrap().layers[0].id;
+    // Paint [10..30, 10..30] on l1 and add an unlinked mask on l1 + a linked mask on l2
+    {
+        let mut store = core.doc_store().write().unwrap();
+        let doc = store.get_mut(doc_id).unwrap();
+        doc.layers[0]
+            .raster_surface_mut()
+            .unwrap()
+            .fill_rect(10, 10, 20, 20, [255, 0, 0, 255]);
+    }
+    assert!(
+        core.dispatch_inner(env(
+            "2",
+            EditorCommand::AddLayerMask {
+                layer_id: l1,
+                mode: LayerMaskMode::RevealAll,
+            },
+        ))
+        .ok
+    );
+    assert!(
+        core.dispatch_inner(env(
+            "3",
+            EditorCommand::SetLayerMaskLinked {
+                layer_id: l1,
+                linked: false,
+            },
+        ))
+        .ok
+    );
+    assert!(
+        core.dispatch_inner(env(
+            "4",
+            EditorCommand::AddEmptyLayer {
+                name: Some("LinkedMaskLayer".into()),
+            },
+        ))
+        .ok
+    );
+    let l2 = core.state().active_document().unwrap().layers[1].id;
+    assert!(
+        core.dispatch_inner(env(
+            "5",
+            EditorCommand::AddLayerMask {
+                layer_id: l2,
+                mode: LayerMaskMode::RevealAll,
+            },
+        ))
+        .ok
+    );
+    assert!(
+        core.dispatch_inner(env(
+            "6",
+            EditorCommand::AddGuide {
+                orientation: editor_protocol::GuideOrientation::Vertical,
+                position_px: 25.0,
+            },
+        ))
+        .ok
+    );
+    assert!(
+        core.dispatch_inner(env(
+            "7",
+            EditorCommand::AddGuide {
+                orientation: editor_protocol::GuideOrientation::Horizontal,
+                position_px: 40.0,
+            },
+        ))
+        .ok
+    );
+    assert!(
+        core.dispatch_inner(env(
+            "8",
+            EditorCommand::SelectRect {
+                rect: [10, 10, 30, 30],
+                mode: editor_protocol::SelectionMode::Replace,
+                feather_px: 0.0,
+            },
+        ))
+        .ok
+    );
+
+    let history_before = core.state().active_document().unwrap().history.len();
+
+    // Expand 100×80 -> 200×120 centered (0.5, 0.5) => shift = (+50, +20), solid white background
+    assert!(
+        core.dispatch_inner(env(
+            "9",
+            EditorCommand::ResizeCanvas {
+                width: 200,
+                height: 120,
+                anchor_x: 0.5,
+                anchor_y: 0.5,
+                background: Some(Some([255, 255, 255])),
+            },
+        ))
+        .ok
+    );
+
+    let doc = core.state().active_document().unwrap();
+    assert_eq!((doc.width, doc.height), (200, 120));
+    assert_eq!(doc.canvas_background, Some([255, 255, 255]));
+    assert!(doc.canvas_background_visible);
+    // Single atomic Undo entry
+    assert_eq!(doc.history.len(), history_before + 1);
+    assert_eq!((doc.layers[0].offset_x, doc.layers[0].offset_y), (50, 20));
+    assert_eq!(
+        (doc.layers[0].mask_offset_x, doc.layers[0].mask_offset_y),
+        (50, 20)
+    );
+    assert_eq!((doc.layers[1].offset_x, doc.layers[1].offset_y), (50, 20));
+    assert_eq!(
+        (doc.layers[1].mask_offset_x, doc.layers[1].mask_offset_y),
+        (50, 20)
+    );
+    assert_eq!(doc.layers[0].bounds_px, Some([60, 30, 80, 50]));
+    assert_eq!(doc.guides[0].position_px, 75.0);
+    assert_eq!(doc.guides[1].position_px, 60.0);
+    assert_eq!(doc.selection.unwrap().bounds_px, [60, 30, 80, 50]);
+
+    // 1 Undo restores everything cleanly (without double-shifting linked mask!)
+    assert!(core.dispatch_inner(env("10", EditorCommand::Undo)).ok);
+    let undone = core.state().active_document().unwrap();
+    assert_eq!((undone.width, undone.height), (100, 80));
+    assert_eq!(undone.canvas_background, None);
+    assert_eq!(
+        (undone.layers[0].offset_x, undone.layers[0].offset_y),
+        (0, 0)
+    );
+    assert_eq!(
+        (
+            undone.layers[0].mask_offset_x,
+            undone.layers[0].mask_offset_y
+        ),
+        (0, 0)
+    );
+    assert_eq!(
+        (undone.layers[1].offset_x, undone.layers[1].offset_y),
+        (0, 0)
+    );
+    assert_eq!(
+        (
+            undone.layers[1].mask_offset_x,
+            undone.layers[1].mask_offset_y
+        ),
+        (0, 0)
+    );
+    assert_eq!(undone.layers[0].bounds_px, Some([10, 10, 30, 30]));
+    assert_eq!(undone.guides[0].position_px, 25.0);
+    assert_eq!(undone.guides[1].position_px, 40.0);
+    assert_eq!(undone.selection.unwrap().bounds_px, [10, 10, 30, 30]);
+
+    // Redo re-applies cleanly
+    assert!(core.dispatch_inner(env("11", EditorCommand::Redo)).ok);
+    let redone = core.state().active_document().unwrap();
+    assert_eq!((redone.width, redone.height), (200, 120));
+    assert_eq!(redone.canvas_background, Some([255, 255, 255]));
+    assert_eq!(
+        (
+            redone.layers[1].mask_offset_x,
+            redone.layers[1].mask_offset_y
+        ),
+        (50, 20)
+    );
+}
+
+#[test]
+fn resize_image_exact_and_pad_fill_preserve_sparsity_masks_guides_selection_and_undo() {
+    let mut core = EditorCore::new(EditorConfig::default());
+    assert!(
+        core.dispatch_inner(env(
+            "1",
+            EditorCommand::NewDocument {
+                title: Some("ResizeImg".into()),
+                width: 100,
+                height: 50,
+            },
+        ))
+        .ok
+    );
+    let doc_id = core.state().active_doc_id.unwrap();
+    let l1 = core.state().active_document().unwrap().layers[0].id;
+    {
+        let mut store = core.doc_store().write().unwrap();
+        let doc = store.get_mut(doc_id).unwrap();
+        doc.layers[0]
+            .raster_surface_mut()
+            .unwrap()
+            .fill_rect(10, 5, 40, 20, [20, 180, 90, 255]);
+    }
+    // Add an edited mask on layer 1 (non-empty)
+    assert!(
+        core.dispatch_inner(env(
+            "2",
+            EditorCommand::AddLayerMask {
+                layer_id: l1,
+                mode: LayerMaskMode::HideAll,
+            },
+        ))
+        .ok
+    );
+    {
+        let mut store = core.doc_store().write().unwrap();
+        let doc = store.get_mut(doc_id).unwrap();
+        doc.layers[0]
+            .mask
+            .as_mut()
+            .unwrap()
+            .fill_rect(10, 5, 40, 20, 255);
+    }
+    // Add an empty layer (0 tiles) with an unedited RevealAll mask (0 tiles)
+    assert!(
+        core.dispatch_inner(env(
+            "3",
+            EditorCommand::AddEmptyLayer {
+                name: Some("Empty".into()),
+            },
+        ))
+        .ok
+    );
+    let l2 = core.state().active_document().unwrap().layers[1].id;
+    assert!(
+        core.dispatch_inner(env(
+            "4",
+            EditorCommand::AddLayerMask {
+                layer_id: l2,
+                mode: LayerMaskMode::RevealAll,
+            },
+        ))
+        .ok
+    );
+    assert!(
+        core.dispatch_inner(env(
+            "5",
+            EditorCommand::AddGuide {
+                orientation: editor_protocol::GuideOrientation::Vertical,
+                position_px: 50.0,
+            },
+        ))
+        .ok
+    );
+    assert!(
+        core.dispatch_inner(env(
+            "6",
+            EditorCommand::SelectEllipse {
+                rect: [20, 10, 60, 30],
+                mode: editor_protocol::SelectionMode::Replace,
+                feather_px: 0.0,
+                anti_alias: true,
+            },
+        ))
+        .ok
+    );
+
+    let history_before = core.state().active_document().unwrap().history.len();
+
+    // 1. Exact 2x scale: 100×50 -> 200×100 (Nearest)
+    assert!(
+        core.dispatch_inner(env(
+            "7",
+            EditorCommand::ResizeImage {
+                width: 200,
+                height: 100,
+                resample: editor_protocol::EditorResample::Nearest,
+                pad_rgba: None,
+            },
+        ))
+        .ok
+    );
+
+    let doc = core.state().active_document().unwrap();
+    assert_eq!((doc.width, doc.height), (200, 100));
+    assert_eq!(doc.history.len(), history_before + 1);
+    assert_eq!(doc.layers[0].bounds_px, Some([20, 10, 100, 50]));
+    // Empty layer & empty mask stay 0 tiles!
+    assert_eq!(doc.layers[1].pixel_tile_count, 0);
+    assert_eq!(doc.guides[0].position_px, 100.0);
+    assert_eq!(doc.selection.unwrap().bounds_px, [40, 20, 120, 60]);
+    {
+        let store = core.doc_store().read().unwrap();
+        let raw = store.get(doc_id).unwrap();
+        assert_eq!(raw.layers[1].mask.as_ref().unwrap().tile_count(), 0);
+        // Scaled mask reveals inside [20..100, 10..50] and hides outside
+        let m0 = raw.layers[0].mask.as_ref().unwrap();
+        let mox = i64::from(raw.layers[0].meta.mask_offset_x);
+        let moy = i64::from(raw.layers[0].meta.mask_offset_y);
+        assert_eq!(m0.get_alpha(50 - mox, 30 - moy), 255);
+        assert_eq!(m0.get_alpha(5 - mox, 5 - moy), 0);
+    }
+
+    // Undo restores 100×50 exactly
+    assert!(core.dispatch_inner(env("8", EditorCommand::Undo)).ok);
+    let undone = core.state().active_document().unwrap();
+    assert_eq!((undone.width, undone.height), (100, 50));
+    assert_eq!(undone.layers[0].bounds_px, Some([10, 5, 50, 25]));
+    assert_eq!(undone.guides[0].position_px, 50.0);
+    assert_eq!(undone.selection.unwrap().bounds_px, [20, 10, 60, 30]);
+
+    // 2. Pad Fill: 100×50 -> 200×200 with blue pad [10, 20, 200, 255]
+    // s = min(2.0, 4.0) = 2.0 => fit = 200×100, pad_x = 0, pad_y = 50
+    assert!(
+        core.dispatch_inner(env(
+            "9",
+            EditorCommand::ResizeImage {
+                width: 200,
+                height: 200,
+                resample: editor_protocol::EditorResample::Bilinear,
+                pad_rgba: Some([10, 20, 200, 255]),
+            },
+        ))
+        .ok
+    );
+    let padded = core.state().active_document().unwrap();
+    assert_eq!((padded.width, padded.height), (200, 200));
+    assert_eq!(padded.canvas_background, Some([10, 20, 200]));
+    assert!(padded.canvas_background_visible);
+    assert_eq!(padded.layers[0].bounds_px, Some([20, 60, 100, 100]));
+    assert_eq!(padded.layers[1].pixel_tile_count, 0);
+    assert_eq!(padded.guides[0].position_px, 100.0);
+    assert_eq!(padded.selection.unwrap().bounds_px, [40, 70, 120, 110]);
+
+    // Undo Pad Fill restores original 100×50 + transparent background
+    assert!(core.dispatch_inner(env("10", EditorCommand::Undo)).ok);
+    let undone2 = core.state().active_document().unwrap();
+    assert_eq!((undone2.width, undone2.height), (100, 50));
+    assert_eq!(undone2.canvas_background, None);
+    assert_eq!(undone2.layers[0].bounds_px, Some([10, 5, 50, 25]));
+}
+
+#[test]
+fn render_document_preview_rgba_respects_max_dim_and_revision() {
+    let mut core = EditorCore::new(EditorConfig::default());
+    assert!(
+        core.dispatch_inner(env(
+            "1",
+            EditorCommand::NewDocument {
+                title: Some("Preview".into()),
+                width: 800,
+                height: 400,
+            },
+        ))
+        .ok
+    );
+    let doc_id = core.state().active_doc_id.unwrap();
+    assert!(
+        core.dispatch_inner(env(
+            "2",
+            EditorCommand::SetCanvasBackground {
+                color: Some([12, 34, 56]),
+                visible: true,
+            },
+        ))
+        .ok
+    );
+    let expected_rev = core.state().active_document().unwrap().doc_revision;
+    let (pw, ph, rev, rgba) =
+        render_document_preview_rgba(core.doc_store(), doc_id, 200).expect("preview");
+    assert_eq!((pw, ph, rev), (200, 100, expected_rev));
+    assert_eq!(rgba.len(), 200 * 100 * 4);
+    assert_eq!(&rgba[0..4], &[12, 34, 56, 255]);
+
+    // Small doc <= max_dim renders 1:1
+    let (pw2, ph2, rev2, rgba2) =
+        render_document_preview_rgba(core.doc_store(), doc_id, 1024).expect("preview 1:1");
+    assert_eq!((pw2, ph2, rev2), (800, 400, expected_rev));
+    assert_eq!(rgba2.len(), 800 * 400 * 4);
+    assert_eq!(&rgba2[0..4], &[12, 34, 56, 255]);
 }

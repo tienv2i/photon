@@ -9,6 +9,7 @@
 use std::collections::{HashSet, VecDeque};
 use std::time::Instant;
 
+use comp_egui_kit::size_binding::SizeField;
 use comp_egui_kit::{
     DesignTokens, EmptyStateSpec, Icon, active_palette, empty_state, paint_alpha_checkerboard,
 };
@@ -17,19 +18,27 @@ use comp_egui_viewport::{
     ViewportTransform, compute_scroll_zoom_factor, compute_viewport_transform_dpi,
     raw_wheel_scroll_y, tile_texture_options_for_scale,
 };
+use comp_image::{EditResample, resize_rgba8_buffer};
 use editor_core::{
-    DiagnosticsSlot, SharedDocumentStore, build_level_dims, dirty_tiles_canvas_rect,
-    fetch_layer_mask_preview, snap_magnetic_segment,
+    DiagnosticsSlot, SharedDocumentStore, append_live_brush_points, begin_live_brush_stroke,
+    build_level_dims, cancel_live_brush_stroke, commit_live_brush_stroke, dirty_tiles_canvas_rect,
+    fetch_layer_mask_preview, render_document_preview_rgba, sample_document_color,
+    snap_magnetic_segment,
 };
 use editor_protocol::{
-    CanvasBackgroundMode, DocumentId, DocumentSummary, EditorCommand, EditorConfig, EditorState,
-    EditorTool, GridStyle, GuideOrientation, LayerEditTarget, LayerId, SelectionMode,
+    BrushKind, BrushStrokeParams, CanvasBackgroundMode, DocumentId, DocumentSummary, EditorCommand,
+    EditorConfig, EditorResample, EditorState, EditorTool, GridStyle, GuideOrientation,
+    LayerEditTarget, LayerId, SelectionMode,
 };
 use egui::{
     Align2, Color32, CursorIcon, FontId, Key, PointerButton, Pos2, Rect, Sense, Stroke, Ui, Vec2,
 };
 
-use super::{EditorUiIntent, MaskViewMode, SelectionToolOptions, push_semantic};
+use super::{
+    BrushToolOptions, CanvasResizePreview, ColorPickerTarget, CropDragSession, CropHandle,
+    CropToolState, EditorUiIntent, MaskViewMode, PaintToolOptions, SelectionToolOptions,
+    push_semantic,
+};
 use crate::compositor_worker::{
     CompletedCanvasWork, CompositorWorker, OverviewJob, OverviewJobKind, TileJob,
 };
@@ -236,11 +245,24 @@ impl SelectionDragState {
     }
 }
 
+#[derive(Debug, Default)]
+pub struct BrushCanvasState {
+    pub stroke_active: bool,
+    pub stroke_doc_id: Option<DocumentId>,
+    pub last_stroke_end_px: Option<(DocumentId, Option<LayerId>, EditorTool, [f32; 2])>,
+    pub hud_resize_drag: Option<(Pos2, f32, f32)>,
+    pub hud_preview_until: Option<f64>,
+    pub eyedropper_drag: Option<[u8; 3]>,
+    pub eyedropper_sampled: Option<[u8; 3]>,
+}
+
 pub struct CanvasInteractionOutput {
     pub intents: Vec<EditorUiIntent>,
     pub cursor_doc_px: Option<(i32, i32)>,
     pub context_menu_click: Option<(Pos2, Option<[i32; 2]>)>,
 }
+
+type ResizePreviewKey = (DocumentId, u64, u32, u32, EditorResample, Option<[u8; 4]>);
 
 /// Long-lived per-window canvas rendering & async compositor state owned by `EditorEguiApp`.
 pub struct CanvasPipelineState {
@@ -268,6 +290,9 @@ pub struct CanvasPipelineState {
     quick_mask_tex: Option<egui::TextureHandle>,
     mask_view_cache_key: Option<(DocumentId, LayerId, u64, MaskViewMode)>,
     mask_view_tex: Option<egui::TextureHandle>,
+    src_preview_cache: Option<(DocumentId, u64, u32, u32, Vec<u8>)>,
+    resize_preview_key: Option<ResizePreviewKey>,
+    resize_preview_tex: Option<egui::TextureHandle>,
 }
 
 impl CanvasPipelineState {
@@ -299,6 +324,9 @@ impl CanvasPipelineState {
             quick_mask_tex: None,
             mask_view_cache_key: None,
             mask_view_tex: None,
+            src_preview_cache: None,
+            resize_preview_key: None,
+            resize_preview_tex: None,
         }
     }
 
@@ -325,6 +353,33 @@ impl CanvasPipelineState {
             self.quick_mask_tex = None;
             self.mask_view_cache_key = None;
             self.mask_view_tex = None;
+            self.src_preview_cache = None;
+            self.resize_preview_key = None;
+            self.resize_preview_tex = None;
+        }
+    }
+
+    pub fn mark_canvas_rect_stale(&mut self, bbox: [i32; 4], doc_w: u32, doc_h: u32) {
+        let x0 = bbox[0].max(0) as u32;
+        let y0 = bbox[1].max(0) as u32;
+        let x1 = (bbox[2].max(0) as u32).min(doc_w);
+        let y1 = (bbox[3].max(0) as u32).min(doc_h);
+        if x0 < x1 && y0 < y1 && self.last_structural_gen != 0 {
+            let level_dims = build_level_dims(doc_w, doc_h);
+            self.gpu_pool.mark_canvas_rect_stale(
+                self.last_structural_gen,
+                [x0, y0, x1, y1],
+                &level_dims,
+            );
+        }
+    }
+
+    pub fn invalidate_live_mask_overlays(&mut self, quick_mask: bool, mask_view: bool) {
+        if quick_mask {
+            self.quick_mask_cache_key = None;
+        }
+        if mask_view {
+            self.mask_view_cache_key = None;
         }
     }
 
@@ -426,7 +481,12 @@ pub fn render_canvas_stage(
     guide_drag: &mut Option<GuideDragState>,
     selection_drag: &mut Option<SelectionDragState>,
     selection_opts: SelectionToolOptions,
+    paint_opts: &mut PaintToolOptions,
+    brush_canvas: &mut BrushCanvasState,
+    crop_tool: &mut CropToolState,
     mask_view: Option<(LayerId, MaskViewMode)>,
+    resize_preview: Option<&CanvasResizePreview>,
+    has_modal: bool,
     next_gesture_seq: &mut u64,
     semantics: &mut SemanticCollector,
 ) -> CanvasInteractionOutput {
@@ -451,6 +511,11 @@ pub fn render_canvas_stage(
     );
 
     let Some(doc) = state.active_document() else {
+        brush_canvas.stroke_active = false;
+        brush_canvas.stroke_doc_id = None;
+        brush_canvas.hud_resize_drag = None;
+        brush_canvas.eyedropper_drag = None;
+        brush_canvas.eyedropper_sampled = None;
         if pipeline.last_doc_id.is_some() {
             pipeline.gpu_pool.clear_document();
             pipeline.worker.set_active_document(None, 0, 0);
@@ -466,6 +531,9 @@ pub fn render_canvas_stage(
             pipeline.quick_mask_tex = None;
             pipeline.mask_view_cache_key = None;
             pipeline.mask_view_tex = None;
+            pipeline.src_preview_cache = None;
+            pipeline.resize_preview_key = None;
+            pipeline.resize_preview_tex = None;
         }
         sync_diagnostics_slot(diag_slot, pipeline, (p50, p95, p99));
         let empty_out = empty_state(
@@ -529,7 +597,7 @@ pub fn render_canvas_stage(
     let ppp = ui.ctx().pixels_per_point().clamp(0.5, 4.0);
 
     // Phase 1: Pure Input Routing (never triggers document recomposition on pan/zoom)
-    let (intents, hovered_guide_id) = handle_canvas_input(
+    let (intents, hovered_guide_id, suppress_context_menu) = handle_canvas_input(
         ui,
         &resp,
         avail,
@@ -537,6 +605,7 @@ pub fn render_canvas_stage(
         state,
         doc,
         doc_store,
+        pipeline,
         zoom,
         pan,
         fit_requested,
@@ -544,6 +613,11 @@ pub fn render_canvas_stage(
         guide_drag,
         selection_drag,
         selection_opts,
+        paint_opts,
+        brush_canvas,
+        crop_tool,
+        mask_view.is_some(),
+        has_modal,
         next_gesture_seq,
         ppp,
     );
@@ -559,7 +633,7 @@ pub fn render_canvas_stage(
         paint_alpha_checkerboard(&stage_painter, visible_doc, 10.0);
     }
 
-    let is_interacting = move_drag.is_some();
+    let is_interacting = move_drag.is_some() || brush_canvas.stroke_active;
     sync_and_paint_tiled_canvas(
         ui.ctx(),
         &stage_painter,
@@ -619,7 +693,35 @@ pub fn render_canvas_stage(
         hovered_guide_id,
         guide_drag.as_ref(),
         selection_drag.as_ref(),
+        crop_tool,
         active_snaps,
+    );
+
+    if let Some(preview) = resize_preview {
+        paint_resize_preview_overlay(
+            ui.ctx(),
+            &stage_painter,
+            canvas_area,
+            doc,
+            doc_store,
+            pipeline,
+            tf,
+            preview,
+            pal.accent,
+        );
+    }
+
+    // Phase 3.5: Paint Tool Overlays (Dual-Ring Brush Cursor, Size/Hardness HUD, 2-Half Eyedropper Loupe)
+    paint_brush_and_eyedropper_overlays(
+        ui,
+        &resp,
+        &stage_painter,
+        canvas_area,
+        state,
+        tf,
+        paint_opts,
+        brush_canvas,
+        has_modal,
     );
 
     // Cursor coordinates in document pixels via ViewportTransform::screen_to_image_px
@@ -632,7 +734,7 @@ pub fn render_canvas_stage(
         }
     });
 
-    let context_menu_click = if resp.secondary_clicked() {
+    let context_menu_click = if !suppress_context_menu && resp.secondary_clicked() {
         resp.interact_pointer_pos()
             .or_else(|| ui.input(|i| i.pointer.hover_pos()))
             .map(|pos| {
@@ -919,6 +1021,7 @@ fn handle_canvas_input(
     state: &EditorState,
     doc: &DocumentSummary,
     doc_store: &SharedDocumentStore,
+    pipeline: &mut CanvasPipelineState,
     zoom: &mut f32,
     pan: &mut Vec2,
     fit_requested: &mut bool,
@@ -926,9 +1029,14 @@ fn handle_canvas_input(
     guide_drag: &mut Option<GuideDragState>,
     selection_drag: &mut Option<SelectionDragState>,
     selection_opts: SelectionToolOptions,
+    paint_opts: &mut PaintToolOptions,
+    brush_canvas: &mut BrushCanvasState,
+    crop_tool: &mut CropToolState,
+    has_mask_view: bool,
+    has_modal: bool,
     next_gesture_seq: &mut u64,
     ppp: f32,
-) -> (Vec<EditorUiIntent>, Option<u64>) {
+) -> (Vec<EditorUiIntent>, Option<u64>, bool) {
     let mut intents = Vec::new();
 
     // Clear optimistic selection-move hold as soon as EditorCore commits the new selection revision.
@@ -2003,7 +2111,315 @@ fn handle_canvas_input(
         *selection_drag = None;
     }
 
-    (intents, hovered_guide_id)
+    // ── Brush / Eraser / Eyedropper interactive painting & sampling ─────────────
+    let is_paint_tool = matches!(state.active_tool, EditorTool::Brush | EditorTool::Eraser);
+    if brush_canvas.stroke_active && (brush_canvas.stroke_doc_id != Some(doc.id) || !is_paint_tool)
+    {
+        if let Some(old_doc_id) = brush_canvas.stroke_doc_id.take() {
+            commit_live_brush_stroke(doc_store, old_doc_id);
+        }
+        brush_canvas.stroke_active = false;
+        intents.push(EditorUiIntent::LiveStrokeCommitted);
+    }
+    if !is_paint_tool {
+        brush_canvas.hud_resize_drag = None;
+    }
+
+    let mut suppress_context_menu =
+        brush_canvas.hud_resize_drag.is_some() || brush_canvas.stroke_active;
+
+    // Alt+Shift+Right-Click (Quick Color Popover) & Alt+Right-Drag (Size/Hardness HUD)
+    if is_paint_tool && !brush_canvas.stroke_active && !has_modal && guide_drag.is_none() {
+        if alt_down {
+            suppress_context_menu = true;
+        }
+        let sec_pressed = ui.input(|i| i.pointer.secondary_pressed());
+        let sec_down = ui.input(|i| i.pointer.secondary_down());
+        if alt_down
+            && shift_down
+            && sec_pressed
+            && resp.hovered()
+            && let Some(pos) = ui
+                .input(|i| {
+                    i.pointer
+                        .press_origin()
+                        .or_else(|| i.pointer.interact_pos())
+                })
+                .filter(|p| canvas_area.contains(*p))
+        {
+            suppress_context_menu = true;
+            intents.push(EditorUiIntent::ToggleQuickColorPopover {
+                target: Some(ColorPickerTarget::Foreground),
+                anchor: pos,
+            });
+        } else if alt_down
+            && !shift_down
+            && sec_pressed
+            && resp.hovered()
+            && let Some(pos) = ui
+                .input(|i| {
+                    i.pointer
+                        .press_origin()
+                        .or_else(|| i.pointer.interact_pos())
+                })
+                .filter(|p| canvas_area.contains(*p))
+            && let Some(opts) = paint_opts.active_brush(state.active_tool)
+        {
+            suppress_context_menu = true;
+            brush_canvas.hud_resize_drag = Some((pos, opts.size_px, opts.hardness));
+        }
+
+        if let Some((anchor, start_size, start_hard)) = brush_canvas.hud_resize_drag {
+            suppress_context_menu = true;
+            if sec_down {
+                if let Some(cur_pos) =
+                    ui.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.latest_pos()))
+                    && let Some(opts) = paint_opts.active_brush_mut(state.active_tool)
+                {
+                    let dx = cur_pos.x - anchor.x;
+                    let dy = cur_pos.y - anchor.y;
+                    opts.size_px =
+                        (start_size + dx * 0.5 / tf.effective_scale.max(0.25)).clamp(1.0, 2000.0);
+                    opts.hardness = (start_hard - dy / 150.0).clamp(0.0, 1.0);
+                }
+            } else {
+                brush_canvas.hud_resize_drag = None;
+            }
+        }
+    }
+
+    // Single-Source Live Brush / Eraser Stroke
+    if is_paint_tool
+        && !space_pan_active
+        && !has_modal
+        && guide_drag.is_none()
+        && brush_canvas.hud_resize_drag.is_none()
+    {
+        if !brush_canvas.stroke_active {
+            if !alt_down
+                && resp.hovered()
+                && ui.input(|i| i.pointer.primary_pressed())
+                && let Some(press_pos) = ui
+                    .input(|i| {
+                        i.pointer
+                            .press_origin()
+                            .or_else(|| i.pointer.interact_pos())
+                    })
+                    .filter(|p| canvas_area.contains(*p))
+            {
+                let opts = paint_opts
+                    .active_brush(state.active_tool)
+                    .copied()
+                    .unwrap_or_default();
+                let params = BrushStrokeParams {
+                    kind: if state.active_tool == EditorTool::Eraser {
+                        BrushKind::Eraser
+                    } else {
+                        BrushKind::Brush
+                    },
+                    size_px: opts.size_px,
+                    hardness: opts.hardness,
+                    opacity: opts.opacity,
+                    flow: opts.flow,
+                    spacing: opts.spacing,
+                    rgba: state.fg_color,
+                };
+                let cur_img = tf.screen_to_image_px(press_pos);
+                let cur_px = [cur_img.x, cur_img.y];
+                let shift_prev = if shift_down
+                    && let Some((ld, ll, lt, prev_px)) = brush_canvas.last_stroke_end_px
+                    && ld == doc.id
+                    && ll == doc.active_layer_id
+                    && lt == state.active_tool
+                {
+                    Some(prev_px)
+                } else {
+                    None
+                };
+                let begin_res = if let Some(prev_px) = shift_prev {
+                    begin_live_brush_stroke(
+                        doc_store,
+                        doc.id,
+                        params,
+                        prev_px,
+                        state.quick_mask_mode,
+                    )
+                    .map(|b1| {
+                        let b2 = append_live_brush_points(doc_store, doc.id, &[cur_px]);
+                        match (b1, b2) {
+                            (Some(a), Some(b)) => Some([
+                                a[0].min(b[0]),
+                                a[1].min(b[1]),
+                                a[2].max(b[2]),
+                                a[3].max(b[3]),
+                            ]),
+                            (Some(a), None) | (None, Some(a)) => Some(a),
+                            (None, None) => None,
+                        }
+                    })
+                } else {
+                    begin_live_brush_stroke(
+                        doc_store,
+                        doc.id,
+                        params,
+                        cur_px,
+                        state.quick_mask_mode,
+                    )
+                };
+                match begin_res {
+                    Ok(dirty) => {
+                        brush_canvas.stroke_active = true;
+                        brush_canvas.stroke_doc_id = Some(doc.id);
+                        brush_canvas.last_stroke_end_px =
+                            Some((doc.id, doc.active_layer_id, state.active_tool, cur_px));
+                        if let Some(bbox) = dirty {
+                            pipeline.mark_canvas_rect_stale(bbox, doc.width, doc.height);
+                            pipeline.invalidate_live_mask_overlays(
+                                state.quick_mask_mode,
+                                has_mask_view,
+                            );
+                        }
+                    }
+                    Err((_, msg)) => {
+                        intents.push(EditorUiIntent::Notice(msg));
+                    }
+                }
+            }
+        } else if ui.input(|i| i.key_pressed(Key::Escape)) {
+            if let Some(bbox) = cancel_live_brush_stroke(doc_store, doc.id) {
+                pipeline.mark_canvas_rect_stale(bbox, doc.width, doc.height);
+                pipeline.invalidate_live_mask_overlays(state.quick_mask_mode, has_mask_view);
+            }
+            brush_canvas.stroke_active = false;
+            brush_canvas.stroke_doc_id = None;
+        } else if ui.input(|i| i.pointer.primary_down() && i.focused) {
+            let mut pts: Vec<[f32; 2]> = Vec::new();
+            ui.input(|i| {
+                for ev in &i.events {
+                    if let egui::Event::PointerMoved(p) = *ev {
+                        let ip = tf.screen_to_image_px(p);
+                        let pt = [ip.x, ip.y];
+                        if pts.last().is_none_or(|&last| {
+                            (last[0] - pt[0]).abs() > 1e-4 || (last[1] - pt[1]).abs() > 1e-4
+                        }) {
+                            pts.push(pt);
+                        }
+                    }
+                }
+                if let Some(cur) = i.pointer.interact_pos().or_else(|| i.pointer.latest_pos()) {
+                    let ip = tf.screen_to_image_px(cur);
+                    let pt = [ip.x, ip.y];
+                    if pts.last().is_none_or(|&last| {
+                        (last[0] - pt[0]).abs() > 1e-4 || (last[1] - pt[1]).abs() > 1e-4
+                    }) {
+                        pts.push(pt);
+                    }
+                }
+            });
+            if !pts.is_empty() {
+                if let Some(bbox) = append_live_brush_points(doc_store, doc.id, &pts) {
+                    pipeline.mark_canvas_rect_stale(bbox, doc.width, doc.height);
+                    pipeline.invalidate_live_mask_overlays(state.quick_mask_mode, has_mask_view);
+                }
+                if let Some(&last_pt) = pts.last() {
+                    brush_canvas.last_stroke_end_px =
+                        Some((doc.id, doc.active_layer_id, state.active_tool, last_pt));
+                }
+            }
+        } else {
+            commit_live_brush_stroke(doc_store, doc.id);
+            brush_canvas.stroke_active = false;
+            brush_canvas.stroke_doc_id = None;
+            intents.push(EditorUiIntent::LiveStrokeCommitted);
+        }
+    } else if brush_canvas.stroke_active {
+        commit_live_brush_stroke(doc_store, doc.id);
+        brush_canvas.stroke_active = false;
+        brush_canvas.stroke_doc_id = None;
+        intents.push(EditorUiIntent::LiveStrokeCommitted);
+    }
+
+    // Eyedropper (I) tool & Temporary Alt+Left-Click/Drag Eyedropper on Brush/Eraser
+    let eyedropper_mode = (state.active_tool == EditorTool::Eyedropper
+        || (is_paint_tool && alt_down))
+        && !space_pan_active
+        && !brush_canvas.stroke_active
+        && !has_modal
+        && guide_drag.is_none()
+        && brush_canvas.hud_resize_drag.is_none();
+    if eyedropper_mode {
+        if resp.hovered()
+            && ui
+                .input(|i| i.pointer.hover_pos())
+                .is_some_and(|p| canvas_area.contains(p))
+        {
+            ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
+        }
+        let sample_at =
+            |pos: Pos2, brush_canvas: &mut BrushCanvasState, intents: &mut Vec<EditorUiIntent>| {
+                let ip = tf.screen_to_image_px(pos);
+                if let Some(rgba) = sample_document_color(
+                    doc_store,
+                    doc.id,
+                    ip.x.floor() as i32,
+                    ip.y.floor() as i32,
+                    paint_opts.eyedropper_sample_all,
+                ) {
+                    brush_canvas.eyedropper_sampled = Some([rgba[0], rgba[1], rgba[2]]);
+                    if rgba != state.fg_color {
+                        intents.push(EditorUiIntent::Command(EditorCommand::SetForegroundColor {
+                            rgba,
+                        }));
+                    }
+                }
+            };
+        if resp.hovered()
+            && ui.input(|i| i.pointer.primary_pressed())
+            && let Some(pos) = ui
+                .input(|i| {
+                    i.pointer
+                        .press_origin()
+                        .or_else(|| i.pointer.interact_pos())
+                })
+                .filter(|p| canvas_area.contains(*p))
+        {
+            brush_canvas.eyedropper_drag =
+                Some([state.fg_color[0], state.fg_color[1], state.fg_color[2]]);
+            sample_at(pos, brush_canvas, &mut intents);
+        } else if brush_canvas.eyedropper_drag.is_some()
+            && ui.input(|i| i.pointer.primary_down())
+            && let Some(pos) =
+                ui.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.latest_pos()))
+        {
+            sample_at(pos, brush_canvas, &mut intents);
+        }
+    }
+    if !ui.input(|i| i.pointer.primary_down()) {
+        brush_canvas.eyedropper_drag = None;
+        brush_canvas.eyedropper_sampled = None;
+    }
+
+    // Crop Tool (C): Init scrim, single-click full canvas, draw new, move, 8-handle resize
+    if state.active_tool == EditorTool::Crop {
+        handle_crop_input(
+            ui,
+            resp,
+            canvas_area,
+            state,
+            doc,
+            tf,
+            pt_per_px,
+            space_down,
+            shift_down,
+            has_modal,
+            guide_drag.is_some(),
+            crop_tool,
+        );
+    } else {
+        crop_tool.drag = None;
+    }
+
+    (intents, hovered_guide_id, suppress_context_menu)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2067,6 +2483,11 @@ fn sync_and_paint_tiled_canvas(
         && (pipeline.last_zoom - zoom).abs() < 1e-5;
 
     if doc_or_struct_changed {
+        if pipeline.last_doc_id != Some(doc_id) {
+            pipeline.src_preview_cache = None;
+            pipeline.resize_preview_key = None;
+            pipeline.resize_preview_tex = None;
+        }
         pipeline.gpu_pool.ensure_generation(pool_gen);
         pipeline.in_flight_tiles.clear();
         pipeline.in_flight_overview = false;
@@ -2399,6 +2820,7 @@ fn paint_canvas_overlays(
     hovered_guide_id: Option<u64>,
     guide_drag: Option<&GuideDragState>,
     selection_drag: Option<&SelectionDragState>,
+    crop_tool: &CropToolState,
     active_snaps: &[ActiveSnapLine],
 ) {
     let doc_rect = tf.image_rect;
@@ -2429,9 +2851,10 @@ fn paint_canvas_overlays(
     }
 
     // Crisp 1px screen-space Marching Ants for active selection + live selection drag preview
-    // (Hidden while Quick Mask Mode is active, matching Photoshop)
+    // (Hidden while Quick Mask Mode or Crop Tool is active, without touching doc.selection)
     if !state.quick_mask_mode
         && state.show_selection_edges
+        && state.active_tool != EditorTool::Crop
         && (doc.selection.is_some() || selection_drag.is_some())
     {
         paint_selection_marching_ants(
@@ -2631,6 +3054,11 @@ fn paint_canvas_overlays(
         }
     }
 
+    // Crop Tool overlay (Init full-image scrim or 4-sided scrim + crisp border + Rule of Thirds + 8 handles)
+    if state.active_tool == EditorTool::Crop {
+        paint_crop_overlay(stage_painter, tf, crop_tool, hover_pos, accent);
+    }
+
     // Rulers overlay (top & left) with live cursor tick
     if state.show_rulers {
         paint_rulers(
@@ -2681,7 +3109,12 @@ fn paint_quick_mask_overlay(
     pipeline: &mut CanvasPipelineState,
     tf: ViewportTransform,
 ) {
-    let Some(sel_summary) = doc.selection else {
+    let live_rev = doc_store.read().ok().and_then(|store| {
+        store
+            .get(doc.id)
+            .and_then(|d| d.selection().map(|s| s.revision()))
+    });
+    let Some(sel_rev) = live_rev else {
         // No selection -> all pixels are masked (translucent rubylith over entire canvas)
         stage_painter.rect_filled(
             tf.image_rect,
@@ -2690,7 +3123,7 @@ fn paint_quick_mask_overlay(
         );
         return;
     };
-    let cache_key = (doc.id, sel_summary.revision);
+    let cache_key = (doc.id, sel_rev);
     if pipeline.quick_mask_cache_key != Some(cache_key) || pipeline.quick_mask_tex.is_none() {
         let sampled = doc_store.read().ok().and_then(|store| {
             let d = store.get(doc.id)?;
@@ -2703,7 +3136,7 @@ fn paint_quick_mask_overlay(
         {
             let img = egui::ColorImage::from_rgba_unmultiplied([tw as usize, th as usize], &rgba);
             let tex = ctx.load_texture(
-                format!("quick_mask_{}_{}", doc.id.0, sel_summary.revision),
+                format!("quick_mask_{}_{}", doc.id.0, sel_rev),
                 img,
                 egui::TextureOptions::LINEAR,
             );
@@ -2719,6 +3152,234 @@ fn paint_quick_mask_overlay(
             Color32::WHITE,
         );
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_brush_and_eyedropper_overlays(
+    ui: &Ui,
+    resp: &egui::Response,
+    stage_painter: &egui::Painter,
+    canvas_area: Rect,
+    state: &EditorState,
+    tf: ViewportTransform,
+    paint_opts: &PaintToolOptions,
+    brush_canvas: &mut BrushCanvasState,
+    has_modal: bool,
+) {
+    let (hover_pos, interact_pos, space_down, alt_down, now) = ui.input(|i| {
+        (
+            i.pointer.hover_pos(),
+            i.pointer.interact_pos().or_else(|| i.pointer.latest_pos()),
+            i.key_down(Key::Space),
+            i.modifiers.alt,
+            i.time,
+        )
+    });
+
+    // 1. 2-Half Color Sampling Loupe Ring while dragging Eyedropper
+    if let (Some(old_rgb), Some(new_rgb), Some(pos)) = (
+        brush_canvas.eyedropper_drag,
+        brush_canvas.eyedropper_sampled,
+        interact_pos.or(hover_pos),
+    ) {
+        paint_eyedropper_loupe(stage_painter, pos, old_rgb, new_rgb);
+        return;
+    }
+
+    let is_paint_tool = matches!(state.active_tool, EditorTool::Brush | EditorTool::Eraser);
+    if !is_paint_tool {
+        brush_canvas.hud_preview_until = None;
+        return;
+    }
+    let Some(opts) = paint_opts.active_brush(state.active_tool) else {
+        return;
+    };
+
+    // 2. Live Alt+Right-Drag Size / Hardness HUD
+    if let Some((anchor, _, _)) = brush_canvas.hud_resize_drag {
+        paint_brush_size_hardness_hud(stage_painter, anchor, opts, tf.effective_scale, canvas_area);
+        return;
+    }
+
+    // 3. Brief 0.6s HUD preview after `[`/`]` / `Shift+[/]`
+    if let Some(until) = brush_canvas.hud_preview_until {
+        if now < until {
+            let center = hover_pos
+                .filter(|p| canvas_area.contains(*p))
+                .unwrap_or_else(|| canvas_area.center());
+            paint_brush_size_hardness_hud(
+                stage_painter,
+                center,
+                opts,
+                tf.effective_scale,
+                canvas_area,
+            );
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(50));
+        } else {
+            brush_canvas.hud_preview_until = None;
+        }
+    }
+
+    // 4. Dual-Ring Brush Cursor (or high-contrast crosshair when radius < 3pt)
+    if !space_down
+        && !alt_down
+        && !has_modal
+        && (resp.hovered() || brush_canvas.stroke_active)
+        && let Some(hpos) = hover_pos.or(if brush_canvas.stroke_active {
+            interact_pos
+        } else {
+            None
+        })
+        && canvas_area.contains(hpos)
+    {
+        ui.ctx().set_cursor_icon(CursorIcon::None);
+        let screen_r = (opts.size_px * 0.5) * tf.effective_scale;
+        if screen_r >= 3.0 {
+            stage_painter.circle_stroke(
+                hpos,
+                screen_r + 0.5,
+                Stroke::new(1.0, Color32::from_rgba_unmultiplied(0, 0, 0, 180)),
+            );
+            stage_painter.circle_stroke(
+                hpos,
+                (screen_r - 0.5).max(0.5),
+                Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 220)),
+            );
+        } else {
+            let arm = 5.0;
+            let dark = Stroke::new(2.0, Color32::from_rgba_unmultiplied(0, 0, 0, 200));
+            let light = Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 240));
+            let h_seg = [
+                Pos2::new(hpos.x - arm, hpos.y),
+                Pos2::new(hpos.x + arm, hpos.y),
+            ];
+            let v_seg = [
+                Pos2::new(hpos.x, hpos.y - arm),
+                Pos2::new(hpos.x, hpos.y + arm),
+            ];
+            stage_painter.line_segment(h_seg, dark);
+            stage_painter.line_segment(v_seg, dark);
+            stage_painter.line_segment(h_seg, light);
+            stage_painter.line_segment(v_seg, light);
+        }
+    }
+}
+
+fn paint_brush_size_hardness_hud(
+    painter: &egui::Painter,
+    center: Pos2,
+    opts: &BrushToolOptions,
+    effective_scale: f32,
+    canvas_area: Rect,
+) {
+    let r = ((opts.size_px * 0.5) * effective_scale).max(1.5);
+    let hardness = opts.hardness.clamp(0.0, 1.0);
+    // Soft outer feather area + inner solid core
+    painter.circle_filled(center, r, Color32::from_rgba_unmultiplied(235, 64, 64, 52));
+    if hardness > 0.01 {
+        painter.circle_filled(
+            center,
+            (r * hardness).max(1.0),
+            Color32::from_rgba_unmultiplied(235, 64, 64, 108),
+        );
+    }
+    painter.circle_stroke(
+        center,
+        r,
+        Stroke::new(1.2, Color32::from_rgba_unmultiplied(255, 92, 92, 230)),
+    );
+
+    let label = format!("{:.0} px · Hard {:.0}%", opts.size_px, hardness * 100.0);
+    let galley = painter.layout_no_wrap(
+        label,
+        FontId::proportional(DesignTokens::TEXT_CAPTION),
+        Color32::WHITE,
+    );
+    let pill_size = galley.size() + Vec2::new(12.0, 6.0);
+    let mut pill_pos = Pos2::new(center.x + r + 10.0, center.y - pill_size.y * 0.5);
+    if pill_pos.x + pill_size.x > canvas_area.right() - 6.0 {
+        pill_pos.x = (center.x - r - 10.0 - pill_size.x).max(canvas_area.left() + 6.0);
+    }
+    pill_pos.y = pill_pos.y.clamp(
+        canvas_area.top() + 6.0,
+        (canvas_area.bottom() - pill_size.y - 6.0).max(canvas_area.top() + 6.0),
+    );
+    let bg_rect = Rect::from_min_size(pill_pos, pill_size);
+    painter.rect_filled(
+        bg_rect,
+        4.0,
+        Color32::from_rgba_unmultiplied(20, 22, 28, 225),
+    );
+    painter.rect_stroke(
+        bg_rect,
+        4.0,
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 92, 92, 180)),
+        egui::StrokeKind::Inside,
+    );
+    painter.galley(pill_pos + Vec2::new(6.0, 3.0), galley, Color32::WHITE);
+}
+
+fn paint_eyedropper_loupe(
+    painter: &egui::Painter,
+    center: Pos2,
+    old_rgb: [u8; 3],
+    new_rgb: [u8; 3],
+) {
+    let radius = 26.0_f32;
+    let thickness = 6.0_f32;
+    const SEGS: usize = 32;
+
+    // Top semicircle: newly sampled color (angles -PI..=0)
+    let mut top_pts = Vec::with_capacity(SEGS + 1);
+    for i in 0..=SEGS {
+        let a = -std::f32::consts::PI + (i as f32 / SEGS as f32) * std::f32::consts::PI;
+        top_pts.push(Pos2::new(
+            center.x + radius * a.cos(),
+            center.y + radius * a.sin(),
+        ));
+    }
+    painter.add(egui::Shape::Path(egui::epaint::PathShape::line(
+        top_pts,
+        Stroke::new(
+            thickness,
+            Color32::from_rgb(new_rgb[0], new_rgb[1], new_rgb[2]),
+        ),
+    )));
+
+    // Bottom semicircle: original foreground color (angles 0..=PI)
+    let mut bot_pts = Vec::with_capacity(SEGS + 1);
+    for i in 0..=SEGS {
+        let a = (i as f32 / SEGS as f32) * std::f32::consts::PI;
+        bot_pts.push(Pos2::new(
+            center.x + radius * a.cos(),
+            center.y + radius * a.sin(),
+        ));
+    }
+    painter.add(egui::Shape::Path(egui::epaint::PathShape::line(
+        bot_pts,
+        Stroke::new(
+            thickness,
+            Color32::from_rgb(old_rgb[0], old_rgb[1], old_rgb[2]),
+        ),
+    )));
+
+    // Crisp outer & inner borders
+    painter.circle_stroke(
+        center,
+        radius + thickness * 0.5 + 0.5,
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 190)),
+    );
+    painter.circle_stroke(
+        center,
+        radius + thickness * 0.5,
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(0, 0, 0, 200)),
+    );
+    painter.circle_stroke(
+        center,
+        radius - thickness * 0.5,
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(0, 0, 0, 200)),
+    );
 }
 
 /// Paints the layer mask preview overlay (`MaskViewMode::Solo` grayscale or `MaskViewMode::Rubylith`
@@ -3267,6 +3928,1042 @@ fn paint_rulers(
                     Pos2::new(left_r.right(), pos.y),
                 ],
                 cursor_stroke,
+            );
+        }
+    }
+}
+
+const CROP_HANDLE_SIZE_PT: f32 = 8.0;
+const CROP_HANDLE_HIT_RADIUS_PT: f32 = 9.0;
+
+fn crop_rect_to_screen(tf: ViewportTransform, rect: [i32; 4]) -> Rect {
+    let p0 = tf.image_to_screen_pos(Vec2::new(rect[0] as f32, rect[1] as f32));
+    let p1 = tf.image_to_screen_pos(Vec2::new(rect[2] as f32, rect[3] as f32));
+    Rect::from_min_max(p0, p1)
+}
+
+fn crop_handle_positions(crop_sr: Rect) -> [(CropHandle, Pos2); 8] {
+    let cx = crop_sr.center().x;
+    let cy = crop_sr.center().y;
+    // Corners first so hit-testing gives corners priority over edge midpoints on small rects
+    [
+        (CropHandle::TopLeft, crop_sr.left_top()),
+        (CropHandle::TopRight, crop_sr.right_top()),
+        (CropHandle::BottomRight, crop_sr.right_bottom()),
+        (CropHandle::BottomLeft, crop_sr.left_bottom()),
+        (CropHandle::Top, Pos2::new(cx, crop_sr.top())),
+        (CropHandle::Right, Pos2::new(crop_sr.right(), cy)),
+        (CropHandle::Bottom, Pos2::new(cx, crop_sr.bottom())),
+        (CropHandle::Left, Pos2::new(crop_sr.left(), cy)),
+    ]
+}
+
+fn hit_test_crop_handle(crop_sr: Rect, pos: Pos2) -> Option<CropHandle> {
+    for (handle, hpos) in crop_handle_positions(crop_sr) {
+        if (pos.x - hpos.x).abs() <= CROP_HANDLE_HIT_RADIUS_PT
+            && (pos.y - hpos.y).abs() <= CROP_HANDLE_HIT_RADIUS_PT
+        {
+            return Some(handle);
+        }
+    }
+    None
+}
+
+fn crop_handle_cursor(handle: CropHandle) -> CursorIcon {
+    match handle {
+        CropHandle::TopLeft | CropHandle::BottomRight => CursorIcon::ResizeNwSe,
+        CropHandle::TopRight | CropHandle::BottomLeft => CursorIcon::ResizeNeSw,
+        CropHandle::Top | CropHandle::Bottom => CursorIcon::ResizeVertical,
+        CropHandle::Left | CropHandle::Right => CursorIcon::ResizeHorizontal,
+    }
+}
+
+fn compute_crop_draw_rect(
+    start_px: [i32; 2],
+    cur_px: [i32; 2],
+    cw: i32,
+    ch: i32,
+    ratio_opt: Option<f32>,
+) -> [i32; 4] {
+    let sx = start_px[0].clamp(0, cw);
+    let sy = start_px[1].clamp(0, ch);
+    let cx = cur_px[0].clamp(0, cw);
+    let cy = cur_px[1].clamp(0, ch);
+    let dx = cx - sx;
+    let dy = cy - sy;
+
+    if let Some(r) = ratio_opt.filter(|r| r.is_finite() && *r > 0.0) {
+        let sign_x = if dx < 0 { -1 } else { 1 };
+        let sign_y = if dy < 0 { -1 } else { 1 };
+        let max_w = if sign_x < 0 { sx } else { cw - sx }.max(1) as f32;
+        let max_h = if sign_y < 0 { sy } else { ch - sy }.max(1) as f32;
+        let adx = (dx.abs().max(1)) as f32;
+        let ady = (dy.abs().max(1)) as f32;
+        let (mut w, mut h) = if adx / r >= ady {
+            (adx, adx / r)
+        } else {
+            (ady * r, ady)
+        };
+        if w > max_w {
+            w = max_w;
+            h = w / r;
+        }
+        if h > max_h {
+            h = max_h;
+            w = h * r;
+        }
+        let wi = (w.round() as i32).clamp(1, max_w as i32);
+        let hi = (h.round() as i32).clamp(1, max_h as i32);
+        let ex = sx + sign_x * wi;
+        let ey = sy + sign_y * hi;
+        [sx.min(ex), sy.min(ey), sx.max(ex), sy.max(ey)]
+    } else {
+        let mut x0 = sx.min(cx);
+        let mut y0 = sy.min(cy);
+        let mut x1 = sx.max(cx);
+        let mut y1 = sy.max(cy);
+        if x1 <= x0 {
+            if x0 < cw {
+                x1 = x0 + 1;
+            } else {
+                x0 = (cw - 1).max(0);
+                x1 = cw;
+            }
+        }
+        if y1 <= y0 {
+            if y0 < ch {
+                y1 = y0 + 1;
+            } else {
+                y0 = (ch - 1).max(0);
+                y1 = ch;
+            }
+        }
+        [x0, y0, x1, y1]
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_crop_resize_rect(
+    handle: CropHandle,
+    start_px: [i32; 2],
+    start_rect: [i32; 4],
+    cur_px: [i32; 2],
+    cw: i32,
+    ch: i32,
+    ratio_opt: Option<f32>,
+    state: &EditorState,
+    doc: &DocumentSummary,
+    pt_per_px: f32,
+) -> [i32; 4] {
+    let [sx0, sy0, sx1, sy1] = start_rect;
+    let delta_x = cur_px[0] - start_px[0];
+    let delta_y = cur_px[1] - start_px[1];
+    let mut mx = match handle {
+        CropHandle::Left | CropHandle::TopLeft | CropHandle::BottomLeft => {
+            (sx0 + delta_x).clamp(0, cw)
+        }
+        CropHandle::Right | CropHandle::TopRight | CropHandle::BottomRight => {
+            (sx1 + delta_x).clamp(0, cw)
+        }
+        CropHandle::Top | CropHandle::Bottom => cur_px[0].clamp(0, cw),
+    };
+    let mut my = match handle {
+        CropHandle::Top | CropHandle::TopLeft | CropHandle::TopRight => {
+            (sy0 + delta_y).clamp(0, ch)
+        }
+        CropHandle::Bottom | CropHandle::BottomLeft | CropHandle::BottomRight => {
+            (sy1 + delta_y).clamp(0, ch)
+        }
+        CropHandle::Left | CropHandle::Right => cur_px[1].clamp(0, ch),
+    };
+
+    if state.snap_enabled {
+        let tol_px = (f32::from(state.snap_tolerance_pt.max(2)) / pt_per_px.max(1e-4)).max(1.0);
+        let grid_step = if state.snap_to_grid && state.show_grid {
+            Some(effective_grid_snap_step(state, pt_per_px))
+        } else {
+            None
+        };
+        if matches!(
+            handle,
+            CropHandle::Left
+                | CropHandle::Right
+                | CropHandle::TopLeft
+                | CropHandle::TopRight
+                | CropHandle::BottomLeft
+                | CropHandle::BottomRight
+        ) {
+            let x_targets =
+                collect_axis_targets(state, doc, GuideOrientation::Vertical, None, None);
+            let (dx, _) = snap_axis_anchors(
+                &[mx as f32],
+                &x_targets,
+                grid_step,
+                tol_px,
+                GuideOrientation::Vertical,
+            );
+            mx = (mx as f32 + dx).round().clamp(0.0, cw as f32) as i32;
+        }
+        if matches!(
+            handle,
+            CropHandle::Top
+                | CropHandle::Bottom
+                | CropHandle::TopLeft
+                | CropHandle::TopRight
+                | CropHandle::BottomLeft
+                | CropHandle::BottomRight
+        ) {
+            let y_targets =
+                collect_axis_targets(state, doc, GuideOrientation::Horizontal, None, None);
+            let (dy, _) = snap_axis_anchors(
+                &[my as f32],
+                &y_targets,
+                grid_step,
+                tol_px,
+                GuideOrientation::Horizontal,
+            );
+            my = (my as f32 + dy).round().clamp(0.0, ch as f32) as i32;
+        }
+    }
+
+    if let Some(r) = ratio_opt.filter(|r| r.is_finite() && *r > 0.0) {
+        match handle {
+            CropHandle::TopLeft
+            | CropHandle::TopRight
+            | CropHandle::BottomRight
+            | CropHandle::BottomLeft => {
+                let (ox, oy, sign_x, sign_y) = match handle {
+                    CropHandle::TopLeft => (sx1, sy1, -1, -1),
+                    CropHandle::TopRight => (sx0, sy1, 1, -1),
+                    CropHandle::BottomRight => (sx0, sy0, 1, 1),
+                    CropHandle::BottomLeft => (sx1, sy0, -1, 1),
+                    _ => unreachable!(),
+                };
+                let max_w = if sign_x < 0 { ox } else { cw - ox }.max(1) as f32;
+                let max_h = if sign_y < 0 { oy } else { ch - oy }.max(1) as f32;
+                let raw_w = ((mx - ox) * sign_x).max(1) as f32;
+                let raw_h = ((my - oy) * sign_y).max(1) as f32;
+                let (mut w, mut h) = if raw_w / r >= raw_h {
+                    (raw_w, raw_w / r)
+                } else {
+                    (raw_h * r, raw_h)
+                };
+                if w > max_w {
+                    w = max_w;
+                    h = w / r;
+                }
+                if h > max_h {
+                    h = max_h;
+                    w = h * r;
+                }
+                let wi = (w.round() as i32).clamp(1, max_w as i32);
+                let hi = (h.round() as i32).clamp(1, max_h as i32);
+                let ex = ox + sign_x * wi;
+                let ey = oy + sign_y * hi;
+                return [ox.min(ex), oy.min(ey), ox.max(ex), oy.max(ey)];
+            }
+            CropHandle::Left | CropHandle::Right => {
+                let (ox, sign_x) = if handle == CropHandle::Left {
+                    (sx1, -1)
+                } else {
+                    (sx0, 1)
+                };
+                let max_w = if sign_x < 0 { ox } else { cw - ox }.max(1) as f32;
+                let mut w = (((mx - ox) * sign_x).max(1) as f32).min(max_w);
+                let mut h = w / r;
+                if h > ch as f32 {
+                    h = ch as f32;
+                    w = (h * r).min(max_w);
+                }
+                let wi = (w.round() as i32).clamp(1, max_w as i32);
+                let hi = (h.round() as i32).clamp(1, ch);
+                let ex = ox + sign_x * wi;
+                let cy = (sy0 + sy1) as f32 * 0.5;
+                let y0 = (cy - hi as f32 * 0.5).round() as i32;
+                let y0 = y0.clamp(0, (ch - hi).max(0));
+                return [ox.min(ex), y0, ox.max(ex), y0 + hi];
+            }
+            CropHandle::Top | CropHandle::Bottom => {
+                let (oy, sign_y) = if handle == CropHandle::Top {
+                    (sy1, -1)
+                } else {
+                    (sy0, 1)
+                };
+                let max_h = if sign_y < 0 { oy } else { ch - oy }.max(1) as f32;
+                let mut h = (((my - oy) * sign_y).max(1) as f32).min(max_h);
+                let mut w = h * r;
+                if w > cw as f32 {
+                    w = cw as f32;
+                    h = (w / r).min(max_h);
+                }
+                let wi = (w.round() as i32).clamp(1, cw);
+                let hi = (h.round() as i32).clamp(1, max_h as i32);
+                let ey = oy + sign_y * hi;
+                let cx = (sx0 + sx1) as f32 * 0.5;
+                let x0 = (cx - wi as f32 * 0.5).round() as i32;
+                let x0 = x0.clamp(0, (cw - wi).max(0));
+                return [x0, oy.min(ey), x0 + wi, oy.max(ey)];
+            }
+        }
+    }
+
+    let mut x0 = sx0;
+    let mut y0 = sy0;
+    let mut x1 = sx1;
+    let mut y1 = sy1;
+    match handle {
+        CropHandle::TopLeft => {
+            x0 = mx.clamp(0, sx1 - 1);
+            y0 = my.clamp(0, sy1 - 1);
+        }
+        CropHandle::Top => {
+            y0 = my.clamp(0, sy1 - 1);
+        }
+        CropHandle::TopRight => {
+            x1 = mx.clamp(sx0 + 1, cw);
+            y0 = my.clamp(0, sy1 - 1);
+        }
+        CropHandle::Right => {
+            x1 = mx.clamp(sx0 + 1, cw);
+        }
+        CropHandle::BottomRight => {
+            x1 = mx.clamp(sx0 + 1, cw);
+            y1 = my.clamp(sy0 + 1, ch);
+        }
+        CropHandle::Bottom => {
+            y1 = my.clamp(sy0 + 1, ch);
+        }
+        CropHandle::BottomLeft => {
+            x0 = mx.clamp(0, sx1 - 1);
+            y1 = my.clamp(sy0 + 1, ch);
+        }
+        CropHandle::Left => {
+            x0 = mx.clamp(0, sx1 - 1);
+        }
+    }
+    [x0, y0, x1, y1]
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_crop_input(
+    ui: &Ui,
+    resp: &egui::Response,
+    canvas_area: Rect,
+    state: &EditorState,
+    doc: &DocumentSummary,
+    tf: ViewportTransform,
+    pt_per_px: f32,
+    space_down: bool,
+    shift_down: bool,
+    has_modal: bool,
+    guide_dragging: bool,
+    crop_tool: &mut CropToolState,
+) {
+    let cw = doc.width.max(1) as i32;
+    let ch = doc.height.max(1) as i32;
+    let primary_pressed = ui.input(|i| i.pointer.primary_pressed());
+    let primary_down = ui.input(|i| i.pointer.primary_down());
+    let hover_pos = ui.input(|i| i.pointer.hover_pos());
+    let pointer_pos = ui.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.latest_pos()));
+
+    if space_down || has_modal || guide_dragging {
+        if !primary_down {
+            crop_tool.drag = None;
+        }
+        return;
+    }
+
+    // Hover cursor feedback when not actively dragging
+    if crop_tool.drag.is_none()
+        && resp.hovered()
+        && let Some(pos) = hover_pos
+        && canvas_area.contains(pos)
+    {
+        if let Some(rect) = crop_tool.rect {
+            let crop_sr = crop_rect_to_screen(tf, rect);
+            if let Some(handle) = hit_test_crop_handle(crop_sr, pos) {
+                ui.ctx().set_cursor_icon(crop_handle_cursor(handle));
+            } else if crop_sr.contains(pos) {
+                ui.ctx().set_cursor_icon(CursorIcon::Grab);
+            } else if tf.image_rect.contains(pos) {
+                ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
+            }
+        } else if tf.image_rect.contains(pos) {
+            ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
+        }
+    }
+
+    // Start a drag session on primary press inside canvas_area
+    if crop_tool.drag.is_none()
+        && resp.hovered()
+        && primary_pressed
+        && let Some(pos) = ui
+            .input(|i| {
+                i.pointer
+                    .press_origin()
+                    .or_else(|| i.pointer.interact_pos())
+            })
+            .filter(|p| canvas_area.contains(*p))
+    {
+        let ip = tf.screen_to_image_px(pos);
+        let px = [ip.x.round() as i32, ip.y.round() as i32];
+        if let Some(rect) = crop_tool.rect {
+            let crop_sr = crop_rect_to_screen(tf, rect);
+            if let Some(handle) = hit_test_crop_handle(crop_sr, pos) {
+                crop_tool.drag = Some(CropDragSession::Resize {
+                    handle,
+                    start_px: px,
+                    start_rect: rect,
+                });
+            } else if crop_sr.contains(pos) {
+                crop_tool.drag = Some(CropDragSession::Move {
+                    start_px: px,
+                    start_rect: rect,
+                });
+            } else if tf.image_rect.contains(pos) {
+                crop_tool.drag = Some(CropDragSession::DrawNew {
+                    start_screen: pos,
+                    start_px: [px[0].clamp(0, cw), px[1].clamp(0, ch)],
+                    dragged: false,
+                });
+            }
+        } else if tf.image_rect.contains(pos) {
+            crop_tool.drag = Some(CropDragSession::DrawNew {
+                start_screen: pos,
+                start_px: [px[0].clamp(0, cw), px[1].clamp(0, ch)],
+                dragged: false,
+            });
+        }
+    }
+
+    // Update or finish active drag session
+    if let Some(session) = crop_tool.drag {
+        match session {
+            CropDragSession::DrawNew {
+                start_screen,
+                start_px,
+                mut dragged,
+            } => {
+                if primary_down {
+                    ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
+                    if let Some(cur_screen) = pointer_pos {
+                        if (cur_screen - start_screen).length() >= 3.0 {
+                            dragged = true;
+                        }
+                        if dragged {
+                            let ip = tf.screen_to_image_px(cur_screen);
+                            let cur_px = [ip.x.round() as i32, ip.y.round() as i32];
+                            let eff_ratio = crop_tool
+                                .active_ratio_lock()
+                                .or_else(|| shift_down.then_some(1.0));
+                            let r = compute_crop_draw_rect(start_px, cur_px, cw, ch, eff_ratio);
+                            crop_tool.rect = Some(r);
+                            crop_tool.sync_binding_from_rect();
+                        }
+                    }
+                    crop_tool.drag = Some(CropDragSession::DrawNew {
+                        start_screen,
+                        start_px,
+                        dragged,
+                    });
+                } else {
+                    if !dragged && crop_tool.rect.is_none() {
+                        crop_tool.set_full_canvas(doc.width, doc.height);
+                    }
+                    crop_tool.drag = None;
+                }
+            }
+            CropDragSession::Move {
+                start_px,
+                start_rect,
+            } => {
+                if primary_down {
+                    ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+                    if let Some(cur_screen) = pointer_pos {
+                        let ip = tf.screen_to_image_px(cur_screen);
+                        let cur_px = [ip.x.round() as i32, ip.y.round() as i32];
+                        let w = (start_rect[2] - start_rect[0]).max(1);
+                        let h = (start_rect[3] - start_rect[1]).max(1);
+                        let mut nx0 = start_rect[0] + (cur_px[0] - start_px[0]);
+                        let mut ny0 = start_rect[1] + (cur_px[1] - start_px[1]);
+
+                        if state.snap_enabled {
+                            let tol_px = (f32::from(state.snap_tolerance_pt.max(2))
+                                / pt_per_px.max(1e-4))
+                            .max(1.0);
+                            let grid_step = if state.snap_to_grid && state.show_grid {
+                                Some(effective_grid_snap_step(state, pt_per_px))
+                            } else {
+                                None
+                            };
+                            let x_targets = collect_axis_targets(
+                                state,
+                                doc,
+                                GuideOrientation::Vertical,
+                                None,
+                                None,
+                            );
+                            let y_targets = collect_axis_targets(
+                                state,
+                                doc,
+                                GuideOrientation::Horizontal,
+                                None,
+                                None,
+                            );
+                            let x_anchors =
+                                [nx0 as f32, nx0 as f32 + w as f32 * 0.5, (nx0 + w) as f32];
+                            let y_anchors =
+                                [ny0 as f32, ny0 as f32 + h as f32 * 0.5, (ny0 + h) as f32];
+                            let (sdx, _) = snap_axis_anchors(
+                                &x_anchors,
+                                &x_targets,
+                                grid_step,
+                                tol_px,
+                                GuideOrientation::Vertical,
+                            );
+                            let (sdy, _) = snap_axis_anchors(
+                                &y_anchors,
+                                &y_targets,
+                                grid_step,
+                                tol_px,
+                                GuideOrientation::Horizontal,
+                            );
+                            nx0 = (nx0 as f32 + sdx).round() as i32;
+                            ny0 = (ny0 as f32 + sdy).round() as i32;
+                        }
+
+                        nx0 = nx0.clamp(0, (cw - w).max(0));
+                        ny0 = ny0.clamp(0, (ch - h).max(0));
+                        crop_tool.rect = Some([nx0, ny0, nx0 + w, ny0 + h]);
+                    }
+                } else {
+                    crop_tool.drag = None;
+                }
+            }
+            CropDragSession::Resize {
+                handle,
+                start_px,
+                start_rect,
+            } => {
+                if primary_down {
+                    ui.ctx().set_cursor_icon(crop_handle_cursor(handle));
+                    if let Some(cur_screen) = pointer_pos {
+                        let ip = tf.screen_to_image_px(cur_screen);
+                        let cur_px = [ip.x.round() as i32, ip.y.round() as i32];
+                        let start_w = (start_rect[2] - start_rect[0]).max(1) as f32;
+                        let start_h = (start_rect[3] - start_rect[1]).max(1) as f32;
+                        let w_locked = crop_tool.binding.locks.is_locked(SizeField::Width);
+                        let h_locked = crop_tool.binding.locks.is_locked(SizeField::Height);
+                        let two_locked = crop_tool.binding.locks.locked_count() >= 2;
+                        if !two_locked {
+                            let eff_ratio = crop_tool
+                                .active_ratio_lock()
+                                .or_else(|| shift_down.then_some(start_w / start_h));
+                            let mut r = compute_crop_resize_rect(
+                                handle, start_px, start_rect, cur_px, cw, ch, eff_ratio, state,
+                                doc, pt_per_px,
+                            );
+                            if w_locked {
+                                r[0] = start_rect[0];
+                                r[2] = start_rect[2];
+                            }
+                            if h_locked {
+                                r[1] = start_rect[1];
+                                r[3] = start_rect[3];
+                            }
+                            crop_tool.rect = Some(r);
+                            crop_tool.sync_binding_from_rect();
+                        }
+                    }
+                } else {
+                    crop_tool.drag = None;
+                }
+            }
+        }
+    }
+}
+
+fn paint_crop_overlay(
+    stage_painter: &egui::Painter,
+    tf: ViewportTransform,
+    crop_tool: &CropToolState,
+    hover_pos: Option<Pos2>,
+    accent: Color32,
+) {
+    let scrim = Color32::from_rgba_unmultiplied(0, 0, 0, 140);
+    let img_rect = tf.image_rect;
+
+    let Some(rect) = crop_tool.rect else {
+        // Init Crop mode: entire image dimmed, no crop frame, no handles
+        stage_painter.rect_filled(img_rect, 0.0, scrim);
+        return;
+    };
+
+    let crop_sr = crop_rect_to_screen(tf, rect).intersect(img_rect);
+    if !crop_sr.is_positive() {
+        stage_painter.rect_filled(img_rect, 0.0, scrim);
+        return;
+    }
+
+    // 4 dark scrim rectangles outside crop_sr inside img_rect
+    if crop_sr.top() > img_rect.top() {
+        stage_painter.rect_filled(
+            Rect::from_min_max(
+                img_rect.left_top(),
+                Pos2::new(img_rect.right(), crop_sr.top()),
+            ),
+            0.0,
+            scrim,
+        );
+    }
+    if crop_sr.bottom() < img_rect.bottom() {
+        stage_painter.rect_filled(
+            Rect::from_min_max(
+                Pos2::new(img_rect.left(), crop_sr.bottom()),
+                img_rect.right_bottom(),
+            ),
+            0.0,
+            scrim,
+        );
+    }
+    if crop_sr.left() > img_rect.left() {
+        stage_painter.rect_filled(
+            Rect::from_min_max(
+                Pos2::new(img_rect.left(), crop_sr.top()),
+                Pos2::new(crop_sr.left(), crop_sr.bottom()),
+            ),
+            0.0,
+            scrim,
+        );
+    }
+    if crop_sr.right() < img_rect.right() {
+        stage_painter.rect_filled(
+            Rect::from_min_max(
+                Pos2::new(crop_sr.right(), crop_sr.top()),
+                Pos2::new(img_rect.right(), crop_sr.bottom()),
+            ),
+            0.0,
+            scrim,
+        );
+    }
+
+    // Rule of Thirds (3×3) thin translucent lines inside crop_sr
+    if crop_sr.width() >= 18.0 && crop_sr.height() >= 18.0 {
+        let grid_stroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 95));
+        for i in 1..=2 {
+            let t = i as f32 / 3.0;
+            let x = crop_sr.left() + crop_sr.width() * t;
+            let y = crop_sr.top() + crop_sr.height() * t;
+            stage_painter.line_segment(
+                [Pos2::new(x, crop_sr.top()), Pos2::new(x, crop_sr.bottom())],
+                grid_stroke,
+            );
+            stage_painter.line_segment(
+                [Pos2::new(crop_sr.left(), y), Pos2::new(crop_sr.right(), y)],
+                grid_stroke,
+            );
+        }
+    }
+
+    // Crisp 1.5 pt white outer border + 1.0 pt dark contrast inner border
+    stage_painter.rect_stroke(
+        crop_sr,
+        0.0,
+        Stroke::new(1.5, Color32::WHITE),
+        egui::StrokeKind::Outside,
+    );
+    stage_painter.rect_stroke(
+        crop_sr,
+        0.0,
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(0, 0, 0, 180)),
+        egui::StrokeKind::Inside,
+    );
+
+    // 8 handles (4 corners + 4 mid-edges: 8×8 pt crisp white fill with dark stroke / accent on hover)
+    let hovered_handle = hover_pos.and_then(|p| hit_test_crop_handle(crop_sr, p));
+    let active_handle = match crop_tool.drag {
+        Some(CropDragSession::Resize { handle, .. }) => Some(handle),
+        _ => None,
+    };
+    for (handle, hpos) in crop_handle_positions(crop_sr) {
+        let is_hot = active_handle == Some(handle) || hovered_handle == Some(handle);
+        let hrect = Rect::from_center_size(hpos, Vec2::splat(CROP_HANDLE_SIZE_PT));
+        let fill = if is_hot { accent } else { Color32::WHITE };
+        let stroke_col = if is_hot {
+            Color32::WHITE
+        } else {
+            Color32::from_rgba_unmultiplied(20, 22, 28, 230)
+        };
+        stage_painter.rect_filled(hrect, 1.0, fill);
+        stage_painter.rect_stroke(
+            hrect,
+            1.0,
+            Stroke::new(1.0, stroke_col),
+            egui::StrokeKind::Outside,
+        );
+    }
+}
+
+const fn to_edit_resample(r: EditorResample) -> EditResample {
+    match r {
+        EditorResample::Nearest => EditResample::Nearest,
+        EditorResample::Bilinear => EditResample::Triangle,
+        EditorResample::Bicubic => EditResample::CatmullRom,
+        EditorResample::Gaussian => EditResample::Gaussian,
+        EditorResample::Lanczos => EditResample::Lanczos3,
+    }
+}
+
+fn paint_four_disjoint_rects(outer: Rect, inner: Rect, mut paint_rect: impl FnMut(Rect)) {
+    let inter = outer.intersect(inner);
+    if !inter.is_positive() {
+        if outer.is_positive() {
+            paint_rect(outer);
+        }
+        return;
+    }
+    if inter.top() > outer.top() {
+        paint_rect(Rect::from_min_max(
+            outer.left_top(),
+            Pos2::new(outer.right(), inter.top()),
+        ));
+    }
+    if inter.bottom() < outer.bottom() {
+        paint_rect(Rect::from_min_max(
+            Pos2::new(outer.left(), inter.bottom()),
+            outer.right_bottom(),
+        ));
+    }
+    if inter.left() > outer.left() {
+        paint_rect(Rect::from_min_max(
+            Pos2::new(outer.left(), inter.top()),
+            Pos2::new(inter.left(), inter.bottom()),
+        ));
+    }
+    if inter.right() < outer.right() {
+        paint_rect(Rect::from_min_max(
+            Pos2::new(inter.right(), inter.top()),
+            Pos2::new(outer.right(), inter.bottom()),
+        ));
+    }
+}
+
+fn paint_dashed_rect(
+    painter: &egui::Painter,
+    rect: Rect,
+    dash_pt: f32,
+    gap_pt: f32,
+    stroke: Stroke,
+) {
+    let tl = rect.left_top();
+    let tr = rect.right_top();
+    let br = rect.right_bottom();
+    let bl = rect.left_bottom();
+    paint_dashed_segment(painter, tl, tr, dash_pt, gap_pt, stroke);
+    paint_dashed_segment(painter, tr, br, dash_pt, gap_pt, stroke);
+    paint_dashed_segment(painter, br, bl, dash_pt, gap_pt, stroke);
+    paint_dashed_segment(painter, bl, tl, dash_pt, gap_pt, stroke);
+}
+
+fn paint_resize_preview_pill(
+    painter: &egui::Painter,
+    target_rect: Rect,
+    canvas_area: Rect,
+    label: &str,
+    accent: Color32,
+) {
+    let galley = painter.layout_no_wrap(
+        label.to_owned(),
+        FontId::proportional(DesignTokens::TEXT_CAPTION),
+        Color32::WHITE,
+    );
+    let pad = Vec2::new(14.0, 6.0);
+    let pill_size = galley.size() + pad;
+    let margin = 8.0_f32;
+    let mut x = target_rect.center().x - pill_size.x * 0.5;
+    let min_x = canvas_area.left() + margin;
+    let max_x = (canvas_area.right() - margin - pill_size.x).max(min_x);
+    x = x.clamp(min_x, max_x);
+
+    let below_y = target_rect.bottom() + 6.0;
+    let inside_y = target_rect.bottom() - pill_size.y - 6.0;
+    let raw_y = if below_y + pill_size.y <= canvas_area.bottom() - margin {
+        below_y
+    } else {
+        inside_y
+    };
+    let min_y = canvas_area.top() + margin;
+    let max_y = (canvas_area.bottom() - margin - pill_size.y).max(min_y);
+    let y = raw_y.clamp(min_y, max_y);
+
+    let pill_rect = Rect::from_min_size(Pos2::new(x, y), pill_size);
+    painter.rect_filled(
+        pill_rect,
+        4.0,
+        Color32::from_rgba_unmultiplied(18, 20, 26, 224),
+    );
+    painter.rect_stroke(
+        pill_rect,
+        4.0,
+        Stroke::new(1.0, accent),
+        egui::StrokeKind::Inside,
+    );
+    painter.galley(pill_rect.min + pad * 0.5, galley, Color32::WHITE);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_resize_preview_overlay(
+    ctx: &egui::Context,
+    stage_painter: &egui::Painter,
+    canvas_area: Rect,
+    doc: &DocumentSummary,
+    doc_store: &SharedDocumentStore,
+    pipeline: &mut CanvasPipelineState,
+    tf: ViewportTransform,
+    preview: &CanvasResizePreview,
+    accent: Color32,
+) {
+    let scrim = Color32::from_rgba_unmultiplied(0, 0, 0, 140);
+    match *preview {
+        CanvasResizePreview::CanvasSize {
+            doc_id,
+            new_width,
+            new_height,
+            anchor,
+            background,
+            background_visible,
+        } => {
+            if doc_id != doc.id {
+                return;
+            }
+            let (fx, fy) = anchor.factors();
+            let shift_x = ((new_width as i32 - doc.width as i32) as f32 * fx).round();
+            let shift_y = ((new_height as i32 - doc.height as i32) as f32 * fy).round();
+            let p0 = tf.image_to_screen_pos(Vec2::new(-shift_x, -shift_y));
+            let p1 = tf.image_to_screen_pos(Vec2::new(
+                -shift_x + new_width as f32,
+                -shift_y + new_height as f32,
+            ));
+            let new_sr = Rect::from_min_max(p0, p1);
+
+            // Expanded regions outside existing canvas
+            paint_four_disjoint_rects(new_sr, tf.image_rect, |r| {
+                let rc = r.intersect(canvas_area);
+                if rc.is_positive() {
+                    paint_alpha_checkerboard(stage_painter, rc, 10.0);
+                    if background_visible && let Some([cr, cg, cb]) = background {
+                        stage_painter.rect_filled(rc, 0.0, Color32::from_rgb(cr, cg, cb));
+                    }
+                }
+            });
+
+            // Clipped-off regions inside existing canvas
+            paint_four_disjoint_rects(tf.image_rect, new_sr, |r| {
+                let rc = r.intersect(canvas_area);
+                if rc.is_positive() {
+                    stage_painter.rect_filled(rc, 0.0, scrim);
+                }
+            });
+
+            if (new_sr.min - tf.image_rect.min).length_sq() > 0.25
+                || (new_sr.max - tf.image_rect.max).length_sq() > 0.25
+            {
+                paint_dashed_rect(
+                    stage_painter,
+                    tf.image_rect,
+                    4.0,
+                    4.0,
+                    Stroke::new(1.0, Color32::from_rgba_unmultiplied(220, 224, 235, 165)),
+                );
+            }
+
+            stage_painter.rect_stroke(
+                new_sr,
+                0.0,
+                Stroke::new(1.5, accent),
+                egui::StrokeKind::Outside,
+            );
+            stage_painter.rect_stroke(
+                new_sr,
+                0.0,
+                Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 200)),
+                egui::StrokeKind::Inside,
+            );
+
+            paint_resize_preview_pill(
+                stage_painter,
+                new_sr,
+                canvas_area,
+                &format!("{new_width} × {new_height} px"),
+                accent,
+            );
+        }
+        CanvasResizePreview::ImageSize {
+            doc_id,
+            doc_revision,
+            new_width,
+            new_height,
+            resample,
+            pad_rgba,
+        } => {
+            if doc_id != doc.id {
+                return;
+            }
+            let need_src = !matches!(
+                pipeline.src_preview_cache.as_ref(),
+                Some((cid, crev, _, _, _)) if *cid == doc.id && *crev == doc_revision
+            );
+            if need_src
+                && let Some((sw, sh, _rev, rgba)) =
+                    render_document_preview_rgba(doc_store, doc.id, 1024)
+            {
+                pipeline.src_preview_cache = Some((doc.id, doc_revision, sw, sh, rgba));
+            }
+
+            let cache_key = (
+                doc.id,
+                doc_revision,
+                new_width,
+                new_height,
+                resample,
+                pad_rgba,
+            );
+            if (pipeline.resize_preview_key != Some(cache_key)
+                || pipeline.resize_preview_tex.is_none())
+                && let Some((_, _, sw, sh, src_rgba)) = pipeline.src_preview_cache.as_ref()
+            {
+                let max_dim = 1024u32;
+                let nw = new_width.max(1);
+                let nh = new_height.max(1);
+                let max_side = nw.max(nh);
+                let (pw, ph) = if max_side <= max_dim {
+                    (nw, nh)
+                } else {
+                    let scale = max_side as f32 / max_dim as f32;
+                    (
+                        ((nw as f32 / scale).round() as u32).clamp(1, max_dim),
+                        ((nh as f32 / scale).round() as u32).clamp(1, max_dim),
+                    )
+                };
+                let (rw, rh) = if pad_rgba.is_some() {
+                    let fit_s =
+                        (pw as f32 / (*sw).max(1) as f32).min(ph as f32 / (*sh).max(1) as f32);
+                    (
+                        ((*sw as f32 * fit_s).round() as u32).clamp(1, pw),
+                        ((*sh as f32 * fit_s).round() as u32).clamp(1, ph),
+                    )
+                } else {
+                    (pw, ph)
+                };
+                if let Ok((out_w, out_h, out_rgba)) =
+                    resize_rgba8_buffer(src_rgba, *sw, *sh, rw, rh, to_edit_resample(resample))
+                    && out_w > 0
+                    && out_h > 0
+                {
+                    let img = egui::ColorImage::from_rgba_unmultiplied(
+                        [out_w as usize, out_h as usize],
+                        &out_rgba,
+                    );
+                    let tex_opts = if resample == EditorResample::Nearest {
+                        egui::TextureOptions::NEAREST
+                    } else {
+                        egui::TextureOptions::LINEAR
+                    };
+                    let tex = ctx.load_texture(
+                        format!("resize_preview_{}_{}", doc.id.0, doc_revision),
+                        img,
+                        tex_opts,
+                    );
+                    pipeline.resize_preview_tex = Some(tex);
+                    pipeline.resize_preview_key = Some(cache_key);
+                }
+            }
+
+            let scrim_rect = tf.image_rect.intersect(canvas_area);
+            if scrim_rect.is_positive() {
+                stage_painter.rect_filled(scrim_rect, 0.0, scrim);
+            }
+
+            let avail_w = (canvas_area.width() - 24.0).max(32.0);
+            let avail_h = (canvas_area.height() - 24.0).max(32.0);
+            let aspect = new_width.max(1) as f32 / new_height.max(1) as f32;
+            let old_area = (tf.image_rect.width() * tf.image_rect.height()).max(1.0);
+            let mut th = (old_area / aspect).sqrt().max(16.0);
+            let mut tw = (th * aspect).max(16.0);
+            let clamp_scale = (avail_w / tw).min(avail_h / th).min(1.0);
+            tw *= clamp_scale;
+            th *= clamp_scale;
+
+            let min_cx = canvas_area.left() + 12.0 + tw * 0.5;
+            let max_cx = canvas_area.right() - 12.0 - tw * 0.5;
+            let cx = if min_cx <= max_cx {
+                tf.image_rect.center().x.clamp(min_cx, max_cx)
+            } else {
+                canvas_area.center().x
+            };
+            let min_cy = canvas_area.top() + 12.0 + th * 0.5;
+            let max_cy = canvas_area.bottom() - 12.0 - th * 0.5;
+            let cy = if min_cy <= max_cy {
+                tf.image_rect.center().y.clamp(min_cy, max_cy)
+            } else {
+                canvas_area.center().y
+            };
+            let target_rect = Rect::from_center_size(Pos2::new(cx, cy), Vec2::new(tw, th));
+
+            let vis_target = target_rect.intersect(canvas_area);
+            if vis_target.is_positive() {
+                paint_alpha_checkerboard(stage_painter, vis_target, 10.0);
+            }
+            if let Some([pr, pg, pb, pa]) = pad_rgba
+                && pa > 0
+            {
+                stage_painter.rect_filled(
+                    target_rect,
+                    0.0,
+                    Color32::from_rgba_unmultiplied(pr, pg, pb, pa),
+                );
+            }
+
+            let img_rect = if pad_rgba.is_some() {
+                let src_aspect = doc.width.max(1) as f32 / doc.height.max(1) as f32;
+                let (iw, ih) = if tw / th >= src_aspect {
+                    (th * src_aspect, th)
+                } else {
+                    (tw, tw / src_aspect)
+                };
+                Rect::from_center_size(target_rect.center(), Vec2::new(iw, ih))
+            } else {
+                target_rect
+            };
+
+            if let Some(tex) = pipeline.resize_preview_tex.as_ref() {
+                stage_painter.image(
+                    tex.id(),
+                    img_rect,
+                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+            }
+
+            stage_painter.rect_stroke(
+                target_rect,
+                0.0,
+                Stroke::new(1.5, accent),
+                egui::StrokeKind::Outside,
+            );
+            stage_painter.rect_stroke(
+                target_rect,
+                0.0,
+                Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 200)),
+                egui::StrokeKind::Inside,
+            );
+
+            paint_resize_preview_pill(
+                stage_painter,
+                target_rect,
+                canvas_area,
+                &format!("{new_width} × {new_height} px"),
+                accent,
             );
         }
     }

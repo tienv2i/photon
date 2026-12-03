@@ -1,6 +1,6 @@
 # L2 Shared Components — API Reference (`crates/components/comp-*`)
 
-> Phiên bản `0.1.7-dev` · đối chiếu trực tiếp mã nguồn ngày 2026-12-01.
+> Phiên bản `0.1.7-dev` · đối chiếu trực tiếp mã nguồn ngày 2026-12-03.
 >
 > **Nguyên tắc**: mọi widget nhận `&egui::Context` / `&mut egui::Ui` và trả về `egui::Response`
 > / `InnerResponse<R>` gốc — **không bọc lại `egui`**. L2 không phụ thuộc `fw-*` hay `crates/apps/*`.
@@ -87,7 +87,7 @@ Bố cục & điều khiển:
 
 | Item | Vai trò |
 |---|---|
-| `SizeBinding` (`new(w, h)`, `reset(w, h)`) | model Width / Height / Ratio của một ảnh |
+| `SizeBinding` (`new(w, h)`, `reset(w, h)`, `can_toggle`, `set_blank`, `set_pixels_preserving_ratio`) | model Width / Height / Ratio của một ảnh |
 | `SizeLocks::new(w, h, ratio)` / `.toggle(field)` / `.free_field()` | ràng buộc **đúng 2 khóa** trong 3 trường; `free_field()` là trường được tính lại |
 | `SizeUnit` | `Px` · `Pt` · `In` · `Cm` · `Mm` (kèm `pixels_per_unit`, `to_pixels`, `from_pixels`, `decimals`) |
 | `SizeBindingNode` | một trường số + unit + trạng thái khóa |
@@ -96,7 +96,7 @@ Bố cục & điều khiển:
 | `LORA_1024` / `LORA_768` | bucket kích thước chia hết cho 64, chọn tier theo **diện tích pixel** |
 | `lora_presets_for(w, h)` | trả danh sách preset gần nhất cho ảnh nguồn |
 
-Dùng ở Viewer Quick Edit (Resize) và Editor (New Document).
+Dùng ở Viewer Quick Edit (Resize) và Editor (New Document, Image Size, Canvas Size, Crop).
 
 ### 1.7 `sidebar`
 

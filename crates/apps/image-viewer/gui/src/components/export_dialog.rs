@@ -313,6 +313,7 @@ pub fn render_export_dialog(
         ModalDialogOptions {
             id_salt: Some("viewer_export_print_modal"),
             fixed_height: Some(500.0),
+            ..Default::default()
         },
         |ui| {
             body = render_body(

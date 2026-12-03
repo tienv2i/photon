@@ -1186,6 +1186,43 @@ pub(crate) fn average_4_straight_rgba(a: [u8; 4], b: [u8; 4], c: [u8; 4], d: [u8
     ]
 }
 
+/// Renders a downscaled straight-RGBA8 composite `(pw, ph, doc_revision, rgba8)` of `doc_id`
+/// fitting within `max_dim × max_dim` without holding `SharedDocumentStore` across compositing.
+pub fn render_document_preview_rgba(
+    store: &crate::document::SharedDocumentStore,
+    doc_id: DocumentId,
+    max_dim: u32,
+) -> Option<(u32, u32, u64, Vec<u8>)> {
+    if max_dim == 0 {
+        return None;
+    }
+    let snap = {
+        let guard = store.read().ok()?;
+        guard.get(doc_id)?.render_snapshot()
+    };
+    let cw = snap.canvas_width.max(1);
+    let ch = snap.canvas_height.max(1);
+    let max_side = cw.max(ch);
+    let (pw, ph) = if max_side <= max_dim {
+        (cw, ch)
+    } else {
+        let scale = max_side as f32 / max_dim as f32;
+        (
+            ((cw as f32 / scale).round() as u32).clamp(1, max_dim),
+            ((ch as f32 / scale).round() as u32).clamp(1, max_dim),
+        )
+    };
+    let rgba8 = if pw == cw && ph == ch {
+        let mut buf = vec![0u8; (pw as usize) * (ph as usize) * 4];
+        snap.composite_rect(0, 0, pw, ph, &mut buf);
+        buf
+    } else {
+        let mut cache = CpuCompositeCache::new(16 * 1024 * 1024);
+        composite_overview_rgba_snapshot(&snap, &mut cache, [pw, ph], None)?
+    };
+    Some((pw, ph, snap.doc_revision, rgba8))
+}
+
 /// Composite the full base overview (`<= 1024×1024`) incrementally from LOD-native `256×256` CPU
 /// tiles without ever allocating a full-resolution canvas buffer or thrashing LOD-0 cache.
 pub fn composite_overview_rgba(

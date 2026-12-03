@@ -8,11 +8,12 @@ Bộ **3 ứng dụng ảnh** viết bằng Rust (egui/eframe + OpenGL), chạy 
 | **Photon Manager** | Duyệt & quản lý thư viện ảnh (`Grid · List · Details`), thao tác tệp qua XDG Trash | `photon-image-manager` |
 | **Photon Editor** | Biên tập lớp không phá huỷ (layer, mask, blend mode, undo/redo), đọc/ghi OpenRaster `.ora`, nhập `.psd` | `photon-image-editor` |
 
-Mỗi app có **3 binary**:
+Mỗi app có **3 binary** (GUI, CLI `*ctl`, Headless), đi kèm **1 cổng MCP Code Mode thống nhất** ở tầng L1:
 
 - **GUI** — cửa sổ đồ hoạ.
 - **CLI** (`*ctl`) — điều khiển cửa sổ đang chạy qua IPC, hoặc quản lý `config.json` offline.
 - **Headless** — chạy một lần, không cần màn hình (script/CI/xử lý hàng loạt).
+- **MCP Gateway** (`photon-mcp` / `photon-mcp-dev`) — máy chủ MCP Code Mode thống nhất (sandbox **Rhai**) tự động phát hiện và điều khiển mọi app Photon (kể cả app mới tạo bằng `just new-app`).
 
 Phiên bản: **`0.1.7-dev`** · Giấy phép Apache-2.0.
 
@@ -83,6 +84,7 @@ Sau khi cài, các lệnh sau nằm trong `~/.local/bin` (hãy chắc thư mục
 photon-image-viewer-dev       photon-image-viewerctl-dev       photon-image-viewer-headless-dev
 photon-image-manager-dev      photon-image-managerctl-dev      photon-image-manager-headless-dev
 photon-image-editor-dev       photon-image-editorctl-dev       photon-image-editor-headless-dev
+photon-mcp-dev
 ```
 
 Bản `-dev` là **wrapper shell** trỏ thẳng vào `target/debug/…`, nên mỗi lần `cargo build` là chạy
@@ -232,16 +234,14 @@ Farbfeld, PDF.
 photon-image-viewerctl-dev printers --refresh
 ```
 
-> **Color & Light hiện chỉ ảnh hưởng hiển thị**, không được ghi vào tệp xuất. Xem câu hỏi mở T2 trong
-> [docs/plans/technical-debt-and-remaining-work.md](docs/plans/technical-debt-and-remaining-work.md).
+> **Color & Light (`A`)** hỗ trợ `Apply` / `Reset`, lưu đè nguyên tử tại chỗ (kèm `.bak`), và **được nướng đồng bộ** vào tệp Export và bản in PDF/Print.
 
-### 2.6 OCR & Translate theo vùng chọn
+### 2.6 OCR & Translate theo vùng chọn (Plugin `plugins/ocr-translate/`)
 
-1. Mở panel bằng `T` hoặc menu **View → OCR & Translate**.
-2. Kéo một vùng trên ảnh.
-3. Chọn thao tác **OCR**, **Translate** hoặc **OCR + Translate** (mặc định ngôn ngữ đích `vi`,
-   nguồn `auto`).
-4. Kết quả hiện thành hộp overlay trên ảnh — **không sửa pixel**.
+1. Mở panel bằng `T` hoặc menu **View → OCR & Translate** (chỉ nạp ở Viewer; bật/tắt/cài đặt qua **Settings → Plugins**).
+2. Chọn chế độ `[Region | Pointer]`: kéo vùng trên ảnh hoặc bấm chọn nhiều vùng trong danh sách **Translation Regions**.
+3. Chọn **OCR**, **Translate** hoặc **OCR + Translate** (mặc định ngôn ngữ đích `vi`, nguồn `auto`, có nút đảo ngôn ngữ).
+4. Kết quả hiện thành hộp overlay trên ảnh và 2 khung `Original` / `Translated` — **không sửa pixel**.
 
 Plugin **không** được quét lúc khởi động (0 scan, 0 spawn), chỉ phát hiện khi bạn mở panel hoặc gọi CLI.
 Thư mục plugin:
@@ -339,6 +339,8 @@ photon-image-editor-dev                # tài liệu trống mặc định
 - **Canvas lớn** (tới 16 384 × 16 384) dùng tile thưa `256×256` CoW (layer trống tốn **0 byte**), mipmap tile pyramid LOD-native + song song hoá `rayon`, 3-tier projection cache (`Below`/`Active`/`Above`), và giữ GPU tile cũ tới khi tile mới sẵn sàng (chống nháy khi thao tác live).
 - **Vùng chọn (Selection)** — `Marquee` (Chữ nhật / Elip), `Lasso` (Tự do / Đa giác / Nam châm), `Magic Wand`, chế độ tổ hợp (`New` / `Add` / `Subtract` / `Intersect`), Feather / Expand / Contract / Inverse / Quick Mask (`Q`), Save/Load Selection, `Ctrl+Click` Layer Thumbnail hoặc Mask Thumbnail để nạp vùng chọn.
 - **Layer & Masked Layer chuẩn Photoshop** — thêm (`New Layer…` / tạo nhanh / Layer via Copy & Cut), nhân bản, đổi tên (`F2`), chọn nhiều layer (`Ctrl`/`Shift+Click`), kéo-thả sắp xếp, `Alt+Click` mắt để Solo Visibility, khoá, alpha-lock, move; **Layer Mask** (`Reveal All` / `Hide All` / `Reveal Selection` / `Hide Selection`, focus độc lập `Pixels` vs `Mask`, `Link/Unlink`, `Enable/Disable`, `Apply`, `Invert`, kéo-thả chuyển/copy mask 0-byte CoW, xem `Solo` / `Rubylith \`), **Clipping Mask** (`Ctrl+Alt+G` hoặc `Alt+Click` giữa 2 layer), và **menu chuột phải 3 ngữ cảnh** (`Layer` + plugin, `Mask`, `Background`) cùng menu Top Bar `Layer > New ▸` / `Layer Mask ▸` / `Arrange ▸`.
+- **Công cụ vẽ & cắt ảnh** *(bổ sung mới trên working tree)* — **Crop** (`C`, kéo handle + tỷ lệ preset + `Crop to Selection`), **Brush** (`B`) & **Eraser** (`E`, hỗ trợ Opacity/Flow mượt không đốm, Hardness, `[` `]` đổi cỡ, `Shift+[/]` đổi độ cứng, `Alt+Right-Drag` HUD, vẽ lên Layer / Mask / Quick Mask), **Eyedropper** (`I`, hút màu composite hoặc active layer).
+- **Kích thước ảnh & Canvas** — **Image Size…** (`Ctrl+Alt+I`, resample `Nearest`/`Bilinear`/`Bicubic`/`Gaussian`/`Lanczos`), **Canvas Size…** (`Ctrl+Alt+C`, neo 9 điểm + nền Transparent/White/Black/Custom), **Fit Layer to Canvas**.
 - **7 chế độ hoà trộn** — Normal, Multiply, Screen, Overlay, Darken, Lighten, Difference.
 - **Undo/Redo** theo từng bước kéo (thao tác liên tục được gộp thành **một** bước).
 - **Persistence** — đọc/ghi `.ora` khép kín layer + mask + clipping + saved selections; nhập layer từ `.psd`.
@@ -351,10 +353,13 @@ photon-image-editor-dev                # tài liệu trống mặc định
 | Nhóm | Phím | Tác dụng |
 |---|---|---|
 | Công cụ | `V` / `H` / `Z` | Move · Hand (pan) · Zoom |
-| | `M` / `L` / `W` | Marquee · Lasso · Magic Wand |
+| | `M` / `L` / `W` | Marquee · Lasso (Tự do/Đa giác/Nam châm) · Magic Wand |
+| | `C` / `B` / `E` / `I` | Crop · Brush · Eraser · Eyedropper |
+| | `[` `]` / `Shift+[/]` / `0..9` | Đổi cỡ cọ · Độ cứng · Opacity (`Shift+0..9` chỉnh Flow) |
 | Xem | `+` / `-` / `0` / `1` | Zoom in · out · Fit · 100 % |
 | | `F11` | Toàn màn hình |
-| Tệp | `Ctrl+N` / `Ctrl+O` | Tài liệu mới · Mở |
+| Tệp & Ảnh | `Ctrl+N` / `Ctrl+O` | Tài liệu mới · Mở |
+| | `Ctrl+Alt+I` / `Ctrl+Alt+C` | Image Size… · Canvas Size… |
 | | `Ctrl+S` / `Ctrl+Shift+S` | Lưu · Lưu thành… |
 | | `Ctrl+Shift+E` / `Ctrl+W` / `Ctrl+Alt+W` | Export · Đóng tab · Đóng tất cả |
 | Sửa | `Ctrl+Z` / `Ctrl+Shift+Z` (hoặc `Ctrl+Y`) | Undo · Redo |
@@ -372,7 +377,7 @@ photon-image-editor-dev                # tài liệu trống mặc định
 
 ### 4.3 Giới hạn hiện tại
 
-Các công cụ **Crop**, **Brush**, **Eraser**, **Gradient**, **Eyedropper**, **Text**, **Shape** đã có nút trên toolbar nhưng **chưa hoạt động** (bị vô hiệu, tooltip “Post-Phase 9”). Các công cụ `Move`, `Hand`, `Zoom` và nhóm `Selection` (`Marquee`, `Lasso`, `Magic Wand`) đã hoạt động đầy đủ trong `0.1.7-dev`. Lộ trình: `docs/plans/technical-debt-and-remaining-work.md` mục T7.
+Các công cụ **Gradient** (`G`), **Text** (`T`), **Shape** (`U`) đã có nút trên toolbar nhưng **chưa hoạt động** (bị vô hiệu, tooltip “Post-Phase 9”). Các công cụ `Move`, `Hand`, `Zoom`, nhóm `Selection` (`Marquee`, `Lasso`, `Magic Wand`) đã hoạt động và được kiểm chứng đầy đủ; `Crop`, `Brush`, `Eraser`, `Eyedropper`, `Image Size` mới hoàn thiện trên working tree (chưa chạy lại full verify). Tính năng **Free Transform (`Ctrl+T`)** đang ở dạng kế hoạch tại [`docs/plans/editor-transform-plan.md`](docs/plans/editor-transform-plan.md). Lộ trình công cụ còn lại: [`docs/plans/technical-debt-and-remaining-work.md`](docs/plans/technical-debt-and-remaining-work.md) mục T7.
 
 ---
 
@@ -434,15 +439,17 @@ Danh sách lệnh đầy đủ: [`docs/CLI.md`](docs/CLI.md). `*ctl-dev --help` 
 
 ---
 
-## 6. Kết nối AI agent (MCP)
+## 6. Kết nối AI agent (MCP Code Mode — `photon-mcp`)
 
-Mỗi bản CLI có một **MCP server** (Model Context Protocol, JSON-RPC 2.0 qua stdio, protocol
-`2024-11-05`) để agent (Claude Desktop, IDE agent, OpenCode…) điều khiển app.
+Photon cung cấp **1 cổng MCP thống nhất** (`photon-mcp` cho Prod, `photon-mcp-dev` cho Dev;
+JSON-RPC 2.0 qua stdio, protocol `2024-11-05`) chạy theo kiến trúc **Code Mode (sandbox Rhai)** ở
+tầng L1 để AI agent (Claude Desktop, IDE agent, OpenCode…) điều khiển **tất cả** các app Photon
+(`viewer`, `manager`, `editor`, và mọi app tạo mới sau này) chỉ qua **1 cấu hình MCP duy nhất**.
 
 ```bash
-photon-image-viewerctl-dev mcp
-photon-image-managerctl-dev mcp
-photon-image-editorctl-dev mcp
+photon-mcp-dev                                         # mặc định --profile dev
+photon-mcp --profile prod                              # bản Prod
+photon-mcp --profile sandbox --sandbox-dir /tmp/sb     # cô lập trong sandbox
 ```
 
 Cấu hình MCP client (ví dụ trong `claude_desktop_config.json`):
@@ -450,21 +457,20 @@ Cấu hình MCP client (ví dụ trong `claude_desktop_config.json`):
 ```json
 {
   "mcpServers": {
-    "photon-viewer": { "command": "photon-image-viewerctl-dev", "args": ["mcp"] }
+    "photon": { "command": "photon-mcp-dev", "args": [] }
   }
 }
 ```
 
-| App | Số tool | Tool |
-|---|---:|---|
-| Viewer | 16 | `viewer_status`, `viewer_capabilities`, `viewer_query`, `viewer_dispatch`, `viewer_filmstrip`, `viewer_screenshot`, `viewer_ui_tree`, `viewer_resize_window`, `viewer_window_control`, `viewer_diagnostics`, `viewer_plugins`, `viewer_plugin_action`, `viewer_edit`, `viewer_export`, `viewer_print`, `viewer_printers` |
-| Manager | 9 | `manager_status`, `manager_query`, `manager_dispatch`, `manager_screenshot`, `manager_ui_tree`, `manager_resize_window`, `manager_window_control`, `manager_diagnostics`, `manager_config` |
-| Editor | 7 | `editor_status`, `editor_state`, `editor_diagnostics`, `editor_dispatch`, `editor_resize_window`, `editor_window_control`, `editor_config` |
+| Tool | Chức năng |
+|---|---|
+| `photon_search` | Tự phát hiện các app Photon đang chạy (`InstanceRecord`), tìm kiếm có lọc schema command/query (`schemars`) và catalog plugin theo từ khoá / app |
+| `photon_execute` | Chạy script **Rhai** nhiều bước trong sandbox cô lập (không truy cập file/mạng trực tiếp) qua binding IPC (`apps`, `status`, `capabilities`, `diagnostics`, `query`, `dispatch`, `dispatch_raw`, `dispatch_opts`, `ui_tree`, `resize_window`, `window_control`, `debug`, `sleep_ms`) |
+| `photon_screenshot` | Chụp framebuffer OpenGL của app GUI đang chạy và trả trực tiếp khối ảnh PNG (`image/png`) kèm metadata |
 
-Mọi tool đều **map 1-1** sang một `IpcRequest` — không có đường thực thi thứ hai, nên agent hành
-động y như bạn thao tác tay và mọi thứ đều vào journal.
-`viewer_ui_tree` / `manager_ui_tree` trả cây `SemanticNode` để agent bấm đúng widget theo **semantic
-id** (ví dụ `btn-settings`) thay vì đoán toạ độ.
+Mọi thao tác thay đổi trạng thái đều đi qua `IpcRequest` với `ClientKind::Mcp` và được ghi vào
+`commands.jsonl` (tương thích 100% với Journal & Replay). Dùng `ui_tree("viewer")` / `ui_tree("manager")`
+trong script Rhai để đọc cây `SemanticNode` và bấm đúng widget theo **semantic id** thay vì đoán toạ độ.
 
 ---
 
@@ -536,9 +542,8 @@ rm -rf ~/.config/$APP-dev ~/.local/state/$APP-dev ~/.cache/$APP-dev         # re
 | Icon / menu không cập nhật sau cài | `gtk-update-icon-cache -f -t ~/.local/share/icons/hicolor` |
 | Bản Dev và Prod “lẫn” nhau | Kiểm tra `PHOTON_*_PROFILE`; dùng `photon-image-viewerctl-dev --pretty config path` |
 | Hai bản cùng mở một ảnh nhưng khác cấu hình | Đúng thiết kế: profile tách config/state/cache |
-| Không thấy cửa sổ mới bật lên khi mở tệp từ trình quản lý tệp trên Wayland | Đang triển khai `xdg_activation_v1` (nợ T4) |
-| Tệp xuất không có hiệu ứng Color & Light | Hành vi hiện tại (chỉ preview) — nợ T2 |
-| Tool trong Editor bị xám | Chỉ `Move`, `Hand`, `Zoom` hoạt động ở `0.1.7-dev` — nợ T7 |
+| Không thấy cửa sổ mới bật lên khi mở tệp từ trình quản lý tệp trên Wayland | Đã hỗ trợ `xdg_activation_v1` (`T4`); kiểm tra `WindowFocusHelper` nếu compositor chặn focus |
+| Tool trong Editor bị xám | Chỉ `Gradient`, `Text`, `Shape` còn bị vô hiệu (`T7`); `Move`, `Hand`, `Zoom`, `Selection`, `Crop`, `Brush`, `Eraser`, `Eyedropper` đã mở khoá |
 
 Thu thập thông tin khi báo lỗi:
 
@@ -566,7 +571,8 @@ photon-image-viewerctl-dev journal export --output session.jsonl
 | [docs/COMPONENTS.md](docs/COMPONENTS.md) | dev | API thư viện dùng chung L2 |
 | [docs/STATE.md](docs/STATE.md) | dev | tính năng nào đã làm / đã kiểm / hoãn |
 | [docs/TEST-REPORT.md](docs/TEST-REPORT.md) | dev | số liệu kiểm thử & benchmark |
-| [docs/plans/technical-debt-and-remaining-work.md](docs/plans/technical-debt-and-remaining-work.md) | dev | backlog nợ kỹ thuật T1–T14 |
+| [docs/plans/technical-debt-and-remaining-work.md](docs/plans/technical-debt-and-remaining-work.md) | dev | backlog nợ kỹ thuật T1–T23 |
+| [docs/plans/](docs/plans/) | dev | kế hoạch thiết kế (`editor-transform-plan.md`, …) |
 | [AGENTS.md](AGENTS.md) | AI agent | luật phát triển bắt buộc |
 
 ---

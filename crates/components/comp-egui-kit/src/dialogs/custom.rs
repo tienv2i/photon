@@ -29,6 +29,8 @@ pub struct DialogFooterButton<'a> {
     pub icon: Option<Icon>,
     pub variant: ButtonVariant,
     pub enabled: bool,
+    /// Whether this button represents an active/selected state (e.g. a Live Preview toggle).
+    pub selected: bool,
 }
 
 impl<'a> DialogFooterButton<'a> {
@@ -39,6 +41,7 @@ impl<'a> DialogFooterButton<'a> {
             icon: None,
             variant,
             enabled: true,
+            selected: false,
         }
     }
 
@@ -49,6 +52,11 @@ impl<'a> DialogFooterButton<'a> {
 
     pub const fn with_enabled(mut self, enabled: bool) -> Self {
         self.enabled = enabled;
+        self
+    }
+
+    pub const fn with_selected(mut self, selected: bool) -> Self {
+        self.selected = selected;
         self
     }
 }
@@ -139,6 +147,19 @@ pub struct DialogFooterOutcome {
     pub button_rects: Vec<(DialogAction, Rect)>,
 }
 
+fn render_footer_button(ui: &mut Ui, btn: &DialogFooterButton<'_>, out: &mut DialogFooterOutcome) {
+    let variant = if btn.selected && matches!(btn.variant, ButtonVariant::Secondary) {
+        ButtonVariant::Toggle { active: true }
+    } else {
+        btn.variant
+    };
+    let r = button(ui, btn.label, btn.icon, variant, btn.enabled);
+    out.button_rects.push((btn.action, r.rect));
+    if btn.enabled && r.clicked() {
+        out.clicked = Some(btn.action);
+    }
+}
+
 /// Render a horizontal divider and flexible two-sided dialog button bar (`left ------- right`).
 /// Right-side buttons are rendered in `spec.right_buttons` left-to-right visual order.
 pub fn dialog_footer(
@@ -175,22 +196,14 @@ pub fn dialog_footer(
                 |ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     for btn in &spec.left_buttons {
-                        let r = button(ui, btn.label, btn.icon, btn.variant, btn.enabled);
-                        out.button_rects.push((btn.action, r.rect));
-                        if btn.enabled && r.clicked() {
-                            out.clicked = Some(btn.action);
-                        }
+                        render_footer_button(ui, btn, &mut out);
                     }
                     if !spec.right_buttons.is_empty() {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 8.0;
                             // Iterate reversed in right_to_left so `right_buttons` displays left-to-right.
                             for btn in spec.right_buttons.iter().rev() {
-                                let r = button(ui, btn.label, btn.icon, btn.variant, btn.enabled);
-                                out.button_rects.push((btn.action, r.rect));
-                                if btn.enabled && r.clicked() {
-                                    out.clicked = Some(btn.action);
-                                }
+                                render_footer_button(ui, btn, &mut out);
                             }
                         });
                     }
@@ -209,6 +222,7 @@ struct DialogLayoutState {
     /// clamping so expanding the OS window restores the dialog size instead of getting stuck.
     preferred_size: Option<Vec2>,
     centered_once: bool,
+    fit_settled: bool,
     last_tab: Option<usize>,
     manual_resized: bool,
     last_viewport: Option<Rect>,
@@ -268,6 +282,10 @@ fn clamp_dialog_rect(rect: Rect, viewport: Rect, margin_pt: f32) -> Rect {
 }
 
 fn paint_modal_backdrop(ctx: &Context, id_salt: &str) {
+    paint_modal_backdrop_with_alpha(ctx, id_salt, 128);
+}
+
+fn paint_modal_backdrop_with_alpha(ctx: &Context, id_salt: &str, alpha: u8) {
     let rect = ctx.content_rect();
     // Place the backdrop strictly on `Order::Middle` (and on top of other Middle layers such as
     // overlays/toolbars) so clicking outside the dialog can NEVER raise the backdrop into
@@ -279,8 +297,12 @@ fn paint_modal_backdrop(ctx: &Context, id_salt: &str) {
         .show(ctx, |ui| {
             ui.set_min_size(rect.size());
             let (bg, _) = ui.allocate_exact_size(rect.size(), egui::Sense::click_and_drag());
-            ui.painter()
-                .rect_filled(bg, 0.0, Color32::from_rgba_unmultiplied(0, 0, 0, 128));
+            let fill = if alpha == 0 {
+                Color32::TRANSPARENT
+            } else {
+                Color32::from_rgba_unmultiplied(0, 0, 0, alpha)
+            };
+            ui.painter().rect_filled(bg, 0.0, fill);
         });
     ctx.move_to_top(area_resp.response.layer_id);
 }
@@ -295,6 +317,7 @@ struct ManagedDialogSpec<'a> {
     title: &'a str,
     default_width: f32,
     fixed_height: Option<f32>,
+    auto_fit_height: bool,
     min_size: Vec2,
     active_tab_key: Option<usize>,
     center_on_open: bool,
@@ -305,13 +328,14 @@ fn show_managed_dialog_window<R>(
     ctx: &Context,
     spec: ManagedDialogSpec<'_>,
     open: &mut bool,
-    add_contents: impl FnOnce(&mut Ui, bool) -> R,
+    add_contents: impl FnOnce(&mut Ui, bool) -> (R, f32),
 ) -> ManagedDialogResult<R> {
     let ManagedDialogSpec {
         win_id,
         title,
         default_width,
         fixed_height,
+        auto_fit_height,
         min_size,
         active_tab_key,
         center_on_open,
@@ -348,6 +372,7 @@ fn show_managed_dialog_window<R>(
         dstate.last_tab = active_tab_key;
         dstate.manual_resized = false;
         dstate.centered_once = false;
+        dstate.fit_settled = false;
         dstate.last_viewport = Some(viewport);
         dstate.size = fixed_height.map(|fh| {
             Vec2::new(
@@ -543,6 +568,10 @@ fn show_managed_dialog_window<R>(
 
     let inner = if let Some(ir) = resp {
         let actual_rect = ir.response.rect;
+        let (user_inner, overflow_y) = match ir.inner {
+            Some((r, o)) => (Some(r), o),
+            None => (None, 0.0),
+        };
         if opening && center_on_open && !dstate.centered_once {
             let sz = dstate.size.unwrap_or(actual_rect.size());
             let centered = Pos2::new(
@@ -557,6 +586,7 @@ fn show_managed_dialog_window<R>(
             );
             dstate.pos = Some(centered);
             dstate.size.get_or_insert(sz);
+            dstate.preferred_size.get_or_insert(sz);
             dstate.centered_once = true;
             ctx.request_repaint();
         } else {
@@ -580,6 +610,38 @@ fn show_managed_dialog_window<R>(
             dstate.size = Some(new_sz);
             dstate.preferred_size = Some(new_sz);
             dstate.manual_resized = true;
+        } else if auto_fit_height && !dstate.manual_resized {
+            if overflow_y > 0.5 {
+                let base_sz = dstate.size.unwrap_or(actual_rect.size());
+                let cur_w = base_sz.x.clamp(eff_min_size.x, max_vp_size.x);
+                let target_h = (base_sz.y + overflow_y + 2.0).clamp(eff_min_size.y, max_vp_size.y);
+                if target_h > base_sz.y + 0.5 {
+                    let new_sz = Vec2::new(cur_w, target_h);
+                    dstate.size = Some(new_sz);
+                    dstate.preferred_size = Some(new_sz);
+                    if center_on_open && !dstate.fit_settled {
+                        let outer_est = new_sz + frame.inner_margin.sum();
+                        let centered = Pos2::new(
+                            (viewport.center().x - outer_est.x * 0.5).clamp(
+                                viewport.left() + margin_pt,
+                                (viewport.right() - margin_pt - outer_est.x)
+                                    .max(viewport.left() + margin_pt),
+                            ),
+                            (viewport.center().y - outer_est.y * 0.5).clamp(
+                                viewport.top() + margin_pt,
+                                (viewport.bottom() - margin_pt - outer_est.y)
+                                    .max(viewport.top() + margin_pt),
+                            ),
+                        );
+                        dstate.pos = Some(centered);
+                    }
+                    ctx.request_repaint();
+                } else {
+                    dstate.fit_settled = true;
+                }
+            } else {
+                dstate.fit_settled = true;
+            }
         }
         // Keep the real frame inside the safe box even when the window shrank after the layout
         // state was pinned: a dialog that keeps a stale `pos`/`size` would otherwise drift off the
@@ -594,7 +656,7 @@ fn show_managed_dialog_window<R>(
         }
         dstate.prev_rect = Some(safe);
         dstate.last_viewport = Some(viewport);
-        (ir.inner, Some(safe))
+        (user_inner, Some(safe))
     } else {
         (None, None)
     };
@@ -615,9 +677,14 @@ fn show_managed_dialog_window<R>(
 pub struct ModalDialogOptions<'a> {
     /// Stable identifier salt independent of `title` (prevents position/resize reset on mode switch).
     pub id_salt: Option<&'a str>,
-    /// Optional fixed height (clamped to viewport) so multi-mode dialogs keep a stable height and
-    /// pin the footer at the bottom.
+    /// Optional fixed/minimum height (clamped to viewport) so multi-mode dialogs keep a stable
+    /// height and pin the footer at the bottom.
     pub fixed_height: Option<f32>,
+    /// Grow initial height automatically (up to viewport bounds) if body content overflows
+    /// before any manual resize. Defaults to `false` (automatically enabled when `fixed_height` is `None`).
+    pub auto_fit_height: bool,
+    /// Render an undimmed (`alpha = 0`) backdrop that still blocks pointer input to background UI.
+    pub transparent_backdrop: bool,
 }
 
 /// Render a movable, resizable blocking in-app modal dialog with dimmed backdrop scrim and
@@ -665,6 +732,7 @@ pub fn modal_dialog<R>(
             title,
             default_width,
             fixed_height: None,
+            auto_fit_height: true,
             min_size: Vec2::new(260.0, 110.0),
             active_tab_key: None,
             center_on_open: true,
@@ -679,13 +747,14 @@ pub fn modal_dialog<R>(
             };
             ui.set_width(target_w);
             let cap = ui.available_height().max(48.0).min(max_body_h);
-            ScrollArea::vertical()
+            let scroll_out = ScrollArea::vertical()
                 .id_salt(("photon_modal_body_scroll", title))
                 .auto_shrink([!manual_resized, !manual_resized])
                 .min_scrolled_height(cap.min(36.0))
                 .max_height(cap)
-                .show(ui, |ui| add_contents(ui))
-                .inner
+                .show(ui, |ui| add_contents(ui));
+            let overflow_y = (scroll_out.content_size.y - scroll_out.inner_rect.height()).max(0.0);
+            (scroll_out.inner, overflow_y)
         },
     )
     .inner
@@ -750,7 +819,8 @@ pub fn modal_dialog_with_footer_opts<R>(
         return None;
     }
 
-    paint_modal_backdrop(ctx, salt);
+    let backdrop_alpha = if options.transparent_backdrop { 0 } else { 128 };
+    paint_modal_backdrop_with_alpha(ctx, salt, backdrop_alpha);
     let rect = ctx.content_rect();
     let pal = active_palette(ctx);
     let frame = Frame::NONE
@@ -762,11 +832,12 @@ pub fn modal_dialog_with_footer_opts<R>(
     let footer_reserved_h = if footer.is_empty() {
         0.0
     } else {
-        10.0 + 1.0 + 8.0 + DesignTokens::CONTROL_HEIGHT + 4.0
+        10.0 + 1.0 + 8.0 + DesignTokens::CONTROL_HEIGHT + 12.0
     };
     let fixed_h = options
         .fixed_height
         .map(|fh| fh.clamp(160.0, (rect.height() - 48.0).max(160.0)));
+    let auto_fit_height = fixed_h.is_none() || options.auto_fit_height;
     let max_body_h = (rect.height() - 96.0 - footer_reserved_h).max(48.0);
     let avail_w = (rect.width() - 16.0 - frame.inner_margin.sum().x).max(120.0);
     let body_w = (default_width - frame.inner_margin.sum().x).clamp(120.0, avail_w);
@@ -777,6 +848,7 @@ pub fn modal_dialog_with_footer_opts<R>(
             title,
             default_width,
             fixed_height: fixed_h,
+            auto_fit_height,
             min_size: Vec2::new(260.0, 110.0),
             active_tab_key: None,
             center_on_open: true,
@@ -795,15 +867,18 @@ pub fn modal_dialog_with_footer_opts<R>(
             let cap = (ui.available_height() - footer_reserved_h)
                 .max(48.0)
                 .min(max_body_h);
-            let body = ScrollArea::vertical()
+            let scroll_out = ScrollArea::vertical()
                 .id_salt(("photon_modal_body_scroll", salt))
                 .auto_shrink([!stretch, !stretch])
                 .min_scrolled_height(if stretch { cap } else { cap.min(36.0) })
                 .max_height(cap)
-                .show(ui, |ui| add_contents(ui))
-                .inner;
+                .show(ui, |ui| add_contents(ui));
+            let overflow_y = (scroll_out.content_size.y - scroll_out.inner_rect.height()).max(0.0);
             let foot = dialog_footer(ui, inner_w, footer);
-            (body, foot.clicked, foot.button_rects)
+            (
+                (scroll_out.inner, foot.clicked, foot.button_rects),
+                overflow_y,
+            )
         },
     );
     let dialog_rect = res.dialog_rect;
@@ -899,6 +974,7 @@ pub fn settings_dialog(
             title,
             default_width,
             fixed_height: Some(fixed_dlg_h),
+            auto_fit_height: false,
             min_size: Vec2::new(320.0, 180.0),
             active_tab_key: Some(cur_tab),
             center_on_open: true,
@@ -956,6 +1032,7 @@ pub fn settings_dialog(
                 });
 
             footer_outcome = dialog_footer(ui, inner_w, footer);
+            ((), 0.0)
         },
     );
 
@@ -1065,13 +1142,14 @@ pub fn popover_window<R>(
             title,
             default_width,
             fixed_height: None,
+            auto_fit_height: false,
             min_size: Vec2::new(200.0, 96.0),
             active_tab_key: None,
             center_on_open: false,
             frame,
         },
         open,
-        |ui, _| add_contents(ui),
+        |ui, _| (add_contents(ui), 0.0),
     )
     .inner
 }
@@ -3196,6 +3274,7 @@ mod tests {
                         ModalDialogOptions {
                             id_salt: Some("export_print_modal"),
                             fixed_height: Some(460.0),
+                            ..Default::default()
                         },
                         |ui| {
                             ui.label("body");
@@ -3216,6 +3295,198 @@ mod tests {
         let r3 = render("Print Image", true);
         assert!(r3.is_none());
         assert!(!open);
+    }
+
+    #[test]
+    fn modal_dialog_with_footer_opts_transparent_backdrop_blocks_bg_and_supports_selected_button() {
+        let ctx = Context::default();
+        install_builtin_noto(&ctx);
+        let mut open = true;
+        let vp = Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 700.0));
+        let preview_btn =
+            DialogFooterButton::new(DialogAction::Extra(0), "Preview", ButtonVariant::Secondary)
+                .with_icon(Some(Icon::Eye))
+                .with_selected(true);
+        let cancel_btn =
+            DialogFooterButton::new(DialogAction::Cancel, "Cancel", ButtonVariant::Secondary);
+        assert!(preview_btn.selected);
+        assert!(!cancel_btn.selected);
+
+        let footer = DialogFooterSpec::custom(
+            vec![preview_btn],
+            vec![
+                DialogFooterButton::new(DialogAction::Ok, "OK", ButtonVariant::Primary),
+                cancel_btn,
+            ],
+        );
+
+        let mut render = |events: Vec<egui::Event>| -> (
+            Option<ModalFooterOutcome<()>>,
+            egui::FullOutput,
+            bool,
+            Rect,
+        ) {
+            let mut outcome = None;
+            let mut bg_clicked = false;
+            let mut bg_btn_rect = Rect::NOTHING;
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(vp),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let resp = ui.button("Background Action");
+                        bg_btn_rect = resp.rect;
+                        if resp.clicked() {
+                            bg_clicked = true;
+                        }
+                    });
+                    outcome = modal_dialog_with_footer_opts(
+                        ui.ctx(),
+                        "Adjustments",
+                        420.0,
+                        &mut open,
+                        &footer,
+                        ModalDialogOptions {
+                            id_salt: Some("live_preview_modal"),
+                            fixed_height: None,
+                            transparent_backdrop: true,
+                            ..Default::default()
+                        },
+                        |ui| {
+                            ui.label("Live preview body");
+                        },
+                    );
+                },
+            );
+            out.textures_delta.clear();
+            (outcome, out, bg_clicked, bg_btn_rect)
+        };
+
+        // Warm up two frames so egui registers the backdrop Area and dialog Window in hit-testing.
+        let _ = render(Vec::new());
+        let (r1, out1, _, bg_btn_rect) = render(Vec::new());
+        let outcome = r1.expect("modal should be open");
+        assert!(outcome.dialog_rect.is_some());
+        assert_eq!(outcome.button_rects.len(), 3);
+        let has_dimmed_backdrop = out1.shapes.iter().any(|s| match &s.shape {
+            egui::epaint::Shape::Rect(r) => {
+                r.rect == vp && r.fill == Color32::from_rgba_unmultiplied(0, 0, 0, 128)
+            }
+            _ => false,
+        });
+        assert!(
+            !has_dimmed_backdrop,
+            "transparent_backdrop must not paint a dimmed scrim"
+        );
+
+        // Clicking outside the dialog (on the background button) must be blocked by the backdrop.
+        let click_pos = bg_btn_rect.center();
+        let (_, _, bg_pressed, _) = render(vec![
+            egui::Event::PointerMoved(click_pos),
+            egui::Event::PointerButton {
+                pos: click_pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        let (_, _, bg_released, _) = render(vec![egui::Event::PointerButton {
+            pos: click_pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        assert!(
+            !bg_pressed && !bg_released,
+            "transparent backdrop must block background clicks"
+        );
+
+        // Pressing Escape closes the modal.
+        let (r_esc, _, _, _) = render(vec![egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        assert!(r_esc.is_none());
+        assert!(!open);
+    }
+
+    #[test]
+    fn modal_dialog_with_footer_opts_auto_fits_tall_body_without_scrollbar_on_open() {
+        let ctx = Context::default();
+        install_builtin_noto(&ctx);
+        let vp = Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, 760.0));
+        let footer = DialogFooterSpec::ok_cancel("Apply", "Cancel");
+
+        for (salt, fixed_height, auto_fit_height) in [
+            ("auto_fit_none", None, false),
+            ("auto_fit_floor", Some(260.0), true),
+        ] {
+            let mut open = true;
+            let mut last_row_rect = Rect::NOTHING;
+            let mut body_clip_rect = Rect::NOTHING;
+            let mut last_dlg_rect = Rect::NOTHING;
+            for _ in 0..4 {
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(vp),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        if let Some(res) = modal_dialog_with_footer_opts(
+                            ui.ctx(),
+                            "Tall Dialog",
+                            420.0,
+                            &mut open,
+                            &footer,
+                            ModalDialogOptions {
+                                id_salt: Some(salt),
+                                fixed_height,
+                                auto_fit_height,
+                                transparent_backdrop: true,
+                            },
+                            |ui| {
+                                body_clip_rect = ui.clip_rect();
+                                for i in 0..10 {
+                                    crate::setting_row(ui, &format!("Row {i}"), |ui, w| {
+                                        let r = ui.allocate_exact_size(
+                                            Vec2::new(w, DesignTokens::CONTROL_HEIGHT),
+                                            Sense::hover(),
+                                        );
+                                        last_row_rect = r.0;
+                                    });
+                                }
+                            },
+                        ) {
+                            last_dlg_rect = res.dialog_rect.unwrap_or(Rect::NOTHING);
+                        }
+                    },
+                );
+                out.textures_delta.clear();
+            }
+            assert!(
+                last_dlg_rect.is_positive(),
+                "{salt}: expected valid dialog rect"
+            );
+            assert!(
+                last_dlg_rect.height() >= 380.0,
+                "{salt}: expected auto-expanded dialog height >= 380, got {}",
+                last_dlg_rect.height()
+            );
+            assert!(
+                last_row_rect.bottom() <= body_clip_rect.bottom() + 0.5,
+                "{salt}: expected final row ({last_row_rect:?}) not clipped by ScrollArea ({body_clip_rect:?})"
+            );
+            assert!(
+                last_row_rect.bottom() <= last_dlg_rect.bottom() - 40.0,
+                "{salt}: expected final row ({last_row_rect:?}) visible above footer in {last_dlg_rect:?}"
+            );
+        }
     }
 
     #[test]

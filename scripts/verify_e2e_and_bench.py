@@ -23,6 +23,7 @@ BIN_DIR = ROOT / "target" / BUILD_PROFILE
 BIN_GUI = BIN_DIR / "photon-image-viewer"
 BIN_HEADLESS = BIN_DIR / "photon-image-viewer-headless"
 BIN_CTL = BIN_DIR / "photon-image-viewerctl"
+BIN_MCP = BIN_DIR / "photon-mcp"
 FIXTURES_DIR = ROOT / "fixtures"
 SCENARIOS_DIR = ROOT / "scenarios"
 ARTIFACTS_DIR = ROOT / "artifacts"
@@ -528,37 +529,75 @@ def run_scenario_a_and_c_gui(red_png: Path, cyan_jpg: Path, headless_norm: dict)
         rc_tree2, tree2 = ctl(sb, "demo", ["debug", "ui-tree"])
         assert rc_tree2 == 0 and "inspector-panel" in {n["id"] for n in tree2["nodes"]}
 
-        # Scenario C: MCP stdio JSON-RPC 2.0 against live GUI
+        # Scenario C: Unified Code Mode MCP (`photon-mcp`, Rhai sandbox) over stdio JSON-RPC 2.0
         mcp_proc = subprocess.Popen(
             [
-                str(BIN_CTL),
+                str(BIN_MCP),
                 "--profile",
                 "sandbox",
                 "--sandbox-dir",
                 str(sb),
                 "--instance",
                 "demo",
-                "mcp",
             ],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
         )
+        rhai_script = (
+            'let s0 = status("viewer"); '
+            'let r = dispatch("viewer", "next"); '
+            'let st = query("viewer", "state"); '
+            '#{ ok: r.response.ok, rev: r.response.revision, has_state: st.kind == "query" }'
+        )
         mcp_lines = [
             json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
             json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}),
             json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}),
-            json.dumps({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "viewer_status", "arguments": {}}}),
-            json.dumps({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "viewer_dispatch", "arguments": {"command": {"type": "next"}}}}),
-            json.dumps({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "viewer_screenshot", "arguments": {"min_generation": 4}}}),
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {"name": "photon_search", "arguments": {"query": "next", "app": "viewer"}},
+                }
+            ),
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "tools/call",
+                    "params": {"name": "photon_execute", "arguments": {"code": rhai_script}},
+                }
+            ),
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 5,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "photon_screenshot",
+                        "arguments": {"app": "viewer", "min_generation": 4},
+                    },
+                }
+            ),
         ]
-        mcp_out, _ = mcp_proc.communicate("\n".join(mcp_lines) + "\n", timeout=10)
+        mcp_out, mcp_err = mcp_proc.communicate("\n".join(mcp_lines) + "\n", timeout=15)
         parsed_mcp = [json.loads(line) for line in mcp_out.strip().splitlines()]
-        assert len(parsed_mcp) == 5, f"expected 5 pure JSON-RPC responses, got {len(parsed_mcp)}"
+        assert len(parsed_mcp) == 5, f"expected 5 pure JSON-RPC responses, got {len(parsed_mcp)} (stderr={mcp_err})"
         assert parsed_mcp[0]["result"]["protocolVersion"] == "2024-11-05"
-        assert len(parsed_mcp[1]["result"]["tools"]) == 16
+        tool_names = [t["name"] for t in parsed_mcp[1]["result"]["tools"]]
+        assert tool_names == ["photon_search", "photon_execute", "photon_screenshot"], f"unexpected tools: {tool_names}"
+        assert parsed_mcp[2]["result"]["isError"] is False
+        assert '"next"' in parsed_mcp[2]["result"]["content"][0]["text"]
+        assert parsed_mcp[3]["result"]["isError"] is False
+        exec_payload = json.loads(parsed_mcp[3]["result"]["content"][0]["text"])
+        assert exec_payload["ok"] is True and exec_payload["result"]["ok"] is True
+        assert len(exec_payload["steps"]) == 3
         assert parsed_mcp[4]["result"]["isError"] is False
+        assert parsed_mcp[4]["result"]["content"][0]["type"] == "image"
+        assert parsed_mcp[4]["result"]["content"][0]["mimeType"] == "image/png"
 
         # Logs & trace startup check
         rc_logs, logs_data = ctl(sb, "demo", ["logs", "--last", "20"])

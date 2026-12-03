@@ -9,9 +9,13 @@ pub mod status_bar;
 pub mod tool_rail;
 pub mod top_bar;
 
+use comp_egui_kit::size_binding::SizeField;
+use comp_egui_kit::{SizeBinding, SizeLocks};
 use comp_egui_viewport::SemanticCollector;
-use editor_protocol::{DocumentId, EditorCommand, LayerId, SelectionMode};
-use egui::Rect;
+use editor_protocol::{
+    DocumentId, DocumentSummary, EditorCommand, EditorResample, EditorTool, LayerId, SelectionMode,
+};
+use egui::{Pos2, Rect};
 
 pub const TOOLBAR_BTN_SIZE: f32 = 24.0;
 
@@ -46,6 +50,142 @@ pub enum ColorPickerTarget {
     CanvasBackground,
     NewDocBackground,
     GridColor,
+    CanvasSizeBackground,
+    ImageSizePadBackground,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ResizeBackgroundChoice {
+    #[default]
+    KeepCurrent,
+    Transparent,
+    White,
+    Black,
+    Custom,
+}
+
+#[derive(Debug, Clone)]
+pub struct CanvasSizeModalState {
+    pub open: bool,
+    pub binding: SizeBinding,
+    pub anchor: CropAnchor,
+    pub bg_choice: ResizeBackgroundChoice,
+    pub custom_rgb: [u8; 3],
+    pub live_preview: bool,
+    pub picker_open: bool,
+}
+
+impl Default for CanvasSizeModalState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            binding: SizeBinding::new(1, 1),
+            anchor: CropAnchor::Center,
+            bg_choice: ResizeBackgroundChoice::KeepCurrent,
+            custom_rgb: [32, 32, 36],
+            live_preview: true,
+            picker_open: false,
+        }
+    }
+}
+
+impl CanvasSizeModalState {
+    pub fn open_for_doc(&mut self, doc: &DocumentSummary) {
+        self.binding = SizeBinding::new(doc.width.max(1), doc.height.max(1));
+        self.anchor = CropAnchor::Center;
+        self.bg_choice = ResizeBackgroundChoice::KeepCurrent;
+        self.live_preview = true;
+        self.open = true;
+        self.picker_open = false;
+        self.custom_rgb = doc.canvas_background.unwrap_or([32, 32, 36]);
+    }
+
+    pub fn resolved_background(&self, _current: Option<[u8; 3]>) -> Option<Option<[u8; 3]>> {
+        match self.bg_choice {
+            ResizeBackgroundChoice::KeepCurrent => None,
+            ResizeBackgroundChoice::Transparent => Some(None),
+            ResizeBackgroundChoice::White => Some(Some([255, 255, 255])),
+            ResizeBackgroundChoice::Black => Some(Some([0, 0, 0])),
+            ResizeBackgroundChoice::Custom => Some(Some(self.custom_rgb)),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ImageSizeModalState {
+    pub open: bool,
+    pub binding: SizeBinding,
+    pub resample: EditorResample,
+    pub pad_fill: bool,
+    pub pad_choice: ResizeBackgroundChoice,
+    pub custom_rgb: [u8; 3],
+    pub live_preview: bool,
+    pub picker_open: bool,
+}
+
+impl Default for ImageSizeModalState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            binding: SizeBinding::new(1, 1),
+            resample: EditorResample::Bicubic,
+            pad_fill: false,
+            pad_choice: ResizeBackgroundChoice::Transparent,
+            custom_rgb: [0, 0, 0],
+            live_preview: true,
+            picker_open: false,
+        }
+    }
+}
+
+impl ImageSizeModalState {
+    pub fn open_for_doc(&mut self, doc: &DocumentSummary) {
+        self.binding = SizeBinding::new(doc.width.max(1), doc.height.max(1));
+        self.resample = EditorResample::Bicubic;
+        self.pad_fill = false;
+        self.pad_choice = ResizeBackgroundChoice::Transparent;
+        self.live_preview = true;
+        self.open = true;
+        self.picker_open = false;
+    }
+
+    pub fn effective_pad_rgba(&self) -> Option<[u8; 4]> {
+        if !self.pad_fill {
+            return None;
+        }
+        let rgba = match self.pad_choice {
+            ResizeBackgroundChoice::KeepCurrent | ResizeBackgroundChoice::Transparent => {
+                [0, 0, 0, 0]
+            }
+            ResizeBackgroundChoice::White => [255, 255, 255, 255],
+            ResizeBackgroundChoice::Black => [0, 0, 0, 255],
+            ResizeBackgroundChoice::Custom => {
+                let [r, g, b] = self.custom_rgb;
+                [r, g, b, 255]
+            }
+        };
+        Some(rgba)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum CanvasResizePreview {
+    CanvasSize {
+        doc_id: DocumentId,
+        new_width: u32,
+        new_height: u32,
+        anchor: CropAnchor,
+        background: Option<[u8; 3]>,
+        background_visible: bool,
+    },
+    ImageSize {
+        doc_id: DocumentId,
+        doc_revision: u64,
+        new_width: u32,
+        new_height: u32,
+        resample: EditorResample,
+        pad_rgba: Option<[u8; 4]>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -102,12 +242,367 @@ impl Default for SelectionToolOptions {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BrushToolOptions {
+    pub size_px: f32,
+    pub hardness: f32,
+    pub opacity: f32,
+    pub flow: f32,
+    pub spacing: f32,
+}
+
+impl Default for BrushToolOptions {
+    fn default() -> Self {
+        Self {
+            size_px: 24.0,
+            hardness: 0.8,
+            opacity: 1.0,
+            flow: 1.0,
+            spacing: 0.15,
+        }
+    }
+}
+
+impl BrushToolOptions {
+    pub fn step_size(&mut self, increase: bool) {
+        let s = self.size_px;
+        let step = if increase {
+            if s < 10.0 {
+                1.0
+            } else if s < 50.0 {
+                5.0
+            } else if s < 200.0 {
+                10.0
+            } else if s < 500.0 {
+                25.0
+            } else {
+                50.0
+            }
+        } else if s <= 10.0 {
+            1.0
+        } else if s <= 50.0 {
+            5.0
+        } else if s <= 200.0 {
+            10.0
+        } else if s <= 500.0 {
+            25.0
+        } else {
+            50.0
+        };
+        let next = if increase { s + step } else { s - step };
+        self.size_px = next.clamp(1.0, 2000.0);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PaintToolOptions {
+    pub brush: BrushToolOptions,
+    pub eraser: BrushToolOptions,
+    pub eyedropper_sample_all: bool,
+}
+
+impl Default for PaintToolOptions {
+    fn default() -> Self {
+        Self {
+            brush: BrushToolOptions::default(),
+            eraser: BrushToolOptions {
+                size_px: 32.0,
+                ..BrushToolOptions::default()
+            },
+            eyedropper_sample_all: true,
+        }
+    }
+}
+
+impl PaintToolOptions {
+    pub fn active_brush(&self, tool: EditorTool) -> Option<&BrushToolOptions> {
+        match tool {
+            EditorTool::Brush => Some(&self.brush),
+            EditorTool::Eraser => Some(&self.eraser),
+            _ => None,
+        }
+    }
+
+    pub fn active_brush_mut(&mut self, tool: EditorTool) -> Option<&mut BrushToolOptions> {
+        match tool {
+            EditorTool::Brush => Some(&mut self.brush),
+            EditorTool::Eraser => Some(&mut self.eraser),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CropAnchor {
+    TopLeft,
+    TopCenter,
+    TopRight,
+    MiddleLeft,
+    #[default]
+    Center,
+    MiddleRight,
+    BottomLeft,
+    BottomCenter,
+    BottomRight,
+}
+
+impl CropAnchor {
+    pub const ALL_ROWS: [[Self; 3]; 3] = [
+        [Self::TopLeft, Self::TopCenter, Self::TopRight],
+        [Self::MiddleLeft, Self::Center, Self::MiddleRight],
+        [Self::BottomLeft, Self::BottomCenter, Self::BottomRight],
+    ];
+
+    pub fn factors(self) -> (f32, f32) {
+        match self {
+            Self::TopLeft => (0.0, 0.0),
+            Self::TopCenter => (0.5, 0.0),
+            Self::TopRight => (1.0, 0.0),
+            Self::MiddleLeft => (0.0, 0.5),
+            Self::Center => (0.5, 0.5),
+            Self::MiddleRight => (1.0, 0.5),
+            Self::BottomLeft => (0.0, 1.0),
+            Self::BottomCenter => (0.5, 1.0),
+            Self::BottomRight => (1.0, 1.0),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::TopLeft => "Top Left",
+            Self::TopCenter => "Top Center",
+            Self::TopRight => "Top Right",
+            Self::MiddleLeft => "Middle Left",
+            Self::Center => "Center",
+            Self::MiddleRight => "Middle Right",
+            Self::BottomLeft => "Bottom Left",
+            Self::BottomCenter => "Bottom Center",
+            Self::BottomRight => "Bottom Right",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CropHandle {
+    TopLeft,
+    Top,
+    TopRight,
+    Right,
+    BottomRight,
+    Bottom,
+    BottomLeft,
+    Left,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum CropDragSession {
+    DrawNew {
+        start_screen: Pos2,
+        start_px: [i32; 2],
+        dragged: bool,
+    },
+    Move {
+        start_px: [i32; 2],
+        start_rect: [i32; 4],
+    },
+    Resize {
+        handle: CropHandle,
+        start_px: [i32; 2],
+        start_rect: [i32; 4],
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct CropToolState {
+    pub initialized_doc: Option<(DocumentId, u64)>,
+    pub rect: Option<[i32; 4]>,
+    pub binding: SizeBinding,
+    pub anchor: CropAnchor,
+    pub drag: Option<CropDragSession>,
+    /// Set when `ApplyCropRequested` dispatches `CropCanvas` so the cropped document re-enters
+    /// with a full-canvas crop box `[0, 0, new_w, new_h]` instead of Init Crop.
+    pub post_crop_full: bool,
+}
+
+impl Default for CropToolState {
+    fn default() -> Self {
+        Self {
+            initialized_doc: None,
+            rect: None,
+            binding: SizeBinding::new(1, 1),
+            anchor: CropAnchor::Center,
+            drag: None,
+            post_crop_full: false,
+        }
+    }
+}
+
+impl CropToolState {
+    pub fn dims_key(cw: u32, ch: u32) -> u64 {
+        ((cw as u64) << 32) | (ch as u64)
+    }
+
+    pub fn active_ratio_lock(&self) -> Option<f32> {
+        (!self.binding.blank && self.binding.locks.is_locked(SizeField::Ratio))
+            .then_some(self.binding.ratio.max(1e-4))
+    }
+
+    pub fn reset_to_init(&mut self, doc_id: DocumentId, cw: u32, ch: u32) {
+        self.initialized_doc = Some((doc_id, Self::dims_key(cw, ch)));
+        self.post_crop_full = false;
+        self.rect = None;
+        self.binding = SizeBinding::new(cw.max(1), ch.max(1));
+        self.binding.set_blank();
+        self.drag = None;
+    }
+
+    pub fn set_full_canvas_after_crop(&mut self, doc_id: DocumentId, cw: u32, ch: u32) {
+        self.initialized_doc = Some((doc_id, Self::dims_key(cw, ch)));
+        self.post_crop_full = false;
+        self.binding.locks = SizeLocks::default();
+        self.set_full_canvas(cw, ch);
+        self.drag = None;
+    }
+
+    pub fn init_for_document(&mut self, doc: &DocumentSummary) {
+        if self.post_crop_full {
+            self.set_full_canvas_after_crop(doc.id, doc.width, doc.height);
+            return;
+        }
+        if let Some(sel) = doc.selection {
+            let cw = doc.width.max(1) as i32;
+            let ch = doc.height.max(1) as i32;
+            let x0 = sel.bounds_px[0].clamp(0, cw - 1);
+            let y0 = sel.bounds_px[1].clamp(0, ch - 1);
+            let x1 = sel.bounds_px[2].clamp(x0 + 1, cw);
+            let y1 = sel.bounds_px[3].clamp(y0 + 1, ch);
+            if x1 > x0 && y1 > y0 {
+                self.initialized_doc = Some((doc.id, Self::dims_key(doc.width, doc.height)));
+                self.rect = Some([x0, y0, x1, y1]);
+                self.binding = SizeBinding::new((x1 - x0) as u32, (y1 - y0) as u32);
+                self.drag = None;
+                return;
+            }
+        }
+        self.reset_to_init(doc.id, doc.width, doc.height);
+    }
+
+    pub fn set_full_canvas(&mut self, cw: u32, ch: u32) {
+        let cw = cw.max(1);
+        let ch = ch.max(1);
+        self.rect = Some([0, 0, cw as i32, ch as i32]);
+        self.binding.set_pixels_preserving_ratio(
+            cw,
+            ch,
+            !self.binding.locks.is_locked(SizeField::Ratio),
+        );
+    }
+
+    pub fn sync_binding_from_rect(&mut self) {
+        if let Some([x0, y0, x1, y1]) = self.rect {
+            let w = (x1 - x0).max(1) as u32;
+            let h = (y1 - y0).max(1) as u32;
+            self.binding.set_pixels_preserving_ratio(
+                w,
+                h,
+                !self.binding.locks.is_locked(SizeField::Ratio),
+            );
+        }
+    }
+
+    pub fn apply_dimensions_with_anchor(&mut self, new_w: u32, new_h: u32, cw: u32, ch: u32) {
+        let cw = cw.max(1);
+        let ch = ch.max(1);
+        let nw = new_w.clamp(1, cw) as i32;
+        let nh = new_h.clamp(1, ch) as i32;
+        let base = self.rect.unwrap_or([0, 0, cw as i32, ch as i32]);
+        let (fx, fy) = self.anchor.factors();
+        let ax = base[0] as f32 + (base[2] - base[0]) as f32 * fx;
+        let ay = base[1] as f32 + (base[3] - base[1]) as f32 * fy;
+        let nx0 = (ax - nw as f32 * fx).round() as i32;
+        let ny0 = (ay - nh as f32 * fy).round() as i32;
+        let x0 = nx0.clamp(0, cw as i32 - nw);
+        let y0 = ny0.clamp(0, ch as i32 - nh);
+        self.rect = Some([x0, y0, x0 + nw, y0 + nh]);
+        self.binding.set_pixels_preserving_ratio(
+            nw as u32,
+            nh as u32,
+            !self.binding.locks.is_locked(SizeField::Ratio),
+        );
+    }
+
+    pub fn apply_ratio_preset(&mut self, ratio: Option<f32>, cw: u32, ch: u32) {
+        match ratio.filter(|r| r.is_finite() && *r > 0.0) {
+            Some(r) => {
+                if !self.binding.locks.is_locked(SizeField::Ratio) {
+                    if self.binding.locks.locked_count() >= 2 {
+                        self.binding.toggle_lock(SizeField::Height);
+                    }
+                    self.binding.toggle_lock(SizeField::Ratio);
+                }
+                let cw = cw.max(1);
+                let ch = ch.max(1);
+                let base = self.rect.unwrap_or([0, 0, cw as i32, ch as i32]);
+                let bw = (base[2] - base[0]).max(1) as f32;
+                let bh = (base[3] - base[1]).max(1) as f32;
+                let (nw, nh) = if bw / bh >= r {
+                    let h = bh.round().clamp(1.0, ch as f32) as u32;
+                    let w = ((h as f32) * r).round().clamp(1.0, bw.min(cw as f32)) as u32;
+                    (w, h)
+                } else {
+                    let w = bw.round().clamp(1.0, cw as f32) as u32;
+                    let h = ((w as f32) / r).round().clamp(1.0, bh.min(ch as f32)) as u32;
+                    (w, h)
+                };
+                self.binding.set_ratio_value(r);
+                self.apply_dimensions_with_anchor(nw, nh, cw, ch);
+            }
+            None => {
+                if self.binding.locks.is_locked(SizeField::Ratio) {
+                    self.binding.toggle_lock(SizeField::Ratio);
+                }
+            }
+        }
+    }
+
+    pub fn nudge(&mut self, dx: i32, dy: i32, cw: u32, ch: u32) {
+        if let Some([x0, y0, x1, y1]) = self.rect {
+            let w = (x1 - x0).max(1);
+            let h = (y1 - y0).max(1);
+            let nx0 = (x0 + dx).clamp(0, (cw as i32 - w).max(0));
+            let ny0 = (y0 + dy).clamp(0, (ch as i32 - h).max(0));
+            self.rect = Some([nx0, ny0, nx0 + w, ny0 + h]);
+        }
+    }
+
+    /// Sets the active anchor and aligns an existing crop rect to that position within the canvas.
+    pub fn set_anchor_and_align(&mut self, anchor: CropAnchor, cw: u32, ch: u32) {
+        self.anchor = anchor;
+        if let Some([x0, y0, x1, y1]) = self.rect {
+            let w = (x1 - x0).clamp(1, cw.max(1) as i32);
+            let h = (y1 - y0).clamp(1, ch.max(1) as i32);
+            let max_x = (cw as i32 - w).max(0);
+            let max_y = (ch as i32 - h).max(0);
+            let (fx, fy) = anchor.factors();
+            let nx0 = (max_x as f32 * fx).round() as i32;
+            let ny0 = (max_y as f32 * fy).round() as i32;
+            self.rect = Some([
+                nx0.clamp(0, max_x),
+                ny0.clamp(0, max_y),
+                nx0.clamp(0, max_x) + w,
+                ny0.clamp(0, max_y) + h,
+            ]);
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum EditorUiIntent {
     Command(EditorCommand),
     OpenNewDocModal,
     OpenNewLayerModal,
     OpenCanvasSizeModal,
+    OpenImageSizeModal,
     OpenGridOptionsModal,
     OpenNewGuideModal,
     OpenFeatherSelectionModal,
@@ -184,6 +679,149 @@ pub enum EditorUiIntent {
         layer_id: LayerId,
         mode: MaskViewMode,
     },
+    LiveStrokeCommitted,
+    ApplyCropRequested,
+    ResetCropRequested,
     QuitApp,
     Notice(String),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crop_tool_state_anchor_ratio_and_nudge_clamp_inside_canvas() {
+        let mut st = CropToolState::default();
+        st.reset_to_init(DocumentId(1), 1000, 800);
+        assert!(st.rect.is_none());
+        assert!(st.active_ratio_lock().is_none());
+        assert_eq!(st.binding.locks.locked_count(), 0);
+        assert!(st.binding.blank);
+        assert_eq!(st.binding.width_text, "0");
+        assert_eq!(st.binding.height_text, "0");
+        assert_eq!(st.binding.ratio_text, "");
+
+        // Single-click full canvas
+        st.set_full_canvas(1000, 800);
+        assert_eq!(st.rect, Some([0, 0, 1000, 800]));
+        assert_eq!(st.binding.pixel_size(), [1000, 800]);
+        assert!(!st.binding.blank);
+
+        // Anchor Center: 500x400 centered in 1000x800 -> [250, 200, 750, 600]
+        st.anchor = CropAnchor::Center;
+        st.apply_dimensions_with_anchor(500, 400, 1000, 800);
+        assert_eq!(st.rect, Some([250, 200, 750, 600]));
+
+        // Anchor BottomRight: shrink to 200x100 keeping (750, 600) fixed -> [550, 500, 750, 600]
+        st.anchor = CropAnchor::BottomRight;
+        st.apply_dimensions_with_anchor(200, 100, 1000, 800);
+        assert_eq!(st.rect, Some([550, 500, 750, 600]));
+
+        // Ratio preset 1:1 from Init mode fits 800x800 inside 1000x800 centered
+        st.reset_to_init(DocumentId(1), 1000, 800);
+        st.anchor = CropAnchor::Center;
+        st.apply_ratio_preset(Some(1.0), 1000, 800);
+        assert_eq!(st.rect, Some([100, 0, 900, 800]));
+        assert_eq!(st.active_ratio_lock(), Some(1.0));
+        assert_eq!(st.binding.ratio_text, "1:1");
+
+        // Post-crop full canvas mode covers the entire new image
+        st.set_full_canvas_after_crop(DocumentId(1), 500, 400);
+        assert_eq!(st.rect, Some([0, 0, 500, 400]));
+        assert!(st.active_ratio_lock().is_none());
+        assert_eq!(st.binding.pixel_size(), [500, 400]);
+
+        // Anchor grid click aligns crop rect to corresponding edge/corner/center on canvas
+        st.apply_dimensions_with_anchor(200, 100, 1000, 800);
+        st.set_anchor_and_align(CropAnchor::TopLeft, 1000, 800);
+        assert_eq!(st.rect, Some([0, 0, 200, 100]));
+        st.set_anchor_and_align(CropAnchor::BottomRight, 1000, 800);
+        assert_eq!(st.rect, Some([800, 700, 1000, 800]));
+        st.set_anchor_and_align(CropAnchor::Center, 1000, 800);
+        assert_eq!(st.rect, Some([400, 350, 600, 450]));
+
+        // Nudge clamps at canvas edges
+        st.reset_to_init(DocumentId(1), 1000, 800);
+        st.apply_dimensions_with_anchor(800, 800, 1000, 800);
+        st.nudge(500, -50, 1000, 800);
+        assert_eq!(st.rect, Some([200, 0, 1000, 800]));
+    }
+
+    #[test]
+    fn canvas_and_image_size_modal_states_resolve_defaults_and_backgrounds() {
+        let doc = DocumentSummary {
+            id: DocumentId(7),
+            title: "Test".to_owned(),
+            path: None,
+            save_path: None,
+            width: 1200,
+            height: 800,
+            canvas_background: Some([10, 20, 30]),
+            canvas_background_visible: true,
+            dirty: false,
+            active_layer_id: None,
+            active_edit_target: editor_protocol::LayerEditTarget::Pixels,
+            selected_layer_ids: Vec::new(),
+            layers: Vec::new(),
+            history: Vec::new(),
+            history_cursor: 0,
+            can_undo: false,
+            can_redo: false,
+            guides: Vec::new(),
+            doc_revision: 3,
+            selection: None,
+            can_reselect: false,
+            saved_selections: Vec::new(),
+        };
+
+        let mut cs = CanvasSizeModalState::default();
+        cs.open_for_doc(&doc);
+        assert!(cs.open);
+        assert!(cs.live_preview);
+        assert!(!cs.picker_open);
+        assert_eq!(cs.binding.pixel_size(), [1200, 800]);
+        assert_eq!(cs.anchor, CropAnchor::Center);
+        assert_eq!(cs.bg_choice, ResizeBackgroundChoice::KeepCurrent);
+        assert_eq!(cs.custom_rgb, [10, 20, 30]);
+        assert_eq!(cs.resolved_background(doc.canvas_background), None);
+        cs.bg_choice = ResizeBackgroundChoice::Transparent;
+        assert_eq!(cs.resolved_background(doc.canvas_background), Some(None));
+        cs.bg_choice = ResizeBackgroundChoice::White;
+        assert_eq!(
+            cs.resolved_background(doc.canvas_background),
+            Some(Some([255, 255, 255]))
+        );
+        cs.bg_choice = ResizeBackgroundChoice::Black;
+        assert_eq!(
+            cs.resolved_background(doc.canvas_background),
+            Some(Some([0, 0, 0]))
+        );
+        cs.bg_choice = ResizeBackgroundChoice::Custom;
+        cs.custom_rgb = [44, 55, 66];
+        assert_eq!(
+            cs.resolved_background(doc.canvas_background),
+            Some(Some([44, 55, 66]))
+        );
+
+        let mut is = ImageSizeModalState::default();
+        is.open_for_doc(&doc);
+        assert!(is.open);
+        assert!(is.live_preview);
+        assert!(!is.picker_open);
+        assert_eq!(is.binding.pixel_size(), [1200, 800]);
+        assert_eq!(is.resample, EditorResample::Bicubic);
+        assert!(!is.pad_fill);
+        assert_eq!(is.effective_pad_rgba(), None);
+        is.pad_fill = true;
+        is.pad_choice = ResizeBackgroundChoice::Transparent;
+        assert_eq!(is.effective_pad_rgba(), Some([0, 0, 0, 0]));
+        is.pad_choice = ResizeBackgroundChoice::White;
+        assert_eq!(is.effective_pad_rgba(), Some([255, 255, 255, 255]));
+        is.pad_choice = ResizeBackgroundChoice::Black;
+        assert_eq!(is.effective_pad_rgba(), Some([0, 0, 0, 255]));
+        is.pad_choice = ResizeBackgroundChoice::Custom;
+        is.custom_rgb = [12, 34, 56];
+        assert_eq!(is.effective_pad_rgba(), Some([12, 34, 56, 255]));
+    }
 }

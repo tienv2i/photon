@@ -1,10 +1,10 @@
 # Trạng thái Dự án — Photon Image Suite (`STATE.md`)
 
-- **Phiên bản**: `0.1.7-dev` (`main`, 2026-12-03)
-- **Mô hình repo**: monorepo 3 tầng trong **một** workspace — L1 `crates/framework/fw-*` (8 crate),
+- **Phiên bản**: `0.1.7-dev` (`main` @ `2543976` + working tree, 2026-12-03)
+- **Mô hình repo**: monorepo 3 tầng trong **một** workspace — L1 `crates/framework/fw-*` (9 crate, gồm `fw-mcp`),
   L2 `crates/components/comp-*` (5 crate), L3 `crates/apps/image-{viewer,manager,editor}` (18 crate).
   L1/L2 nối bằng `path` dependency; việc tách sang repo `photon-framework` **chưa thực hiện**.
-- **Nguồn sự thật cho số liệu**: `just check` **PASS (4/4 cổng)** — `check_deps.py` PASS, `cargo fmt --all -- --check` PASS (`rust-toolchain.toml` `1.100.0` + `rustfmt.toml`), `cargo clippy --workspace --all-targets -- -D warnings` 0 cảnh báo, `cargo test --workspace` → **54 suites, 361 passed / 0 failed**; `verify_phase9_editor.py` PASS trên bản `dev` (`2026-12-03`, `0` idle GPU uploads, `0` pan/zoom recomposites, `0` journal divergences).
+- **Nguồn sự thật cho số liệu (`HEAD` `2543976`)**: `just check` **PASS (4/4 cổng)** — `check_deps.py` PASS, `cargo fmt --all -- --check` PASS (`rust-toolchain.toml` `1.100.0` + `rustfmt.toml`), `cargo clippy --workspace --all-targets -- -D warnings` 0 cảnh báo, `cargo test --workspace` → **54 suites, 361 passed / 0 failed**; `verify_phase9_editor.py` PASS 3/3 trên bản `dev` (`2026-12-03`, `0` idle GPU uploads, `0` pan/zoom recomposites, `0` journal divergences). *(Lưu ý: thay đổi mở khoá `Crop`/`Brush`/`Eraser`/`Eyedropper`/`ResizeImage` trong working tree chưa chạy lại full `just check`.)*
 
 ---
 
@@ -59,8 +59,9 @@
 | Save / Save As / Export an toàn (`.tmp` + `.bak`, chặn silent flatten & ghi đè nguồn) | ✅ Verified |
 | Clipboard: Copy Layer / Copy Merged / Cut / Paste / Paste in Place / Paste Into + context menu + `Paste Options` | ✅ Verified |
 | Panel nhiều tab (`Layers` / `History` / `<Tool> Options`), Seamless IDE Dock | ✅ Verified |
-| Tool hoạt động: **`Move` · `Hand` · `Zoom` · `SelectRect/Ellipse/Lasso/Poly/Magnetic/MagicWand`** | ✅ Verified |
-| Tool `Crop` / `Brush` / `Eraser` / `Gradient` / `Eyedropper` / `Text` / `Shape` | ⏸ Tạm ngưng theo yêu cầu (2026-12-01, `T7` — disabled kèm tooltip "Post-Phase 9") |
+| Tool hoạt động (`HEAD` `2543976`) | **`Move` · `Hand` · `Zoom` · `SelectRect/Ellipse/Lasso/Poly/Magnetic/MagicWand`** | ✅ Verified |
+| Tool mở khoá mới (working tree) | **`Crop` · `Brush` · `Eraser` · `Eyedropper`** + **`Image Size` (`ResizeImage`)** + **`Canvas Size` (9-anchor + bg)** | 🟡 Implemented (chưa chạy full check) |
+| Tool còn vô hiệu | **`Gradient` · `Text` · `Shape`** (disabled kèm tooltip "Post-Phase 9"; Transform `Ctrl+T` đang ở plan `editor-transform-plan.md`) | ⏸ Tạm ngưng / Planned |
 
 ---
 
@@ -68,13 +69,13 @@
 
 | Hạng mục | Trạng thái |
 |---|---|
-| **L1** `fw-*` (8 crate): protocol, storage, runtime, observe, ipc, cli, shell, automation | ✅ Verified, `0%` GUI/decoder |
+| **L1** `fw-*` (9 crate): protocol, storage, runtime, observe, ipc, cli, mcp, shell, automation | ✅ Verified, `0%` GUI/decoder/L2/L3 |
 | **L2** `comp-*` (5 crate): image, dir-scan, open, egui-viewport, egui-kit | ✅ Verified |
 | Cô lập `(app_id, profile, instance)`; Prod + Dev chạy song song | ✅ Verified |
 | IPC unix socket (Windows named pipe **chưa** — nợ T10), giới hạn khung NDJSON 1 MiB, socket `0o600` | ✅ (Linux) / ❌ (Windows) |
 | Journal JSONL + replay `0 divergence` | ✅ Verified |
 | Scenario engine `fw-automation` (6 loại bước) | ✅ Verified |
-| MCP JSON-RPC 2.0 stdio, protocol `2024-11-05` — Viewer 16 / Manager 9 / Editor 7 tool | ✅ Verified |
+| Unified Code Mode MCP (`fw-mcp` → `photon-mcp`, JSON-RPC 2.0 stdio `2024-11-05`, 3 tools: `photon_search`, `photon_execute` sandbox Rhai, `photon_screenshot`, tự khám phá instance & nhận diện serde tag) | ✅ Verified (`verify_e2e_and_bench.py` Scenario C PASS + `fw-mcp`/`fw-shell` unit tests PASS + `check_deps.py` PASS) |
 | DPI chống double-scaling (GNOME/KDE/Windows) | ✅ Verified KDE Wayland 1.25×, X11 Xwayland, GNOME sim `GDK_SCALE=2` |
 | Font: chỉ nhúng `NotoSans-Regular.ttf`, `0` lượt mở font hệ thống | ✅ Verified (strace) |
 | L1 Child Process Supervisor + flow control | ⏸ Tạm ngưng theo yêu cầu (2026-12-01, `T9`) |
@@ -94,7 +95,7 @@
 5. **Định dạng nén khối vượt `ram_budget_mib`** (WebP/AVIF/JXL/EXR) trả lỗi có cấu trúc
    `RamBudgetExceeded` thay vì âm thầm downscale.
 6. **Color & Light** nay đồng bộ với Export/Print và lưu nguyên tử qua `Apply` (`save_edited_in_place` + `.bak`).
-7. **Editor** có `Move` / `Hand` / `Zoom` và bộ công cụ vùng chọn (`Marquee`, `Lasso`, `Magic Wand`) hoạt động đầy đủ; nhóm tool vẽ (`T7`) và OCR Phase K–N (`T6`) đang tạm ngưng theo yêu cầu `2026-12-01`.
+7. **Editor** đã kích hoạt `Move`, `Hand`, `Zoom` cùng bộ công cụ vùng chọn (`Marquee`, `Lasso`, `Magic Wand`) ở `HEAD`; bản working tree bổ sung `Crop`, `Brush`, `Eraser`, `Eyedropper`, `ResizeImage` (cần chạy lại `just check` + `verify_phase9_editor.py`); chỉ `Gradient`, `Text`, `Shape` còn vô hiệu (`T7`) và OCR Phase K–N (`T6`) đang tạm ngưng.
 8. **Thao tác OS/WM/CUPS thật** (Save-As dialog, máy in CUPS thật, resize thủ công dưới `min_inner_size`, đổi theme OS) vẫn giữ nhãn `[manual]`.
 
 ---
@@ -104,6 +105,7 @@
 | Tệp | Nội dung |
 |---|---|
 | [`plans/technical-debt-and-remaining-work.md`](plans/technical-debt-and-remaining-work.md) | Backlog T1–T23 (trạng thái hoàn tất & tạm ngưng) |
+| [`plans/editor-transform-plan.md`](plans/editor-transform-plan.md) · [`plans/editor-layer-types-plan.md`](plans/editor-layer-types-plan.md) · [`plans/editor-shape-curve-tools-plan.md`](plans/editor-shape-curve-tools-plan.md) · [`plans/editor-align-and-position-plan.md`](plans/editor-align-and-position-plan.md) · [`plans/editor-filters-and-adjustments-plan.md`](plans/editor-filters-and-adjustments-plan.md) | Kế hoạch Editor (Transform, Layer Types, Shape/Curve, Align/Position, Filter/Adjustments) |
 | [`HANDOFF.md`](HANDOFF.md) | Trạng thái phiên làm việc & việc đang dở |
 | [`TEST-REPORT.md`](TEST-REPORT.md) | Số liệu kiểm thử & benchmark |
 | [`WALKTHROUGH.md`](WALKTHROUGH.md) | Nhật ký theo phase (phase cũ ở `archive/`) |

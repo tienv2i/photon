@@ -1,8 +1,9 @@
-//! Lightweight CLI & MCP stdio controller (`photon-image-editorctl`) for
+//! Lightweight CLI controller (`photon-image-editorctl`) for
 //! controlling `photon-image-editor` (GUI) or `photon-image-editor-headless`,
 //! plus offline management of Editor's independent `config.json`.
 //!
 //! Zero GUI, image decoder, or actor runtime dependencies.
+//! MCP is served by the unified L1 Code Mode gateway (`photon-mcp`).
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -14,22 +15,18 @@ use comp_open::{
     editor_open_extensions,
 };
 use editor_protocol::{
-    BlendMode, DocumentId, EDITOR_APP_ID_BASE, EDITOR_APP_SLUG, EDITOR_DISPLAY_NAME,
-    EDITOR_ENV_PREFIX, EditorCommand, EditorConfig, EditorEvent, EditorQuery, EditorTool,
-    LayerEditTarget, LayerId, LayerMaskMode, SelectionMode,
+    BlendMode, BrushKind, BrushStrokeParams, DocumentId, EDITOR_APP_ID_BASE, EDITOR_APP_SLUG,
+    EDITOR_DISPLAY_NAME, EDITOR_ENV_PREFIX, EditorCommand, EditorConfig, EditorEvent, EditorQuery,
+    EditorResample, EditorTool, LayerEditTarget, LayerId, LayerMaskMode, SelectionMode,
 };
 use fw_automation::{parse_scenario, run_scenario_over_ipc};
-use fw_cli::{
-    CommonCliArgs, McpServerConfig, McpToolDef, mcp_ipc_result, mcp_text_result, next_req_id,
-    parse_window_control_args, parse_window_resize_args, print_ipc_response, print_json,
-    serve_mcp_stdio, window_control_tool_def, window_resize_tool_def,
-};
+use fw_cli::{CommonCliArgs, next_req_id, print_ipc_response, print_json};
 use fw_ipc::{IpcRequest, IpcResponse, send_once_timeout};
 use fw_observe::{
     DebugRequest, DebugResponse, GuiActionRequest, ResizeUnit, ScreenshotRequest,
     WindowControlAction, WindowControlRequest, WindowResizeRequest,
 };
-use fw_protocol::{ClientKind, Envelope, PROTOCOL_VERSION, ProtocolError};
+use fw_protocol::{ClientKind, Envelope, PROTOCOL_VERSION};
 use fw_storage::{
     AppBranding, AppPaths, load_json_or_recover, resolve_app_config_path, resolve_app_identity,
     write_bytes_atomically, write_json_atomically,
@@ -40,7 +37,7 @@ use serde_json::{Value, json};
 #[command(
     name = "photon-image-editorctl",
     version,
-    about = "CLI & MCP controller for Photon Editor"
+    about = "CLI controller for Photon Editor (MCP served by photon-mcp)"
 )]
 struct Cli {
     #[command(flatten)]
@@ -177,6 +174,112 @@ fn parse_selection_mode(raw: &str) -> Result<SelectionMode, String> {
             "invalid selection mode '{raw}': expected replace, add, subtract, or intersect"
         )),
     }
+}
+
+fn parse_brush_kind(raw: &str) -> Result<BrushKind, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "brush" => Ok(BrushKind::Brush),
+        "eraser" => Ok(BrushKind::Eraser),
+        _ => Err(format!(
+            "invalid brush kind '{raw}': expected brush or eraser"
+        )),
+    }
+}
+
+fn parse_hex_rgba(raw: &str) -> Result<[u8; 4], String> {
+    let trimmed = raw.trim();
+    let hex = trimmed.strip_prefix('#').unwrap_or(trimmed);
+    if !hex.is_ascii() || (hex.len() != 6 && hex.len() != 8) {
+        return Err(format!(
+            "invalid color '{raw}': expected #RRGGBB or #RRGGBBAA"
+        ));
+    }
+    let parse_byte = |s: &str| {
+        u8::from_str_radix(s, 16)
+            .map_err(|_| format!("invalid color '{raw}': expected #RRGGBB or #RRGGBBAA"))
+    };
+    let r = parse_byte(&hex[0..2])?;
+    let g = parse_byte(&hex[2..4])?;
+    let b = parse_byte(&hex[4..6])?;
+    let a = if hex.len() == 8 {
+        parse_byte(&hex[6..8])?
+    } else {
+        255
+    };
+    Ok([r, g, b, a])
+}
+
+fn parse_resample(raw: &str) -> Result<EditorResample, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "nearest" => Ok(EditorResample::Nearest),
+        "bilinear" | "triangle" => Ok(EditorResample::Bilinear),
+        "bicubic" | "catmull_rom" | "catmull-rom" => Ok(EditorResample::Bicubic),
+        "gaussian" => Ok(EditorResample::Gaussian),
+        "lanczos" | "lanczos3" => Ok(EditorResample::Lanczos),
+        _ => Err(format!(
+            "invalid resample '{raw}': expected nearest, bilinear, bicubic, gaussian, or lanczos"
+        )),
+    }
+}
+
+fn parse_canvas_background(raw: &str) -> Result<Option<[u8; 3]>, String> {
+    let trimmed = raw.trim();
+    match trimmed.to_ascii_lowercase().as_str() {
+        "transparent" => Ok(None),
+        "white" => Ok(Some([255, 255, 255])),
+        "black" => Ok(Some([0, 0, 0])),
+        _ => {
+            let hex = trimmed.strip_prefix('#').unwrap_or(trimmed);
+            if hex.len() != 6 {
+                return Err(format!(
+                    "invalid background '{raw}': expected transparent, white, black, or #RRGGBB"
+                ));
+            }
+            let [r, g, b, _] = parse_hex_rgba(trimmed)?;
+            Ok(Some([r, g, b]))
+        }
+    }
+}
+
+fn parse_pad_color(raw: &str) -> Result<[u8; 4], String> {
+    let trimmed = raw.trim();
+    match trimmed.to_ascii_lowercase().as_str() {
+        "transparent" => Ok([0, 0, 0, 0]),
+        "white" => Ok([255, 255, 255, 255]),
+        "black" => Ok([0, 0, 0, 255]),
+        _ => parse_hex_rgba(trimmed),
+    }
+}
+
+fn parse_brush_points(raw: &[String]) -> Result<Vec<[f32; 2]>, String> {
+    if raw.is_empty() {
+        return Err("invalid points: at least one x,y point is required".to_owned());
+    }
+    let mut points = Vec::with_capacity(raw.len());
+    for entry in raw {
+        let trimmed = entry.trim();
+        let Some((xs, ys)) = trimmed.split_once(',') else {
+            return Err(format!("invalid point '{entry}': expected x,y"));
+        };
+        if ys.contains(',') {
+            return Err(format!("invalid point '{entry}': expected x,y"));
+        }
+        let x: f32 = xs
+            .trim()
+            .parse()
+            .map_err(|_| format!("invalid point '{entry}': expected finite x,y numbers"))?;
+        let y: f32 = ys
+            .trim()
+            .parse()
+            .map_err(|_| format!("invalid point '{entry}': expected finite x,y numbers"))?;
+        if !x.is_finite() || !y.is_finite() {
+            return Err(format!(
+                "invalid point '{entry}': expected finite x,y numbers"
+            ));
+        }
+        points.push([x, y]);
+    }
+    Ok(points)
 }
 
 #[derive(Debug, Subcommand)]
@@ -454,6 +557,53 @@ enum SubCmd {
         #[arg(value_enum)]
         tool: CliTool,
     },
+    CropCanvas {
+        #[arg(allow_hyphen_values = true)]
+        x0: i32,
+        #[arg(allow_hyphen_values = true)]
+        y0: i32,
+        #[arg(allow_hyphen_values = true)]
+        x1: i32,
+        #[arg(allow_hyphen_values = true)]
+        y1: i32,
+    },
+    ResizeCanvas {
+        width: u32,
+        height: u32,
+        #[arg(long, default_value_t = 0.0)]
+        anchor_x: f32,
+        #[arg(long, default_value_t = 0.0)]
+        anchor_y: f32,
+        #[arg(long)]
+        background: Option<String>,
+    },
+    ResizeImage {
+        width: u32,
+        height: u32,
+        #[arg(long, default_value = "bicubic")]
+        resample: String,
+        #[arg(long)]
+        pad_color: Option<String>,
+    },
+    BrushStroke {
+        /// Stroke points as `x,y` pairs (at least 1 point), e.g. `--points 10,10 120,80`
+        #[arg(long, num_args = 1.., value_delimiter = ' ')]
+        points: Vec<String>,
+        #[arg(long, default_value = "brush")]
+        kind: String,
+        #[arg(long, default_value_t = 24.0)]
+        size: f32,
+        #[arg(long, default_value_t = 0.8)]
+        hardness: f32,
+        #[arg(long, default_value_t = 1.0)]
+        opacity: f32,
+        #[arg(long, default_value_t = 1.0)]
+        flow: f32,
+        #[arg(long, default_value_t = 0.15)]
+        spacing: f32,
+        #[arg(long, default_value = "#FFFFFF")]
+        color: String,
+    },
     Undo,
     Redo,
     JumpHistory {
@@ -479,7 +629,6 @@ enum SubCmd {
         file: PathBuf,
     },
     Shutdown,
-    Mcp,
 }
 
 fn editor_branding() -> AppBranding {
@@ -755,135 +904,6 @@ fn handle_debug_sub(
     }
 }
 
-fn run_mcp(rt: &tokio::runtime::Runtime, socket: PathBuf, timeout: Duration) -> ExitCode {
-    let tools = vec![
-        McpToolDef {
-            name: "editor_status".to_owned(),
-            description: "Query live status and readiness of Photon Editor".to_owned(),
-            input_schema: json!({ "type": "object", "properties": {} }),
-        },
-        McpToolDef {
-            name: "editor_state".to_owned(),
-            description: "Query current EditorState (open documents, layers, active tool)"
-                .to_owned(),
-            input_schema: json!({ "type": "object", "properties": {} }),
-        },
-        McpToolDef {
-            name: "editor_diagnostics".to_owned(),
-            description: "Query Editor tile/memory/compositor diagnostics".to_owned(),
-            input_schema: json!({ "type": "object", "properties": {} }),
-        },
-        McpToolDef {
-            name: "editor_dispatch".to_owned(),
-            description: "Dispatch a typed EditorCommand JSON object".to_owned(),
-            input_schema: json!({
-                "type": "object",
-                "properties": { "command": { "type": "object" } },
-                "required": ["command"]
-            }),
-        },
-        window_resize_tool_def("editor_resize_window"),
-        window_control_tool_def("editor_window_control"),
-    ];
-
-    let cfg = McpServerConfig {
-        server_name: "photon-image-editorctl".to_owned(),
-        server_version: env!("CARGO_PKG_VERSION").to_owned(),
-    };
-
-    let _ = rt.block_on(serve_mcp_stdio(cfg, tools, move |name, args: Value| {
-        let socket = socket.clone();
-        async move {
-            match name.as_str() {
-                "editor_status" => {
-                    let req: IpcRequest<EditorCommand, EditorQuery> = IpcRequest::Status;
-                    let resp: Result<IpcResponse<EditorEvent>, String> =
-                        send_once_timeout(&socket, &req, Duration::from_secs(2), timeout).await;
-                    mcp_ipc_result(resp)
-                }
-                "editor_state" => {
-                    let req: IpcRequest<EditorCommand, EditorQuery> = IpcRequest::Query {
-                        query: EditorQuery::State,
-                    };
-                    let resp: Result<IpcResponse<EditorEvent>, String> =
-                        send_once_timeout(&socket, &req, Duration::from_secs(2), timeout).await;
-                    mcp_ipc_result(resp)
-                }
-                "editor_diagnostics" => {
-                    let req: IpcRequest<EditorCommand, EditorQuery> = IpcRequest::Query {
-                        query: EditorQuery::Diagnostics,
-                    };
-                    let resp: Result<IpcResponse<EditorEvent>, String> =
-                        send_once_timeout(&socket, &req, Duration::from_secs(2), timeout).await;
-                    mcp_ipc_result(resp)
-                }
-                "editor_dispatch" => {
-                    let Some(raw_cmd) = args.get("command").cloned() else {
-                        return mcp_text_result(
-                            json!({ "error": ProtocolError::new("invalid_args", "missing 'command'") })
-                                .to_string(),
-                            true,
-                        );
-                    };
-                    match serde_json::from_value::<EditorCommand>(raw_cmd) {
-                        Ok(cmd) => {
-                            let env = Envelope::new(next_req_id("mcp"), ClientKind::Mcp, cmd);
-                            let req: IpcRequest<EditorCommand, EditorQuery> =
-                                IpcRequest::Dispatch { envelope: env };
-                            let resp: Result<IpcResponse<EditorEvent>, String> =
-                                send_once_timeout(&socket, &req, Duration::from_secs(2), timeout)
-                                    .await;
-                            mcp_ipc_result(resp)
-                        }
-                        Err(err) => mcp_text_result(
-                            json!({ "error": ProtocolError::new("invalid_command", err.to_string()) })
-                                .to_string(),
-                            true,
-                        ),
-                    }
-                }
-                "editor_resize_window" => {
-                    match parse_window_resize_args(
-                        next_req_id("mcp-resize"),
-                        &args,
-                        timeout.as_millis() as u64,
-                    ) {
-                        Ok(debug_req) => {
-                            let req: IpcRequest<EditorCommand, EditorQuery> =
-                                IpcRequest::Debug { request: debug_req };
-                            let resp: Result<IpcResponse<EditorEvent>, String> =
-                                send_once_timeout(&socket, &req, Duration::from_secs(2), timeout)
-                                    .await;
-                            mcp_ipc_result(resp)
-                        }
-                        Err(err) => mcp_text_result(err, true),
-                    }
-                }
-                "editor_window_control" => {
-                    match parse_window_control_args(
-                        next_req_id("mcp-winctl"),
-                        &args,
-                        timeout.as_millis() as u64,
-                    ) {
-                        Ok(debug_req) => {
-                            let req: IpcRequest<EditorCommand, EditorQuery> =
-                                IpcRequest::Debug { request: debug_req };
-                            let resp: Result<IpcResponse<EditorEvent>, String> =
-                                send_once_timeout(&socket, &req, Duration::from_secs(2), timeout)
-                                    .await;
-                            mcp_ipc_result(resp)
-                        }
-                        Err(err) => mcp_text_result(err, true),
-                    }
-                }
-                _ => mcp_text_result(format!("unknown tool '{name}'"), true),
-            }
-        }
-    }));
-
-    ExitCode::SUCCESS
-}
-
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let pretty = cli.pretty;
@@ -950,7 +970,6 @@ fn main() -> ExitCode {
 
     match cli.command {
         SubCmd::Config { .. } => unreachable!(),
-        SubCmd::Mcp => run_mcp(&rt, socket, timeout),
         SubCmd::Status => match send_ipc(&rt, &socket, timeout, &IpcRequest::Status) {
             Ok(resp) => {
                 let _ = print_ipc_response(&resp, cli.pretty);
@@ -1206,6 +1225,93 @@ fn main() -> ExitCode {
             clipped,
         }),
         SubCmd::SetTool { tool } => dispatch(EditorCommand::SetActiveTool { tool: tool.into() }),
+        SubCmd::CropCanvas { x0, y0, x1, y1 } => dispatch(EditorCommand::CropCanvas {
+            rect: [x0, y0, x1, y1],
+        }),
+        SubCmd::ResizeCanvas {
+            width,
+            height,
+            anchor_x,
+            anchor_y,
+            background,
+        } => {
+            let parsed_bg = match background {
+                Some(raw) => match parse_canvas_background(&raw) {
+                    Ok(bg) => Some(bg),
+                    Err(err) => {
+                        print_json(&json!({ "ok": false, "error": err }), pretty);
+                        return ExitCode::FAILURE;
+                    }
+                },
+                None => None,
+            };
+            dispatch(EditorCommand::ResizeCanvas {
+                width,
+                height,
+                anchor_x,
+                anchor_y,
+                background: parsed_bg,
+            })
+        }
+        SubCmd::ResizeImage {
+            width,
+            height,
+            resample,
+            pad_color,
+        } => {
+            let parsed = (|| -> Result<EditorCommand, String> {
+                let resample = parse_resample(&resample)?;
+                let pad_rgba = pad_color.as_deref().map(parse_pad_color).transpose()?;
+                Ok(EditorCommand::ResizeImage {
+                    width,
+                    height,
+                    resample,
+                    pad_rgba,
+                })
+            })();
+            match parsed {
+                Ok(cmd) => dispatch(cmd),
+                Err(err) => {
+                    print_json(&json!({ "ok": false, "error": err }), pretty);
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        SubCmd::BrushStroke {
+            points,
+            kind,
+            size,
+            hardness,
+            opacity,
+            flow,
+            spacing,
+            color,
+        } => {
+            let parsed = (|| -> Result<EditorCommand, String> {
+                let kind = parse_brush_kind(&kind)?;
+                let rgba = parse_hex_rgba(&color)?;
+                let points = parse_brush_points(&points)?;
+                Ok(EditorCommand::ApplyBrushStroke {
+                    params: BrushStrokeParams {
+                        kind,
+                        size_px: size,
+                        hardness,
+                        opacity,
+                        flow,
+                        spacing,
+                        rgba,
+                    },
+                    points,
+                })
+            })();
+            match parsed {
+                Ok(cmd) => dispatch(cmd),
+                Err(err) => {
+                    print_json(&json!({ "ok": false, "error": err }), pretty);
+                    ExitCode::FAILURE
+                }
+            }
+        }
         SubCmd::Undo => dispatch(EditorCommand::Undo),
         SubCmd::Redo => dispatch(EditorCommand::Redo),
         SubCmd::JumpHistory { index } => dispatch(EditorCommand::JumpHistory { index }),
@@ -1492,5 +1598,269 @@ mod tests {
                 copy: true
             }
         ));
+    }
+
+    #[test]
+    fn parse_brush_helpers() {
+        assert_eq!(parse_brush_kind("brush"), Ok(BrushKind::Brush));
+        assert_eq!(parse_brush_kind("Eraser"), Ok(BrushKind::Eraser));
+        assert!(parse_brush_kind("pencil").is_err());
+
+        assert_eq!(parse_hex_rgba("#FFFFFF"), Ok([255, 255, 255, 255]));
+        assert_eq!(parse_hex_rgba("#112233"), Ok([0x11, 0x22, 0x33, 0xFF]));
+        assert_eq!(parse_hex_rgba("#11223380"), Ok([0x11, 0x22, 0x33, 0x80]));
+        assert_eq!(parse_hex_rgba("aabbccdd"), Ok([0xAA, 0xBB, 0xCC, 0xDD]));
+        assert!(parse_hex_rgba("#FFF").is_err());
+        assert!(parse_hex_rgba("#GGGGGG").is_err());
+        assert!(parse_hex_rgba("not-a-color").is_err());
+
+        let pts = parse_brush_points(&["10,20".to_owned(), "120.5,80.25".to_owned()]).unwrap();
+        assert_eq!(pts, vec![[10.0, 20.0], [120.5, 80.25]]);
+        assert!(parse_brush_points(&[]).is_err());
+        assert!(parse_brush_points(&["10".to_owned()]).is_err());
+        assert!(parse_brush_points(&["10,20,30".to_owned()]).is_err());
+        assert!(parse_brush_points(&["NaN,10".to_owned()]).is_err());
+    }
+
+    #[test]
+    fn cli_parses_brush_stroke_and_paint_tools() {
+        for (arg, expected) in [
+            ("brush", EditorTool::Brush),
+            ("eraser", EditorTool::Eraser),
+            ("eyedropper", EditorTool::Eyedropper),
+        ] {
+            let cli = Cli::try_parse_from(["photon-image-editorctl", "set-tool", arg]).unwrap();
+            match cli.command {
+                SubCmd::SetTool { tool } => assert_eq!(EditorTool::from(tool), expected),
+                other => panic!("unexpected command: {other:?}"),
+            }
+        }
+
+        let cli = Cli::try_parse_from([
+            "photon-image-editorctl",
+            "brush-stroke",
+            "--points",
+            "10,10",
+            "120,80",
+            "--size",
+            "32",
+            "--hardness",
+            "0.5",
+            "--opacity",
+            "0.75",
+            "--flow",
+            "0.6",
+            "--spacing",
+            "0.2",
+            "--color",
+            "#FF3366CC",
+        ])
+        .unwrap();
+        match cli.command {
+            SubCmd::BrushStroke {
+                points,
+                kind,
+                size,
+                hardness,
+                opacity,
+                flow,
+                spacing,
+                color,
+            } => {
+                assert_eq!(parse_brush_kind(&kind), Ok(BrushKind::Brush));
+                assert_eq!(parse_hex_rgba(&color), Ok([0xFF, 0x33, 0x66, 0xCC]));
+                assert_eq!(
+                    parse_brush_points(&points),
+                    Ok(vec![[10.0, 10.0], [120.0, 80.0]])
+                );
+                assert!((size - 32.0).abs() < 1e-6);
+                assert!((hardness - 0.5).abs() < 1e-6);
+                assert!((opacity - 0.75).abs() < 1e-6);
+                assert!((flow - 0.6).abs() < 1e-6);
+                assert!((spacing - 0.2).abs() < 1e-6);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "photon-image-editorctl",
+            "brush-stroke",
+            "--kind",
+            "eraser",
+            "--points",
+            "5,5 15,25",
+        ])
+        .unwrap();
+        match cli.command {
+            SubCmd::BrushStroke {
+                points,
+                kind,
+                size,
+                hardness,
+                opacity,
+                flow,
+                spacing,
+                color,
+            } => {
+                assert_eq!(parse_brush_kind(&kind), Ok(BrushKind::Eraser));
+                assert_eq!(parse_hex_rgba(&color), Ok([255, 255, 255, 255]));
+                assert_eq!(
+                    parse_brush_points(&points),
+                    Ok(vec![[5.0, 5.0], [15.0, 25.0]])
+                );
+                assert!((size - 24.0).abs() < 1e-6);
+                assert!((hardness - 0.8).abs() < 1e-6);
+                assert!((opacity - 1.0).abs() < 1e-6);
+                assert!((flow - 1.0).abs() < 1e-6);
+                assert!((spacing - 0.15).abs() < 1e-6);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_crop_tool_and_crop_canvas() {
+        let cli = Cli::try_parse_from(["photon-image-editorctl", "set-tool", "crop"]).unwrap();
+        match cli.command {
+            SubCmd::SetTool { tool } => assert_eq!(EditorTool::from(tool), EditorTool::Crop),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "photon-image-editorctl",
+            "crop-canvas",
+            "-10",
+            "20",
+            "300",
+            "220",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            SubCmd::CropCanvas {
+                x0: -10,
+                y0: 20,
+                x1: 300,
+                y1: 220,
+            }
+        ));
+    }
+
+    #[test]
+    fn cli_parses_resize_canvas_and_resize_image() {
+        assert_eq!(parse_resample("nearest"), Ok(EditorResample::Nearest));
+        assert_eq!(parse_resample("bilinear"), Ok(EditorResample::Bilinear));
+        assert_eq!(parse_resample("bicubic"), Ok(EditorResample::Bicubic));
+        assert_eq!(parse_resample("gaussian"), Ok(EditorResample::Gaussian));
+        assert_eq!(parse_resample("lanczos"), Ok(EditorResample::Lanczos));
+        assert!(parse_resample("invalid").is_err());
+
+        assert_eq!(parse_canvas_background("transparent"), Ok(None));
+        assert_eq!(parse_canvas_background("white"), Ok(Some([255, 255, 255])));
+        assert_eq!(parse_canvas_background("black"), Ok(Some([0, 0, 0])));
+        assert_eq!(
+            parse_canvas_background("#1A2B3C"),
+            Ok(Some([0x1A, 0x2B, 0x3C]))
+        );
+        assert!(parse_canvas_background("#11223344").is_err());
+
+        assert_eq!(parse_pad_color("transparent"), Ok([0, 0, 0, 0]));
+        assert_eq!(parse_pad_color("white"), Ok([255, 255, 255, 255]));
+        assert_eq!(parse_pad_color("#11223344"), Ok([0x11, 0x22, 0x33, 0x44]));
+
+        let cli = Cli::try_parse_from([
+            "photon-image-editorctl",
+            "resize-canvas",
+            "1200",
+            "900",
+            "--anchor-x",
+            "0.5",
+            "--anchor-y",
+            "1.0",
+            "--background",
+            "#224466",
+        ])
+        .unwrap();
+        match cli.command {
+            SubCmd::ResizeCanvas {
+                width,
+                height,
+                anchor_x,
+                anchor_y,
+                background,
+            } => {
+                assert_eq!((width, height), (1200, 900));
+                assert!((anchor_x - 0.5).abs() < 1e-6);
+                assert!((anchor_y - 1.0).abs() < 1e-6);
+                assert_eq!(background.as_deref(), Some("#224466"));
+                assert_eq!(
+                    parse_canvas_background(background.as_deref().unwrap()),
+                    Ok(Some([0x22, 0x44, 0x66]))
+                );
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli_default_canvas =
+            Cli::try_parse_from(["photon-image-editorctl", "resize-canvas", "800", "600"]).unwrap();
+        match cli_default_canvas.command {
+            SubCmd::ResizeCanvas {
+                width,
+                height,
+                anchor_x,
+                anchor_y,
+                background,
+            } => {
+                assert_eq!((width, height), (800, 600));
+                assert!((anchor_x - 0.0).abs() < 1e-6);
+                assert!((anchor_y - 0.0).abs() < 1e-6);
+                assert_eq!(background, None);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli_img = Cli::try_parse_from([
+            "photon-image-editorctl",
+            "resize-image",
+            "640",
+            "480",
+            "--resample",
+            "lanczos",
+            "--pad-color",
+            "white",
+        ])
+        .unwrap();
+        match cli_img.command {
+            SubCmd::ResizeImage {
+                width,
+                height,
+                resample,
+                pad_color,
+            } => {
+                assert_eq!((width, height), (640, 480));
+                assert_eq!(parse_resample(&resample), Ok(EditorResample::Lanczos));
+                assert_eq!(
+                    pad_color.as_deref().map(parse_pad_color),
+                    Some(Ok([255, 255, 255, 255]))
+                );
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli_img_default =
+            Cli::try_parse_from(["photon-image-editorctl", "resize-image", "320", "240"]).unwrap();
+        match cli_img_default.command {
+            SubCmd::ResizeImage {
+                width,
+                height,
+                resample,
+                pad_color,
+            } => {
+                assert_eq!((width, height), (320, 240));
+                assert_eq!(parse_resample(&resample), Ok(EditorResample::Bicubic));
+                assert_eq!(pad_color, None);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
     }
 }

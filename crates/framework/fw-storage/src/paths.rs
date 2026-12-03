@@ -191,21 +191,21 @@ fn config_home() -> PathBuf {
 }
 
 #[cfg(target_os = "windows")]
-fn data_home() -> PathBuf {
+pub fn data_home() -> PathBuf {
     env_path("LOCALAPPDATA").unwrap_or_else(home_dir)
 }
 
 #[cfg(not(target_os = "windows"))]
-fn data_home() -> PathBuf {
+pub fn data_home() -> PathBuf {
     env_path("XDG_DATA_HOME").unwrap_or_else(|| home_dir().join(".local/share"))
 }
 
 #[cfg(target_os = "windows")]
-fn runtime_home() -> PathBuf {
+pub fn runtime_home() -> PathBuf {
     std::env::temp_dir()
 }
 
 #[cfg(not(target_os = "windows"))]
-fn runtime_home() -> PathBuf {
+pub fn runtime_home() -> PathBuf {
     env_path("XDG_RUNTIME_DIR").unwrap_or_else(std::env::temp_dir)
 }

@@ -613,6 +613,7 @@ pub fn render_batch_dialog(ctx: &Context, st: &mut BatchDialogState) -> BatchDia
         ModalDialogOptions {
             id_salt: Some(id_salt),
             fixed_height: Some(fixed_height),
+            ..Default::default()
         },
         |ui| {
             match st.kind {

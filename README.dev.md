@@ -5,12 +5,12 @@ Người dùng cuối: xem [README.md](README.md).
 
 | | |
 |---|---|
-| Phiên bản | `0.1.7-dev` (`main` @ `eefe01e`) |
+| Phiên bản | `0.1.7-dev` (`main` @ `2543976` + working tree) |
 | Ngôn ngữ | Rust `edition = "2024"`, Toolchain `1.100.0` (MSRV `1.95`) |
 | UI | `egui 0.37` + `eframe 0.37` (Glow / OpenGL 3.3+) |
 | Workspace | 31 package: 8 L1 + 5 L2 + 18 L3, **một** `Cargo.toml`, `resolver = "2"` |
-| Baseline test | `cargo test --workspace` → **54 suites, 299 passed / 0 failed** |
-| Cổng CI hôm nay | `check_deps.py` ✅ · `fmt --check` ✅ (`T14`) · `clippy -D warnings` ✅ · `test` ✅ |
+| Baseline test (`HEAD`) | `cargo test --workspace` → **54 suites, 361 passed / 0 failed** (`2543976`) |
+| Cổng CI (`HEAD`) | `check_deps.py` ✅ · `fmt --check` ✅ · `clippy -D warnings` ✅ · `test` ✅ |
 
 ---
 
@@ -40,8 +40,9 @@ crates/
 │   ├── fw-runtime                  actor AppCore, dispatch/query, journal hook, replay
 │   ├── fw-observe                  logging, milestones, router, DebugRequest/Response, WindowControl
 │   ├── fw-ipc                      IpcRequest/Response, unix socket + named pipe, NDJSON ≤ 1 MiB
-│   ├── fw-cli                      helper CLI + MCP server (McpServerConfig, print_json, tool defs)
-│   ├── fw-shell                    LaunchLock, InstanceRecord, child process, PluginRegistry
+│   ├── fw-cli                      helper CLI & JSON-RPC stdio MCP (McpServerConfig, print_json)
+│   ├── fw-mcp                      Unified Code Mode MCP gateway (`photon-mcp`, sandbox Rhai, 0% L2/L3)
+│   ├── fw-shell                    LaunchLock, InstanceRecord, discover_live_instances, PluginRegistry
 │   └── fw-automation               Scenario engine (parse + run over IPC)
 │
 ├── components/                     L2  — dùng chung giữa 3 app
@@ -129,7 +130,7 @@ photon/
 │   ├── check_deps.py          cổng ranh giới phụ thuộc L1/L2/L3
 │   ├── bump_version.py        tăng version theo phase
 │   ├── archive_walkthrough.py xoay vòng lịch sử phase
-│   ├── verify_*.py            9 script kiểm chứng E2E
+│   ├── verify_*.py            10 script kiểm chứng E2E (gồm verify_window_guard.py)
 │   └── bench_*.py             1 script benchmark (bench_phase3_storage.py)
 ├── scenarios/smoke.json       scenario automation mẫu
 ├── packaging/linux/            .desktop.in + icon SVG cho Prod và .Dev
@@ -399,25 +400,23 @@ Lệnh không replayable (`viewer_plugins`, `viewer_plugin_action`, `cancel`, �
 khi replay. Bất biến khi thêm lệnh mới: **journal không chứa pixel hay payload lớn** — chỉ descriptor
 và checksum `fnv1a64:<16 hex>`.
 
-### 5.3 MCP server
+### 5.3 Unified Code Mode MCP server (`photon-mcp`)
+
+Thay vì giữ 3 MCP server rời trên từng `*ctl`, Photon dùng **1 gateway L1 thống nhất (`fw-mcp` → `photon-mcp`)** theo kiến trúc Code Mode (sandbox **Rhai**), `0%` phụ thuộc GUI/decoder/L2/L3:
 
 ```bash
-photon-image-viewerctl-dev mcp         # stdio JSON-RPC 2.0, protocol 2024-11-05
+just build-mcp                                        # build riêng binary photon-mcp
+photon-mcp-dev                                        # stdio JSON-RPC 2.0, protocol 2024-11-05 (--profile dev)
+photon-mcp --profile sandbox --sandbox-dir /tmp/sb    # cô lập trong sandbox
 ```
 
-| App | Tool |
+| Tool | Chức năng |
 |---|---|
-| Viewer (16) | `status`, `capabilities`, `query`, `dispatch`, `filmstrip`, `screenshot`, `ui_tree`, `resize_window`, `window_control`, `diagnostics`, `plugins`, `plugin_action`, `edit`, `export`, `print`, `printers` (tiền tố `viewer_`) |
-| Manager (9) | `status`, `query`, `dispatch`, `screenshot`, `ui_tree`, `resize_window`, `window_control`, `diagnostics`, `config` (tiền tố `manager_`) |
-| Editor (7) | `status`, `state`, `diagnostics`, `dispatch`, `resize_window`, `window_control`, `config` (tiền tố `editor_`) |
+| `photon_search` | Khám phá động instance đang chạy (`fw_shell::discover_live_instances`), thăm dò `Query::Schema` (tự nhận diện tag `"type"` vs `"op"`/`"query"`), lọc schema command/query và catalog `plugin.json` |
+| `photon_execute` | Chạy script **Rhai** nhiều bước trong sandbox cô lập (`max_operations = 50_000`, 0 I/O file/mạng) qua các binding IPC: `apps()`, `status(app)`, `capabilities(app)`, `diagnostics(app)`, `query(app, target)`, `dispatch(app, cmd, args)`, `dispatch_raw`, `dispatch_opts`, `ui_tree(app)`, `resize_window(app, w, h)`, `window_control(app, action)`, `debug(app, req)`, `sleep_ms(ms)` |
+| `photon_screenshot` | Chụp framebuffer GUI thực tế qua `DebugRequest::Screenshot` và trả khối `image/png` (base64) + metadata |
 
-Mọi tool **map 1-1** sang `IpcRequest`, không có đường thực thi thứ hai. `viewer_ui_tree` /
-`manager_ui_tree` trả cây `SemanticNode` (`id`, `role`, `label`, `bounds`, `enabled`, `selected`,
-`visible`, `value`) nên agent bấm theo semantic id (`btn-settings`, `qa-view-mode-group`,
-`tool-grp-paint`, …) thay vì toạ độ.
-
-Thêm tool mới: khai báo `McpToolDef` trong `*-cli`, ánh xạ sang subcommand sẵn có. Không thêm nhánh
-xử lý mới trong MCP — mọi logic phải nằm sau `IpcRequest`.
+Mọi lệnh thay đổi trạng thái vẫn đi qua `IpcRequest` với `ClientKind::Mcp` và ghi đầy đủ vào journal. Khi thêm app mới bằng `just new-app <name>`, template tự sinh `JsonSchema` + `AppQuery::Schema`, nên `photon-mcp` tự phát hiện và điều khiển được ngay mà không phải sửa hay biên dịch lại gateway.
 
 ### 5.4 Headless one-shot
 
@@ -473,12 +472,7 @@ cargo test --workspace
 | Trước phát hành / benchmark | `just check` + đủ script verify |
 | Người dùng yêu cầu | theo yêu cầu |
 
-> ⚠️ **`just check` đang đỏ ở `HEAD`** vì bước `cargo fmt --check` (nợ có sẵn, xem **T14** trong
-> [`docs/plans/technical-debt-and-remaining-work.md`](docs/plans/technical-debt-and-remaining-work.md)).
-> Muốn kiểm từng phần thì chạy lẻ `python3 scripts/check_deps.py`, `cargo clippy --workspace --all-targets -- -D warnings`,
-> `cargo test --workspace` — cả 3 đang **PASS**. Đừng "sửa" bằng cách chạy `cargo fmt --all` và trộn
-> 13 file reformat vào commit chức năng; hãy làm theo T14 thành một commit riêng.
-> Repo **không có** `rust-toolchain.toml`/`rustfmt.toml`, nên kết quả `fmt` phụ thuộc bản rustfmt của máy.
+`rust-toolchain.toml` (`1.100.0`) và `rustfmt.toml` đã được ghim tại root workspace nên `just check` **PASS 4/4** trên `HEAD` (`2543976`). Lưu ý các thay đổi đang nằm ở working tree (Editor `Crop`/`Brush`/`Eraser`/`Eyedropper`/`Image Size` + docs/plans) chưa chạy lại `just check`.
 
 ### 6.2 Script E2E
 
@@ -510,19 +504,20 @@ cố định kích thước quá nhỏ dưới `1024×680`, script tự chuyển
 | Windows 10/11 native GUI | ⏸ Tạm ngưng (T10/T11 — CI check 9 crate `*-{protocol,core,cli}`) |
 | macOS | ❌ Chưa hỗ trợ |
 
-### 6.4 Baseline hiện tại
+### 6.4 Baseline đã kiểm chứng (`HEAD` `2543976`)
 
 ```text
-just check                                        PASS (54 suites / 299 passed / 0 failed)
+just check                                        PASS (54 suites / 361 passed / 0 failed)
 python3 scripts/check_deps.py                     PASS
-verify_*.py (9 scripts trên bản dev)              9/9 PASS
+verify_phase9_editor.py (bản dev)                 PASS 3/3 (0 idle GPU uploads, 0 divergences)
+verify_*.py (đợt T1–T23 trước đó)                 9/9 PASS
 ```
 
 ---
 
 ## 7. Quy ước code
 
-### 7.1 13 Luật UI (`comp-egui-kit` — chi tiết trong [`AGENTS.md`](AGENTS.md) §4)
+### 7.1 16 Luật UI (`comp-egui-kit` — chi tiết trong [`AGENTS.md`](AGENTS.md) §4)
 
 1. `segmented_control` cho **2–3** tuỳ chọn ngang cấp; `ComboBox` khi **≥ 4** mục hoặc có `Custom…`.
 2. Settings là grid 2 cột (`DEFAULT_SETTINGS_WIDTH = 620.0 pt`); mọi ô value/toggle canh **một mép phải chung**; tab Settings đồng bộ cả Tab `Plugins`.
@@ -618,7 +613,7 @@ Kiểm chứng hàng ngày dùng bản **dev**; chỉ build `--release` khi phá
 |---|---|---|
 | `README.md` | người dùng | cài đặt, tính năng, phím tắt, khắc phục sự cố |
 | `README.dev.md` | dev, agent | tệp này — kiến trúc, wrapper, automation, kiểm chứng |
-| `AGENTS.md` | agent | luật phát triển, ranh giới crate, 9 luật UI |
+| `AGENTS.md` | agent | luật phát triển, ranh giới crate, 16 luật UI |
 | `docs/HANDOFF.md` | agent | trạng thái phiên, việc đang dở, quyết định |
 | `docs/ARCHITECTURE.md` | dev | kiến trúc 3 tầng chi tiết |
 | `docs/CLI.md` | dev, người dùng nâng cao | đặc tả CLI + MCP đầy đủ |

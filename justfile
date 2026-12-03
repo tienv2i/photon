@@ -27,6 +27,10 @@ build-headless app="viewer" *args:
 build-cli app="viewer" *args:
     python3 scripts/app.py build {{app}} --role cli {{args}}
 
+# Build unified L1 Code Mode MCP gateway (`photon-mcp`, 0% GUI/decoder/L3 deps)
+build-mcp *args:
+    cargo build -p fw-mcp --bin photon-mcp {{args}}
+
 # Run tests selectively for an app (or all)
 test app="all" *args:
     python3 scripts/app.py test {{app}} {{args}}

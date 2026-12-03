@@ -280,6 +280,38 @@ impl TiledSurface {
         self.content_revision += 1;
     }
 
+    /// Returns a mutable CoW pixel buffer for `coord`, allocating a zeroed tile if absent
+    /// and bumping its tile revision. Caller must call `expand_bounds_and_bump` or
+    /// `trim_transparent_tiles` after batch mutations.
+    pub(crate) fn get_or_create_tile_mut(&mut self, coord: TileCoord) -> &mut Vec<u8> {
+        let rev = self.alloc_tile_rev();
+        let entry = self
+            .tiles
+            .entry(coord)
+            .or_insert_with(|| TileEntry::new_zeroed(rev));
+        entry.revision = rev;
+        Arc::make_mut(&mut entry.data)
+    }
+
+    pub(crate) fn expand_bounds_and_bump(&mut self, rect: Option<[i32; 4]>) {
+        if let Some(r) = rect {
+            self.expand_pixel_bounds(r);
+        }
+        self.content_revision += 1;
+    }
+
+    pub(crate) fn trim_transparent_tiles(&mut self, coords: impl IntoIterator<Item = TileCoord>) {
+        for coord in coords {
+            if let Some(entry) = self.tiles.get(&coord)
+                && entry.is_all_transparent()
+            {
+                self.tiles.remove(&coord);
+            }
+        }
+        self.recompute_pixel_bounds();
+        self.content_revision += 1;
+    }
+
     /// Fills a layer-local rectangle with a solid straight RGBA8 color (CoW per touched tile).
     pub fn fill_rect(&mut self, x0: i32, y0: i32, width: u32, height: u32, rgba: [u8; 4]) {
         if width == 0 || height == 0 {
@@ -589,6 +621,54 @@ impl TiledMask {
         }
     }
 
+    /// Builds a sparse `TiledMask` from the R channel of a tightly-packed `width × height` RGBA8
+    /// buffer, leaving out-of-bounds pixels in partial edge tiles at `default_value` and skipping
+    /// tiles whose pixels all equal `default_value`.
+    pub fn from_rgba8_r_with_default(
+        width: u32,
+        height: u32,
+        default_value: u8,
+        rgba: &[u8],
+    ) -> Self {
+        let mut mask = Self::with_default(default_value);
+        let expected = (width as usize)
+            .saturating_mul(height as usize)
+            .saturating_mul(4);
+        if width == 0 || height == 0 || rgba.len() < expected {
+            return mask;
+        }
+        let tiles_x = width.div_ceil(CPU_TILE_SIZE);
+        let tiles_y = height.div_ceil(CPU_TILE_SIZE);
+        let side = CPU_TILE_SIZE as usize;
+        let w_usize = width as usize;
+
+        for ty in 0..tiles_y {
+            let py0 = ty * CPU_TILE_SIZE;
+            let copy_h = (height - py0).min(CPU_TILE_SIZE) as usize;
+            for tx in 0..tiles_x {
+                let px0 = tx * CPU_TILE_SIZE;
+                let copy_w = (width - px0).min(CPU_TILE_SIZE) as usize;
+                let mut buf = vec![default_value; CPU_TILE_MASK_BYTES];
+                let mut any_diff = false;
+                for row in 0..copy_h {
+                    let src_row_px = ((py0 as usize) + row) * w_usize + (px0 as usize);
+                    let dst_row = row * side;
+                    for col in 0..copy_w {
+                        let v = rgba[(src_row_px + col) * 4];
+                        if v != default_value {
+                            any_diff = true;
+                        }
+                        buf[dst_row + col] = v;
+                    }
+                }
+                if any_diff {
+                    mask.set_tile_bytes(TileCoord::new(tx as i32, ty as i32), buf);
+                }
+            }
+        }
+        mask
+    }
+
     /// Stores a full `256×256` tile buffer (dropped when every byte equals `default_value`).
     pub fn set_tile_bytes(&mut self, coord: TileCoord, bytes: Vec<u8>) {
         debug_assert_eq!(bytes.len(), CPU_TILE_MASK_BYTES);
@@ -605,6 +685,49 @@ impl TiledMask {
                 },
             );
         }
+        self.content_revision += 1;
+    }
+
+    /// Directly replaces or removes a mask tile entry (used by tile-delta Undo/Redo).
+    pub fn set_tile(&mut self, coord: TileCoord, entry: Option<MaskTileEntry>) {
+        match entry {
+            Some(e) if !e.is_all_equal(self.default_value) => {
+                self.tiles.insert(coord, e);
+            }
+            _ => {
+                self.tiles.remove(&coord);
+            }
+        }
+        self.content_revision += 1;
+    }
+
+    /// Returns a mutable CoW mask buffer for `coord`, allocating a default-filled tile if absent
+    /// and bumping its tile revision.
+    pub(crate) fn get_or_create_tile_mut(&mut self, coord: TileCoord) -> &mut Vec<u8> {
+        let rev = self.next_tile_rev;
+        self.next_tile_rev += 1;
+        let default_v = self.default_value;
+        let entry = self
+            .tiles
+            .entry(coord)
+            .or_insert_with(|| MaskTileEntry::new_filled(default_v, rev));
+        entry.revision = rev;
+        Arc::make_mut(&mut entry.data)
+    }
+
+    pub(crate) fn trim_default_tiles(&mut self, coords: impl IntoIterator<Item = TileCoord>) {
+        let default_v = self.default_value;
+        for coord in coords {
+            if let Some(entry) = self.tiles.get(&coord)
+                && entry.is_all_equal(default_v)
+            {
+                self.tiles.remove(&coord);
+            }
+        }
+        self.content_revision += 1;
+    }
+
+    pub(crate) fn bump_content_revision(&mut self) {
         self.content_revision += 1;
     }
 

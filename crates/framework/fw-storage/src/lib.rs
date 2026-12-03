@@ -18,7 +18,7 @@ pub use identity::{AppBranding, AppIdentity, DEFAULT_INSTANCE_ID, Profile, sanit
 pub use journal::{
     JOURNAL_SCHEMA_VERSION, Journal, JournalRecord, JournalStage, now_ms, sanitize_path,
 };
-pub use paths::{AppPaths, home_dir};
+pub use paths::{AppPaths, data_home, home_dir, runtime_home};
 pub use recent::{DEFAULT_MAX_RECENT_ITEMS, RecentItem, RecentItemsFile};
 pub use store::{
     backup_existing_file, load_json_or_recover, write_bytes_atomically, write_json_atomically,

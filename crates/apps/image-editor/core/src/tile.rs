@@ -79,6 +79,10 @@ pub struct TiledSurface {
     tiles: HashMap<TileCoord, TileEntry>,
     next_tile_rev: u64,
     content_revision: u64,
+    /// Tight non-transparent pixel bounding box `[min_x, min_y, max_x_excl, max_y_excl]` in
+    /// layer-local coordinates (maintained incrementally so `bounds_px()` is O(1) and never
+    /// over-reports up to +255 px to 256×256 tile boundaries).
+    pixel_bounds: Option<[i32; 4]>,
 }
 
 impl Default for TiledSurface {
@@ -93,6 +97,7 @@ impl TiledSurface {
             tiles: HashMap::new(),
             next_tile_rev: 1,
             content_revision: 1,
+            pixel_bounds: None,
         }
     }
 
@@ -111,6 +116,11 @@ impl TiledSurface {
         let src_stride = (width as usize) * 4;
         let tile_stride = (CPU_TILE_SIZE as usize) * 4;
 
+        let mut min_x = i32::MAX;
+        let mut min_y = i32::MAX;
+        let mut max_x = i32::MIN;
+        let mut max_y = i32::MIN;
+
         for ty in 0..tiles_y {
             let py0 = ty * CPU_TILE_SIZE;
             let copy_h = (height - py0).min(CPU_TILE_SIZE) as usize;
@@ -124,8 +134,18 @@ impl TiledSurface {
                     let dst_off = row * tile_stride;
                     let row_bytes = copy_w * 4;
                     let src_slice = &rgba[src_off..src_off + row_bytes];
-                    if !has_alpha && src_slice.as_chunks::<4>().0.iter().any(|p| p[3] != 0) {
+                    let chunks = src_slice.as_chunks::<4>().0;
+                    let first_nz = chunks.iter().position(|p| p[3] != 0);
+                    if let Some(first) = first_nz {
                         has_alpha = true;
+                        let last = chunks.iter().rposition(|p| p[3] != 0).unwrap_or(first);
+                        let gy = (py0 as i32) + (row as i32);
+                        let gx0 = (px0 as i32) + (first as i32);
+                        let gx1 = (px0 as i32) + (last as i32) + 1;
+                        min_x = min_x.min(gx0);
+                        min_y = min_y.min(gy);
+                        max_x = max_x.max(gx1);
+                        max_y = max_y.max(gy + 1);
                     }
                     buf[dst_off..dst_off + row_bytes].copy_from_slice(src_slice);
                 }
@@ -137,6 +157,9 @@ impl TiledSurface {
                     );
                 }
             }
+        }
+        if min_x < max_x && min_y < max_y {
+            surf.pixel_bounds = Some([min_x, min_y, max_x, max_y]);
         }
         surf.content_revision += 1;
         surf
@@ -212,6 +235,15 @@ impl TiledSurface {
         if rgba[3] == 0 && entry.is_all_transparent() {
             self.tiles.remove(&coord);
         }
+        let px = lx.clamp(i64::from(i32::MIN), i64::from(i32::MAX - 1)) as i32;
+        let py = ly.clamp(i64::from(i32::MIN), i64::from(i32::MAX - 1)) as i32;
+        if rgba[3] != 0 {
+            self.expand_pixel_bounds([px, py, px.saturating_add(1), py.saturating_add(1)]);
+        } else if let Some([bx0, by0, bx1, by1]) = self.pixel_bounds
+            && (px == bx0 || px + 1 == bx1 || py == by0 || py + 1 == by1)
+        {
+            self.recompute_pixel_bounds();
+        }
         self.content_revision += 1;
     }
 
@@ -225,6 +257,7 @@ impl TiledSurface {
                 self.tiles.remove(&coord);
             }
         }
+        self.recompute_pixel_bounds();
         self.content_revision += 1;
     }
 
@@ -272,32 +305,96 @@ impl TiledSurface {
                 }
             }
         }
+        if rgba[3] != 0 {
+            let rx1 = x0.saturating_add(width.min(i32::MAX as u32) as i32);
+            let ry1 = y0.saturating_add(height.min(i32::MAX as u32) as i32);
+            self.expand_pixel_bounds([x0, y0, rx1, ry1]);
+        } else {
+            self.recompute_pixel_bounds();
+        }
         self.content_revision += 1;
     }
 
-    /// Tile-aligned local bounding box `[min_x, min_y, max_x_excl, max_y_excl]`, or `None` if empty.
-    pub fn bounds_px(&self) -> Option<[i32; 4]> {
-        let mut iter = self.tiles.keys();
-        let first = *iter.next()?;
-        let mut min_tx = first.tx;
-        let mut min_ty = first.ty;
-        let mut max_tx = first.tx;
-        let mut max_ty = first.ty;
-        for c in iter {
+    fn expand_pixel_bounds(&mut self, rect: [i32; 4]) {
+        self.pixel_bounds = match self.pixel_bounds {
+            Some([ax0, ay0, ax1, ay1]) => Some([
+                ax0.min(rect[0]),
+                ay0.min(rect[1]),
+                ax1.max(rect[2]),
+                ay1.max(rect[3]),
+            ]),
+            None => Some(rect),
+        };
+    }
+
+    /// Recomputes tight pixel bounds by scanning ONLY the outermost perimeter tiles
+    /// (`min_tx`, `max_tx`, `min_ty`, `max_ty`) — never touching interior tiles.
+    fn recompute_pixel_bounds(&mut self) {
+        if self.tiles.is_empty() {
+            self.pixel_bounds = None;
+            return;
+        }
+        let mut min_tx = i32::MAX;
+        let mut max_tx = i32::MIN;
+        let mut min_ty = i32::MAX;
+        let mut max_ty = i32::MIN;
+        for c in self.tiles.keys() {
             min_tx = min_tx.min(c.tx);
-            min_ty = min_ty.min(c.ty);
             max_tx = max_tx.max(c.tx);
+            min_ty = min_ty.min(c.ty);
             max_ty = max_ty.max(c.ty);
         }
-        let min_x = min_tx.saturating_mul(CPU_TILE_SIZE as i32);
-        let min_y = min_ty.saturating_mul(CPU_TILE_SIZE as i32);
-        let max_x = max_tx
-            .saturating_add(1)
-            .saturating_mul(CPU_TILE_SIZE as i32);
-        let max_y = max_ty
-            .saturating_add(1)
-            .saturating_mul(CPU_TILE_SIZE as i32);
-        Some([min_x, min_y, max_x, max_y])
+
+        let side = CPU_TILE_SIZE as usize;
+        let mut min_x = i32::MAX;
+        let mut max_x = i32::MIN;
+        let mut min_y = i32::MAX;
+        let mut max_y = i32::MIN;
+
+        for (&coord, entry) in &self.tiles {
+            let on_left = coord.tx == min_tx;
+            let on_right = coord.tx == max_tx;
+            let on_top = coord.ty == min_ty;
+            let on_bottom = coord.ty == max_ty;
+            if !(on_left || on_right || on_top || on_bottom) {
+                continue;
+            }
+            let tx0 = coord.tx.saturating_mul(CPU_TILE_SIZE as i32);
+            let ty0 = coord.ty.saturating_mul(CPU_TILE_SIZE as i32);
+            let data = entry.data.as_slice();
+            for row in 0..side {
+                let row_slice = &data[row * side * 4..(row + 1) * side * 4];
+                let chunks = row_slice.as_chunks::<4>().0;
+                if let Some(first) = chunks.iter().position(|p| p[3] != 0) {
+                    let gy = ty0.saturating_add(row as i32);
+                    if on_top {
+                        min_y = min_y.min(gy);
+                    }
+                    if on_bottom {
+                        max_y = max_y.max(gy.saturating_add(1));
+                    }
+                    if on_left {
+                        min_x = min_x.min(tx0.saturating_add(first as i32));
+                    }
+                    if on_right {
+                        let last = chunks.iter().rposition(|p| p[3] != 0).unwrap_or(first);
+                        max_x = max_x.max(tx0.saturating_add((last as i32) + 1));
+                    }
+                }
+            }
+        }
+
+        if min_x < max_x && min_y < max_y {
+            self.pixel_bounds = Some([min_x, min_y, max_x, max_y]);
+        } else {
+            self.pixel_bounds = None;
+        }
+    }
+
+    /// Tight non-transparent local pixel bounding box `[min_x, min_y, max_x_excl, max_y_excl]`,
+    /// or `None` if empty.
+    pub fn bounds_px(&self) -> Option<[i32; 4]> {
+        self.pixel_bounds
     }
 
     /// Canvas-space bounding box `[min_x, min_y, max_x_excl, max_y_excl]` after applying `(offset_x, offset_y)`.

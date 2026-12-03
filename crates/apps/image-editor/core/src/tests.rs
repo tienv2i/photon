@@ -2529,3 +2529,22 @@ fn cooperative_cancellation_aborts_compositing_immediately() {
     );
     assert_eq!(cache.stats().tiles_computed, 0);
 }
+
+#[test]
+fn tight_pixel_bounds_do_not_overhang_to_256px_tile_edges() {
+    // Non-multiple-of-256 image: 1000×700 should report [0, 0, 1000, 700], NOT [0, 0, 1024, 768]
+    let rgba = vec![255u8; 1000 * 700 * 4];
+    let mut surf = TiledSurface::from_rgba8(1000, 700, &rgba);
+    assert_eq!(surf.bounds_px(), Some([0, 0, 1000, 700]));
+
+    // Erasing the bottom-right strip shrinks bounds accurately
+    surf.fill_rect(900, 0, 100, 700, [0, 0, 0, 0]);
+    assert_eq!(surf.bounds_px(), Some([0, 0, 900, 700]));
+
+    // Single pixel at negative coordinate
+    let mut small = TiledSurface::new();
+    small.set_pixel(-13, 42, [10, 20, 30, 255]);
+    assert_eq!(small.bounds_px(), Some([-13, 42, -12, 43]));
+    small.set_pixel(-13, 42, [0, 0, 0, 0]);
+    assert_eq!(small.bounds_px(), None);
+}

@@ -3681,6 +3681,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn fixture_plugin_dirs() -> String {
         format!(
             "{}/../../../../scripts/fixtures/plugins",
@@ -3691,6 +3692,7 @@ mod tests {
     /// Runs `f` with `PHOTON_PLUGIN_DIRS` pointing at the deterministic fixture plugin.
     ///
     /// Env vars are process-global, so plugin-discovery tests in this crate are serialized.
+    #[cfg(unix)]
     fn with_fixture_plugin_dirs<T>(f: impl FnOnce() -> T) -> T {
         let _guard = plugin_host::PLUGIN_DIRS_ENV_LOCK
             .lock()
@@ -3812,6 +3814,7 @@ mod tests {
         assert!(after_reset.edits.ops.is_empty());
     }
 
+    #[cfg(unix)]
     #[test]
     fn changing_invalidating_plugin_param_cancels_the_in_flight_job() {
         use std::collections::BTreeMap;
@@ -4064,6 +4067,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
+    #[cfg(unix)]
     #[test]
     fn headless_plugin_action_mirrors_gui_state_and_reports_checksum() {
         let tmp = std::env::temp_dir().join(format!(
@@ -4159,6 +4163,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
+    #[cfg(unix)]
     #[test]
     fn multi_region_entries_support_select_visibility_retry_and_remove() {
         let tmp = std::env::temp_dir().join(format!(

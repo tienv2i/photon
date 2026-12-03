@@ -1252,6 +1252,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn run_to_end(host: &mut PluginHost, limit: Duration) -> Vec<PluginTick> {
         let start = Instant::now();
         let mut ticks = Vec::new();
@@ -1315,6 +1316,7 @@ mod tests {
         assert!(catalog.rejected.is_empty(), "{:?}", catalog.rejected);
     }
 
+    #[cfg(unix)]
     #[test]
     fn action_job_runs_fixture_end_to_end() {
         let _guard = PLUGIN_DIRS_ENV_LOCK
@@ -1362,6 +1364,7 @@ mod tests {
         assert!(!job.is_empty());
     }
 
+    #[cfg(unix)]
     #[test]
     fn cancel_before_start_and_after_start() {
         let _guard = PLUGIN_DIRS_ENV_LOCK

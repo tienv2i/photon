@@ -4,7 +4,7 @@
 - **Mô hình repo**: monorepo 3 tầng trong **một** workspace — L1 `crates/framework/fw-*` (8 crate),
   L2 `crates/components/comp-*` (5 crate), L3 `crates/apps/image-{viewer,manager,editor}` (18 crate).
   L1/L2 nối bằng `path` dependency; việc tách sang repo `photon-framework` **chưa thực hiện**.
-- **Nguồn sự thật cho số liệu**: `just check` **PASS (4/4 cổng)** — `check_deps.py` PASS, `cargo fmt --all -- --check` PASS (`rust-toolchain.toml` `1.100.0` + `rustfmt.toml`), `cargo clippy --workspace --all-targets -- -D warnings` 0 cảnh báo, `cargo test --workspace` → **54 suites, 316 passed / 0 failed**; `verify_phase9_editor.py` PASS trên bản `dev` (`2026-12-03`, `0` idle GPU uploads, `0` pan/zoom recomposites, `0` journal divergences).
+- **Nguồn sự thật cho số liệu**: `just check` **PASS (4/4 cổng)** — `check_deps.py` PASS, `cargo fmt --all -- --check` PASS (`rust-toolchain.toml` `1.100.0` + `rustfmt.toml`), `cargo clippy --workspace --all-targets -- -D warnings` 0 cảnh báo, `cargo test --workspace` → **54 suites, 361 passed / 0 failed**; `verify_phase9_editor.py` PASS trên bản `dev` (`2026-12-03`, `0` idle GPU uploads, `0` pan/zoom recomposites, `0` journal divergences).
 
 ---
 
@@ -48,18 +48,19 @@
 
 | Hạng mục | Trạng thái |
 |---|---|
-| Phase 9A–9E: đa tài liệu dạng tab | ✅ Verified |
+| Phase 9A–9E: đa tài liệu dạng tab (Rename Tab/File, Tab & Empty-Strip context menu, Close Others / Close to Right / Close All, Copy Path) | ✅ Verified |
 | `256×256` sparse CoW `TiledSurface` / `TiledMask`; layer trống trên 16K×16K = **0 tile** | ✅ Verified |
 | 7 chế độ hoà trộn W3C Straight-RGBA8 | ✅ Verified (pixel-exact) |
-| Mask liên kết / ngắt liên kết, clipping chain | ✅ Verified |
+| Masked Layer chuẩn Photoshop (Reveal/Hide All & Selection, Focus `Pixels`/`Mask`, Link/Unlink, Apply, Invert, Transfer CoW, Solo/Rubylith, Clipping chain, `Ctrl+Click` Layer/Mask thumb) | ✅ Verified (2026-12-03) |
+| Menu chuột phải 3 ngữ cảnh trên Layers Panel (`Layer` + plugin, `Mask`, `Background`), Top Bar `Layer > New ▸ / Layer Mask ▸ / Arrange ▸`, `New Layer…` (`Ctrl+Shift+N`), `F2` Rename Layer | ✅ Verified (2026-12-03) |
 | Undo/Redo `TilePixelDelta` + `gesture_id` | ✅ Verified |
 | `CompositorWorker` + `CpuCompositeCache` + `TileMipCache` (`pyramid.rs`) + 3-Tier Projection Cache + `stale`-until-ready GPU tiles 512×512, `rayon` parallel, `0` idle upload | ✅ Verified (P1+P2+P3 — 2026-12-03) |
 | `.ora` round-trip đầy đủ, `.psd` layer-stack import | ✅ Verified |
 | Save / Save As / Export an toàn (`.tmp` + `.bak`, chặn silent flatten & ghi đè nguồn) | ✅ Verified |
-| Clipboard: Copy Layer / Copy Merged / Cut / Paste + context menu + `Paste Options` | ✅ Verified |
+| Clipboard: Copy Layer / Copy Merged / Cut / Paste / Paste in Place / Paste Into + context menu + `Paste Options` | ✅ Verified |
 | Panel nhiều tab (`Layers` / `History` / `<Tool> Options`), Seamless IDE Dock | ✅ Verified |
-| Tool hoạt động: **`Move` · `Hand` · `Zoom`** | ✅ Verified |
-| Tool `SelectRect` / `Crop` / `Brush` / `Eraser` / `Gradient` / `Eyedropper` / `Text` / `Shape` | ⏸ Tạm ngưng theo yêu cầu (2026-12-01, `T7` — disabled kèm tooltip "Post-Phase 9") |
+| Tool hoạt động: **`Move` · `Hand` · `Zoom` · `SelectRect/Ellipse/Lasso/Poly/Magnetic/MagicWand`** | ✅ Verified |
+| Tool `Crop` / `Brush` / `Eraser` / `Gradient` / `Eyedropper` / `Text` / `Shape` | ⏸ Tạm ngưng theo yêu cầu (2026-12-01, `T7` — disabled kèm tooltip "Post-Phase 9") |
 
 ---
 
@@ -93,7 +94,7 @@
 5. **Định dạng nén khối vượt `ram_budget_mib`** (WebP/AVIF/JXL/EXR) trả lỗi có cấu trúc
    `RamBudgetExceeded` thay vì âm thầm downscale.
 6. **Color & Light** nay đồng bộ với Export/Print và lưu nguyên tử qua `Apply` (`save_edited_in_place` + `.bak`).
-7. **Editor** giữ 3 tool hoạt động (`Move` / `Hand` / `Zoom`); mở rộng tool (`T7`) và OCR Phase K–N (`T6`) đang tạm ngưng theo yêu cầu `2026-12-01`.
+7. **Editor** có `Move` / `Hand` / `Zoom` và bộ công cụ vùng chọn (`Marquee`, `Lasso`, `Magic Wand`) hoạt động đầy đủ; nhóm tool vẽ (`T7`) và OCR Phase K–N (`T6`) đang tạm ngưng theo yêu cầu `2026-12-01`.
 8. **Thao tác OS/WM/CUPS thật** (Save-As dialog, máy in CUPS thật, resize thủ công dưới `min_inner_size`, đổi theme OS) vẫn giữ nhãn `[manual]`.
 
 ---

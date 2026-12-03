@@ -206,3 +206,11 @@ Lưu trữ chi tiết các giai đoạn trước của dự án.
 
 ---
 
+
+## Phase 10.4 — Viewer Sidebar/SnapFit, Companion Apps, Grouped Quick Actions & Editor Clipboard (`0.1.7-dev`)
+
+- **Mục tiêu**: Đồng bộ màu docked sidebar Viewer với background viewport, sửa công thức startup `AutoFit` tôn trọng `min_width_pt`/`min_height_pt`, bổ sung nút `Edit` + nhóm `QuickGroup`/`ActionGroup`/`NavGroup` cho Viewer, cấu hình Companion Applications xuyên suốt 3 app, và cơ chế Clipboard + menu chuột phải canvas + `Paste Options` cho Editor.
+- **Kết quả chính**: Viewer `SidebarDockStyle::CardTransparent`, `CompanionAppMode`/`CompanionAppSpec` trên cả 3 app, Editor `SharedClipboardSlot` + canvas context menu + `Paste Options`.
+- **Kiểm chứng**: `[auto]` — `just check` & `cargo check --locked --workspace --all-targets` PASS.
+
+---

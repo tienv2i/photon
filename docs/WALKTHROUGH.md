@@ -11,6 +11,22 @@ bằng `python3 scripts/archive_walkthrough.py` (ngưỡng mặc định `220` d
 
 - Lịch sử các phase trước đã được lưu trữ tại: [docs/archive/walkthrough-archive.md](archive/walkthrough-archive.md)
 
+## Phase 10.6 — Editor Masked Layer chuẩn Photoshop, Layer/Tab Context Menus & Rename Tab/File/Layer (`0.1.7-dev`)
+
+- **Ngày**: 2026-12-03 · **Nhánh**: `main`
+- **Mục tiêu**: Hoàn thiện cơ chế Masked Layer chuẩn Photoshop (focus `Pixels`/`Mask`, `Reveal/Hide All & Selection`, `Link/Unlink`, `Apply`, `Invert`, `Transfer` 0-byte CoW, `Solo`/`Rubylith`), menu chuột phải 3 ngữ cảnh trên Layers Panel + Tab Bar context menu + đổi tên Tab/File/Layer (`F2`).
+- **Kết quả chính**:
+  1. **Protocol & Core (`editor-protocol`, `editor-core`, `editor-host`)**: Thêm `LayerMaskMode`, `LayerEditTarget`, `AddLayerWithOptions`, `AddLayerMask { mode }`, `ApplyLayerMask` (CoW `TilePixelDelta` + gỡ mask 1 bước Undo), `InvertLayerMask`, `SetLayerMaskLinked`, `MoveLayerMask` (gesture coalescing), `SetLayerEditTarget`, `LoadSelectionFromMask`, `TransferLayerMask`, `SoloLayerVisibility`, `RenameDocument`, `RenameDocumentFile`; `FillSelection`/`ClearSelectionPixels` hỗ trợ target `Mask`; `TiledMask::render_thumbnail` (`48×48` lazy) và `sample_canvas_preview_rgba` (Solo/Rubylith); chặn clip layer đáy (`cannot_clip_bottom_layer`).
+  2. **CLI (`editor-cli`)**: Nối đủ 12 lệnh mới vào `photon-image-editorctl` và tự động hỗ trợ qua MCP `editor_dispatch`.
+  3. **GUI (`editor-gui`)**:
+     - Layers Panel chuẩn `[Eye] [Layer Thumb] [Link] [Mask Thumb] [Name] [Lock]`, viền focus `Pixels`/`Mask`, dấu `X` đỏ khi disable mask, thụt lề `↳` + gạch chân clip-base, `Shift+Click` chọn dải, `Alt+Click` mắt Solo / seam clipping / mask Solo, `Ctrl+Click` Layer/Mask thumb nạp selection, kéo-thả mask (`Alt+Drag` copy), nút `Add Mask` không xóa nhầm mask; sửa lỗi `.interact(Sense::click())` đè click widget con trong dòng Layer/Background.
+     - Menu chuột phải 3 ngữ cảnh (`Layer` + `PluginContextTarget::EditorLayer`, `Mask`, `Background`), Top Bar `Layer > New ▸` / `Layer Mask ▸` / `Arrange ▸`, modal `New Layer…` (`Ctrl+Shift+N`), phím tắt `Ctrl+Shift+Alt+N`, `Ctrl+I` (đảo mask), `\` (Rubylith), `F2` (Rename Layer, auto-focus).
+     - Tab Bar context menu (trên toàn bộ tab + vùng trống tab bar): `Rename Tab…` (double-click), `Rename File…`, `Copy Path`, `Close`, `Close Others`, `Close to the Right`, `Close All`, đồng bộ lên `File` menu.
+     - Canvas hiển thị cached Mask Solo / Rubylith (`0` idle GPU uploads) và Move Tool di chuyển riêng mask khi Unlinked + focus Mask.
+- **Kiểm chứng**: `[auto]` — `just check` **PASS 4/4** (**54 suites / 361 passed / 0 failed**), `just build editor --with-headless` + `python3 scripts/verify_phase9_editor.py` **PASS 3/3** (`sparse_16k_empty_bytes = 0`, `journal_divergences = 0`, `idle_gpu_uploads = 0`, `pan_zoom_recomposite_delta = 0`, `open_4k_ms = 33.5 ms`).
+
+---
+
 ## Phase 10.5 — Chuẩn hoá tài liệu & Baseline `0.1.7-dev` trên `main` (`0.1.7-dev`)
 
 - **Ngày**: 2026-12-01 · **Nhánh**: `main` @ `9603a72`
@@ -63,35 +79,3 @@ bằng `python3 scripts/archive_walkthrough.py` (ngưỡng mặc định `220` d
 - **Kiểm chứng**: `[auto]` — bảng số liệu ở mục 2 lấy từ binary `dev` build tại `9603a72`; test count
   từ `cargo test --workspace`; `check_deps.py` + `clippy -D warnings` + `test` đều PASS sau khi sửa.
   Kiểm chứng giao diện bằng mắt: `[manual]` (chính sách phiên 2026-11-30 — agent không tự kiểm GUI).
-
----
-
-## Phase 10.4 — Viewer Sidebar/SnapFit, Companion Apps, Grouped Quick Actions & Editor Clipboard (`0.1.7-dev`)
-
-- **Mục tiêu**: Đồng bộ màu docked sidebar Viewer với background viewport, sửa công thức startup `AutoFit`
-  tôn trọng `min_width_pt`/`min_height_pt`, bổ sung nút `Edit` + nhóm `QuickGroup`/`ActionGroup`/`NavGroup`
-  cho Viewer, cấu hình Companion Applications xuyên suốt 3 app, và cơ chế Clipboard + menu chuột phải
-  canvas + `Paste Options` cho Editor.
-- **Kết quả chính**:
-  - **Viewer Sidebar & Startup AutoFit**: Viewer right sidebar dùng `SidebarDockStyle::CardTransparent`
-    trùng pixel với `bg_app` Dark (`#101214`) / Light (`#e4e7ec`); `compute_startup_window_fit_for_screen`
-    bỏ sàn cứng `680/480` để tôn trọng `config.window.min_width_pt × min_height_pt` (mặc định `460×360 pt`,
-    min `380×300 pt`) và tính đúng chrome sidebar/filmstrip (`0 pt` khi overlay).
-  - **Viewer Quick Actions & 3-App Companion Settings**: Thêm `CompanionAppMode`/`CompanionAppSpec`
-    (`fw-protocol`) + `launch_companion_app`, `setting_companion_app_row` (gắn `ui.push_id(id_salt, …)`
-    tránh trùng widget ID), `PickExecutable`, `Icon::Edit`, `ClipboardService::read_rgba_image`
-    (`comp-egui-kit`). Viewer thêm `Edit`, `ZoomGroup`, `ActionGroup`, `NavGroup` độc lập với từng nút lẻ;
-    Manager/Viewer/Editor đều có phần **Companion Applications** (`Photon` / `System` / `Custom + Browse…`)
-    và action liên ứng dụng (`Edit Image`, `Open in Image Viewer`, `Reveal in File Manager`).
-  - **Editor Clipboard, Canvas Context Menu & `Paste Options`**: Thêm `SharedClipboardSlot`
-    (`CopyLayer` `Ctrl+C`, `CopyMerged` `Ctrl+Shift+C`, `CutLayer` `Ctrl+X`, `PasteClipboardLayer`
-    `Ctrl+V`), sửa `TiledSurface::to_bounded_rgba8` cắt sát pixel `alpha != 0`, thêm popup menu chuột
-    phải trên `canvas_stage`, và thẻ `Paste Options` (`Center`, `Origin (0, 0)`, `At Cursor`, `Move Tool`,
-    `New Doc from Paste`) tự bật trong tab `Tool Options` sau khi dán.
-- **Kiểm chứng**: `[auto]` — `just check` (`check_deps.py` + `clippy -D warnings` + test lúc đó: **55**
-  workspace test) và `cargo check --locked --workspace --all-targets` PASS; `[manual]` — build + smoke GUI
-  sống cả 3 app (toolbar Viewer rộng/hẹp, menu File/Edit Editor, các tab Settings sạch cảnh báo trùng
-  widget ID).
-
-> **Ghi chú lịch sử**: bản ghi gốc của Phase 10.3 và 10.4 có nêu `Cargo.lock` khóa tới
-> `photon-framework#<sha>`. Đó là đúng ở thời điểm đó; hiện L1/L2 đã nằm trong repo này (xem Phase 10.5).

@@ -26,7 +26,7 @@ use comp_open::{
 };
 use editor_protocol::{
     DocumentId, EditorCommand, EditorConfig, EditorDiagnostics, EditorEvent, EditorQuery,
-    EditorState, Guide, LayerId, protocol_schemas,
+    EditorState, Guide, LayerEditTarget, LayerId, LayerMaskMode, protocol_schemas,
 };
 use fw_protocol::{CommandResponse, CommandStatus, Envelope, ProtocolError};
 use fw_runtime::{AppCore, RuntimeContext};
@@ -47,7 +47,8 @@ pub use compositor::{
 pub use document::{
     CachedLayerThumb, DirtyTileTracker, DocumentRenderSnapshot, EditorDocument,
     EditorDocumentStore, LAYER_THUMB_SIZE_PX, Layer, LayerContent, LayerMetadata,
-    SharedDocumentStore, StoreRamMetrics, fetch_layer_thumbnail, new_shared_document_store,
+    SharedDocumentStore, StoreRamMetrics, fetch_layer_mask_preview, fetch_layer_mask_thumbnail,
+    fetch_layer_thumbnail, new_shared_document_store,
 };
 pub use history::{DocumentHistory, HistoryOp, HistoryRecord};
 pub use pyramid::{TileMipCache, composite_layers_range_lod_onto, composite_rect_layers_lod};
@@ -801,6 +802,119 @@ impl EditorCore {
                 self.state.active_doc_id = Some(doc_id);
                 self.ok_response(&env)
             }
+            EditorCommand::RenameDocument { doc_id, title } => {
+                let Some(target_id) = doc_id.or(self.state.active_doc_id) else {
+                    return self.err_response(&env, "no_document", "no active document");
+                };
+                let trimmed = title.trim();
+                if trimmed.is_empty() {
+                    return self.err_response(
+                        &env,
+                        "invalid_name",
+                        "document title cannot be empty",
+                    );
+                }
+                let res = self.doc_store.write().map_or_else(
+                    |_| Err(("store_lock_failed", "document store poisoned".to_owned())),
+                    |mut store| {
+                        let Some(doc) = store.get_mut(target_id) else {
+                            return Err((
+                                "document_not_found",
+                                format!("document {} not found", target_id.0),
+                            ));
+                        };
+                        if doc.title != trimmed {
+                            doc.title = trimmed.to_owned();
+                            doc.doc_revision += 1;
+                        }
+                        Ok(())
+                    },
+                );
+                match res {
+                    Ok(()) => self.ok_response(&env),
+                    Err((c, m)) => self.err_response(&env, c, m),
+                }
+            }
+            EditorCommand::RenameDocumentFile {
+                doc_id,
+                new_file_name,
+            } => {
+                let Some(target_id) = doc_id.or(self.state.active_doc_id) else {
+                    return self.err_response(&env, "no_document", "no active document");
+                };
+                let trimmed = new_file_name.trim();
+                if trimmed.is_empty()
+                    || trimmed == "."
+                    || trimmed == ".."
+                    || trimmed.contains('/')
+                    || trimmed.contains('\\')
+                {
+                    return self.err_response(
+                        &env,
+                        "invalid_file_name",
+                        "file name must be a valid single filename without path separators",
+                    );
+                }
+                let res = self.doc_store.write().map_or_else(
+                    |_| Err(("store_lock_failed", "document store poisoned".to_owned())),
+                    |mut store| {
+                        let Some(doc) = store.get_mut(target_id) else {
+                            return Err((
+                                "document_not_found",
+                                format!("document {} not found", target_id.0),
+                            ));
+                        };
+                        let old_path = doc
+                            .save_path
+                            .clone()
+                            .or_else(|| doc.source_path.clone())
+                            .ok_or_else(|| {
+                                (
+                                    "no_file_path",
+                                    "document has not been saved to disk yet".to_owned(),
+                                )
+                            })?;
+                        if !old_path.exists() {
+                            return Err((
+                                "file_not_found",
+                                format!("source file '{}' does not exist", old_path.display()),
+                            ));
+                        }
+                        let parent = old_path.parent().ok_or_else(|| {
+                            (
+                                "invalid_path",
+                                "cannot determine parent directory".to_owned(),
+                            )
+                        })?;
+                        let new_path = parent.join(trimmed);
+                        if new_path == old_path {
+                            return Ok(());
+                        }
+                        if new_path.exists() {
+                            return Err((
+                                "file_exists",
+                                format!("a file named '{trimmed}' already exists"),
+                            ));
+                        }
+                        std::fs::rename(&old_path, &new_path).map_err(|e| {
+                            ("rename_failed", format!("failed to rename file: {e}"))
+                        })?;
+                        if doc.save_path.as_ref() == Some(&old_path) {
+                            doc.save_path = Some(new_path.clone());
+                        }
+                        if doc.source_path.as_ref() == Some(&old_path) {
+                            doc.source_path = Some(new_path.clone());
+                        }
+                        doc.title = trimmed.to_owned();
+                        doc.doc_revision += 1;
+                        Ok(())
+                    },
+                );
+                match res {
+                    Ok(()) => self.ok_response(&env),
+                    Err((c, m)) => self.err_response(&env, c, m),
+                }
+            }
             EditorCommand::OpenFile { path } => {
                 let loaded = match self.load_layers_from_path(&path) {
                     Ok(v) => v,
@@ -1296,6 +1410,53 @@ impl EditorCore {
                     Err((c, m)) => self.err_response(&env, c, m),
                 }
             }
+            EditorCommand::AddLayerWithOptions {
+                name,
+                blend_mode,
+                opacity,
+                clipped_to_below,
+            } => {
+                let new_id = self.alloc_layer_id();
+                let res = self.with_active_doc_mut(|doc| {
+                    let next_idx = doc.layers.len() + 1;
+                    let layer_name = name
+                        .map(|n| n.trim().to_owned())
+                        .filter(|n| !n.is_empty())
+                        .unwrap_or_else(|| format!("Layer {next_idx}"));
+                    let insert_idx = doc
+                        .active_layer_id
+                        .and_then(|aid| doc.layers.iter().position(|l| l.meta.id == aid))
+                        .map(|pos| pos + 1)
+                        .unwrap_or(doc.layers.len());
+                    let mut layer = Layer::new_empty_raster(new_id, layer_name.clone());
+                    layer.meta.blend_mode = blend_mode;
+                    layer.meta.opacity = opacity.clamp(0.0, 1.0);
+                    layer.meta.clipped_to_below = if insert_idx == 0 {
+                        false
+                    } else {
+                        clipped_to_below
+                    };
+                    let prev_active = doc.active_layer_id;
+                    let prev_selected = doc.selected_layer_ids.clone();
+                    let op = HistoryOp::AddLayer {
+                        index: insert_idx,
+                        layer,
+                        prev_active,
+                        prev_selected,
+                    };
+                    doc.apply_history_op(&op, true);
+                    doc.push_history(HistoryRecord::new(
+                        format!("Add Layer '{layer_name}'"),
+                        op,
+                        None,
+                    ));
+                    Ok(())
+                });
+                match res {
+                    Ok(()) => self.ok_response(&env),
+                    Err((c, m)) => self.err_response(&env, c, m),
+                }
+            }
             EditorCommand::DeleteLayer { layer_id } => {
                 let res = self.with_active_doc_mut(|doc| {
                     if doc.layers.len() <= 1 {
@@ -1450,6 +1611,15 @@ impl EditorCore {
                         .or_else(|| doc.selected_layer_ids.last().copied());
                     if doc.active_layer_id != prev_active {
                         doc.floating_move = None;
+                        doc.active_edit_target = LayerEditTarget::Pixels;
+                    } else {
+                        let active_has_mask = doc
+                            .active_layer_id
+                            .and_then(|aid| doc.layers.iter().find(|l| l.meta.id == aid))
+                            .is_some_and(|l| l.mask.is_some());
+                        if !active_has_mask {
+                            doc.active_edit_target = LayerEditTarget::Pixels;
+                        }
                     }
                     Ok(())
                 });
@@ -1629,7 +1799,7 @@ impl EditorCore {
                     Err((c, m)) => self.err_response(&env, c, m),
                 }
             }
-            EditorCommand::AddLayerMask { layer_id } => {
+            EditorCommand::AddLayerMask { layer_id, mode } => {
                 let res = self.with_active_doc_mut(|doc| {
                     let Some(layer) = doc.layers.iter().find(|l| l.meta.id == layer_id) else {
                         return Err(("layer_not_found", "layer not found".to_owned()));
@@ -1637,11 +1807,38 @@ impl EditorCore {
                     if layer.mask.is_some() {
                         return Ok(());
                     }
+                    let new_mask = match mode {
+                        LayerMaskMode::RevealAll => TiledMask::reveal_all(),
+                        LayerMaskMode::HideAll => TiledMask::hide_all(),
+                        LayerMaskMode::RevealSelection => {
+                            let Some(sel) = doc.selection.as_ref() else {
+                                return Err((
+                                    "no_selection",
+                                    "there is no active selection".to_owned(),
+                                ));
+                            };
+                            sel.to_layer_mask(layer.meta.mask_offset_x, layer.meta.mask_offset_y)
+                        }
+                        LayerMaskMode::HideSelection => {
+                            let Some(sel) = doc.selection.as_ref() else {
+                                return Err((
+                                    "no_selection",
+                                    "there is no active selection".to_owned(),
+                                ));
+                            };
+                            sel.to_inverted_layer_mask(
+                                layer.meta.mask_offset_x,
+                                layer.meta.mask_offset_y,
+                                doc.canvas_width,
+                                doc.canvas_height,
+                            )
+                        }
+                    };
                     let label = format!("Add Mask '{}'", layer.meta.name);
                     let op = HistoryOp::SetLayerMask {
                         layer_id,
                         old_mask: None,
-                        new_mask: Some(TiledMask::reveal_all()),
+                        new_mask: Some(new_mask),
                         old_enabled: layer.meta.mask_enabled,
                         new_enabled: true,
                     };
@@ -1679,6 +1876,127 @@ impl EditorCore {
                     Err((c, m)) => self.err_response(&env, c, m),
                 }
             }
+            EditorCommand::ApplyLayerMask { layer_id } => {
+                let res = self.with_active_doc_mut(|doc| {
+                    let Some(layer) = doc.layers.iter().find(|l| l.meta.id == layer_id) else {
+                        return Err(("layer_not_found", "layer not found".to_owned()));
+                    };
+                    if layer.meta.locked {
+                        return Err((
+                            "layer_locked",
+                            "cannot apply mask on a locked layer".to_owned(),
+                        ));
+                    }
+                    let Some(surf) = layer.raster_surface() else {
+                        return Err(("unsupported_layer_kind", "not a raster layer".to_owned()));
+                    };
+                    let Some(mask) = layer.mask.as_ref() else {
+                        return Err((
+                            "no_layer_mask",
+                            format!("layer '{}' has no mask", layer.meta.name),
+                        ));
+                    };
+                    let ox = i64::from(layer.meta.offset_x);
+                    let oy = i64::from(layer.meta.offset_y);
+                    let mox = i64::from(layer.meta.mask_offset_x);
+                    let moy = i64::from(layer.meta.mask_offset_y);
+                    let tile_side = CPU_TILE_SIZE as usize;
+                    let mut tiles_delta: Vec<(TileCoord, Option<TileEntry>, Option<TileEntry>)> =
+                        Vec::new();
+                    for (&coord, entry) in surf.tiles() {
+                        let tx0 = i64::from(coord.tx) * i64::from(CPU_TILE_SIZE);
+                        let ty0 = i64::from(coord.ty) * i64::from(CPU_TILE_SIZE);
+                        let mut new_buf: Option<Vec<u8>> = None;
+                        for ly in 0..tile_side {
+                            let canvas_y = ty0 + (ly as i64) + oy;
+                            let my = canvas_y - moy;
+                            let row_off = ly * tile_side * 4;
+                            for lx in 0..tile_side {
+                                let off = row_off + lx * 4;
+                                let old_a = entry.data[off + 3];
+                                if old_a == 0 {
+                                    continue;
+                                }
+                                let canvas_x = tx0 + (lx as i64) + ox;
+                                let m = mask.get_alpha(canvas_x - mox, my);
+                                let new_a = ((u16::from(old_a) * u16::from(m) + 127) / 255) as u8;
+                                if new_a != old_a {
+                                    let buf = new_buf.get_or_insert_with(|| (*entry.data).clone());
+                                    if new_a == 0 {
+                                        buf[off..off + 4].copy_from_slice(&[0, 0, 0, 0]);
+                                    } else {
+                                        buf[off + 3] = new_a;
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(buf) = new_buf {
+                            let new_entry =
+                                TileEntry::from_bytes(buf, entry.revision.saturating_add(1));
+                            let after = if new_entry.is_all_transparent() {
+                                None
+                            } else {
+                                Some(new_entry)
+                            };
+                            tiles_delta.push((coord, Some(entry.clone()), after));
+                        }
+                    }
+                    tiles_delta.sort_by_key(|(c, _, _)| (c.ty, c.tx));
+                    let remove_mask_op = HistoryOp::SetLayerMask {
+                        layer_id,
+                        old_mask: layer.mask.clone(),
+                        new_mask: None,
+                        old_enabled: layer.meta.mask_enabled,
+                        new_enabled: true,
+                    };
+                    let mut ops = Vec::with_capacity(2);
+                    if !tiles_delta.is_empty() {
+                        ops.push(HistoryOp::TilePixelDelta {
+                            layer_id,
+                            tiles: tiles_delta,
+                        });
+                    }
+                    ops.push(remove_mask_op);
+                    let label = format!("Apply Mask '{}'", layer.meta.name);
+                    let op = HistoryOp::Batch(ops);
+                    doc.apply_history_op(&op, true);
+                    doc.push_history(HistoryRecord::new(label, op, None));
+                    Ok(())
+                });
+                match res {
+                    Ok(()) => self.ok_response(&env),
+                    Err((c, m)) => self.err_response(&env, c, m),
+                }
+            }
+            EditorCommand::InvertLayerMask { layer_id } => {
+                let res = self.with_active_doc_mut(|doc| {
+                    let Some(layer) = doc.layers.iter().find(|l| l.meta.id == layer_id) else {
+                        return Err(("layer_not_found", "layer not found".to_owned()));
+                    };
+                    let Some(mask) = layer.mask.as_ref() else {
+                        return Err((
+                            "no_layer_mask",
+                            format!("layer '{}' has no mask", layer.meta.name),
+                        ));
+                    };
+                    let inverted = mask.inverted();
+                    let label = format!("Invert Mask '{}'", layer.meta.name);
+                    let op = HistoryOp::SetLayerMask {
+                        layer_id,
+                        old_mask: Some(mask.clone()),
+                        new_mask: Some(inverted),
+                        old_enabled: layer.meta.mask_enabled,
+                        new_enabled: layer.meta.mask_enabled,
+                    };
+                    doc.apply_history_op(&op, true);
+                    doc.push_history(HistoryRecord::new(label, op, None));
+                    Ok(())
+                });
+                match res {
+                    Ok(()) => self.ok_response(&env),
+                    Err((c, m)) => self.err_response(&env, c, m),
+                }
+            }
             EditorCommand::SetLayerMaskEnabled { layer_id, enabled } => {
                 let res = self.with_active_doc_mut(|doc| {
                     let Some(layer) = doc.layers.iter().find(|l| l.meta.id == layer_id) else {
@@ -1706,11 +2024,239 @@ impl EditorCore {
                     Err((c, m)) => self.err_response(&env, c, m),
                 }
             }
-            EditorCommand::SetLayerClipped { layer_id, clipped } => {
+            EditorCommand::SetLayerMaskLinked { layer_id, linked } => {
                 let res = self.with_active_doc_mut(|doc| {
                     let Some(layer) = doc.layers.iter().find(|l| l.meta.id == layer_id) else {
                         return Err(("layer_not_found", "layer not found".to_owned()));
                     };
+                    if layer.meta.mask_linked == linked {
+                        return Ok(());
+                    }
+                    let label = format!(
+                        "{} Mask '{}'",
+                        if linked { "Link" } else { "Unlink" },
+                        layer.meta.name
+                    );
+                    let op = HistoryOp::SetMaskLinked {
+                        layer_id,
+                        old: layer.meta.mask_linked,
+                        new: linked,
+                    };
+                    doc.apply_history_op(&op, true);
+                    doc.push_history(HistoryRecord::new(label, op, None));
+                    Ok(())
+                });
+                match res {
+                    Ok(()) => self.ok_response(&env),
+                    Err((c, m)) => self.err_response(&env, c, m),
+                }
+            }
+            EditorCommand::MoveLayerMask {
+                layer_id,
+                offset_x,
+                offset_y,
+                gesture_id,
+            } => {
+                let res = self.with_active_doc_mut(|doc| {
+                    let Some(layer) = doc.layers.iter().find(|l| l.meta.id == layer_id) else {
+                        return Err(("layer_not_found", "layer not found".to_owned()));
+                    };
+                    if layer.meta.locked {
+                        return Err((
+                            "layer_locked",
+                            "cannot move mask on a locked layer".to_owned(),
+                        ));
+                    }
+                    if layer.mask.is_none() {
+                        return Err((
+                            "no_layer_mask",
+                            format!("layer '{}' has no mask", layer.meta.name),
+                        ));
+                    }
+                    if layer.meta.mask_offset_x == offset_x && layer.meta.mask_offset_y == offset_y
+                    {
+                        return Ok(());
+                    }
+                    let label = format!("Move Mask '{}' ({offset_x}, {offset_y})", layer.meta.name);
+                    let op = HistoryOp::MoveLayerMask {
+                        layer_id,
+                        old_x: layer.meta.mask_offset_x,
+                        old_y: layer.meta.mask_offset_y,
+                        new_x: offset_x,
+                        new_y: offset_y,
+                    };
+                    doc.apply_history_op(&op, true);
+                    doc.push_history(HistoryRecord::new(label, op, gesture_id));
+                    Ok(())
+                });
+                match res {
+                    Ok(()) => self.ok_response(&env),
+                    Err((c, m)) => self.err_response(&env, c, m),
+                }
+            }
+            EditorCommand::SetLayerEditTarget { layer_id, target } => {
+                let res = self.with_active_doc_mut(|doc| {
+                    let Some(layer) = doc.layers.iter().find(|l| l.meta.id == layer_id) else {
+                        return Err(("layer_not_found", "layer not found".to_owned()));
+                    };
+                    if target == LayerEditTarget::Mask && layer.mask.is_none() {
+                        return Err((
+                            "no_layer_mask",
+                            format!("layer '{}' has no mask", layer.meta.name),
+                        ));
+                    }
+                    let prev_active = doc.active_layer_id;
+                    doc.active_layer_id = Some(layer_id);
+                    if !doc.selected_layer_ids.contains(&layer_id) {
+                        doc.selected_layer_ids = vec![layer_id];
+                    }
+                    if doc.active_layer_id != prev_active {
+                        doc.floating_move = None;
+                    }
+                    doc.active_edit_target = target;
+                    doc.doc_revision += 1;
+                    Ok(())
+                });
+                match res {
+                    Ok(()) => self.ok_response(&env),
+                    Err((c, m)) => self.err_response(&env, c, m),
+                }
+            }
+            EditorCommand::TransferLayerMask {
+                from_layer_id,
+                to_layer_id,
+                copy,
+            } => {
+                let res = self.with_active_doc_mut(|doc| {
+                    if from_layer_id == to_layer_id {
+                        return Err((
+                            "invalid_argument",
+                            "source and destination layers must be different".to_owned(),
+                        ));
+                    }
+                    let Some(from) = doc.layers.iter().find(|l| l.meta.id == from_layer_id) else {
+                        return Err(("layer_not_found", "source layer not found".to_owned()));
+                    };
+                    let Some(to) = doc.layers.iter().find(|l| l.meta.id == to_layer_id) else {
+                        return Err(("layer_not_found", "destination layer not found".to_owned()));
+                    };
+                    let Some(from_mask) = from.mask.clone() else {
+                        return Err((
+                            "no_layer_mask",
+                            format!("layer '{}' has no mask", from.meta.name),
+                        ));
+                    };
+                    if to.meta.locked {
+                        return Err((
+                            "layer_locked",
+                            format!("destination layer '{}' is locked", to.meta.name),
+                        ));
+                    }
+                    if !copy && from.meta.locked {
+                        return Err((
+                            "layer_locked",
+                            format!("source layer '{}' is locked", from.meta.name),
+                        ));
+                    }
+                    let mut ops = Vec::with_capacity(3);
+                    ops.push(HistoryOp::SetLayerMask {
+                        layer_id: to_layer_id,
+                        old_mask: to.mask.clone(),
+                        new_mask: Some(from_mask),
+                        old_enabled: to.meta.mask_enabled,
+                        new_enabled: from.meta.mask_enabled,
+                    });
+                    if to.meta.mask_offset_x != from.meta.mask_offset_x
+                        || to.meta.mask_offset_y != from.meta.mask_offset_y
+                    {
+                        ops.push(HistoryOp::MoveLayerMask {
+                            layer_id: to_layer_id,
+                            old_x: to.meta.mask_offset_x,
+                            old_y: to.meta.mask_offset_y,
+                            new_x: from.meta.mask_offset_x,
+                            new_y: from.meta.mask_offset_y,
+                        });
+                    }
+                    if !copy {
+                        ops.push(HistoryOp::SetLayerMask {
+                            layer_id: from_layer_id,
+                            old_mask: from.mask.clone(),
+                            new_mask: None,
+                            old_enabled: from.meta.mask_enabled,
+                            new_enabled: true,
+                        });
+                    }
+                    let label = format!(
+                        "{} Mask '{}' -> '{}'",
+                        if copy { "Copy" } else { "Move" },
+                        from.meta.name,
+                        to.meta.name
+                    );
+                    let op = HistoryOp::Batch(ops);
+                    doc.apply_history_op(&op, true);
+                    doc.push_history(HistoryRecord::new(label, op, None));
+                    Ok(())
+                });
+                match res {
+                    Ok(()) => self.ok_response(&env),
+                    Err((c, m)) => self.err_response(&env, c, m),
+                }
+            }
+            EditorCommand::SoloLayerVisibility { layer_id } => {
+                let res = self.with_active_doc_mut(|doc| {
+                    let Some(target) = doc.layers.iter().find(|l| l.meta.id == layer_id) else {
+                        return Err(("layer_not_found", "layer not found".to_owned()));
+                    };
+                    let is_already_solo = target.meta.visible
+                        && doc
+                            .layers
+                            .iter()
+                            .all(|l| l.meta.id == layer_id || !l.meta.visible);
+                    let mut changes = Vec::new();
+                    if is_already_solo {
+                        for l in &doc.layers {
+                            if !l.meta.visible {
+                                changes.push((l.meta.id, false, true));
+                            }
+                        }
+                    } else {
+                        for l in &doc.layers {
+                            let desired = l.meta.id == layer_id;
+                            if l.meta.visible != desired {
+                                changes.push((l.meta.id, l.meta.visible, desired));
+                            }
+                        }
+                    }
+                    if changes.is_empty() {
+                        return Ok(());
+                    }
+                    let label = if is_already_solo {
+                        "Show All Layers".to_owned()
+                    } else {
+                        format!("Solo Layer '{}'", target.meta.name)
+                    };
+                    let op = HistoryOp::SetLayersVisibility { changes };
+                    doc.apply_history_op(&op, true);
+                    doc.push_history(HistoryRecord::new(label, op, None));
+                    Ok(())
+                });
+                match res {
+                    Ok(()) => self.ok_response(&env),
+                    Err((c, m)) => self.err_response(&env, c, m),
+                }
+            }
+            EditorCommand::SetLayerClipped { layer_id, clipped } => {
+                let res = self.with_active_doc_mut(|doc| {
+                    let Some(pos) = doc.layers.iter().position(|l| l.meta.id == layer_id) else {
+                        return Err(("layer_not_found", "layer not found".to_owned()));
+                    };
+                    if clipped && pos == 0 {
+                        return Err((
+                            "cannot_clip_bottom_layer",
+                            "cannot clip the bottom layer".to_owned(),
+                        ));
+                    }
+                    let layer = &doc.layers[pos];
                     if layer.meta.clipped_to_below == clipped {
                         return Ok(());
                     }
@@ -1856,6 +2402,7 @@ impl EditorCore {
             | EditorCommand::OffsetSelection { .. }
             | EditorCommand::MoveSelectedPixels { .. }
             | EditorCommand::LoadSelectionFromLayer { .. }
+            | EditorCommand::LoadSelectionFromMask { .. }
             | EditorCommand::SaveSelection { .. }
             | EditorCommand::LoadSavedSelection { .. }
             | EditorCommand::DeleteSavedSelection { .. }

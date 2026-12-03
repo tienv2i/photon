@@ -11,17 +11,22 @@
 | Mục | Giá trị (2026-12-03) |
 |---|---|
 | Repository | `/mnt/sdd-data/Projects/photon` (symlink `~/Projects/photon`), `origin = git@github.com:tienv2i/photon` |
-| Nhánh làm việc | `main` (hoàn tất tối ưu Editor Canvas 8K–16K+ P1/P2/P3 & dọn dẹp tài liệu) |
+| Nhánh làm việc | `main` (hoàn tất Photoshop-style Masked Layer, Layer/Tab Context Menus & Rename Tab/File/Layer) |
 | Phiên bản | `0.1.7-dev` · Rust edition 2024 · Toolchain `1.100.0` (MSRV 1.95) · resolver 2 |
 | Nhánh khác | `origin/feat/viewer-plugin-engine` (`179af1b`, đã gộp vào `main`), `legacy` (`8422969`, mã `iced`/`wgpu` cũ), `wip-legacy` (`db98bf6`, dirty edits cũ) |
 | L1/L2 | **in-repo** `crates/framework/*` + `crates/components/*`, nối bằng `path =`. `Cargo.lock` **không** tham chiếu `photon-framework` |
 | Sibling repo | `~/Projects/photon-framework` tồn tại song song nhưng **không** được `photon` dùng; `.cargo/config.toml` của repo này chỉ cấu hình `clang` + `lld` |
-| Working tree | Sẵn sàng commit & push sau khi hoàn tất tối ưu Editor Canvas (P1/P2/P3), cập nhật docs & archive các plan/walkthrough cũ |
+| Working tree | Sẵn sàng commit & push sau khi hoàn tất Masked Layer chuẩn Photoshop, Layer/Tab Context Menus, Rename Tab/File/Layer (`F2`), kiểm chứng đầy đủ & đồng bộ tài liệu |
 
 ---
 
 ## 2. Việc đã hoàn thành (mốc gần nhất — 2026-12-03)
 
+- **Photon Editor — Masked Layer chuẩn Photoshop, Layer/Tab Context Menus & Rename Tab/File/Layer**:
+  - **Protocol & Core (`editor-protocol`, `editor-core`, `editor-host`)**: Thêm `LayerMaskMode` (`RevealAll`/`HideAll`/`RevealSelection`/`HideSelection`), `LayerEditTarget` (`Pixels`/`Mask`), `AddLayerWithOptions`, `ApplyLayerMask` (CoW `TilePixelDelta` + xóa mask 1 bước Undo), `InvertLayerMask`, `SetLayerMaskLinked`, `MoveLayerMask` (gesture coalescing), `SetLayerEditTarget`, `LoadSelectionFromMask`, `TransferLayerMask` (0-byte `Arc::clone` copy & move), `SoloLayerVisibility`, `RenameDocument`, `RenameDocumentFile` (đổi tên tệp thực tế an toàn); `FillSelection`/`ClearSelectionPixels` hỗ trợ target `Mask`; `TiledMask::render_thumbnail` (`48×48` lazy) & `sample_canvas_preview_rgba` (Solo/Rubylith); chặn clip layer đáy (`cannot_clip_bottom_layer`).
+  - **CLI (`editor-cli`)**: Nối đủ 12 lệnh mới (`add-mask --mode`, `add-layer-options`, `apply-mask`, `invert-mask`, `set-mask-linked`, `move-mask`, `set-edit-target`, `load-selection-from-layer/mask`, `transfer-mask`, `solo-visibility`, `rename-doc`, `rename-file`) + hỗ trợ tự động qua MCP `editor_dispatch`.
+  - **GUI (`editor-gui`)**: Nâng cấp Layers Panel (`[Eye] [Layer Thumb] [Link] [Mask Thumb] [Name] [Lock]`, focus target, dấu `X` đỏ khi disable mask, thụt lề + gạch chân clip-base, `Shift+Click` range select, `Alt+Click` eye Solo / seam clipping / mask Solo, `Ctrl+Click` Layer/Mask thumb load selection, kéo-thả mask); 3 ngữ cảnh chuột phải (`Layer` + `PluginContextTarget::EditorLayer`, `Mask`, `Background`); Top Bar `Layer > New ▸` / `Layer Mask ▸` / `Arrange ▸` & `File > Rename Tab… / Rename File…`; modal `New Layer…` (`Ctrl+Shift+N`), `Rename Tab / File` & `Rename Layer` (`F2`, auto-focus); Tab Bar context menu (trên tab + vùng trống tab bar, `Close to the Right`, `Copy Path`, double-click đổi tên tab); Canvas Mask Solo / Rubylith (`\`) với `0` idle GPU uploads và Move Tool di chuyển riêng mask khi Unlinked.
+  - **Kiểm chứng**: `just check` **PASS 4/4** (**54 suites / 361 passed / 0 failed**), `just build editor --with-headless` + `python3 scripts/verify_phase9_editor.py` **PASS 3/3** (`0` idle GPU uploads, `0` pan/zoom recomposites, `0` journal divergences, `open_4k_ms = 33.5 ms`).
 - **Tối ưu Render & Live Preview Editor Canvas cho Ảnh Cỡ Lớn 8K–16K+ (P1 + P2 + P3)**:
   - **P1 (Lock-free & CPU 10×–20×)**: `DocumentRenderSnapshot` (nhả `doc_store.read()` trong `< 0.1 ms`, 0 pixel copy; UI thread đọc trước rồi mới `write()` khi có dirty tiles), `CancelToken` cooperative cancellation, tile-aligned scanline blitting (`blend.rs`, 0 `HashMap` lookup trong vòng lặp pixel + fast-path `Normal`), copy theo hàng trong `build_padded_gpu_tile_rgba_snapshot`, O(1) lazy-delete LRU cho cả `CpuCompositeCache` và `TiledViewportPool`, `mark_canvas_rect_stale` (giữ tile GPU cũ tới khi tile mới ghi đè in-place -> 0 flash), ưu tiên visible `TileJob` trước `OverviewJobKind::Subrect`, và time-budgeted GPU upload (`<= 3 ms` / tối đa `12` tiles/frame).
   - **P2 (Krita-style Instant Preview)**: `crates/apps/image-editor/core/src/pyramid.rs` (`TileMipCache` content-addressed lazy/incremental cho `TiledSurface` + `TiledMask`), LOD-native compositing (Overview 16K chỉ blend `<= 16` tiles tại `ov_lod` thay vì `4096`), song song hoá `rayon` cho mipmap + composite batch, và 2-phase interactive/idle scheduling trong `canvas_stage.rs`.
@@ -101,7 +106,7 @@ just build all --with-headless                    # 3 app, 0% crate GUI ở prot
 python3 scripts/verify_<vùng>.py                  # 9/9 PASS với verify_window_guard.py
 ```
 
-- Kết quả mới nhất (`2026-12-03`): `just check` **4/4 PASS** (**54 suites / 316 passed / 0 failed**), `verify_phase9_editor.py` **PASS** trên KDE Plasma Wayland (`1.25×`).
+- Kết quả mới nhất (`2026-12-03`): `just check` **4/4 PASS** (**54 suites / 361 passed / 0 failed**), `verify_phase9_editor.py` **PASS** trên KDE Plasma Wayland (`1.25×`).
 - Trên VM có cửa sổ bị WM ép nhỏ, `verify_window_guard.py` (`T12`) chạy `debug resize` trước hoặc tự chuyển `[manual]` skip nếu WM từ chối resize theo `AGENTS.md §2.1`.
 
 ---

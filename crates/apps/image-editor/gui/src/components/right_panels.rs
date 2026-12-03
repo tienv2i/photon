@@ -12,10 +12,10 @@ use comp_egui_kit::{
     sidebar_spring, sidebar_spring_reserving, toggle_switch, toolbar_icon_button, truncated_label,
 };
 use comp_egui_viewport::SemanticCollector;
-use editor_core::{SharedDocumentStore, fetch_layer_thumbnail};
+use editor_core::{SharedDocumentStore, fetch_layer_mask_thumbnail, fetch_layer_thumbnail};
 use editor_protocol::{
-    BlendMode, DocumentId, DocumentSummary, EditorCommand, EditorState, EditorTool, LayerId,
-    SelectionMode,
+    BlendMode, DocumentId, DocumentSummary, EditorCommand, EditorState, EditorTool,
+    LayerEditTarget, LayerId, LayerMaskMode, SelectionMode,
 };
 use egui::{
     ColorImage, ComboBox, CornerRadius, Frame, Margin, Pos2, Rect, Sense, Stroke, TextureHandle,
@@ -23,7 +23,8 @@ use egui::{
 };
 
 use super::{
-    EditorUiIntent, PasteOptionsState, SelectionToolOptions, TOOLBAR_BTN_SIZE, push_semantic,
+    EditorUiIntent, LayerContextTarget, MaskViewMode, PasteOptionsState, SelectionToolOptions,
+    TOOLBAR_BTN_SIZE, push_semantic,
 };
 use crate::ui_prefs::EditorUiPrefs;
 
@@ -34,7 +35,9 @@ pub type LayerThumbTextureMap = HashMap<(DocumentId, LayerId), (u64, TextureHand
 pub struct LayersPanelUiState<'a> {
     pub doc_store: &'a SharedDocumentStore,
     pub thumbs: &'a mut LayerThumbTextureMap,
+    pub mask_thumbs: &'a mut LayerThumbTextureMap,
     pub drag_reorder_layer: &'a mut Option<LayerId>,
+    pub drag_mask_layer: &'a mut Option<LayerId>,
     pub opacity_gesture_id: &'a mut Option<String>,
     pub next_gesture_seq: &'a mut u64,
 }
@@ -1029,6 +1032,7 @@ fn render_layers_body(
     }
 
     let mut drop_target: Option<usize> = None;
+    let mut mask_drop_target: Option<LayerId> = None;
     let pointer_pos = ui.input(|i| i.pointer.hover_pos());
     let primary_down = ui.input(|i| i.pointer.primary_down());
 
@@ -1044,6 +1048,10 @@ fn render_layers_body(
                 let is_active = doc.active_layer_id == Some(layer.id);
                 let is_selected = doc.selected_layer_ids.contains(&layer.id);
                 let is_dragged = *layers_ui.drag_reorder_layer == Some(layer.id);
+                let is_clip_base = doc
+                    .layers
+                    .get(bottom_idx + 1)
+                    .is_some_and(|above| above.clipped_to_below);
                 let bg = if is_dragged {
                     pal.bg_pressed
                 } else if is_active {
@@ -1059,6 +1067,7 @@ fn render_layers_body(
                     Stroke::new(1.0, pal.border)
                 };
 
+                let mut ctx_handled = false;
                 let row_resp = Frame::new()
                     .fill(bg)
                     .stroke(stroke)
@@ -1086,15 +1095,32 @@ fn render_layers_body(
                                     pal.text_muted
                                 },
                             );
-                            if vis_resp.on_hover_text("Toggle visibility").clicked() {
-                                intents.push(EditorUiIntent::Command(
-                                    EditorCommand::SetLayerVisibility {
-                                        layer_id: layer.id,
-                                        visible: !layer.visible,
-                                    },
-                                ));
+                            if vis_resp
+                                .on_hover_text("Toggle visibility (Alt+Click: Solo)")
+                                .clicked()
+                            {
+                                let alt = ui.input(|i| i.modifiers.alt);
+                                if alt {
+                                    intents.push(EditorUiIntent::Command(
+                                        EditorCommand::SoloLayerVisibility {
+                                            layer_id: layer.id,
+                                        },
+                                    ));
+                                } else {
+                                    intents.push(EditorUiIntent::Command(
+                                        EditorCommand::SetLayerVisibility {
+                                            layer_id: layer.id,
+                                            visible: !layer.visible,
+                                        },
+                                    ));
+                                }
                             }
 
+                            if layer.clipped_to_below {
+                                ui.add_space(12.0);
+                            }
+
+                            // Layer Thumbnail (24×24)
                             let (thumb_r, thumb_resp) =
                                 ui.allocate_exact_size(Vec2::splat(24.0), Sense::click_and_drag());
                             paint_alpha_checkerboard(ui.painter(), thumb_r, 4.0);
@@ -1113,14 +1139,32 @@ fn render_layers_body(
                                     egui::Color32::WHITE,
                                 );
                             }
+                            let pixels_focused = is_active
+                                && (!layer.has_mask
+                                    || doc.active_edit_target == LayerEditTarget::Pixels);
                             ui.painter().rect_stroke(
                                 thumb_r,
                                 CornerRadius::same(2),
-                                Stroke::new(1.0, pal.border_strong),
+                                if pixels_focused {
+                                    Stroke::new(1.5, pal.accent)
+                                } else {
+                                    Stroke::new(1.0, pal.border_strong)
+                                },
                                 egui::StrokeKind::Middle,
                             );
                             if thumb_resp.drag_started() {
                                 *layers_ui.drag_reorder_layer = Some(layer.id);
+                            }
+                            if thumb_resp.secondary_clicked() {
+                                let pos = thumb_resp
+                                    .interact_pointer_pos()
+                                    .or(pointer_pos)
+                                    .unwrap_or(thumb_r.center());
+                                intents.push(EditorUiIntent::OpenLayerContextMenu {
+                                    target: LayerContextTarget::Layer(layer.id),
+                                    pos,
+                                });
+                                ctx_handled = true;
                             }
                             let thumb_clicked = thumb_resp
                                 .on_hover_text("Ctrl+Click: Load selection from layer")
@@ -1149,6 +1193,169 @@ fn render_layers_body(
                                             mode,
                                         },
                                     ));
+                                } else {
+                                    select_layer_click(ui, doc, layer.id, intents);
+                                    if layer.has_mask
+                                        && doc.active_edit_target != LayerEditTarget::Pixels
+                                    {
+                                        intents.push(EditorUiIntent::Command(
+                                            EditorCommand::SetLayerEditTarget {
+                                                layer_id: layer.id,
+                                                target: LayerEditTarget::Pixels,
+                                            },
+                                        ));
+                                    }
+                                }
+                            }
+
+                            // Mask Link Chain + Mask Thumbnail (Photoshop-style)
+                            if layer.has_mask {
+                                let (link_r, link_resp) =
+                                    ui.allocate_exact_size(Vec2::splat(14.0), Sense::click());
+                                paint_chain_link_icon(
+                                    ui.painter(),
+                                    link_r,
+                                    layer.mask_linked,
+                                    if layer.mask_linked {
+                                        pal.text_primary
+                                    } else {
+                                        pal.text_muted
+                                    },
+                                );
+                                if link_resp
+                                    .on_hover_text(if layer.mask_linked {
+                                        "Unlink layer and mask"
+                                    } else {
+                                        "Link layer and mask"
+                                    })
+                                    .clicked()
+                                {
+                                    intents.push(EditorUiIntent::Command(
+                                        EditorCommand::SetLayerMaskLinked {
+                                            layer_id: layer.id,
+                                            linked: !layer.mask_linked,
+                                        },
+                                    ));
+                                }
+
+                                let (mask_r, mask_resp) = ui
+                                    .allocate_exact_size(Vec2::splat(24.0), Sense::click_and_drag());
+                                ui.painter().rect_filled(
+                                    mask_r,
+                                    CornerRadius::same(2),
+                                    egui::Color32::from_gray(24),
+                                );
+                                if let Some(tex) = ensure_layer_mask_thumb_texture(
+                                    ui.ctx(),
+                                    layers_ui.doc_store,
+                                    layers_ui.mask_thumbs,
+                                    doc.id,
+                                    layer.id,
+                                    layer.mask_thumb_revision,
+                                ) {
+                                    ui.painter().image(
+                                        tex.id(),
+                                        mask_r,
+                                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                        egui::Color32::WHITE,
+                                    );
+                                }
+                                let mask_focused = is_active
+                                    && doc.active_edit_target == LayerEditTarget::Mask;
+                                ui.painter().rect_stroke(
+                                    mask_r,
+                                    CornerRadius::same(2),
+                                    if mask_focused {
+                                        Stroke::new(1.5, pal.accent)
+                                    } else {
+                                        Stroke::new(1.0, pal.border_strong)
+                                    },
+                                    egui::StrokeKind::Middle,
+                                );
+                                if !layer.mask_enabled {
+                                    let x_stroke =
+                                        Stroke::new(1.5, egui::Color32::from_rgb(220, 64, 64));
+                                    let inner = mask_r.shrink(3.0);
+                                    ui.painter().line_segment(
+                                        [inner.left_top(), inner.right_bottom()],
+                                        x_stroke,
+                                    );
+                                    ui.painter().line_segment(
+                                        [inner.right_top(), inner.left_bottom()],
+                                        x_stroke,
+                                    );
+                                }
+                                if mask_resp.drag_started() {
+                                    *layers_ui.drag_mask_layer = Some(layer.id);
+                                }
+                                if mask_resp.secondary_clicked() {
+                                    let pos = mask_resp
+                                        .interact_pointer_pos()
+                                        .or(pointer_pos)
+                                        .unwrap_or(mask_r.center());
+                                    intents.push(EditorUiIntent::OpenLayerContextMenu {
+                                        target: LayerContextTarget::Mask(layer.id),
+                                        pos,
+                                    });
+                                    ctx_handled = true;
+                                }
+                                let mask_clicked = mask_resp
+                                    .on_hover_text(
+                                        "Layer Mask (Click: Edit, Shift: Disable, Alt: Solo, Ctrl: Select)",
+                                    )
+                                    .clicked();
+                                if mask_clicked {
+                                    let (ctrl, shift, alt) = ui.input(|i| {
+                                        (
+                                            i.modifiers.ctrl || i.modifiers.command,
+                                            i.modifiers.shift,
+                                            i.modifiers.alt,
+                                        )
+                                    });
+                                    if ctrl {
+                                        let mode = if shift && alt {
+                                            SelectionMode::Intersect
+                                        } else if shift {
+                                            SelectionMode::Add
+                                        } else if alt {
+                                            SelectionMode::Subtract
+                                        } else {
+                                            SelectionMode::Replace
+                                        };
+                                        intents.push(EditorUiIntent::Command(
+                                            EditorCommand::LoadSelectionFromMask {
+                                                layer_id: layer.id,
+                                                mode,
+                                            },
+                                        ));
+                                    } else if shift {
+                                        intents.push(EditorUiIntent::Command(
+                                            EditorCommand::SetLayerMaskEnabled {
+                                                layer_id: layer.id,
+                                                enabled: !layer.mask_enabled,
+                                            },
+                                        ));
+                                    } else if alt {
+                                        intents.push(EditorUiIntent::ToggleMaskViewMode {
+                                            layer_id: layer.id,
+                                            mode: MaskViewMode::Solo,
+                                        });
+                                    } else {
+                                        if !is_active {
+                                            intents.push(EditorUiIntent::Command(
+                                                EditorCommand::SelectLayers {
+                                                    layer_ids: vec![layer.id],
+                                                    active_layer_id: Some(layer.id),
+                                                },
+                                            ));
+                                        }
+                                        intents.push(EditorUiIntent::Command(
+                                            EditorCommand::SetLayerEditTarget {
+                                                layer_id: layer.id,
+                                                target: LayerEditTarget::Mask,
+                                            },
+                                        ));
+                                    }
                                 }
                             }
 
@@ -1182,68 +1389,94 @@ fn render_layers_body(
                                         ));
                                     }
 
-                                    if layer.has_mask {
-                                        let (mr, mresp) = ui
-                                            .allocate_exact_size(Vec2::splat(15.0), Sense::click());
-                                        paint_icon(
-                                            ui.painter(),
-                                            mr,
-                                            Icon::Mask,
-                                            if layer.mask_enabled {
-                                                pal.accent
-                                            } else {
-                                                pal.text_muted
-                                            },
-                                        );
-                                        if mresp.on_hover_text("Toggle layer mask").clicked() {
-                                            intents.push(EditorUiIntent::Command(
-                                                EditorCommand::SetLayerMaskEnabled {
-                                                    layer_id: layer.id,
-                                                    enabled: !layer.mask_enabled,
-                                                },
-                                            ));
-                                        }
-                                    }
-
                                     let name_str = if layer.clipped_to_below {
                                         format!("↳ {}", layer.name)
                                     } else {
                                         layer.name.clone()
                                     };
+                                    let mut name_rt = egui::RichText::new(&name_str)
+                                        .size(DesignTokens::TEXT_CONTROL)
+                                        .color(if layer.visible {
+                                            pal.text_primary
+                                        } else {
+                                            pal.text_muted
+                                        });
+                                    if is_clip_base {
+                                        name_rt = name_rt.underline();
+                                    }
                                     let name_w = ui.available_width().max(40.0);
-                                    ui.allocate_ui_with_layout(
-                                        Vec2::new(name_w, 20.0),
-                                        egui::Layout::left_to_right(egui::Align::Center),
-                                        |ui| {
-                                            let lbl_resp = truncated_label(
-                                                ui,
-                                                egui::RichText::new(&name_str)
-                                                    .size(DesignTokens::TEXT_CONTROL)
-                                                    .color(if layer.visible {
-                                                        pal.text_primary
-                                                    } else {
-                                                        pal.text_muted
-                                                    }),
-                                                name_w,
-                                            )
-                                            .interact(Sense::click_and_drag());
-                                            if lbl_resp.drag_started() {
-                                                *layers_ui.drag_reorder_layer = Some(layer.id);
-                                            } else if lbl_resp.double_clicked() {
-                                                intents.push(EditorUiIntent::StartRenameLayer(
-                                                    layer.id,
-                                                    layer.name.clone(),
-                                                ));
-                                            } else if lbl_resp.clicked() {
-                                                select_layer_click(ui, doc, layer.id, intents);
-                                            }
-                                        },
-                                    );
+                                    let lbl_resp = ui
+                                        .allocate_ui_with_layout(
+                                            Vec2::new(name_w, 20.0),
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| {
+                                                truncated_label(ui, name_rt, name_w);
+                                            },
+                                        )
+                                        .response
+                                        .interact(Sense::click_and_drag());
+                                    if lbl_resp.drag_started() {
+                                        *layers_ui.drag_reorder_layer = Some(layer.id);
+                                    } else if lbl_resp.secondary_clicked() {
+                                        let pos = lbl_resp
+                                            .interact_pointer_pos()
+                                            .or(pointer_pos)
+                                            .unwrap_or(lbl_resp.rect.center());
+                                        intents.push(EditorUiIntent::OpenLayerContextMenu {
+                                            target: LayerContextTarget::Layer(layer.id),
+                                            pos,
+                                        });
+                                        ctx_handled = true;
+                                    } else if lbl_resp.double_clicked() {
+                                        intents.push(EditorUiIntent::StartRenameLayer(
+                                            layer.id,
+                                            layer.name.clone(),
+                                        ));
+                                    } else if lbl_resp.clicked() {
+                                        select_layer_click(ui, doc, layer.id, intents);
+                                        if layer.has_mask
+                                            && doc.active_edit_target != LayerEditTarget::Pixels
+                                        {
+                                            intents.push(EditorUiIntent::Command(
+                                                EditorCommand::SetLayerEditTarget {
+                                                    layer_id: layer.id,
+                                                    target: LayerEditTarget::Pixels,
+                                                },
+                                            ));
+                                        }
+                                    }
                                 },
                             );
                         });
                     })
                     .response;
+
+                // Row background right-click & Alt+Click seam clipping toggle.
+                // NOTE: Do NOT call `row_resp.interact(Sense::click())` after rendering children —
+                // in egui that registers a clickable widget on top of all child widgets and blocks
+                // clicks on Eye, Thumbnails, Link, Name, and Lock.
+                if !ctx_handled
+                    && ui.rect_contains_pointer(row_resp.rect)
+                    && ui.input(|i| i.pointer.secondary_clicked())
+                {
+                    let pos = pointer_pos.unwrap_or(row_resp.rect.center());
+                    intents.push(EditorUiIntent::OpenLayerContextMenu {
+                        target: LayerContextTarget::Layer(layer.id),
+                        pos,
+                    });
+                }
+                if bottom_idx > 0
+                    && ui.rect_contains_pointer(row_resp.rect)
+                    && ui.input(|i| i.modifiers.alt && i.pointer.primary_clicked())
+                    && let Some(pos) = pointer_pos
+                    && row_resp.rect.x_range().contains(pos.x)
+                    && (pos.y - row_resp.rect.bottom()).abs() <= 4.0
+                {
+                    intents.push(EditorUiIntent::Command(EditorCommand::SetLayerClipped {
+                        layer_id: layer.id,
+                        clipped: !layer.clipped_to_below,
+                    }));
+                }
 
                 // Visual drop indicator when dragging another layer over this row
                 if let Some(drag_id) = *layers_ui.drag_reorder_layer
@@ -1267,6 +1500,21 @@ fn render_layers_body(
                     drop_target = Some(bottom_idx);
                 }
 
+                // Visual drop indicator when dragging a mask over another layer row
+                if let Some(drag_mask_id) = *layers_ui.drag_mask_layer
+                    && drag_mask_id != layer.id
+                    && let Some(pos) = pointer_pos
+                    && row_resp.rect.contains(pos)
+                {
+                    ui.painter().rect_stroke(
+                        row_resp.rect,
+                        CornerRadius::same(4),
+                        Stroke::new(1.5, pal.accent),
+                        egui::StrokeKind::Middle,
+                    );
+                    mask_drop_target = Some(layer.id);
+                }
+
                 push_semantic(
                     semantics,
                     format!("layer-row-{}", layer.id.0),
@@ -1288,6 +1536,19 @@ fn render_layers_body(
         }));
     }
 
+    if !primary_down
+        && let Some(from_layer_id) = layers_ui.drag_mask_layer.take()
+        && let Some(to_layer_id) = mask_drop_target
+        && from_layer_id != to_layer_id
+    {
+        let copy = ui.input(|i| i.modifiers.alt);
+        intents.push(EditorUiIntent::Command(EditorCommand::TransferLayerMask {
+            from_layer_id,
+            to_layer_id,
+            copy,
+        }));
+    }
+
     // Slack between the layer list and the pinned Canvas Background + control row.
     sidebar_spring_reserving(ui, layer_controls_reserve(ui));
 
@@ -1297,113 +1558,122 @@ fn render_layers_body(
 
     // Pinned Canvas Background row (Seamless IDE Dock: no nested card border, separated by 1pt
     // hairline, fixed at bottom of Layers panel; 0 tile RAM, non-reorderable)
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        let bg_vis = doc.canvas_background_visible;
-        let bg_color = doc.canvas_background;
-        let eye_icon = if bg_vis { Icon::Eye } else { Icon::EyeOff };
-        let (vr, vresp) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::click());
-        paint_icon(
-            ui.painter(),
-            vr,
-            eye_icon,
-            if bg_vis {
-                pal.text_primary
-            } else {
-                pal.text_muted
-            },
-        );
-        if vresp
-            .on_hover_text("Toggle background visibility")
-            .clicked()
-        {
-            intents.push(EditorUiIntent::Command(
-                EditorCommand::SetCanvasBackground {
-                    color: bg_color,
-                    visible: !bg_vis,
-                },
-            ));
-        }
-
-        // 22×22 preview swatch (checkerboard when transparent or hidden; solid RGB when active)
-        let (swatch_r, _) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
-        paint_alpha_checkerboard(ui.painter(), swatch_r, 4.0);
-        if bg_vis && let Some([r, g, b]) = bg_color {
-            ui.painter().rect_filled(
-                swatch_r,
-                CornerRadius::same(2),
-                egui::Color32::from_rgb(r, g, b),
-            );
-        }
-        ui.painter().rect_stroke(
-            swatch_r,
-            CornerRadius::same(2),
-            Stroke::new(1.0, pal.border_strong),
-            egui::StrokeKind::Middle,
-        );
-
-        ui.label(
-            egui::RichText::new("Background")
-                .size(DesignTokens::TEXT_CONTROL)
-                .color(if bg_vis {
+    let bg_row_resp = ui
+        .horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let bg_vis = doc.canvas_background_visible;
+            let bg_color = doc.canvas_background;
+            let eye_icon = if bg_vis { Icon::Eye } else { Icon::EyeOff };
+            let (vr, vresp) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::click());
+            paint_icon(
+                ui.painter(),
+                vr,
+                eye_icon,
+                if bg_vis {
                     pal.text_primary
                 } else {
                     pal.text_muted
-                }),
-        );
+                },
+            );
+            if vresp
+                .on_hover_text("Toggle background visibility")
+                .clicked()
+            {
+                intents.push(EditorUiIntent::Command(
+                    EditorCommand::SetCanvasBackground {
+                        color: bg_color,
+                        visible: !bg_vis,
+                    },
+                ));
+            }
 
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let selected_label = match bg_color {
-                None => "Transparent".to_owned(),
-                Some([255, 255, 255]) => "White".to_owned(),
-                Some([0, 0, 0]) => "Black".to_owned(),
-                Some([r, g, b]) => format!("#{r:02X}{g:02X}{b:02X}"),
-            };
-            egui::ComboBox::from_id_salt(("canvas-bg-combo", doc.id.0))
-                .width(96.0)
-                .selected_text(selected_label)
-                .show_ui(ui, |ui| {
-                    if ui
-                        .selectable_label(bg_color.is_none(), "Transparent")
-                        .clicked()
-                    {
-                        intents.push(EditorUiIntent::Command(
-                            EditorCommand::SetCanvasBackground {
-                                color: None,
-                                visible: true,
-                            },
-                        ));
-                    }
-                    if ui
-                        .selectable_label(bg_color == Some([255, 255, 255]), "White")
-                        .clicked()
-                    {
-                        intents.push(EditorUiIntent::Command(
-                            EditorCommand::SetCanvasBackground {
-                                color: Some([255, 255, 255]),
-                                visible: true,
-                            },
-                        ));
-                    }
-                    if ui
-                        .selectable_label(bg_color == Some([0, 0, 0]), "Black")
-                        .clicked()
-                    {
-                        intents.push(EditorUiIntent::Command(
-                            EditorCommand::SetCanvasBackground {
-                                color: Some([0, 0, 0]),
-                                visible: true,
-                            },
-                        ));
-                    }
-                    if ui.selectable_label(false, "Custom…").clicked() {
-                        intents.push(EditorUiIntent::OpenColorPicker(
-                            super::ColorPickerTarget::CanvasBackground,
-                        ));
-                    }
-                });
+            // 22×22 preview swatch (checkerboard when transparent or hidden; solid RGB when active)
+            let (swatch_r, _) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
+            paint_alpha_checkerboard(ui.painter(), swatch_r, 4.0);
+            if bg_vis && let Some([r, g, b]) = bg_color {
+                ui.painter().rect_filled(
+                    swatch_r,
+                    CornerRadius::same(2),
+                    egui::Color32::from_rgb(r, g, b),
+                );
+            }
+            ui.painter().rect_stroke(
+                swatch_r,
+                CornerRadius::same(2),
+                Stroke::new(1.0, pal.border_strong),
+                egui::StrokeKind::Middle,
+            );
+
+            ui.label(
+                egui::RichText::new("Background")
+                    .size(DesignTokens::TEXT_CONTROL)
+                    .color(if bg_vis {
+                        pal.text_primary
+                    } else {
+                        pal.text_muted
+                    }),
+            );
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let selected_label = match bg_color {
+                    None => "Transparent".to_owned(),
+                    Some([255, 255, 255]) => "White".to_owned(),
+                    Some([0, 0, 0]) => "Black".to_owned(),
+                    Some([r, g, b]) => format!("#{r:02X}{g:02X}{b:02X}"),
+                };
+                egui::ComboBox::from_id_salt(("canvas-bg-combo", doc.id.0))
+                    .width(96.0)
+                    .selected_text(selected_label)
+                    .show_ui(ui, |ui| {
+                        if ui
+                            .selectable_label(bg_color.is_none(), "Transparent")
+                            .clicked()
+                        {
+                            intents.push(EditorUiIntent::Command(
+                                EditorCommand::SetCanvasBackground {
+                                    color: None,
+                                    visible: true,
+                                },
+                            ));
+                        }
+                        if ui
+                            .selectable_label(bg_color == Some([255, 255, 255]), "White")
+                            .clicked()
+                        {
+                            intents.push(EditorUiIntent::Command(
+                                EditorCommand::SetCanvasBackground {
+                                    color: Some([255, 255, 255]),
+                                    visible: true,
+                                },
+                            ));
+                        }
+                        if ui
+                            .selectable_label(bg_color == Some([0, 0, 0]), "Black")
+                            .clicked()
+                        {
+                            intents.push(EditorUiIntent::Command(
+                                EditorCommand::SetCanvasBackground {
+                                    color: Some([0, 0, 0]),
+                                    visible: true,
+                                },
+                            ));
+                        }
+                        if ui.selectable_label(false, "Custom…").clicked() {
+                            intents.push(EditorUiIntent::OpenColorPicker(
+                                super::ColorPickerTarget::CanvasBackground,
+                            ));
+                        }
+                    });
+            });
+        })
+        .response;
+    if ui.rect_contains_pointer(bg_row_resp.rect) && ui.input(|i| i.pointer.secondary_clicked()) {
+        let pos = pointer_pos.unwrap_or(bg_row_resp.rect.center());
+        intents.push(EditorUiIntent::OpenLayerContextMenu {
+            target: LayerContextTarget::Background,
+            pos,
         });
-    });
+    }
 
     ui.add_space(6.0);
     ui.separator();
@@ -1458,9 +1728,9 @@ fn render_layers_body(
             has_mask,
             mask_enabled,
             if has_mask {
-                "Remove Layer Mask"
+                "Focus Layer Mask"
             } else {
-                "Add Layer Mask"
+                "Add Layer Mask (Alt: Hide)"
             },
             TOOLBAR_BTN_SIZE,
         )
@@ -1468,12 +1738,26 @@ fn render_layers_body(
             && let Some(l) = active_layer
         {
             if l.has_mask {
-                intents.push(EditorUiIntent::Command(EditorCommand::RemoveLayerMask {
+                intents.push(EditorUiIntent::Command(EditorCommand::SetLayerEditTarget {
                     layer_id: l.id,
+                    target: LayerEditTarget::Mask,
                 }));
             } else {
+                let alt = ui.input(|i| i.modifiers.alt);
+                let mode = if doc.selection.is_some() {
+                    if alt {
+                        LayerMaskMode::HideSelection
+                    } else {
+                        LayerMaskMode::RevealSelection
+                    }
+                } else if alt {
+                    LayerMaskMode::HideAll
+                } else {
+                    LayerMaskMode::RevealAll
+                };
                 intents.push(EditorUiIntent::Command(EditorCommand::AddLayerMask {
                     layer_id: l.id,
+                    mode,
                 }));
             }
         }
@@ -1570,14 +1854,90 @@ fn ensure_layer_thumb_texture<'a>(
     thumbs.get(&key).map(|(_, t)| t)
 }
 
+fn ensure_layer_mask_thumb_texture<'a>(
+    ctx: &egui::Context,
+    doc_store: &SharedDocumentStore,
+    thumbs: &'a mut LayerThumbTextureMap,
+    doc_id: DocumentId,
+    layer_id: LayerId,
+    mask_thumb_revision: u64,
+) -> Option<&'a TextureHandle> {
+    let key = (doc_id, layer_id);
+    let needs_refresh = thumbs
+        .get(&key)
+        .map(|(rev, _)| *rev != mask_thumb_revision)
+        .unwrap_or(true);
+    if needs_refresh {
+        let cached = fetch_layer_mask_thumbnail(doc_store, doc_id, layer_id)?;
+        let img = ColorImage::from_rgba_unmultiplied(
+            [cached.size as usize, cached.size as usize],
+            &cached.rgba8,
+        );
+        let tex = ctx.load_texture(
+            format!("layer-mask-thumb-{}-{}", doc_id.0, layer_id.0),
+            img,
+            TextureOptions::LINEAR,
+        );
+        thumbs.insert(key, (cached.revision, tex));
+    }
+    thumbs.get(&key).map(|(_, t)| t)
+}
+
+fn paint_chain_link_icon(painter: &egui::Painter, rect: Rect, linked: bool, color: egui::Color32) {
+    let stroke = Stroke::new(1.3, color);
+    let c = rect.center();
+    if linked {
+        let left_r = Rect::from_center_size(Pos2::new(c.x - 2.2, c.y), Vec2::new(5.5, 4.0));
+        let right_r = Rect::from_center_size(Pos2::new(c.x + 2.2, c.y), Vec2::new(5.5, 4.0));
+        painter.rect_stroke(
+            left_r,
+            CornerRadius::same(2),
+            stroke,
+            egui::StrokeKind::Middle,
+        );
+        painter.rect_stroke(
+            right_r,
+            CornerRadius::same(2),
+            stroke,
+            egui::StrokeKind::Middle,
+        );
+    } else {
+        let left_r = Rect::from_center_size(Pos2::new(c.x - 3.6, c.y), Vec2::new(4.2, 3.6));
+        let right_r = Rect::from_center_size(Pos2::new(c.x + 3.6, c.y), Vec2::new(4.2, 3.6));
+        painter.rect_stroke(
+            left_r,
+            CornerRadius::same(2),
+            stroke,
+            egui::StrokeKind::Middle,
+        );
+        painter.rect_stroke(
+            right_r,
+            CornerRadius::same(2),
+            stroke,
+            egui::StrokeKind::Middle,
+        );
+    }
+}
+
 fn select_layer_click(
     ui: &Ui,
     doc: &DocumentSummary,
     layer_id: LayerId,
     intents: &mut Vec<EditorUiIntent>,
 ) {
-    let ctrl = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
-    let mut ids = if ctrl {
+    let (ctrl, shift) = ui.input(|i| (i.modifiers.ctrl || i.modifiers.command, i.modifiers.shift));
+    let mut ids = if shift
+        && let Some(anchor_id) = doc.active_layer_id
+        && let Some(a_idx) = doc.layers.iter().position(|l| l.id == anchor_id)
+        && let Some(b_idx) = doc.layers.iter().position(|l| l.id == layer_id)
+    {
+        let (lo, hi) = if a_idx <= b_idx {
+            (a_idx, b_idx)
+        } else {
+            (b_idx, a_idx)
+        };
+        doc.layers[lo..=hi].iter().map(|l| l.id).collect()
+    } else if ctrl {
         let mut cur = doc.selected_layer_ids.clone();
         if let Some(pos) = cur.iter().position(|&id| id == layer_id) {
             if cur.len() > 1 {

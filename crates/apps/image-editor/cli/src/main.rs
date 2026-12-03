@@ -15,7 +15,8 @@ use comp_open::{
 };
 use editor_protocol::{
     BlendMode, DocumentId, EDITOR_APP_ID_BASE, EDITOR_APP_SLUG, EDITOR_DISPLAY_NAME,
-    EDITOR_ENV_PREFIX, EditorCommand, EditorConfig, EditorEvent, EditorQuery, EditorTool, LayerId,
+    EDITOR_ENV_PREFIX, EditorCommand, EditorConfig, EditorEvent, EditorQuery, EditorTool,
+    LayerEditTarget, LayerId, LayerMaskMode, SelectionMode,
 };
 use fw_automation::{parse_scenario, run_scenario_over_ipc};
 use fw_cli::{
@@ -134,6 +135,50 @@ impl From<CliBlendMode> for BlendMode {
     }
 }
 
+fn parse_blend_mode(raw: &str) -> Result<BlendMode, String> {
+    CliBlendMode::from_str(raw.trim(), true)
+        .map(BlendMode::from)
+        .map_err(|_| {
+            format!(
+                "invalid blend mode '{raw}': expected normal, multiply, screen, overlay, darken, lighten, or difference"
+            )
+        })
+}
+
+fn parse_mask_mode(raw: &str) -> Result<LayerMaskMode, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "reveal_all" | "reveal-all" => Ok(LayerMaskMode::RevealAll),
+        "hide_all" | "hide-all" => Ok(LayerMaskMode::HideAll),
+        "reveal_selection" | "reveal-selection" => Ok(LayerMaskMode::RevealSelection),
+        "hide_selection" | "hide-selection" => Ok(LayerMaskMode::HideSelection),
+        _ => Err(format!(
+            "invalid mask mode '{raw}': expected reveal_all, hide_all, reveal_selection, or hide_selection"
+        )),
+    }
+}
+
+fn parse_edit_target(raw: &str) -> Result<LayerEditTarget, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "pixels" => Ok(LayerEditTarget::Pixels),
+        "mask" => Ok(LayerEditTarget::Mask),
+        _ => Err(format!(
+            "invalid edit target '{raw}': expected pixels or mask"
+        )),
+    }
+}
+
+fn parse_selection_mode(raw: &str) -> Result<SelectionMode, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "replace" => Ok(SelectionMode::Replace),
+        "add" => Ok(SelectionMode::Add),
+        "subtract" => Ok(SelectionMode::Subtract),
+        "intersect" => Ok(SelectionMode::Intersect),
+        _ => Err(format!(
+            "invalid selection mode '{raw}': expected replace, add, subtract, or intersect"
+        )),
+    }
+}
+
 #[derive(Debug, Subcommand)]
 enum JournalSub {
     Export {
@@ -249,6 +294,16 @@ enum SubCmd {
     SelectDoc {
         doc_id: u64,
     },
+    RenameDoc {
+        title: String,
+        #[arg(long)]
+        doc_id: Option<u64>,
+    },
+    RenameFile {
+        new_file_name: String,
+        #[arg(long)]
+        doc_id: Option<u64>,
+    },
     Open {
         path: String,
     },
@@ -269,6 +324,16 @@ enum SubCmd {
     AddLayer {
         #[arg(long)]
         name: Option<String>,
+    },
+    AddLayerOptions {
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long, default_value = "normal")]
+        blend: String,
+        #[arg(long, default_value_t = 1.0)]
+        opacity: f32,
+        #[arg(long)]
+        clipped: bool,
     },
     DeleteLayer {
         layer_id: u64,
@@ -326,14 +391,59 @@ enum SubCmd {
     },
     AddMask {
         layer_id: u64,
+        #[arg(long, default_value = "reveal_all")]
+        mode: String,
     },
     RemoveMask {
+        layer_id: u64,
+    },
+    ApplyMask {
+        layer_id: u64,
+    },
+    InvertMask {
         layer_id: u64,
     },
     SetMaskEnabled {
         layer_id: u64,
         #[arg(action = ArgAction::Set)]
         enabled: bool,
+    },
+    SetMaskLinked {
+        layer_id: u64,
+        #[arg(action = ArgAction::Set)]
+        linked: bool,
+    },
+    MoveMask {
+        layer_id: u64,
+        #[arg(allow_hyphen_values = true)]
+        x: i32,
+        #[arg(allow_hyphen_values = true)]
+        y: i32,
+        #[arg(long)]
+        gesture_id: Option<String>,
+    },
+    SetEditTarget {
+        layer_id: u64,
+        target: String,
+    },
+    LoadSelectionFromLayer {
+        layer_id: u64,
+        #[arg(long, default_value = "replace")]
+        mode: String,
+    },
+    LoadSelectionFromMask {
+        layer_id: u64,
+        #[arg(long, default_value = "replace")]
+        mode: String,
+    },
+    TransferMask {
+        from_layer_id: u64,
+        to_layer_id: u64,
+        #[arg(long)]
+        copy: bool,
+    },
+    SoloVisibility {
+        layer_id: u64,
     },
     SetClipped {
         layer_id: u64,
@@ -903,6 +1013,17 @@ fn main() -> ExitCode {
         SubCmd::SelectDoc { doc_id } => dispatch(EditorCommand::SelectDocument {
             doc_id: DocumentId(doc_id),
         }),
+        SubCmd::RenameDoc { title, doc_id } => dispatch(EditorCommand::RenameDocument {
+            doc_id: doc_id.map(DocumentId),
+            title,
+        }),
+        SubCmd::RenameFile {
+            new_file_name,
+            doc_id,
+        } => dispatch(EditorCommand::RenameDocumentFile {
+            doc_id: doc_id.map(DocumentId),
+            new_file_name,
+        }),
         SubCmd::Open { path } => dispatch(EditorCommand::OpenFile { path }),
         SubCmd::ImportLayer { path } => dispatch(EditorCommand::ImportLayer { path }),
         SubCmd::Save { path } => dispatch(EditorCommand::SaveDocument { path }),
@@ -916,6 +1037,23 @@ fn main() -> ExitCode {
             quality,
         }),
         SubCmd::AddLayer { name } => dispatch(EditorCommand::AddEmptyLayer { name }),
+        SubCmd::AddLayerOptions {
+            name,
+            blend,
+            opacity,
+            clipped,
+        } => match parse_blend_mode(&blend) {
+            Ok(blend_mode) => dispatch(EditorCommand::AddLayerWithOptions {
+                name,
+                blend_mode,
+                opacity,
+                clipped_to_below: clipped,
+            }),
+            Err(err) => {
+                print_json(&json!({ "ok": false, "error": err }), pretty);
+                ExitCode::FAILURE
+            }
+        },
         SubCmd::DeleteLayer { layer_id } => dispatch(EditorCommand::DeleteLayer {
             layer_id: LayerId(layer_id),
         }),
@@ -981,10 +1119,23 @@ fn main() -> ExitCode {
             offset_y,
             gesture_id,
         }),
-        SubCmd::AddMask { layer_id } => dispatch(EditorCommand::AddLayerMask {
+        SubCmd::AddMask { layer_id, mode } => match parse_mask_mode(&mode) {
+            Ok(mode) => dispatch(EditorCommand::AddLayerMask {
+                layer_id: LayerId(layer_id),
+                mode,
+            }),
+            Err(err) => {
+                print_json(&json!({ "ok": false, "error": err }), pretty);
+                ExitCode::FAILURE
+            }
+        },
+        SubCmd::RemoveMask { layer_id } => dispatch(EditorCommand::RemoveLayerMask {
             layer_id: LayerId(layer_id),
         }),
-        SubCmd::RemoveMask { layer_id } => dispatch(EditorCommand::RemoveLayerMask {
+        SubCmd::ApplyMask { layer_id } => dispatch(EditorCommand::ApplyLayerMask {
+            layer_id: LayerId(layer_id),
+        }),
+        SubCmd::InvertMask { layer_id } => dispatch(EditorCommand::InvertLayerMask {
             layer_id: LayerId(layer_id),
         }),
         SubCmd::SetMaskEnabled { layer_id, enabled } => {
@@ -993,6 +1144,63 @@ fn main() -> ExitCode {
                 enabled,
             })
         }
+        SubCmd::SetMaskLinked { layer_id, linked } => dispatch(EditorCommand::SetLayerMaskLinked {
+            layer_id: LayerId(layer_id),
+            linked,
+        }),
+        SubCmd::MoveMask {
+            layer_id,
+            x,
+            y,
+            gesture_id,
+        } => dispatch(EditorCommand::MoveLayerMask {
+            layer_id: LayerId(layer_id),
+            offset_x: x,
+            offset_y: y,
+            gesture_id,
+        }),
+        SubCmd::SetEditTarget { layer_id, target } => match parse_edit_target(&target) {
+            Ok(target) => dispatch(EditorCommand::SetLayerEditTarget {
+                layer_id: LayerId(layer_id),
+                target,
+            }),
+            Err(err) => {
+                print_json(&json!({ "ok": false, "error": err }), pretty);
+                ExitCode::FAILURE
+            }
+        },
+        SubCmd::LoadSelectionFromLayer { layer_id, mode } => match parse_selection_mode(&mode) {
+            Ok(mode) => dispatch(EditorCommand::LoadSelectionFromLayer {
+                layer_id: LayerId(layer_id),
+                mode,
+            }),
+            Err(err) => {
+                print_json(&json!({ "ok": false, "error": err }), pretty);
+                ExitCode::FAILURE
+            }
+        },
+        SubCmd::LoadSelectionFromMask { layer_id, mode } => match parse_selection_mode(&mode) {
+            Ok(mode) => dispatch(EditorCommand::LoadSelectionFromMask {
+                layer_id: LayerId(layer_id),
+                mode,
+            }),
+            Err(err) => {
+                print_json(&json!({ "ok": false, "error": err }), pretty);
+                ExitCode::FAILURE
+            }
+        },
+        SubCmd::TransferMask {
+            from_layer_id,
+            to_layer_id,
+            copy,
+        } => dispatch(EditorCommand::TransferLayerMask {
+            from_layer_id: LayerId(from_layer_id),
+            to_layer_id: LayerId(to_layer_id),
+            copy,
+        }),
+        SubCmd::SoloVisibility { layer_id } => dispatch(EditorCommand::SoloLayerVisibility {
+            layer_id: LayerId(layer_id),
+        }),
         SubCmd::SetClipped { layer_id, clipped } => dispatch(EditorCommand::SetLayerClipped {
             layer_id: LayerId(layer_id),
             clipped,
@@ -1155,4 +1363,134 @@ fn find_headless_binary() -> PathBuf {
         }
     }
     PathBuf::from("photon-image-editor-headless")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_mask_mode_variants() {
+        assert_eq!(parse_mask_mode("reveal_all"), Ok(LayerMaskMode::RevealAll));
+        assert_eq!(parse_mask_mode("reveal-all"), Ok(LayerMaskMode::RevealAll));
+        assert_eq!(parse_mask_mode("hide_all"), Ok(LayerMaskMode::HideAll));
+        assert_eq!(parse_mask_mode("hide-all"), Ok(LayerMaskMode::HideAll));
+        assert_eq!(
+            parse_mask_mode("reveal_selection"),
+            Ok(LayerMaskMode::RevealSelection)
+        );
+        assert_eq!(
+            parse_mask_mode("reveal-selection"),
+            Ok(LayerMaskMode::RevealSelection)
+        );
+        assert_eq!(
+            parse_mask_mode("hide_selection"),
+            Ok(LayerMaskMode::HideSelection)
+        );
+        assert_eq!(
+            parse_mask_mode("hide-selection"),
+            Ok(LayerMaskMode::HideSelection)
+        );
+        assert!(parse_mask_mode("unknown").is_err());
+    }
+
+    #[test]
+    fn parse_blend_edit_and_selection_modes() {
+        assert_eq!(parse_blend_mode("normal"), Ok(BlendMode::Normal));
+        assert_eq!(parse_blend_mode("Multiply"), Ok(BlendMode::Multiply));
+        assert!(parse_blend_mode("invalid").is_err());
+
+        assert_eq!(parse_edit_target("pixels"), Ok(LayerEditTarget::Pixels));
+        assert_eq!(parse_edit_target("mask"), Ok(LayerEditTarget::Mask));
+        assert!(parse_edit_target("alpha").is_err());
+
+        assert_eq!(parse_selection_mode("replace"), Ok(SelectionMode::Replace));
+        assert_eq!(parse_selection_mode("add"), Ok(SelectionMode::Add));
+        assert_eq!(
+            parse_selection_mode("subtract"),
+            Ok(SelectionMode::Subtract)
+        );
+        assert_eq!(
+            parse_selection_mode("intersect"),
+            Ok(SelectionMode::Intersect)
+        );
+        assert!(parse_selection_mode("xor").is_err());
+    }
+
+    #[test]
+    fn cli_parses_new_layer_and_mask_subcommands() {
+        let cli = Cli::try_parse_from([
+            "photon-image-editorctl",
+            "add-mask",
+            "2",
+            "--mode",
+            "hide-selection",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            SubCmd::AddMask { layer_id: 2, ref mode } if mode == "hide-selection"
+        ));
+
+        let cli = Cli::try_parse_from([
+            "photon-image-editorctl",
+            "add-layer-options",
+            "--name",
+            "Shade",
+            "--blend",
+            "multiply",
+            "--opacity",
+            "0.5",
+            "--clipped",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            SubCmd::AddLayerOptions {
+                name: Some(ref n),
+                ref blend,
+                opacity,
+                clipped: true,
+            } if n == "Shade" && blend == "multiply" && (opacity - 0.5).abs() < 1e-6
+        ));
+
+        let cli =
+            Cli::try_parse_from(["photon-image-editorctl", "move-mask", "3", "-12", "8"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            SubCmd::MoveMask {
+                layer_id: 3,
+                x: -12,
+                y: 8,
+                gesture_id: None
+            }
+        ));
+
+        let cli = Cli::try_parse_from(["photon-image-editorctl", "set-mask-linked", "3", "false"])
+            .unwrap();
+        assert!(matches!(
+            cli.command,
+            SubCmd::SetMaskLinked {
+                layer_id: 3,
+                linked: false
+            }
+        ));
+
+        let cli = Cli::try_parse_from([
+            "photon-image-editorctl",
+            "transfer-mask",
+            "1",
+            "2",
+            "--copy",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            SubCmd::TransferMask {
+                from_layer_id: 1,
+                to_layer_id: 2,
+                copy: true
+            }
+        ));
+    }
 }

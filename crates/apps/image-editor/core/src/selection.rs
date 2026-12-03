@@ -14,7 +14,7 @@ use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use editor_protocol::{EditorCommand, LayerId, SelectionMode, SelectionSummary};
+use editor_protocol::{EditorCommand, LayerEditTarget, LayerId, SelectionMode, SelectionSummary};
 
 use crate::blend::composite_rect_layers;
 use crate::document::{EditorDocument, Layer, LayerContent};
@@ -768,6 +768,53 @@ impl SelectionMask {
         Self::finish(mask, w, h, None)
     }
 
+    /// Selection from a layer's alpha mask (canvas coordinates, clipped to the canvas).
+    pub fn from_layer_mask(
+        mask: &TiledMask,
+        off_x: i32,
+        off_y: i32,
+        canvas_w: u32,
+        canvas_h: u32,
+    ) -> Option<Self> {
+        let canvas = canvas_rect(canvas_w, canvas_h);
+        if canvas[2] <= 0 || canvas[3] <= 0 {
+            return None;
+        }
+        let default_v = mask.default_value();
+        if mask.tile_count() == 0 {
+            return match default_v {
+                0 => None,
+                255 => Self::select_all(canvas_w, canvas_h),
+                v => Self::finish(TiledMask::with_default(v), canvas_w, canvas_h, None),
+            };
+        }
+        let mut dest: HashSet<TileCoord> = HashSet::new();
+        for &coord in mask.tiles().keys() {
+            if let Some(r) = rect_isect(shift_rect(tile_rect(coord), off_x, off_y), canvas) {
+                dest.extend(tiles_in_rect(r));
+            }
+        }
+        let mut out = TiledMask::with_default(default_v);
+        for coord in dest {
+            let Some(sub) = rect_isect(tile_rect(coord), canvas) else {
+                continue;
+            };
+            let tr = tile_rect(coord);
+            let mut buf = vec![default_v; CPU_TILE_MASK_BYTES];
+            for y in sub[1]..sub[3] {
+                let row = ((y - tr[1]) as usize) * TSU;
+                for x in sub[0]..sub[2] {
+                    buf[row + (x - tr[0]) as usize] = mask.get_alpha(
+                        i64::from(x) - i64::from(off_x),
+                        i64::from(y) - i64::from(off_y),
+                    );
+                }
+            }
+            out.set_tile_bytes(coord, buf);
+        }
+        Self::finish(out, canvas_w, canvas_h, None)
+    }
+
     // ───────────────────────────── boolean ops ─────────────────────────────
 
     /// Combines `shape` into `base` according to `mode`. Returns `None` when the result is empty.
@@ -971,6 +1018,52 @@ impl SelectionMask {
                         (tr[0] + x as i32).wrapping_add(mask_offset_x),
                         (tr[1] + y as i32).wrapping_add(mask_offset_y),
                     );
+                }
+            }
+            out.set_tile_bytes(coord, buf);
+        }
+        out
+    }
+
+    /// Converts the selection into an inverted layer-mask `TiledMask` (`default_value = 255`,
+    /// selected pixels = `255 - sel_alpha`, so the selected area is hidden and outside is revealed).
+    pub fn to_inverted_layer_mask(
+        &self,
+        off_x: i32,
+        off_y: i32,
+        canvas_w: u32,
+        canvas_h: u32,
+    ) -> TiledMask {
+        let mut out = TiledMask::reveal_all();
+        let Some(bounds) = self
+            .bounds_px
+            .and_then(|b| rect_isect(b, canvas_rect(canvas_w, canvas_h)))
+        else {
+            return out;
+        };
+        let local_bounds = shift_rect(bounds, -off_x, -off_y);
+        let mut dest: HashSet<TileCoord> = HashSet::new();
+        if self.mask.default_value() == 0 && self.rect_hint.is_none() {
+            for &coord in self.mask.tiles().keys() {
+                if let Some(r) =
+                    rect_isect(shift_rect(tile_rect(coord), -off_x, -off_y), local_bounds)
+                {
+                    dest.extend(tiles_in_rect(r));
+                }
+            }
+        } else {
+            dest.extend(tiles_in_rect(local_bounds));
+        }
+        let mut rd = SelectionReader::new(self);
+        for coord in dest {
+            let tr = tile_rect(coord);
+            let mut buf = vec![255u8; CPU_TILE_MASK_BYTES];
+            for y in 0..TSU {
+                let cy = (tr[1] + y as i32).wrapping_add(off_y);
+                let row = y * TSU;
+                for x in 0..TSU {
+                    let cx = (tr[0] + x as i32).wrapping_add(off_x);
+                    buf[row + x] = 255 - rd.get(cx, cy);
                 }
             }
             out.set_tile_bytes(coord, buf);
@@ -2693,6 +2786,35 @@ impl EditorDocument {
                 };
                 self.apply_shape(Some(shape), *mode, "Load Selection");
             }
+            EditorCommand::LoadSelectionFromMask { layer_id, mode } => {
+                let layer = self
+                    .layers
+                    .iter()
+                    .find(|l| l.meta.id == *layer_id)
+                    .ok_or(("layer_not_found", "layer not found".to_owned()))?;
+                let Some(mask) = layer.mask.as_ref() else {
+                    return Err((
+                        "no_layer_mask",
+                        format!("layer '{}' has no mask", layer.meta.name),
+                    ));
+                };
+                let Some(shape) = SelectionMask::from_layer_mask(
+                    mask,
+                    layer.meta.mask_offset_x,
+                    layer.meta.mask_offset_y,
+                    w,
+                    h,
+                ) else {
+                    return Err((
+                        "selection_empty",
+                        format!(
+                            "mask on layer '{}' has no revealed pixels inside the canvas",
+                            layer.meta.name
+                        ),
+                    ));
+                };
+                self.apply_shape(Some(shape), *mode, "Load Selection from Mask");
+            }
             EditorCommand::SaveSelection {
                 name,
                 overwrite_id,
@@ -2775,6 +2897,34 @@ impl EditorDocument {
                 self.commit_selection(feathered, format!("Feather Selection {r:.1} px"));
             }
             EditorCommand::ClearSelectionPixels => {
+                if self.active_edit_target == LayerEditTarget::Mask {
+                    let idx = self.active_layer_index()?;
+                    if !self.layers[idx].meta.locked
+                        && let Some(old_mask) = self.layers[idx].mask.clone()
+                    {
+                        let sel = self.require_selection()?.clone();
+                        let (mox, moy) = (
+                            self.layers[idx].meta.mask_offset_x,
+                            self.layers[idx].meta.mask_offset_y,
+                        );
+                        let (new_mask, changed) =
+                            paint_value_into_mask(&old_mask, mox, moy, w, h, Some(&sel), 0);
+                        if changed {
+                            let layer_id = self.layers[idx].meta.id;
+                            let enabled = self.layers[idx].meta.mask_enabled;
+                            let op = HistoryOp::SetLayerMask {
+                                layer_id,
+                                old_mask: Some(old_mask),
+                                new_mask: Some(new_mask),
+                                old_enabled: enabled,
+                                new_enabled: enabled,
+                            };
+                            self.apply_history_op(&op, true);
+                            self.push_history(HistoryRecord::new("Clear Mask Selection", op, None));
+                        }
+                        return Ok(());
+                    }
+                }
                 let idx = self.writable_active_layer_index()?;
                 if self.layers[idx].meta.alpha_lock {
                     return Err((
@@ -2791,6 +2941,49 @@ impl EditorDocument {
             }
             EditorCommand::FillSelection { rgba } => {
                 let c = *rgba;
+                if self.active_edit_target == LayerEditTarget::Mask {
+                    let idx = self.active_layer_index()?;
+                    if !self.layers[idx].meta.locked
+                        && let Some(old_mask) = self.layers[idx].mask.clone()
+                    {
+                        let val = ((0.299 * f32::from(c[0])
+                            + 0.587 * f32::from(c[1])
+                            + 0.114 * f32::from(c[2]))
+                        .round()
+                        .clamp(0.0, 255.0)) as u8;
+                        let (mox, moy) = (
+                            self.layers[idx].meta.mask_offset_x,
+                            self.layers[idx].meta.mask_offset_y,
+                        );
+                        let (new_mask, changed) = paint_value_into_mask(
+                            &old_mask,
+                            mox,
+                            moy,
+                            w,
+                            h,
+                            self.selection.as_ref(),
+                            val,
+                        );
+                        if changed {
+                            let layer_id = self.layers[idx].meta.id;
+                            let enabled = self.layers[idx].meta.mask_enabled;
+                            let op = HistoryOp::SetLayerMask {
+                                layer_id,
+                                old_mask: Some(old_mask),
+                                new_mask: Some(new_mask),
+                                old_enabled: enabled,
+                                new_enabled: enabled,
+                            };
+                            self.apply_history_op(&op, true);
+                            self.push_history(HistoryRecord::new(
+                                format!("Fill Mask ({val})"),
+                                op,
+                                None,
+                            ));
+                        }
+                        return Ok(());
+                    }
+                }
                 self.paint_selection(
                     format!("Fill #{:02X}{:02X}{:02X}", c[0], c[1], c[2]),
                     move |_, _, old| source_over(old, c),
@@ -2840,4 +3033,87 @@ impl EditorDocument {
         };
         self.commit_selection(new, label);
     }
+}
+
+/// Paints a grayscale value `val` into a cloned `TiledMask` (in canvas coordinates mapped via
+/// `(mask_off_x, mask_off_y)`), weighted by `selection` alpha if present, or filling the whole
+/// canvas `[0..canvas_w, 0..canvas_h]` when `selection` is `None`. Returns `(new_mask, changed)`.
+fn paint_value_into_mask(
+    mask: &TiledMask,
+    mask_off_x: i32,
+    mask_off_y: i32,
+    canvas_w: u32,
+    canvas_h: u32,
+    selection: Option<&SelectionMask>,
+    val: u8,
+) -> (TiledMask, bool) {
+    let canvas = canvas_rect(canvas_w, canvas_h);
+    let region = match selection {
+        Some(sel) => match sel.bounds_px().and_then(|b| rect_isect(b, canvas)) {
+            Some(r) => r,
+            None => return (mask.clone(), false),
+        },
+        None => canvas,
+    };
+    if region[0] >= region[2] || region[1] >= region[3] {
+        return (mask.clone(), false);
+    }
+    let mut out = mask.clone();
+    let default_v = out.default_value();
+    let local = shift_rect(region, -mask_off_x, -mask_off_y);
+    let mut reader = selection.map(SelectionReader::new);
+    let mut any_changed = false;
+
+    for coord in tiles_in_rect(local) {
+        let tr = tile_rect(coord);
+        let Some(sub) = rect_isect(tr, local) else {
+            continue;
+        };
+        if let Some(sel) = selection
+            && !sel.may_overlap(shift_rect(sub, mask_off_x, mask_off_y))
+        {
+            continue;
+        }
+        let existing = out.get_tile(coord);
+        let mut buf: Option<Vec<u8>> = None;
+        for ly in sub[1]..sub[3] {
+            let cy = ly.wrapping_add(mask_off_y);
+            let row = ((ly - tr[1]) as usize) * TSU;
+            for lx in sub[0]..sub[2] {
+                let cx = lx.wrapping_add(mask_off_x);
+                let s = match reader.as_mut() {
+                    Some(r) => r.get(cx, cy),
+                    None => 255,
+                };
+                if s == 0 {
+                    continue;
+                }
+                let off = row + (lx - tr[0]) as usize;
+                let old_v = match (&buf, existing) {
+                    (Some(b), _) => b[off],
+                    (None, Some(e)) => e.data[off],
+                    (None, None) => default_v,
+                };
+                let new_v = if s == 255 {
+                    val
+                } else {
+                    ((u32::from(old_v) * u32::from(255 - s) + u32::from(val) * u32::from(s) + 127)
+                        / 255) as u8
+                };
+                if new_v == old_v {
+                    continue;
+                }
+                let b = buf.get_or_insert_with(|| match existing {
+                    Some(e) => (*e.data).clone(),
+                    None => vec![default_v; CPU_TILE_MASK_BYTES],
+                });
+                b[off] = new_v;
+            }
+        }
+        if let Some(b) = buf {
+            any_changed = true;
+            out.set_tile_bytes(coord, b);
+        }
+    }
+    (out, any_changed)
 }

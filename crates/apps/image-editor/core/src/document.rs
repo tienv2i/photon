@@ -6,8 +6,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
 use editor_protocol::{
-    BlendMode, DocumentId, DocumentSummary, Guide, LayerId, LayerKind, LayerSummary,
-    SavedSelectionSummary,
+    BlendMode, DocumentId, DocumentSummary, Guide, LayerEditTarget, LayerId, LayerKind,
+    LayerSummary, SavedSelectionSummary,
 };
 
 use crate::blend::composite_rect_layers;
@@ -65,6 +65,7 @@ pub struct Layer {
     pub content: LayerContent,
     pub mask: Option<TiledMask>,
     pub thumb_revision: u64,
+    pub mask_thumb_revision: u64,
 }
 
 impl Layer {
@@ -89,6 +90,7 @@ impl Layer {
             content: LayerContent::Raster(TiledSurface::new()),
             mask: None,
             thumb_revision: 1,
+            mask_thumb_revision: 1,
         }
     }
 
@@ -136,6 +138,10 @@ impl Layer {
             offset_y: self.meta.offset_y,
             has_mask: self.mask.is_some(),
             mask_enabled: self.meta.mask_enabled,
+            mask_linked: self.meta.mask_linked,
+            mask_offset_x: self.meta.mask_offset_x,
+            mask_offset_y: self.meta.mask_offset_y,
+            mask_thumb_revision: self.mask_thumb_revision,
             clipped_to_below: self.meta.clipped_to_below,
             pixel_tile_count: self.tile_count(),
             bounds_px: self.canvas_bounds_px(),
@@ -227,6 +233,7 @@ pub struct EditorDocument {
     pub saved_revision: Option<u64>,
     pub layers: Vec<Layer>,
     pub active_layer_id: Option<LayerId>,
+    pub active_edit_target: LayerEditTarget,
     pub selected_layer_ids: Vec<LayerId>,
     pub guides: Vec<Guide>,
     pub dirty_tiles: DirtyTileTracker,
@@ -243,6 +250,7 @@ pub struct EditorDocument {
     pub saved_selections: Vec<SavedSelection>,
     pub(crate) next_saved_selection_id: u64,
     thumb_cache: HashMap<LayerId, CachedLayerThumb>,
+    mask_thumb_cache: HashMap<LayerId, CachedLayerThumb>,
 }
 
 impl EditorDocument {
@@ -286,6 +294,7 @@ impl EditorDocument {
             saved_revision: Some(1),
             layers: initial_layers,
             active_layer_id,
+            active_edit_target: LayerEditTarget::Pixels,
             selected_layer_ids,
             guides: Vec::new(),
             dirty_tiles,
@@ -298,6 +307,7 @@ impl EditorDocument {
             saved_selections: Vec::new(),
             next_saved_selection_id: 1,
             thumb_cache: HashMap::new(),
+            mask_thumb_cache: HashMap::new(),
         }
     }
 
@@ -341,6 +351,7 @@ impl EditorDocument {
             canvas_background_visible: self.background_visible,
             dirty: self.is_dirty(),
             active_layer_id: self.active_layer_id,
+            active_edit_target: self.active_edit_target,
             selected_layer_ids: self.selected_layer_ids.clone(),
             layers: self.layers.iter().map(Layer::summary).collect(),
             history: self.history.summaries(),
@@ -464,8 +475,10 @@ impl EditorDocument {
                     self.invalidate_layer_region(pos, bounds);
                     self.layers.remove(pos);
                     self.thumb_cache.remove(&layer.meta.id);
+                    self.mask_thumb_cache.remove(&layer.meta.id);
                     self.active_layer_id = *prev_active;
                     self.selected_layer_ids = prev_selected.clone();
+                    self.active_edit_target = LayerEditTarget::Pixels;
                 }
             }
             HistoryOp::AddLayers {
@@ -499,10 +512,12 @@ impl EditorDocument {
                             self.invalidate_layer_region(pos, bounds);
                             self.layers.remove(pos);
                             self.thumb_cache.remove(&layer.meta.id);
+                            self.mask_thumb_cache.remove(&layer.meta.id);
                         }
                     }
                     self.active_layer_id = *prev_active;
                     self.selected_layer_ids = prev_selected.clone();
+                    self.active_edit_target = LayerEditTarget::Pixels;
                 }
             }
             HistoryOp::DeleteLayer {
@@ -514,14 +529,19 @@ impl EditorDocument {
                 next_selected,
             } => {
                 if forward {
+                    let removed_was_active = self.active_layer_id == Some(layer.meta.id);
                     if let Some(pos) = self.layers.iter().position(|l| l.meta.id == layer.meta.id) {
                         let bounds = self.layers[pos].canvas_bounds_px();
                         self.invalidate_layer_region(pos, bounds);
                         self.layers.remove(pos);
                         self.thumb_cache.remove(&layer.meta.id);
+                        self.mask_thumb_cache.remove(&layer.meta.id);
                     }
                     self.active_layer_id = *next_active;
                     self.selected_layer_ids = next_selected.clone();
+                    if removed_was_active {
+                        self.active_edit_target = LayerEditTarget::Pixels;
+                    }
                 } else {
                     let insert_at = (*index).min(self.layers.len());
                     let bounds = layer.canvas_bounds_px();
@@ -624,6 +644,7 @@ impl EditorDocument {
                             self.layers[pos].meta.mask_offset_x.saturating_add(dx);
                         self.layers[pos].meta.mask_offset_y =
                             self.layers[pos].meta.mask_offset_y.saturating_add(dy);
+                        self.layers[pos].mask_thumb_revision += 1;
                     }
                     self.layers[pos].thumb_revision += 1;
                     self.invalidate_layer_region(pos, prev_bounds);
@@ -644,6 +665,13 @@ impl EditorDocument {
                     };
                     self.layers[pos].meta.mask_enabled =
                         if forward { *new_enabled } else { *old_enabled };
+                    self.layers[pos].mask_thumb_revision += 1;
+                    if self.layers[pos].mask.is_none() {
+                        self.mask_thumb_cache.remove(layer_id);
+                        if self.active_layer_id == Some(*layer_id) {
+                            self.active_edit_target = LayerEditTarget::Pixels;
+                        }
+                    }
                     self.invalidate_layer_region(pos, None);
                 }
             }
@@ -651,6 +679,39 @@ impl EditorDocument {
                 if let Some(pos) = self.layers.iter().position(|l| l.meta.id == *layer_id) {
                     self.layers[pos].meta.mask_enabled = if forward { *new } else { *old };
                     self.invalidate_layer_region(pos, None);
+                }
+            }
+            HistoryOp::SetMaskLinked { layer_id, old, new } => {
+                if let Some(layer) = self.layers.iter_mut().find(|l| l.meta.id == *layer_id) {
+                    layer.meta.mask_linked = if forward { *new } else { *old };
+                }
+                // Metadata-only: 0 dirty tiles!
+            }
+            HistoryOp::MoveLayerMask {
+                layer_id,
+                old_x,
+                old_y,
+                new_x,
+                new_y,
+            } => {
+                if let Some(pos) = self.layers.iter().position(|l| l.meta.id == *layer_id) {
+                    let (tx, ty) = if forward {
+                        (*new_x, *new_y)
+                    } else {
+                        (*old_x, *old_y)
+                    };
+                    self.layers[pos].meta.mask_offset_x = tx;
+                    self.layers[pos].meta.mask_offset_y = ty;
+                    self.layers[pos].mask_thumb_revision += 1;
+                    self.invalidate_layer_region(pos, None);
+                }
+            }
+            HistoryOp::SetLayersVisibility { changes } => {
+                for &(layer_id, old, new) in changes {
+                    if let Some(pos) = self.layers.iter().position(|l| l.meta.id == layer_id) {
+                        self.layers[pos].meta.visible = if forward { new } else { old };
+                        self.invalidate_layer_region(pos, None);
+                    }
                 }
             }
             HistoryOp::SetClipped { layer_id, old, new } => {
@@ -710,6 +771,7 @@ impl EditorDocument {
                     .mark_all_dirty(self.canvas_width, self.canvas_height);
                 for layer in &mut self.layers {
                     layer.thumb_revision += 1;
+                    layer.mask_thumb_revision += 1;
                 }
             }
             HistoryOp::SetSelection { old, new } => {
@@ -755,6 +817,7 @@ impl EditorDocument {
                     layer.meta.mask_offset_x = layer.meta.mask_offset_x.saturating_add(dx);
                     layer.meta.mask_offset_y = layer.meta.mask_offset_y.saturating_add(dy);
                     layer.thumb_revision += 1;
+                    layer.mask_thumb_revision += 1;
                 }
                 if forward {
                     self.canvas_width = *new_width;
@@ -827,6 +890,32 @@ impl EditorDocument {
             rgba8: Arc::new(rgba8),
         };
         self.thumb_cache.insert(layer_id, entry.clone());
+        Some(entry)
+    }
+
+    /// Lazily generates and caches a `48×48` RGBA8 grayscale mask thumbnail for `layer_id`.
+    pub fn get_or_build_mask_thumbnail(&mut self, layer_id: LayerId) -> Option<CachedLayerThumb> {
+        let layer = self.layers.iter().find(|l| l.meta.id == layer_id)?;
+        let mask = layer.mask.as_ref()?;
+        let rev = layer.mask_thumb_revision;
+        if let Some(cached) = self.mask_thumb_cache.get(&layer_id)
+            && cached.revision == rev
+        {
+            return Some(cached.clone());
+        }
+        let rgba8 = mask.render_thumbnail(
+            LAYER_THUMB_SIZE_PX,
+            self.canvas_width,
+            self.canvas_height,
+            layer.meta.mask_offset_x,
+            layer.meta.mask_offset_y,
+        );
+        let entry = CachedLayerThumb {
+            revision: rev,
+            size: LAYER_THUMB_SIZE_PX,
+            rgba8: Arc::new(rgba8),
+        };
+        self.mask_thumb_cache.insert(layer_id, entry.clone());
         Some(entry)
     }
 
@@ -960,4 +1049,37 @@ pub fn fetch_layer_thumbnail(
     let mut guard = store.write().ok()?;
     let doc = guard.get_mut(doc_id)?;
     doc.get_or_build_thumbnail(layer_id)
+}
+
+/// Helper for `editor-gui` to lazily fetch a `48×48` RGBA8 grayscale layer-mask thumbnail.
+pub fn fetch_layer_mask_thumbnail(
+    store: &SharedDocumentStore,
+    doc_id: DocumentId,
+    layer_id: LayerId,
+) -> Option<CachedLayerThumb> {
+    let mut guard = store.write().ok()?;
+    let doc = guard.get_mut(doc_id)?;
+    doc.get_or_build_mask_thumbnail(layer_id)
+}
+
+/// Helper for `editor-gui` to sample a downscaled canvas-space layer-mask preview (grayscale or rubylith).
+pub fn fetch_layer_mask_preview(
+    store: &SharedDocumentStore,
+    doc_id: DocumentId,
+    layer_id: LayerId,
+    max_dim: u32,
+    rubylith: bool,
+) -> Option<(u32, u32, Vec<u8>)> {
+    let guard = store.read().ok()?;
+    let doc = guard.get(doc_id)?;
+    let layer = doc.layers.iter().find(|l| l.meta.id == layer_id)?;
+    let mask = layer.mask.as_ref()?;
+    Some(mask.sample_canvas_preview_rgba(
+        doc.canvas_width,
+        doc.canvas_height,
+        layer.meta.mask_offset_x,
+        layer.meta.mask_offset_y,
+        max_dim,
+        rubylith,
+    ))
 }

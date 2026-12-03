@@ -208,6 +208,26 @@ pub struct Guide {
     pub position_px: f32,
 }
 
+/// Mode used when creating a new layer mask.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LayerMaskMode {
+    #[default]
+    RevealAll,
+    HideAll,
+    RevealSelection,
+    HideSelection,
+}
+
+/// Active edit target on the active layer (RGB+A pixels vs. layer mask).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LayerEditTarget {
+    #[default]
+    Pixels,
+    Mask,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct LayerSummary {
     pub id: LayerId,
@@ -222,6 +242,14 @@ pub struct LayerSummary {
     pub offset_y: i32,
     pub has_mask: bool,
     pub mask_enabled: bool,
+    #[serde(default = "default_true")]
+    pub mask_linked: bool,
+    #[serde(default)]
+    pub mask_offset_x: i32,
+    #[serde(default)]
+    pub mask_offset_y: i32,
+    #[serde(default)]
+    pub mask_thumb_revision: u64,
     pub clipped_to_below: bool,
     pub pixel_tile_count: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -239,6 +267,10 @@ pub struct HistoryEntrySummary {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_one() -> f32 {
+    1.0
 }
 
 fn default_grid_subdivisions() -> u8 {
@@ -278,6 +310,8 @@ pub struct DocumentSummary {
     pub dirty: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_layer_id: Option<LayerId>,
+    #[serde(default)]
+    pub active_edit_target: LayerEditTarget,
     pub selected_layer_ids: Vec<LayerId>,
     pub layers: Vec<LayerSummary>,
     pub history: Vec<HistoryEntrySummary>,
@@ -431,6 +465,7 @@ impl EditorState {
             doc.save_path = doc.save_path.as_deref().map(normalize_path_str);
             for l in &mut doc.layers {
                 l.thumb_revision = 0;
+                l.mask_thumb_revision = 0;
             }
         }
         copy
@@ -467,6 +502,19 @@ pub enum EditorCommand {
     },
     SelectDocument {
         doc_id: DocumentId,
+    },
+    /// Renames an open document tab title (in-memory metadata, does not rename any file on disk).
+    RenameDocument {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        doc_id: Option<DocumentId>,
+        title: String,
+    },
+    /// Renames the on-disk file associated with an open document in its current directory
+    /// and updates `path`, `save_path`, and `title`.
+    RenameDocumentFile {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        doc_id: Option<DocumentId>,
+        new_file_name: String,
     },
     OpenFile {
         path: String,
@@ -549,6 +597,16 @@ pub enum EditorCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         name: Option<String>,
     },
+    AddLayerWithOptions {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        #[serde(default)]
+        blend_mode: BlendMode,
+        #[serde(default = "default_one")]
+        opacity: f32,
+        #[serde(default)]
+        clipped_to_below: bool,
+    },
     DeleteLayer {
         layer_id: LayerId,
     },
@@ -599,13 +657,50 @@ pub enum EditorCommand {
     },
     AddLayerMask {
         layer_id: LayerId,
+        #[serde(default)]
+        mode: LayerMaskMode,
     },
     RemoveLayerMask {
+        layer_id: LayerId,
+    },
+    ApplyLayerMask {
+        layer_id: LayerId,
+    },
+    InvertLayerMask {
         layer_id: LayerId,
     },
     SetLayerMaskEnabled {
         layer_id: LayerId,
         enabled: bool,
+    },
+    SetLayerMaskLinked {
+        layer_id: LayerId,
+        linked: bool,
+    },
+    MoveLayerMask {
+        layer_id: LayerId,
+        offset_x: i32,
+        offset_y: i32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gesture_id: Option<String>,
+    },
+    SetLayerEditTarget {
+        layer_id: LayerId,
+        target: LayerEditTarget,
+    },
+    LoadSelectionFromMask {
+        layer_id: LayerId,
+        #[serde(default)]
+        mode: SelectionMode,
+    },
+    TransferLayerMask {
+        from_layer_id: LayerId,
+        to_layer_id: LayerId,
+        #[serde(default)]
+        copy: bool,
+    },
+    SoloLayerVisibility {
+        layer_id: LayerId,
     },
     SetLayerClipped {
         layer_id: LayerId,
@@ -770,6 +865,8 @@ impl ProtocolCommand for EditorCommand {
             Self::DuplicateDocument { .. } => "duplicate_document",
             Self::CloseDocument { .. } => "close_document",
             Self::SelectDocument { .. } => "select_document",
+            Self::RenameDocument { .. } => "rename_document",
+            Self::RenameDocumentFile { .. } => "rename_document_file",
             Self::OpenFile { .. } => "open_file",
             Self::ImportLayer { .. } => "import_layer",
             Self::PasteClipboardLayer { .. } => "paste_clipboard_layer",
@@ -794,6 +891,7 @@ impl ProtocolCommand for EditorCommand {
             Self::RemoveGuide { .. } => "remove_guide",
             Self::ClearGuides => "clear_guides",
             Self::AddEmptyLayer { .. } => "add_empty_layer",
+            Self::AddLayerWithOptions { .. } => "add_layer_with_options",
             Self::DeleteLayer { .. } => "delete_layer",
             Self::DuplicateLayer { .. } => "duplicate_layer",
             Self::RenameLayer { .. } => "rename_layer",
@@ -807,7 +905,15 @@ impl ProtocolCommand for EditorCommand {
             Self::MoveLayer { .. } => "move_layer",
             Self::AddLayerMask { .. } => "add_layer_mask",
             Self::RemoveLayerMask { .. } => "remove_layer_mask",
+            Self::ApplyLayerMask { .. } => "apply_layer_mask",
+            Self::InvertLayerMask { .. } => "invert_layer_mask",
             Self::SetLayerMaskEnabled { .. } => "set_layer_mask_enabled",
+            Self::SetLayerMaskLinked { .. } => "set_layer_mask_linked",
+            Self::MoveLayerMask { .. } => "move_layer_mask",
+            Self::SetLayerEditTarget { .. } => "set_layer_edit_target",
+            Self::LoadSelectionFromMask { .. } => "load_selection_from_mask",
+            Self::TransferLayerMask { .. } => "transfer_layer_mask",
+            Self::SoloLayerVisibility { .. } => "solo_layer_visibility",
             Self::SetLayerClipped { .. } => "set_layer_clipped",
             Self::SetCanvasBackground { .. } => "set_canvas_background",
             Self::ResizeCanvas { .. } => "resize_canvas",
@@ -861,6 +967,7 @@ impl ProtocolCommand for EditorCommand {
             self,
             Self::PasteClipboardLayer { .. }
                 | Self::PasteIntoSelection { .. }
+                | Self::RenameDocumentFile { .. }
                 | Self::DebugUiAction { .. }
                 | Self::FocusWindow
                 | Self::ActivateWindow { .. }
@@ -960,6 +1067,7 @@ mod tests {
                 canvas_background_visible: true,
                 dirty: false,
                 active_layer_id: None,
+                active_edit_target: LayerEditTarget::Pixels,
                 selected_layer_ids: Vec::new(),
                 layers: Vec::new(),
                 history: Vec::new(),
@@ -1061,5 +1169,89 @@ mod tests {
             serde_json::from_str(r#"{"op":"move_selected_pixels","dx":12,"dy":-8}"#).unwrap();
         assert_eq!(move_sel.command_name(), "move_selected_pixels");
         assert!(move_sel.is_replayable());
+    }
+
+    #[test]
+    fn layer_and_mask_commands_roundtrip_with_defaults() {
+        // Backwards-compatible add_layer_mask without mode -> RevealAll
+        let add_mask_default: EditorCommand =
+            serde_json::from_str(r#"{"op":"add_layer_mask","layer_id":1}"#).unwrap();
+        assert_eq!(
+            add_mask_default,
+            EditorCommand::AddLayerMask {
+                layer_id: LayerId(1),
+                mode: LayerMaskMode::RevealAll,
+            }
+        );
+        assert_eq!(add_mask_default.command_name(), "add_layer_mask");
+        assert!(add_mask_default.is_replayable());
+
+        let add_mask_hide: EditorCommand =
+            serde_json::from_str(r#"{"op":"add_layer_mask","layer_id":2,"mode":"hide_selection"}"#)
+                .unwrap();
+        assert_eq!(
+            add_mask_hide,
+            EditorCommand::AddLayerMask {
+                layer_id: LayerId(2),
+                mode: LayerMaskMode::HideSelection,
+            }
+        );
+
+        let add_opts: EditorCommand =
+            serde_json::from_str(r#"{"op":"add_layer_with_options"}"#).unwrap();
+        assert_eq!(
+            add_opts,
+            EditorCommand::AddLayerWithOptions {
+                name: None,
+                blend_mode: BlendMode::Normal,
+                opacity: 1.0,
+                clipped_to_below: false,
+            }
+        );
+        assert_eq!(add_opts.command_name(), "add_layer_with_options");
+        assert!(add_opts.is_replayable());
+
+        let cases = [
+            (
+                r#"{"op":"apply_layer_mask","layer_id":3}"#,
+                "apply_layer_mask",
+            ),
+            (
+                r#"{"op":"invert_layer_mask","layer_id":3}"#,
+                "invert_layer_mask",
+            ),
+            (
+                r#"{"op":"set_layer_mask_linked","layer_id":3,"linked":false}"#,
+                "set_layer_mask_linked",
+            ),
+            (
+                r#"{"op":"move_layer_mask","layer_id":3,"offset_x":10,"offset_y":-5}"#,
+                "move_layer_mask",
+            ),
+            (
+                r#"{"op":"set_layer_edit_target","layer_id":3,"target":"mask"}"#,
+                "set_layer_edit_target",
+            ),
+            (
+                r#"{"op":"load_selection_from_mask","layer_id":3}"#,
+                "load_selection_from_mask",
+            ),
+            (
+                r#"{"op":"transfer_layer_mask","from_layer_id":1,"to_layer_id":2}"#,
+                "transfer_layer_mask",
+            ),
+            (
+                r#"{"op":"solo_layer_visibility","layer_id":4}"#,
+                "solo_layer_visibility",
+            ),
+        ];
+        for (raw, expected_name) in cases {
+            let cmd: EditorCommand = serde_json::from_str(raw).unwrap();
+            assert_eq!(cmd.command_name(), expected_name);
+            assert!(cmd.is_replayable());
+            let back = serde_json::to_string(&cmd).unwrap();
+            let roundtrip: EditorCommand = serde_json::from_str(&back).unwrap();
+            assert_eq!(cmd, roundtrip);
+        }
     }
 }

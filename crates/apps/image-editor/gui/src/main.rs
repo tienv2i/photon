@@ -17,12 +17,13 @@ use clap::Parser;
 use comp_egui_kit::{
     ActiveFontInfo, ButtonVariant, ClipboardService, CompanionAppLaunchSpec, CompanionLaunchMode,
     DesignTokens, DialogAction, DialogFooterButton, DialogFooterSpec, DpiController,
-    FileFilterSpec, FontManager, Icon, OwnedPopupMenuEntry, PendingActivationTokenSlot,
-    PendingDialog, PluginContextMenuEntryView, PluginContextMenuPlacement, PopupMenuEntry,
-    PopupMenuItem, PopupMenuOptions, ScaleState, ScrubberSpec, SegmentOption, ThemeController,
-    WindowFocusHelper, apply_anti_aliasing, build_plugin_context_menu_sections,
-    color_picker_dialog, labeled_scrubber, launch_companion_app_with_activation,
-    modal_dialog_with_footer, owned_popup_menu_with_options, paint_drop_overlay, poll_file_drop,
+    FileFilterSpec, FontManager, Icon, ModalDialogOptions, OwnedPopupMenuEntry,
+    PendingActivationTokenSlot, PendingDialog, PluginContextMenuEntryView,
+    PluginContextMenuPlacement, PopupMenuEntry, PopupMenuItem, PopupMenuOptions, ScaleState,
+    ScrubberSpec, SegmentOption, ThemeController, WindowFocusHelper, apply_anti_aliasing,
+    build_plugin_context_menu_sections, color_picker_dialog, labeled_scrubber,
+    launch_companion_app_with_activation, modal_dialog_with_footer, modal_dialog_with_footer_opts,
+    owned_popup_menu_with_options, paint_drop_overlay, poll_file_drop,
     render_modal_lock_scrim_with_rect, segmented_control_sized, set_use_svg_icons,
     setting_dimensions_row, setting_row, setting_toggle_row,
 };
@@ -46,8 +47,8 @@ use editor_host::{
     resolve_editor_identity, save_editor_config, try_forward_open_to_default_instance,
 };
 use editor_protocol::{
-    DocumentId, EditorCommand, EditorConfig, EditorDiagnostics, EditorState, EditorTool, GridStyle,
-    GuideOrientation, LayerId, LayerKind,
+    BlendMode, DocumentId, EditorCommand, EditorConfig, EditorDiagnostics, EditorState, EditorTool,
+    GridStyle, GuideOrientation, LayerEditTarget, LayerId, LayerKind, LayerMaskMode, SelectionMode,
 };
 use eframe::egui;
 use egui::{Key, PointerButton, Pos2, Rect, TextEdit, Vec2};
@@ -78,7 +79,8 @@ use components::status_bar::render_status_bar;
 use components::tool_rail::render_tool_rail;
 use components::top_bar::render_top_bar;
 use components::{
-    ColorPickerTarget, EditorMenuKind, EditorUiIntent, PasteOptionsState, SelectionToolOptions,
+    ColorPickerTarget, EditorMenuKind, EditorUiIntent, LayerContextTarget, MaskViewMode,
+    PasteOptionsState, SelectionToolOptions,
 };
 use ui_prefs::{EditorUiPrefs, load_editor_ui_state, save_editor_ui_state};
 
@@ -249,7 +251,13 @@ struct EditorEguiApp {
     cursor_doc_px: Option<(i32, i32)>,
     canvas_pipeline: CanvasPipelineState,
     layer_thumbs: LayerThumbTextureMap,
+    mask_thumbs: LayerThumbTextureMap,
     layer_drag_reorder: Option<LayerId>,
+    drag_mask_layer: Option<LayerId>,
+    mask_view: Option<(DocumentId, LayerId, MaskViewMode)>,
+    layer_ctx_open: bool,
+    layer_ctx_anchor: Pos2,
+    layer_ctx_target: Option<LayerContextTarget>,
     opacity_gesture_id: Option<String>,
     move_drag: Option<MoveLayerDragState>,
     guide_drag: Option<GuideDragState>,
@@ -297,9 +305,20 @@ struct EditorEguiApp {
     new_doc_source_input: String,
     new_doc_clipboard_dims: Option<(u32, u32)>,
     new_doc_clipboard_label: Option<String>,
+    new_layer_modal_open: bool,
+    new_layer_name: String,
+    new_layer_blend: BlendMode,
+    new_layer_opacity_pct: f32,
+    new_layer_clipped: bool,
     rename_layer_modal_open: bool,
     rename_layer_id: Option<LayerId>,
     rename_layer_input: String,
+    rename_layer_just_opened: bool,
+    rename_doc_modal_open: bool,
+    rename_doc_id: Option<DocumentId>,
+    rename_doc_is_file: bool,
+    rename_doc_input: String,
+    rename_doc_just_opened: bool,
     grid_options_modal_open: bool,
     grid_options_draft: GridOptionsDraft,
     new_guide_modal_open: bool,
@@ -731,9 +750,47 @@ impl EditorEguiApp {
                         .collect();
                     self.begin_close_action(ctx, state, PendingCloseAction::CloseDocs(ids));
                 }
+                EditorUiIntent::RequestCloseDocumentsToRight { doc_id } => {
+                    if let Some(pos) = state.documents.iter().position(|d| d.id == doc_id) {
+                        let ids: Vec<DocumentId> =
+                            state.documents[pos + 1..].iter().map(|d| d.id).collect();
+                        if !ids.is_empty() {
+                            self.begin_close_action(ctx, state, PendingCloseAction::CloseDocs(ids));
+                        }
+                    }
+                }
                 EditorUiIntent::RequestCloseAllDocuments => {
                     let ids: Vec<DocumentId> = state.documents.iter().map(|d| d.id).collect();
                     self.begin_close_action(ctx, state, PendingCloseAction::CloseDocs(ids));
+                }
+                EditorUiIntent::StartRenameTab {
+                    doc_id,
+                    current_title,
+                } => {
+                    self.rename_doc_id = Some(doc_id);
+                    self.rename_doc_is_file = false;
+                    self.rename_doc_input = current_title;
+                    self.rename_doc_just_opened = true;
+                    self.rename_doc_modal_open = true;
+                }
+                EditorUiIntent::StartRenameFile {
+                    doc_id,
+                    current_name,
+                } => {
+                    self.rename_doc_id = Some(doc_id);
+                    self.rename_doc_is_file = true;
+                    self.rename_doc_input = current_name;
+                    self.rename_doc_just_opened = true;
+                    self.rename_doc_modal_open = true;
+                }
+                EditorUiIntent::CopyDocumentPath { doc_id } => {
+                    if let Some(doc) = state.documents.iter().find(|d| d.id == doc_id)
+                        && let Some(path) = doc.save_path.as_deref().or(doc.path.as_deref())
+                    {
+                        ctx.copy_text(path.to_owned());
+                        self.status_is_error = false;
+                        self.status_notice = Some("Copied path to clipboard".to_owned());
+                    }
                 }
                 EditorUiIntent::DuplicateDocumentRequested { doc_id } => {
                     self.dispatch_cmd(EditorCommand::DuplicateDocument {
@@ -752,6 +809,15 @@ impl EditorEguiApp {
                     self.new_doc_source_input.clear();
                     self.probe_clipboard_for_new_doc();
                     self.new_doc_modal_open = true;
+                }
+                EditorUiIntent::OpenNewLayerModal => {
+                    if let Some(doc) = state.active_document() {
+                        self.new_layer_name = format!("Layer {}", doc.layers.len() + 1);
+                        self.new_layer_blend = BlendMode::Normal;
+                        self.new_layer_opacity_pct = 100.0;
+                        self.new_layer_clipped = false;
+                        self.new_layer_modal_open = true;
+                    }
                 }
                 EditorUiIntent::OpenFileDialog => {
                     let filters: Vec<FileFilterSpec> = editor_dialog_filter_groups()
@@ -1152,7 +1218,35 @@ impl EditorEguiApp {
                 EditorUiIntent::StartRenameLayer(id, cur_name) => {
                     self.rename_layer_id = Some(id);
                     self.rename_layer_input = cur_name;
+                    self.rename_layer_just_opened = true;
                     self.rename_layer_modal_open = true;
+                }
+                EditorUiIntent::OpenLayerContextMenu { target, pos } => {
+                    self.active_menu = None;
+                    self.canvas_ctx_open = false;
+                    if let LayerContextTarget::Layer(lid) = target
+                        && let Some(doc) = state.active_document()
+                        && !doc.selected_layer_ids.contains(&lid)
+                    {
+                        self.dispatch_cmd(EditorCommand::SelectLayers {
+                            layer_ids: vec![lid],
+                            active_layer_id: Some(lid),
+                        });
+                    }
+                    self.layer_ctx_target = Some(target);
+                    self.layer_ctx_anchor = pos;
+                    self.layer_ctx_open = true;
+                }
+                EditorUiIntent::ToggleMaskViewMode { layer_id, mode } => {
+                    if let Some(doc) = state.active_document()
+                        && doc.layers.iter().any(|l| l.id == layer_id && l.has_mask)
+                    {
+                        if self.mask_view == Some((doc.id, layer_id, mode)) {
+                            self.mask_view = None;
+                        } else {
+                            self.mask_view = Some((doc.id, layer_id, mode));
+                        }
+                    }
                 }
                 EditorUiIntent::QuitApp => {
                     self.begin_close_action(ctx, state, PendingCloseAction::QuitApp);
@@ -1213,10 +1307,12 @@ impl EditorEguiApp {
             }
 
             // ── File shortcuts (Photoshop standard) ────────────────────────────
-            if ctrl && shift && !alt && i.key_pressed(Key::N) {
+            if ctrl && shift && alt && i.key_pressed(Key::N) {
                 intents.push(EditorUiIntent::Command(EditorCommand::AddEmptyLayer {
                     name: None,
                 }));
+            } else if ctrl && shift && !alt && i.key_pressed(Key::N) {
+                intents.push(EditorUiIntent::OpenNewLayerModal);
             } else if ctrl && !shift && !alt && i.key_pressed(Key::N) {
                 intents.push(EditorUiIntent::OpenNewDocModal);
             } else if ctrl && !shift && !alt && i.key_pressed(Key::O) {
@@ -1296,6 +1392,16 @@ impl EditorEguiApp {
                 intents.push(EditorUiIntent::Command(EditorCommand::Deselect));
             } else if ctrl && shift && !alt && i.key_pressed(Key::I) {
                 intents.push(EditorUiIntent::Command(EditorCommand::InvertSelection));
+            } else if ctrl && !shift && !alt && i.key_pressed(Key::I) {
+                if let Some(doc) = state.active_document()
+                    && doc.active_edit_target == LayerEditTarget::Mask
+                    && let Some(layer_id) = doc.active_layer_id
+                    && doc.layers.iter().any(|l| l.id == layer_id && l.has_mask)
+                {
+                    intents.push(EditorUiIntent::Command(EditorCommand::InvertLayerMask {
+                        layer_id,
+                    }));
+                }
             } else if !ctrl && shift && !alt && i.key_pressed(Key::F6) {
                 if state
                     .active_document()
@@ -1335,12 +1441,25 @@ impl EditorEguiApp {
             } else if ctrl && alt && !shift && i.key_pressed(Key::G) {
                 if let Some(doc) = state.active_document()
                     && let Some(layer_id) = doc.active_layer_id
-                    && let Some(layer) = doc.layers.iter().find(|l| l.id == layer_id)
+                    && let Some(pos) = doc.layers.iter().position(|l| l.id == layer_id)
                 {
-                    intents.push(EditorUiIntent::Command(EditorCommand::SetLayerClipped {
+                    let layer = &doc.layers[pos];
+                    if pos > 0 || layer.clipped_to_below {
+                        intents.push(EditorUiIntent::Command(EditorCommand::SetLayerClipped {
+                            layer_id,
+                            clipped: !layer.clipped_to_below,
+                        }));
+                    }
+                }
+            } else if no_mods && i.key_pressed(Key::Backslash) {
+                if let Some(doc) = state.active_document()
+                    && let Some(layer_id) = doc.active_layer_id
+                    && doc.layers.iter().any(|l| l.id == layer_id && l.has_mask)
+                {
+                    intents.push(EditorUiIntent::ToggleMaskViewMode {
                         layer_id,
-                        clipped: !layer.clipped_to_below,
-                    }));
+                        mode: MaskViewMode::Rubylith,
+                    });
                 }
             } else if ctrl && !shift && !alt && i.key_pressed(Key::Slash) {
                 if let Some(doc) = state.active_document()
@@ -1533,6 +1652,16 @@ impl EditorEguiApp {
                 intents.push(EditorUiIntent::Command(EditorCommand::SwapColors));
             } else if no_mods && i.key_pressed(Key::D) {
                 intents.push(EditorUiIntent::Command(EditorCommand::ResetColors));
+            } else if no_mods && i.key_pressed(Key::F2) {
+                if let Some(doc) = state.active_document()
+                    && let Some(layer_id) = doc.active_layer_id
+                    && let Some(layer) = doc.layers.iter().find(|l| l.id == layer_id)
+                {
+                    intents.push(EditorUiIntent::StartRenameLayer(
+                        layer.id,
+                        layer.name.clone(),
+                    ));
+                }
             }
             // ── Arrow key layer nudge (Move tool: 1px, Shift+Arrow: 10px) ──────
             else if !ctrl && !alt && state.active_tool == EditorTool::Move {
@@ -1613,7 +1742,9 @@ impl EditorEguiApp {
     fn has_modal_open(&self) -> bool {
         self.prefs.show_settings_dialog
             || self.new_doc_modal_open
+            || self.new_layer_modal_open
             || self.rename_layer_modal_open
+            || self.rename_doc_modal_open
             || self.grid_options_modal_open
             || self.new_guide_modal_open
             || self.feather_modal_open
@@ -2599,7 +2730,9 @@ impl eframe::App for EditorEguiApp {
             let mut layers_ui = LayersPanelUiState {
                 doc_store: &self.doc_store,
                 thumbs: &mut self.layer_thumbs,
+                mask_thumbs: &mut self.mask_thumbs,
                 drag_reorder_layer: &mut self.layer_drag_reorder,
+                drag_mask_layer: &mut self.drag_mask_layer,
                 opacity_gesture_id: &mut self.opacity_gesture_id,
                 next_gesture_seq: &mut self.next_gesture_seq,
             };
@@ -2622,6 +2755,15 @@ impl eframe::App for EditorEguiApp {
         }
         all_intents.extend(right_intents);
 
+        if let Some((mv_doc, mv_layer, _)) = self.mask_view {
+            let valid = state.active_document().is_some_and(|d| {
+                d.id == mv_doc && d.layers.iter().any(|l| l.id == mv_layer && l.has_mask)
+            });
+            if !valid {
+                self.mask_view = None;
+            }
+        }
+
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ui, |ui| {
@@ -2639,6 +2781,7 @@ impl eframe::App for EditorEguiApp {
                     &mut self.guide_drag,
                     &mut self.selection_drag,
                     self.selection_opts,
+                    self.mask_view.map(|(_, lid, mode)| (lid, mode)),
                     &mut self.next_gesture_seq,
                     &mut semantics,
                 );
@@ -2993,24 +3136,101 @@ impl eframe::App for EditorEguiApp {
             }
         }
 
+        if self.new_layer_modal_open {
+            let mut open = true;
+            let mut enter_confirm = false;
+            let footer = DialogFooterSpec::ok_cancel("Create", "Cancel");
+            let out =
+                modal_dialog_with_footer(&ctx, "New Layer", 340.0, &mut open, &footer, |ui| {
+                    setting_row(ui, "Name", |ui, ctrl_w| {
+                        let ed = ui.add(
+                            TextEdit::singleline(&mut self.new_layer_name).desired_width(ctrl_w),
+                        );
+                        if ed.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                            enter_confirm = true;
+                        }
+                    });
+                    setting_row(ui, "Blend Mode", |ui, ctrl_w| {
+                        egui::ComboBox::from_id_salt("new_layer_blend_cb")
+                            .width(ctrl_w)
+                            .selected_text(self.new_layer_blend.label())
+                            .show_ui(ui, |ui| {
+                                for mode in BlendMode::ALL {
+                                    ui.selectable_value(
+                                        &mut self.new_layer_blend,
+                                        mode,
+                                        mode.label(),
+                                    );
+                                }
+                            });
+                    });
+                    labeled_scrubber(
+                        ui,
+                        &mut self.new_layer_opacity_pct,
+                        &ScrubberSpec {
+                            id_salt: "new_layer_opacity_scrub",
+                            label: "Opacity",
+                            min: 0.0,
+                            max: 100.0,
+                            default_value: 100.0,
+                            step: 1.0,
+                            decimals: 0,
+                            suffix: "%",
+                        },
+                    );
+                    setting_toggle_row(ui, "Clip to Layer Below", &mut self.new_layer_clipped, "");
+                });
+            let act = out.as_ref().and_then(|o| o.action);
+            if enter_confirm || act == Some(DialogAction::Ok) {
+                let trimmed = self.new_layer_name.trim();
+                all_intents.push(EditorUiIntent::Command(
+                    EditorCommand::AddLayerWithOptions {
+                        name: (!trimmed.is_empty()).then(|| trimmed.to_owned()),
+                        blend_mode: self.new_layer_blend,
+                        opacity: (self.new_layer_opacity_pct / 100.0).clamp(0.0, 1.0),
+                        clipped_to_below: self.new_layer_clipped,
+                    },
+                ));
+                self.new_layer_modal_open = false;
+            } else if act == Some(DialogAction::Cancel) || !open {
+                self.new_layer_modal_open = false;
+            }
+        }
+
         if self.rename_layer_modal_open {
             let mut open = true;
             let mut enter_confirm = false;
-            let footer = DialogFooterSpec::ok_cancel("Rename", "Cancel");
+            let can_confirm = !self.rename_layer_input.trim().is_empty();
+            let footer = DialogFooterSpec::custom(
+                Vec::new(),
+                vec![
+                    DialogFooterButton::new(DialogAction::Ok, "Rename", ButtonVariant::Primary)
+                        .with_enabled(can_confirm),
+                    DialogFooterButton::new(
+                        DialogAction::Cancel,
+                        "Cancel",
+                        ButtonVariant::Secondary,
+                    ),
+                ],
+            );
             let out =
                 modal_dialog_with_footer(&ctx, "Rename Layer", 320.0, &mut open, &footer, |ui| {
                     let ed = ui.add(
                         TextEdit::singleline(&mut self.rename_layer_input)
                             .desired_width(f32::INFINITY),
                     );
+                    if self.rename_layer_just_opened {
+                        ed.request_focus();
+                        self.rename_layer_just_opened = false;
+                    }
                     if ed.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                         enter_confirm = true;
                     }
                 });
             let act = out.as_ref().and_then(|o| o.action);
             if (enter_confirm || act == Some(DialogAction::Ok))
+                && can_confirm
                 && let Some(layer_id) = self.rename_layer_id
-                && !self.rename_layer_input.trim().is_empty()
             {
                 all_intents.push(EditorUiIntent::Command(EditorCommand::RenameLayer {
                     layer_id,
@@ -3019,6 +3239,75 @@ impl eframe::App for EditorEguiApp {
                 self.rename_layer_modal_open = false;
             } else if act == Some(DialogAction::Cancel) || !open {
                 self.rename_layer_modal_open = false;
+            }
+        }
+
+        if self.rename_doc_modal_open {
+            let mut open = true;
+            let mut enter_confirm = false;
+            let title = if self.rename_doc_is_file {
+                "Rename File"
+            } else {
+                "Rename Tab"
+            };
+            let can_confirm = !self.rename_doc_input.trim().is_empty();
+            let footer = DialogFooterSpec::custom(
+                Vec::new(),
+                vec![
+                    DialogFooterButton::new(DialogAction::Ok, "Rename", ButtonVariant::Primary)
+                        .with_enabled(can_confirm),
+                    DialogFooterButton::new(
+                        DialogAction::Cancel,
+                        "Cancel",
+                        ButtonVariant::Secondary,
+                    ),
+                ],
+            );
+            let out = modal_dialog_with_footer_opts(
+                &ctx,
+                title,
+                360.0,
+                &mut open,
+                &footer,
+                ModalDialogOptions {
+                    id_salt: Some("editor_rename_doc_modal"),
+                    ..Default::default()
+                },
+                |ui| {
+                    let ed = ui.add(
+                        TextEdit::singleline(&mut self.rename_doc_input)
+                            .desired_width(f32::INFINITY),
+                    );
+                    if self.rename_doc_just_opened {
+                        ed.request_focus();
+                        self.rename_doc_just_opened = false;
+                    }
+                    if ed.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                        enter_confirm = true;
+                    }
+                },
+            );
+            let act = out.as_ref().and_then(|o| o.action);
+            if (enter_confirm || act == Some(DialogAction::Ok))
+                && can_confirm
+                && let Some(doc_id) = self.rename_doc_id
+            {
+                let trimmed = self.rename_doc_input.trim().to_owned();
+                let cmd = if self.rename_doc_is_file {
+                    EditorCommand::RenameDocumentFile {
+                        doc_id: Some(doc_id),
+                        new_file_name: trimmed,
+                    }
+                } else {
+                    EditorCommand::RenameDocument {
+                        doc_id: Some(doc_id),
+                        title: trimmed,
+                    }
+                };
+                all_intents.push(EditorUiIntent::Command(cmd));
+                self.rename_doc_modal_open = false;
+            } else if act == Some(DialogAction::Cancel) || !open {
+                self.rename_doc_modal_open = false;
             }
         }
 
@@ -4334,6 +4623,758 @@ impl eframe::App for EditorEguiApp {
             }
         }
 
+        if self.layer_ctx_open
+            && !self.has_modal_open()
+            && let Some(target) = self.layer_ctx_target
+            && let Some(doc) = state.active_document()
+        {
+            let mut owned_entries: Vec<OwnedPopupMenuEntry> = Vec::new();
+            let mut plugin_ctx_ids: Vec<String> = Vec::new();
+            let mut target_layer_name: Option<String> = None;
+
+            match target {
+                LayerContextTarget::Layer(lid) => {
+                    if let Some(pos) = doc.layers.iter().position(|l| l.id == lid) {
+                        let layer = &doc.layers[pos];
+                        target_layer_name = Some(layer.name.clone());
+                        let can_up = pos + 1 < doc.layers.len();
+                        let can_down = pos > 0;
+                        let has_sel = doc.selection.is_some();
+                        let has_raster =
+                            layer.kind == LayerKind::Raster && layer.pixel_tile_count > 0;
+
+                        let add_mask_sub = [
+                            PopupMenuEntry::Item(PopupMenuItem {
+                                id: "lctx-mask-reveal-all",
+                                label: "Reveal All",
+                                shortcut: "",
+                                icon: Some(Icon::Mask),
+                                enabled: true,
+                                active: false,
+                                danger: false,
+                            }),
+                            PopupMenuEntry::Item(PopupMenuItem {
+                                id: "lctx-mask-hide-all",
+                                label: "Hide All",
+                                shortcut: "",
+                                icon: Some(Icon::Mask),
+                                enabled: true,
+                                active: false,
+                                danger: false,
+                            }),
+                            PopupMenuEntry::Item(PopupMenuItem {
+                                id: "lctx-mask-reveal-sel",
+                                label: "Reveal Selection",
+                                shortcut: "",
+                                icon: Some(Icon::Mask),
+                                enabled: has_sel,
+                                active: false,
+                                danger: false,
+                            }),
+                            PopupMenuEntry::Item(PopupMenuItem {
+                                id: "lctx-mask-hide-sel",
+                                label: "Hide Selection",
+                                shortcut: "",
+                                icon: Some(Icon::Mask),
+                                enabled: has_sel,
+                                active: false,
+                                danger: false,
+                            }),
+                        ];
+                        let arrange_sub = [
+                            PopupMenuEntry::Item(PopupMenuItem {
+                                id: "lctx-arrange-front",
+                                label: "Bring to Front",
+                                shortcut: "Ctrl+Shift+]",
+                                icon: Some(Icon::ArrowUp),
+                                enabled: can_up,
+                                active: false,
+                                danger: false,
+                            }),
+                            PopupMenuEntry::Item(PopupMenuItem {
+                                id: "lctx-arrange-forward",
+                                label: "Bring Forward",
+                                shortcut: "Ctrl+]",
+                                icon: Some(Icon::ArrowUp),
+                                enabled: can_up,
+                                active: false,
+                                danger: false,
+                            }),
+                            PopupMenuEntry::Item(PopupMenuItem {
+                                id: "lctx-arrange-backward",
+                                label: "Send Backward",
+                                shortcut: "Ctrl+[",
+                                icon: Some(Icon::ArrowDown),
+                                enabled: can_down,
+                                active: false,
+                                danger: false,
+                            }),
+                            PopupMenuEntry::Item(PopupMenuItem {
+                                id: "lctx-arrange-back",
+                                label: "Send to Back",
+                                shortcut: "Ctrl+Shift+[",
+                                icon: Some(Icon::ArrowDown),
+                                enabled: can_down,
+                                active: false,
+                                danger: false,
+                            }),
+                        ];
+
+                        let mut entries: Vec<PopupMenuEntry<'_>> = vec![
+                            PopupMenuEntry::Item(PopupMenuItem {
+                                id: "lctx-rename",
+                                label: "Rename Layer…",
+                                shortcut: "F2",
+                                icon: Some(Icon::Edit),
+                                enabled: true,
+                                active: false,
+                                danger: false,
+                            }),
+                            PopupMenuEntry::Item(PopupMenuItem {
+                                id: "lctx-dup",
+                                label: "Duplicate Layer",
+                                shortcut: "Ctrl+J",
+                                icon: Some(Icon::Duplicate),
+                                enabled: true,
+                                active: false,
+                                danger: false,
+                            }),
+                            PopupMenuEntry::Item(PopupMenuItem {
+                                id: "lctx-del",
+                                label: "Delete Layer",
+                                shortcut: "Del",
+                                icon: Some(Icon::Trash),
+                                enabled: doc.layers.len() > 1 && !layer.locked,
+                                active: false,
+                                danger: true,
+                            }),
+                            PopupMenuEntry::Separator,
+                            PopupMenuEntry::Item(PopupMenuItem {
+                                id: "lctx-clip",
+                                label: if layer.clipped_to_below {
+                                    "Release Clipping Mask"
+                                } else {
+                                    "Create Clipping Mask"
+                                },
+                                shortcut: "Ctrl+Alt+G",
+                                icon: Some(Icon::Mask),
+                                enabled: can_down || layer.clipped_to_below,
+                                active: layer.clipped_to_below,
+                                danger: false,
+                            }),
+                        ];
+                        if layer.has_mask {
+                            entries.push(PopupMenuEntry::Item(PopupMenuItem {
+                                id: "lctx-focus-mask",
+                                label: "Focus Layer Mask",
+                                shortcut: "",
+                                icon: Some(Icon::Mask),
+                                enabled: true,
+                                active: false,
+                                danger: false,
+                            }));
+                        } else {
+                            entries.push(PopupMenuEntry::Submenu {
+                                id: "lctx-add-mask-sub",
+                                label: "Add Layer Mask",
+                                icon: Some(Icon::Mask),
+                                enabled: true,
+                                items: &add_mask_sub,
+                            });
+                        }
+                        entries.extend([
+                            PopupMenuEntry::Item(PopupMenuItem {
+                                id: "lctx-select-pixels",
+                                label: "Select Pixels",
+                                shortcut: "",
+                                icon: Some(Icon::SelectRect),
+                                enabled: true,
+                                active: false,
+                                danger: false,
+                            }),
+                            PopupMenuEntry::Separator,
+                            PopupMenuEntry::Item(PopupMenuItem {
+                                id: "lctx-vis",
+                                label: "Visible",
+                                shortcut: "",
+                                icon: Some(Icon::Eye),
+                                enabled: true,
+                                active: layer.visible,
+                                danger: false,
+                            }),
+                            PopupMenuEntry::Item(PopupMenuItem {
+                                id: "lctx-lock",
+                                label: "Lock Layer",
+                                shortcut: "Ctrl+/",
+                                icon: Some(Icon::Lock),
+                                enabled: true,
+                                active: layer.locked,
+                                danger: false,
+                            }),
+                            PopupMenuEntry::Item(PopupMenuItem {
+                                id: "lctx-alpha-lock",
+                                label: "Lock Transparent Pixels",
+                                shortcut: "/",
+                                icon: Some(Icon::Lock),
+                                enabled: true,
+                                active: layer.alpha_lock,
+                                danger: false,
+                            }),
+                            PopupMenuEntry::Separator,
+                            PopupMenuEntry::Submenu {
+                                id: "lctx-arrange-sub",
+                                label: "Arrange",
+                                icon: Some(Icon::Layers),
+                                enabled: can_up || can_down,
+                                items: &arrange_sub,
+                            },
+                            PopupMenuEntry::Item(PopupMenuItem {
+                                id: "lctx-fit-canvas",
+                                label: "Fit Layer to Canvas",
+                                shortcut: "",
+                                icon: Some(Icon::FitView),
+                                enabled: has_raster && !layer.locked,
+                                active: false,
+                                danger: false,
+                            }),
+                        ]);
+                        owned_entries =
+                            entries.into_iter().map(OwnedPopupMenuEntry::from).collect();
+
+                        let plugin_busy = self.plugin_bridge.is_busy();
+                        let catalog = self.plugin_bridge.ensure_discovered(false);
+                        let items = catalog.context_menus_for_target(
+                            fw_protocol::plugin::PluginContextTarget::EditorLayer,
+                        );
+                        let views: Vec<PluginContextMenuEntryView<'_>> = items
+                            .iter()
+                            .map(|it| PluginContextMenuEntryView {
+                                id: it.unique_id.as_str(),
+                                label: it.spec.label.as_str(),
+                                shortcut: it.spec.shortcut.as_deref(),
+                                icon: it.spec.icon.as_deref().and_then(Icon::from_token),
+                                enabled: !plugin_busy,
+                                active: false,
+                                placement: match it.spec.placement {
+                                    fw_protocol::plugin::PluginContextPlacement::QuickAction => {
+                                        PluginContextMenuPlacement::QuickAction
+                                    }
+                                    fw_protocol::plugin::PluginContextPlacement::PluginsSubmenu => {
+                                        PluginContextMenuPlacement::PluginsSubmenu
+                                    }
+                                },
+                                submenu: it.spec.submenu.as_deref(),
+                            })
+                            .collect();
+                        let sections = build_plugin_context_menu_sections(&views);
+                        if !sections.quick_actions.is_empty() || sections.plugins_submenu.is_some()
+                        {
+                            owned_entries.push(OwnedPopupMenuEntry::Separator);
+                            owned_entries.extend(sections.quick_actions);
+                            if let Some(sub) = sections.plugins_submenu {
+                                owned_entries.push(sub);
+                            }
+                        }
+                        plugin_ctx_ids = items.into_iter().map(|it| it.unique_id.clone()).collect();
+                    }
+                }
+                LayerContextTarget::Mask(lid) => {
+                    if let Some(layer) = doc.layers.iter().find(|l| l.id == lid && l.has_mask) {
+                        let is_solo = self.mask_view == Some((doc.id, lid, MaskViewMode::Solo));
+                        let is_rubylith =
+                            self.mask_view == Some((doc.id, lid, MaskViewMode::Rubylith));
+                        let entries = [
+                            PopupMenuEntry::Item(PopupMenuItem {
+                                id: "mctx-toggle-enable",
+                                label: if layer.mask_enabled {
+                                    "Disable Layer Mask"
+                                } else {
+                                    "Enable Layer Mask"
+                                },
+                                shortcut: "",
+                                icon: Some(Icon::Eye),
+                                enabled: true,
+                                active: false,
+                                danger: false,
+                            }),
+                            PopupMenuEntry::Item(PopupMenuItem {
+                                id: "mctx-delete",
+                                label: "Delete Layer Mask",
+                                shortcut: "",
+                                icon: Some(Icon::Trash),
+                                enabled: true,
+                                active: false,
+                                danger: true,
+                            }),
+                            PopupMenuEntry::Item(PopupMenuItem {
+                                id: "mctx-apply",
+                                label: "Apply Layer Mask",
+                                shortcut: "",
+                                icon: Some(Icon::Check),
+                                enabled: !layer.locked,
+                                active: false,
+                                danger: false,
+                            }),
+                            PopupMenuEntry::Separator,
+                            PopupMenuEntry::Item(PopupMenuItem {
+                                id: "mctx-toggle-link",
+                                label: if layer.mask_linked {
+                                    "Unlink Mask"
+                                } else {
+                                    "Link Mask"
+                                },
+                                shortcut: "",
+                                icon: Some(Icon::Layers),
+                                enabled: true,
+                                active: false,
+                                danger: false,
+                            }),
+                            PopupMenuEntry::Item(PopupMenuItem {
+                                id: "mctx-invert",
+                                label: "Invert Mask",
+                                shortcut: "Ctrl+I",
+                                icon: Some(Icon::SwapColors),
+                                enabled: true,
+                                active: false,
+                                danger: false,
+                            }),
+                            PopupMenuEntry::Separator,
+                            PopupMenuEntry::Item(PopupMenuItem {
+                                id: "mctx-sel-add",
+                                label: "Add Mask to Selection",
+                                shortcut: "",
+                                icon: Some(Icon::SelectRect),
+                                enabled: true,
+                                active: false,
+                                danger: false,
+                            }),
+                            PopupMenuEntry::Item(PopupMenuItem {
+                                id: "mctx-sel-sub",
+                                label: "Subtract Mask from Selection",
+                                shortcut: "",
+                                icon: Some(Icon::SelectRect),
+                                enabled: true,
+                                active: false,
+                                danger: false,
+                            }),
+                            PopupMenuEntry::Item(PopupMenuItem {
+                                id: "mctx-sel-int",
+                                label: "Intersect Mask with Selection",
+                                shortcut: "",
+                                icon: Some(Icon::SelectRect),
+                                enabled: true,
+                                active: false,
+                                danger: false,
+                            }),
+                            PopupMenuEntry::Separator,
+                            PopupMenuEntry::Item(PopupMenuItem {
+                                id: "mctx-view-solo",
+                                label: "View Mask (Solo)",
+                                shortcut: "",
+                                icon: Some(Icon::Mask),
+                                enabled: true,
+                                active: is_solo,
+                                danger: false,
+                            }),
+                            PopupMenuEntry::Item(PopupMenuItem {
+                                id: "mctx-view-rubylith",
+                                label: "Show Mask Overlay (Rubylith)",
+                                shortcut: "\\",
+                                icon: Some(Icon::Mask),
+                                enabled: true,
+                                active: is_rubylith,
+                                danger: false,
+                            }),
+                        ];
+                        owned_entries =
+                            entries.into_iter().map(OwnedPopupMenuEntry::from).collect();
+                    }
+                }
+                LayerContextTarget::Background => {
+                    let cur_bg = doc.canvas_background;
+                    let bg_vis = doc.canvas_background_visible;
+                    let entries = [
+                        PopupMenuEntry::Item(PopupMenuItem {
+                            id: "bgctx-transparent",
+                            label: "Transparent",
+                            shortcut: "",
+                            icon: Some(Icon::Grid),
+                            enabled: true,
+                            active: cur_bg.is_none(),
+                            danger: false,
+                        }),
+                        PopupMenuEntry::Item(PopupMenuItem {
+                            id: "bgctx-white",
+                            label: "White",
+                            shortcut: "",
+                            icon: Some(Icon::Grid),
+                            enabled: true,
+                            active: cur_bg == Some([255, 255, 255]),
+                            danger: false,
+                        }),
+                        PopupMenuEntry::Item(PopupMenuItem {
+                            id: "bgctx-black",
+                            label: "Black",
+                            shortcut: "",
+                            icon: Some(Icon::Grid),
+                            enabled: true,
+                            active: cur_bg == Some([0, 0, 0]),
+                            danger: false,
+                        }),
+                        PopupMenuEntry::Item(PopupMenuItem {
+                            id: "bgctx-custom",
+                            label: "Custom Color…",
+                            shortcut: "",
+                            icon: Some(Icon::ColorTune),
+                            enabled: true,
+                            active: cur_bg.is_some_and(|c| c != [255, 255, 255] && c != [0, 0, 0]),
+                            danger: false,
+                        }),
+                        PopupMenuEntry::Separator,
+                        PopupMenuEntry::Item(PopupMenuItem {
+                            id: "bgctx-visible",
+                            label: "Show Canvas Background",
+                            shortcut: "",
+                            icon: Some(Icon::Eye),
+                            enabled: cur_bg.is_some(),
+                            active: cur_bg.is_some() && bg_vis,
+                            danger: false,
+                        }),
+                    ];
+                    owned_entries = entries.into_iter().map(OwnedPopupMenuEntry::from).collect();
+                }
+            }
+
+            if owned_entries.is_empty() {
+                self.layer_ctx_open = false;
+            } else if let Some(clicked) = owned_popup_menu_with_options(
+                &ctx,
+                "editor_layer_context_menu",
+                self.layer_ctx_anchor,
+                &owned_entries,
+                &mut self.layer_ctx_open,
+                PopupMenuOptions {
+                    trigger_rect: None,
+                    trailing_check: true,
+                    stay_open_ids: &[],
+                },
+            )
+            .clicked_id
+            {
+                if plugin_ctx_ids.iter().any(|pid| pid == &clicked) {
+                    match copy_active_layer_to_clipboard(
+                        &self.doc_store,
+                        &self.clipboard_slot,
+                        doc.id,
+                    ) {
+                        Ok((payload, layer_name)) => {
+                            match encode_png_rgba8(payload.width, payload.height, &payload.rgba8) {
+                                Ok(png_bytes) => {
+                                    let snap_path = std::env::temp_dir()
+                                        .join(format!("photon-editor-plugin-{}.png", now_ms()));
+                                    if let Err(err) = write_bytes_atomically(&png_bytes, &snap_path)
+                                    {
+                                        self.status_is_error = true;
+                                        self.status_notice = Some(err.to_string());
+                                    } else {
+                                        let repaint_ctx = ctx.clone();
+                                        let context = fw_protocol::plugin::PluginActionContext {
+                                            document_meta: Some(
+                                                fw_protocol::plugin::PluginDocumentMeta {
+                                                    document_id: Some(doc.id.0.to_string()),
+                                                    title: Some(doc.title.clone()),
+                                                    width: Some(doc.width),
+                                                    height: Some(doc.height),
+                                                    active_layer_name: Some(
+                                                        target_layer_name.unwrap_or(layer_name),
+                                                    ),
+                                                    layer_count: Some(doc.layers.len()),
+                                                    ..Default::default()
+                                                },
+                                            ),
+                                            snapshot: Some(
+                                                fw_protocol::plugin::RegionSnapshotDescriptor {
+                                                    path: snap_path,
+                                                    format: "png".to_owned(),
+                                                    width: payload.width,
+                                                    height: payload.height,
+                                                    checksum: None,
+                                                    source: None,
+                                                },
+                                            ),
+                                            ..Default::default()
+                                        };
+                                        match self.plugin_bridge.invoke_context_menu_action(
+                                            &clicked,
+                                            context,
+                                            Arc::new(move || repaint_ctx.request_repaint()),
+                                        ) {
+                                            Ok(_) => {
+                                                self.status_is_error = false;
+                                                self.status_notice =
+                                                    Some("Running plugin action…".to_owned());
+                                            }
+                                            Err(err) => {
+                                                self.status_is_error = true;
+                                                self.status_notice =
+                                                    Some(format!("Plugin error: {err}"));
+                                            }
+                                        }
+                                    }
+                                }
+                                Err(err) => {
+                                    self.status_is_error = true;
+                                    self.status_notice = Some(err.to_string());
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            self.status_is_error = true;
+                            self.status_notice = Some(err);
+                        }
+                    }
+                } else {
+                    match target {
+                        LayerContextTarget::Layer(lid) => {
+                            let layer = doc.layers.iter().find(|l| l.id == lid);
+                            let pos = doc.layers.iter().position(|l| l.id == lid);
+                            match clicked.as_str() {
+                                "lctx-rename" => {
+                                    if let Some(l) = layer {
+                                        all_intents.push(EditorUiIntent::StartRenameLayer(
+                                            lid,
+                                            l.name.clone(),
+                                        ));
+                                    }
+                                }
+                                "lctx-dup" => all_intents.push(EditorUiIntent::Command(
+                                    EditorCommand::DuplicateLayer { layer_id: lid },
+                                )),
+                                "lctx-del" => all_intents.push(EditorUiIntent::Command(
+                                    EditorCommand::DeleteLayer { layer_id: lid },
+                                )),
+                                "lctx-clip" => {
+                                    if let Some(l) = layer {
+                                        all_intents.push(EditorUiIntent::Command(
+                                            EditorCommand::SetLayerClipped {
+                                                layer_id: lid,
+                                                clipped: !l.clipped_to_below,
+                                            },
+                                        ));
+                                    }
+                                }
+                                "lctx-focus-mask" => all_intents.push(EditorUiIntent::Command(
+                                    EditorCommand::SetLayerEditTarget {
+                                        layer_id: lid,
+                                        target: LayerEditTarget::Mask,
+                                    },
+                                )),
+                                "lctx-mask-reveal-all" => all_intents.push(
+                                    EditorUiIntent::Command(EditorCommand::AddLayerMask {
+                                        layer_id: lid,
+                                        mode: LayerMaskMode::RevealAll,
+                                    }),
+                                ),
+                                "lctx-mask-hide-all" => all_intents.push(EditorUiIntent::Command(
+                                    EditorCommand::AddLayerMask {
+                                        layer_id: lid,
+                                        mode: LayerMaskMode::HideAll,
+                                    },
+                                )),
+                                "lctx-mask-reveal-sel" => all_intents.push(
+                                    EditorUiIntent::Command(EditorCommand::AddLayerMask {
+                                        layer_id: lid,
+                                        mode: LayerMaskMode::RevealSelection,
+                                    }),
+                                ),
+                                "lctx-mask-hide-sel" => all_intents.push(EditorUiIntent::Command(
+                                    EditorCommand::AddLayerMask {
+                                        layer_id: lid,
+                                        mode: LayerMaskMode::HideSelection,
+                                    },
+                                )),
+                                "lctx-select-pixels" => all_intents.push(EditorUiIntent::Command(
+                                    EditorCommand::LoadSelectionFromLayer {
+                                        layer_id: lid,
+                                        mode: SelectionMode::Replace,
+                                    },
+                                )),
+                                "lctx-vis" => {
+                                    if let Some(l) = layer {
+                                        all_intents.push(EditorUiIntent::Command(
+                                            EditorCommand::SetLayerVisibility {
+                                                layer_id: lid,
+                                                visible: !l.visible,
+                                            },
+                                        ));
+                                    }
+                                }
+                                "lctx-lock" => {
+                                    if let Some(l) = layer {
+                                        all_intents.push(EditorUiIntent::Command(
+                                            EditorCommand::SetLayerLocked {
+                                                layer_id: lid,
+                                                locked: !l.locked,
+                                            },
+                                        ));
+                                    }
+                                }
+                                "lctx-alpha-lock" => {
+                                    if let Some(l) = layer {
+                                        all_intents.push(EditorUiIntent::Command(
+                                            EditorCommand::SetLayerAlphaLock {
+                                                layer_id: lid,
+                                                alpha_lock: !l.alpha_lock,
+                                            },
+                                        ));
+                                    }
+                                }
+                                "lctx-arrange-front" => {
+                                    if doc.layers.len() > 1 {
+                                        all_intents.push(EditorUiIntent::Command(
+                                            EditorCommand::ReorderLayer {
+                                                layer_id: lid,
+                                                new_index: doc.layers.len() - 1,
+                                            },
+                                        ));
+                                    }
+                                }
+                                "lctx-arrange-forward" => {
+                                    if let Some(p) = pos
+                                        && p + 1 < doc.layers.len()
+                                    {
+                                        all_intents.push(EditorUiIntent::Command(
+                                            EditorCommand::ReorderLayer {
+                                                layer_id: lid,
+                                                new_index: p + 1,
+                                            },
+                                        ));
+                                    }
+                                }
+                                "lctx-arrange-backward" => {
+                                    if let Some(p) = pos
+                                        && p > 0
+                                    {
+                                        all_intents.push(EditorUiIntent::Command(
+                                            EditorCommand::ReorderLayer {
+                                                layer_id: lid,
+                                                new_index: p - 1,
+                                            },
+                                        ));
+                                    }
+                                }
+                                "lctx-arrange-back" => all_intents.push(EditorUiIntent::Command(
+                                    EditorCommand::ReorderLayer {
+                                        layer_id: lid,
+                                        new_index: 0,
+                                    },
+                                )),
+                                "lctx-fit-canvas" => all_intents.push(EditorUiIntent::Command(
+                                    EditorCommand::FitLayerToCanvas { layer_id: lid },
+                                )),
+                                _ => {}
+                            }
+                        }
+                        LayerContextTarget::Mask(lid) => {
+                            let layer = doc.layers.iter().find(|l| l.id == lid);
+                            match clicked.as_str() {
+                                "mctx-toggle-enable" => {
+                                    if let Some(l) = layer {
+                                        all_intents.push(EditorUiIntent::Command(
+                                            EditorCommand::SetLayerMaskEnabled {
+                                                layer_id: lid,
+                                                enabled: !l.mask_enabled,
+                                            },
+                                        ));
+                                    }
+                                }
+                                "mctx-delete" => all_intents.push(EditorUiIntent::Command(
+                                    EditorCommand::RemoveLayerMask { layer_id: lid },
+                                )),
+                                "mctx-apply" => all_intents.push(EditorUiIntent::Command(
+                                    EditorCommand::ApplyLayerMask { layer_id: lid },
+                                )),
+                                "mctx-toggle-link" => {
+                                    if let Some(l) = layer {
+                                        all_intents.push(EditorUiIntent::Command(
+                                            EditorCommand::SetLayerMaskLinked {
+                                                layer_id: lid,
+                                                linked: !l.mask_linked,
+                                            },
+                                        ));
+                                    }
+                                }
+                                "mctx-invert" => all_intents.push(EditorUiIntent::Command(
+                                    EditorCommand::InvertLayerMask { layer_id: lid },
+                                )),
+                                "mctx-sel-add" => all_intents.push(EditorUiIntent::Command(
+                                    EditorCommand::LoadSelectionFromMask {
+                                        layer_id: lid,
+                                        mode: SelectionMode::Add,
+                                    },
+                                )),
+                                "mctx-sel-sub" => all_intents.push(EditorUiIntent::Command(
+                                    EditorCommand::LoadSelectionFromMask {
+                                        layer_id: lid,
+                                        mode: SelectionMode::Subtract,
+                                    },
+                                )),
+                                "mctx-sel-int" => all_intents.push(EditorUiIntent::Command(
+                                    EditorCommand::LoadSelectionFromMask {
+                                        layer_id: lid,
+                                        mode: SelectionMode::Intersect,
+                                    },
+                                )),
+                                "mctx-view-solo" => {
+                                    all_intents.push(EditorUiIntent::ToggleMaskViewMode {
+                                        layer_id: lid,
+                                        mode: MaskViewMode::Solo,
+                                    });
+                                }
+                                "mctx-view-rubylith" => {
+                                    all_intents.push(EditorUiIntent::ToggleMaskViewMode {
+                                        layer_id: lid,
+                                        mode: MaskViewMode::Rubylith,
+                                    });
+                                }
+                                _ => {}
+                            }
+                        }
+                        LayerContextTarget::Background => match clicked.as_str() {
+                            "bgctx-transparent" => all_intents.push(EditorUiIntent::Command(
+                                EditorCommand::SetCanvasBackground {
+                                    color: None,
+                                    visible: true,
+                                },
+                            )),
+                            "bgctx-white" => all_intents.push(EditorUiIntent::Command(
+                                EditorCommand::SetCanvasBackground {
+                                    color: Some([255, 255, 255]),
+                                    visible: true,
+                                },
+                            )),
+                            "bgctx-black" => all_intents.push(EditorUiIntent::Command(
+                                EditorCommand::SetCanvasBackground {
+                                    color: Some([0, 0, 0]),
+                                    visible: true,
+                                },
+                            )),
+                            "bgctx-custom" => all_intents.push(EditorUiIntent::OpenColorPicker(
+                                ColorPickerTarget::CanvasBackground,
+                            )),
+                            "bgctx-visible" => all_intents.push(EditorUiIntent::Command(
+                                EditorCommand::SetCanvasBackground {
+                                    color: doc.canvas_background,
+                                    visible: !doc.canvas_background_visible,
+                                },
+                            )),
+                            _ => {}
+                        },
+                    }
+                }
+            }
+        }
+
         if self.open_file_dialog.is_open()
             || self.import_layer_dialog.is_open()
             || self.save_file_dialog.is_open()
@@ -4593,7 +5634,13 @@ fn main() -> ExitCode {
                 cursor_doc_px: None,
                 canvas_pipeline,
                 layer_thumbs: HashMap::new(),
+                mask_thumbs: HashMap::new(),
                 layer_drag_reorder: None,
+                drag_mask_layer: None,
+                mask_view: None,
+                layer_ctx_open: false,
+                layer_ctx_anchor: Pos2::ZERO,
+                layer_ctx_target: None,
                 opacity_gesture_id: None,
                 move_drag: None,
                 guide_drag: None,
@@ -4638,9 +5685,20 @@ fn main() -> ExitCode {
                 new_doc_source_input: String::new(),
                 new_doc_clipboard_dims: None,
                 new_doc_clipboard_label: None,
+                new_layer_modal_open: false,
+                new_layer_name: String::new(),
+                new_layer_blend: BlendMode::Normal,
+                new_layer_opacity_pct: 100.0,
+                new_layer_clipped: false,
                 rename_layer_modal_open: false,
                 rename_layer_id: None,
                 rename_layer_input: String::new(),
+                rename_layer_just_opened: false,
+                rename_doc_modal_open: false,
+                rename_doc_id: None,
+                rename_doc_is_file: false,
+                rename_doc_input: String::new(),
+                rename_doc_just_opened: false,
                 grid_options_modal_open: false,
                 grid_options_draft: GridOptionsDraft::default(),
                 new_guide_modal_open: false,

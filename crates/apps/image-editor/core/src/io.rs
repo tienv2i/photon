@@ -955,6 +955,7 @@ pub fn read_ora_document_full(
                 1
             };
 
+        let mask_thumb_revision = if mask.is_some() { 2 } else { 1 };
         layers.push(Layer {
             meta: LayerMetadata {
                 id: alloc_layer_id(),
@@ -975,6 +976,7 @@ pub fn read_ora_document_full(
             content: LayerContent::Raster(surface),
             mask,
             thumb_revision,
+            mask_thumb_revision,
         });
     }
 

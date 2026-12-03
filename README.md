@@ -335,15 +335,15 @@ photon-image-editor-dev                # tài liệu trống mặc định
 
 ### 4.1 Khả năng hiện có
 
-- **Đa tài liệu** dạng tab.
+- **Đa tài liệu dạng tab** — đổi tên tab (double-click hoặc `Rename Tab…`), đổi tên tệp trên đĩa (`Rename File…`), menu chuột phải trên tab và vùng trống tab bar (`Duplicate Image`, `Save/Save As/Export`, `Copy Path`, `Close`, `Close Others`, `Close to the Right`, `Close All`).
 - **Canvas lớn** (tới 16 384 × 16 384) dùng tile thưa `256×256` CoW (layer trống tốn **0 byte**), mipmap tile pyramid LOD-native + song song hoá `rayon`, 3-tier projection cache (`Below`/`Active`/`Above`), và giữ GPU tile cũ tới khi tile mới sẵn sàng (chống nháy khi thao tác live).
-- **Layer** — thêm, nhân bản, đổi tên, đổi thứ tự, ẩn/hiện, khoá, alpha-lock, move.
-- **Mask** — gắn/ngắt liên kết, bật/tắt, **clipping mask**.
+- **Vùng chọn (Selection)** — `Marquee` (Chữ nhật / Elip), `Lasso` (Tự do / Đa giác / Nam châm), `Magic Wand`, chế độ tổ hợp (`New` / `Add` / `Subtract` / `Intersect`), Feather / Expand / Contract / Inverse / Quick Mask (`Q`), Save/Load Selection, `Ctrl+Click` Layer Thumbnail hoặc Mask Thumbnail để nạp vùng chọn.
+- **Layer & Masked Layer chuẩn Photoshop** — thêm (`New Layer…` / tạo nhanh / Layer via Copy & Cut), nhân bản, đổi tên (`F2`), chọn nhiều layer (`Ctrl`/`Shift+Click`), kéo-thả sắp xếp, `Alt+Click` mắt để Solo Visibility, khoá, alpha-lock, move; **Layer Mask** (`Reveal All` / `Hide All` / `Reveal Selection` / `Hide Selection`, focus độc lập `Pixels` vs `Mask`, `Link/Unlink`, `Enable/Disable`, `Apply`, `Invert`, kéo-thả chuyển/copy mask 0-byte CoW, xem `Solo` / `Rubylith \`), **Clipping Mask** (`Ctrl+Alt+G` hoặc `Alt+Click` giữa 2 layer), và **menu chuột phải 3 ngữ cảnh** (`Layer` + plugin, `Mask`, `Background`) cùng menu Top Bar `Layer > New ▸` / `Layer Mask ▸` / `Arrange ▸`.
 - **7 chế độ hoà trộn** — Normal, Multiply, Screen, Overlay, Darken, Lighten, Difference.
 - **Undo/Redo** theo từng bước kéo (thao tác liên tục được gộp thành **một** bước).
-- **Persistence** — đọc/ghi `.ora` khép kín layer + mask + clipping; nhập layer từ `.psd`.
+- **Persistence** — đọc/ghi `.ora` khép kín layer + mask + clipping + saved selections; nhập layer từ `.psd`.
 - **Export** — PNG/JPEG/WebP/… với cảnh báo khi làm phẳng (không silent flatten) và chặn ghi đè tệp nguồn.
-- **Clipboard** — Copy Layer (`Ctrl+C`), Copy Merged (`Ctrl+Shift+C`), Cut (`Ctrl+X`), Paste (`Ctrl+V`).
+- **Clipboard** — Copy Layer (`Ctrl+C`), Copy Merged (`Ctrl+Shift+C`), Cut (`Ctrl+X`), Paste (`Ctrl+V`), Paste in Place (`Ctrl+Shift+V`), Paste Into (`Ctrl+Alt+Shift+V`).
   Sau khi dán có bảng **Paste Options**: Center · Origin (0, 0) · At Cursor · Move Tool · New Doc from Paste.
 
 ### 4.2 Phím tắt
@@ -351,24 +351,28 @@ photon-image-editor-dev                # tài liệu trống mặc định
 | Nhóm | Phím | Tác dụng |
 |---|---|---|
 | Công cụ | `V` / `H` / `Z` | Move · Hand (pan) · Zoom |
+| | `M` / `L` / `W` | Marquee · Lasso · Magic Wand |
 | Xem | `+` / `-` / `0` / `1` | Zoom in · out · Fit · 100 % |
 | | `F11` | Toàn màn hình |
 | Tệp | `Ctrl+N` / `Ctrl+O` | Tài liệu mới · Mở |
 | | `Ctrl+S` / `Ctrl+Shift+S` | Lưu · Lưu thành… |
-| | `Ctrl+Shift+E` | Export |
+| | `Ctrl+Shift+E` / `Ctrl+W` / `Ctrl+Alt+W` | Export · Đóng tab · Đóng tất cả |
 | Sửa | `Ctrl+Z` / `Ctrl+Shift+Z` (hoặc `Ctrl+Y`) | Undo · Redo |
-| Layer | `Ctrl+Shift+N` / `Ctrl+J` | Layer mới · Nhân bản layer |
+| | `Alt+Backspace` / `Ctrl+Backspace` | Fill Foreground · Fill Background (lên Pixel hoặc Mask) |
+| Layer & Mask | `Ctrl+Shift+N` / `Ctrl+Shift+Alt+N` | New Layer… (dialog) · Tạo nhanh layer trống |
+| | `Ctrl+J` / `Ctrl+Shift+J` / `F2` | Duplicate / Layer via Copy · Layer via Cut · Đổi tên Layer |
+| | `Ctrl+Alt+G` / `Ctrl+/` / `/` | Clipping Mask · Khoá Layer · Lock Transparent Pixels |
+| | `Ctrl+I` (đang focus Mask) / `\` | Đảo ngược Layer Mask · Bật/tắt Rubylith Mask Overlay |
 | | `Ctrl+C` / `Ctrl+Shift+C` / `Ctrl+X` / `Ctrl+V` | Copy layer · Copy merged · Cut · Paste |
+| Vùng chọn | `Ctrl+A` / `Ctrl+D` / `Ctrl+Shift+D` / `Ctrl+Shift+I` | Select All · Deselect · Reselect · Inverse |
+| | `Q` / `Ctrl+H` | Quick Mask Mode · Ẩn/hiện đường kiến bò |
 | Màu | `X` / `D` | Đảo màu · Đặt lại màu mặc định |
 | Khung | `Ctrl+R` / `Ctrl+;` / `Ctrl+'` | Rulers · Guides · Pixel grid |
 | Khác | `Ctrl+,` / `Ctrl+Q` | Settings · Thoát |
 
 ### 4.3 Giới hạn hiện tại
 
-Các công cụ **Marquee (SelectRect)**, **Crop**, **Brush**, **Eraser**, **Gradient**, **Eyedropper**,
-**Text**, **Shape** đã có nút trên toolbar nhưng **chưa hoạt động** (bị vô hiệu, tooltip
-“Post-Phase 9”). Chỉ `Move`, `Hand`, `Zoom` hoạt động trong `0.1.7-dev`. Lộ trình:
-`docs/plans/technical-debt-and-remaining-work.md` mục T7.
+Các công cụ **Crop**, **Brush**, **Eraser**, **Gradient**, **Eyedropper**, **Text**, **Shape** đã có nút trên toolbar nhưng **chưa hoạt động** (bị vô hiệu, tooltip “Post-Phase 9”). Các công cụ `Move`, `Hand`, `Zoom` và nhóm `Selection` (`Marquee`, `Lasso`, `Magic Wand`) đã hoạt động đầy đủ trong `0.1.7-dev`. Lộ trình: `docs/plans/technical-debt-and-remaining-work.md` mục T7.
 
 ---
 

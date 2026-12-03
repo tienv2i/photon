@@ -8,7 +8,9 @@
 use std::collections::HashSet;
 
 use comp_image::encode_png_rgba8;
-use editor_protocol::{BlendMode, EditorCommand, EditorConfig, EditorTool, LayerId};
+use editor_protocol::{
+    BlendMode, EditorCommand, EditorConfig, EditorTool, LayerEditTarget, LayerId, LayerMaskMode,
+};
 use fw_protocol::{ClientKind, Envelope};
 
 use crate::{
@@ -16,7 +18,8 @@ use crate::{
     GPU_TILE_GUARD_PX, GPU_TILE_SIZE_PX, HistoryOp, HistoryRecord, Layer, TileCoord, TileEntry,
     TiledMask, TiledSurface, build_level_dims, build_padded_gpu_tile_rgba, composite_overview_rgba,
     composite_overview_subrect_rgba, composite_pixel_straight, composite_rect_layers,
-    compute_overview_size, fetch_layer_thumbnail,
+    compute_overview_size, fetch_layer_mask_preview, fetch_layer_mask_thumbnail,
+    fetch_layer_thumbnail,
 };
 
 fn env(id: &str, cmd: EditorCommand) -> Envelope<EditorCommand> {
@@ -839,8 +842,14 @@ fn ora_roundtrip_preserves_layout_masks_clipping_offsets_and_sparse_empty() {
 
     // Layer 0 (Base): painted rect + negative offset + mask hiding left half (enabled!)
     assert!(
-        core.dispatch_inner(env("2", EditorCommand::AddLayerMask { layer_id: base_id }))
-            .ok
+        core.dispatch_inner(env(
+            "2",
+            EditorCommand::AddLayerMask {
+                layer_id: base_id,
+                mode: LayerMaskMode::RevealAll,
+            },
+        ))
+        .ok
     );
     {
         let mut store = core.doc_store().write().unwrap();
@@ -1863,8 +1872,14 @@ fn layer_ordering_unlinked_mask_and_clipping_chain_golden() {
         .ok
     );
     assert!(
-        core.dispatch_inner(env("8", EditorCommand::AddLayerMask { layer_id: base_id }))
-            .ok
+        core.dispatch_inner(env(
+            "8",
+            EditorCommand::AddLayerMask {
+                layer_id: base_id,
+                mode: LayerMaskMode::RevealAll,
+            },
+        ))
+        .ok
     );
     {
         let mut store = core.doc_store().write().unwrap();
@@ -4745,4 +4760,648 @@ mod selection_s1 {
             assert_eq!(surf.get_pixel(30, 30)[3], 0);
         });
     }
+}
+
+#[test]
+fn layer_mask_modes_cow_and_undo_redo() {
+    let mut core = EditorCore::new(EditorConfig::default());
+    assert!(
+        core.dispatch_inner(env(
+            "1",
+            EditorCommand::NewDocument {
+                title: Some("Masks".to_owned()),
+                width: 128,
+                height: 128,
+            },
+        ))
+        .ok
+    );
+    let doc_id = core.state().active_doc_id.unwrap();
+    let l0 = core.state().active_document().unwrap().layers[0].id;
+
+    // RevealSelection & HideSelection fail without selection
+    let err1 = core.dispatch_inner(env(
+        "2",
+        EditorCommand::AddLayerMask {
+            layer_id: l0,
+            mode: LayerMaskMode::RevealSelection,
+        },
+    ));
+    assert!(!err1.ok);
+    assert_eq!(err1.error.unwrap().code, "no_selection");
+
+    let err2 = core.dispatch_inner(env(
+        "3",
+        EditorCommand::AddLayerMask {
+            layer_id: l0,
+            mode: LayerMaskMode::HideSelection,
+        },
+    ));
+    assert!(!err2.ok);
+    assert_eq!(err2.error.unwrap().code, "no_selection");
+
+    // HideAll allocates 0 tiles!
+    assert!(
+        core.dispatch_inner(env(
+            "4",
+            EditorCommand::AddLayerMask {
+                layer_id: l0,
+                mode: LayerMaskMode::HideAll,
+            },
+        ))
+        .ok
+    );
+    {
+        let store = core.doc_store().read().unwrap();
+        let mask = store.get(doc_id).unwrap().layers[0].mask.as_ref().unwrap();
+        assert_eq!(mask.tile_count(), 0);
+        assert_eq!(mask.default_value(), 0);
+        assert_eq!(mask.get_alpha(10, 10), 0);
+    }
+
+    // Invert 0-byte HideAll -> 0-byte RevealAll
+    assert!(
+        core.dispatch_inner(env("5", EditorCommand::InvertLayerMask { layer_id: l0 }))
+            .ok
+    );
+    {
+        let store = core.doc_store().read().unwrap();
+        let mask = store.get(doc_id).unwrap().layers[0].mask.as_ref().unwrap();
+        assert_eq!(mask.tile_count(), 0);
+        assert_eq!(mask.default_value(), 255);
+        assert_eq!(mask.get_alpha(10, 10), 255);
+    }
+
+    // Undo invert -> back to HideAll; Undo add -> no mask
+    assert!(core.dispatch_inner(env("6", EditorCommand::Undo)).ok);
+    {
+        let store = core.doc_store().read().unwrap();
+        let mask = store.get(doc_id).unwrap().layers[0].mask.as_ref().unwrap();
+        assert_eq!(mask.default_value(), 0);
+    }
+    assert!(core.dispatch_inner(env("7", EditorCommand::Undo)).ok);
+    assert!(!core.state().active_document().unwrap().layers[0].has_mask);
+
+    // Select [10..30, 10..30] and test HideSelection
+    assert!(
+        core.dispatch_inner(env(
+            "8",
+            EditorCommand::SelectRect {
+                rect: [10, 10, 30, 30],
+                mode: editor_protocol::SelectionMode::Replace,
+                feather_px: 0.0,
+            },
+        ))
+        .ok
+    );
+    assert!(
+        core.dispatch_inner(env(
+            "9",
+            EditorCommand::AddLayerMask {
+                layer_id: l0,
+                mode: LayerMaskMode::HideSelection,
+            },
+        ))
+        .ok
+    );
+    {
+        let store = core.doc_store().read().unwrap();
+        let mask = store.get(doc_id).unwrap().layers[0].mask.as_ref().unwrap();
+        assert_eq!(mask.default_value(), 255);
+        assert_eq!(mask.get_alpha(20, 20), 0);
+        assert_eq!(mask.get_alpha(5, 5), 255);
+    }
+
+    // LoadSelectionFromMask replaces selection with inverted region (outside [10..30, 10..30])
+    assert!(
+        core.dispatch_inner(env(
+            "10",
+            EditorCommand::LoadSelectionFromMask {
+                layer_id: l0,
+                mode: editor_protocol::SelectionMode::Replace,
+            },
+        ))
+        .ok
+    );
+    {
+        let store = core.doc_store().read().unwrap();
+        let sel = store.get(doc_id).unwrap().selection().unwrap();
+        assert_eq!(sel.alpha_at(20, 20), 0);
+        assert_eq!(sel.alpha_at(5, 5), 255);
+    }
+}
+
+#[test]
+fn add_layer_with_options_clipping_and_solo_visibility() {
+    let mut core = EditorCore::new(EditorConfig::default());
+    assert!(
+        core.dispatch_inner(env(
+            "1",
+            EditorCommand::NewDocument {
+                title: Some("Opts".to_owned()),
+                width: 64,
+                height: 64,
+            },
+        ))
+        .ok
+    );
+    let l0 = core.state().active_document().unwrap().layers[0].id;
+
+    // Cannot clip bottom layer
+    let clip_err = core.dispatch_inner(env(
+        "2",
+        EditorCommand::SetLayerClipped {
+            layer_id: l0,
+            clipped: true,
+        },
+    ));
+    assert!(!clip_err.ok);
+    assert_eq!(clip_err.error.unwrap().code, "cannot_clip_bottom_layer");
+
+    // AddLayerWithOptions inserts above active layer with specified properties
+    assert!(
+        core.dispatch_inner(env(
+            "3",
+            EditorCommand::AddLayerWithOptions {
+                name: Some("Shade".to_owned()),
+                blend_mode: BlendMode::Multiply,
+                opacity: 0.6,
+                clipped_to_below: true,
+            },
+        ))
+        .ok
+    );
+    let doc = core.state().active_document().unwrap();
+    assert_eq!(doc.layers.len(), 2);
+    let l1 = doc.layers[1].id;
+    assert_eq!(doc.layers[1].name, "Shade");
+    assert_eq!(doc.layers[1].blend_mode, BlendMode::Multiply);
+    assert!((doc.layers[1].opacity - 0.6).abs() < 1e-5);
+    assert!(doc.layers[1].clipped_to_below);
+
+    // Add a 3rd layer
+    assert!(
+        core.dispatch_inner(env(
+            "4",
+            EditorCommand::AddEmptyLayer {
+                name: Some("Top".to_owned()),
+            },
+        ))
+        .ok
+    );
+
+    // Solo l1 -> only l1 visible
+    assert!(
+        core.dispatch_inner(env(
+            "5",
+            EditorCommand::SoloLayerVisibility { layer_id: l1 }
+        ))
+        .ok
+    );
+    let layers = &core.state().active_document().unwrap().layers;
+    assert!(!layers[0].visible);
+    assert!(layers[1].visible);
+    assert!(!layers[2].visible);
+
+    // Solo l1 again -> all layers visible
+    assert!(
+        core.dispatch_inner(env(
+            "6",
+            EditorCommand::SoloLayerVisibility { layer_id: l1 }
+        ))
+        .ok
+    );
+    let layers = &core.state().active_document().unwrap().layers;
+    assert!(layers[0].visible && layers[1].visible && layers[2].visible);
+
+    // Undo restores solo state in 1 step
+    assert!(core.dispatch_inner(env("7", EditorCommand::Undo)).ok);
+    let layers = &core.state().active_document().unwrap().layers;
+    assert!(!layers[0].visible && layers[1].visible && !layers[2].visible);
+}
+
+#[test]
+fn apply_transfer_move_coalesce_and_mask_target_editing() {
+    let mut core = EditorCore::new(EditorConfig::default());
+    assert!(
+        core.dispatch_inner(env(
+            "1",
+            EditorCommand::NewDocument {
+                title: Some("MaskEdit".to_owned()),
+                width: 100,
+                height: 100,
+            },
+        ))
+        .ok
+    );
+    let doc_id = core.state().active_doc_id.unwrap();
+    let l0 = core.state().active_document().unwrap().layers[0].id;
+
+    // Paint [0..40, 0..40] opaque red on l0
+    {
+        let mut store = core.doc_store().write().unwrap();
+        store.get_mut(doc_id).unwrap().layers[0]
+            .raster_surface_mut()
+            .unwrap()
+            .fill_rect(0, 0, 40, 40, [255, 0, 0, 255]);
+    }
+
+    // Add RevealAll mask
+    assert!(
+        core.dispatch_inner(env(
+            "2",
+            EditorCommand::AddLayerMask {
+                layer_id: l0,
+                mode: LayerMaskMode::RevealAll,
+            },
+        ))
+        .ok
+    );
+
+    // Switch edit target to Mask
+    assert!(
+        core.dispatch_inner(env(
+            "3",
+            EditorCommand::SetLayerEditTarget {
+                layer_id: l0,
+                target: LayerEditTarget::Mask,
+            },
+        ))
+        .ok
+    );
+    assert_eq!(
+        core.state().active_document().unwrap().active_edit_target,
+        LayerEditTarget::Mask
+    );
+
+    // Select [0..20, 0..40] and ClearSelectionPixels -> clears mask to 0, leaving RGB pixels intact!
+    assert!(
+        core.dispatch_inner(env(
+            "4",
+            EditorCommand::SelectRect {
+                rect: [0, 0, 20, 40],
+                mode: editor_protocol::SelectionMode::Replace,
+                feather_px: 0.0,
+            },
+        ))
+        .ok
+    );
+    assert!(
+        core.dispatch_inner(env("5", EditorCommand::ClearSelectionPixels))
+            .ok
+    );
+    {
+        let store = core.doc_store().read().unwrap();
+        let layer = &store.get(doc_id).unwrap().layers[0];
+        assert_eq!(layer.mask.as_ref().unwrap().get_alpha(10, 10), 0);
+        assert_eq!(layer.mask.as_ref().unwrap().get_alpha(30, 10), 255);
+        assert_eq!(
+            layer.raster_surface().unwrap().get_pixel(10, 10),
+            [255, 0, 0, 255]
+        );
+    }
+
+    // FillSelection with mid-gray [128, 128, 128, 255] on Mask target
+    assert!(
+        core.dispatch_inner(env(
+            "6",
+            EditorCommand::FillSelection {
+                rgba: [128, 128, 128, 255],
+            },
+        ))
+        .ok
+    );
+    {
+        let store = core.doc_store().read().unwrap();
+        let mask = store.get(doc_id).unwrap().layers[0].mask.as_ref().unwrap();
+        assert_eq!(mask.get_alpha(10, 10), 128);
+        assert_eq!(mask.get_alpha(30, 10), 255);
+    }
+
+    // MoveLayerMask with gesture coalescing
+    let hist_before = core.state().active_document().unwrap().history.len();
+    assert!(
+        core.dispatch_inner(env(
+            "7",
+            EditorCommand::MoveLayerMask {
+                layer_id: l0,
+                offset_x: 5,
+                offset_y: 0,
+                gesture_id: Some("mask-drag".to_owned()),
+            },
+        ))
+        .ok
+    );
+    assert!(
+        core.dispatch_inner(env(
+            "8",
+            EditorCommand::MoveLayerMask {
+                layer_id: l0,
+                offset_x: 10,
+                offset_y: 0,
+                gesture_id: Some("mask-drag".to_owned()),
+            },
+        ))
+        .ok
+    );
+    assert_eq!(
+        core.state().active_document().unwrap().history.len(),
+        hist_before + 1
+    );
+    assert_eq!(
+        core.state().active_document().unwrap().layers[0].mask_offset_x,
+        10
+    );
+
+    // SetLayerMaskLinked is metadata-only (0 dirty tiles)
+    {
+        let mut store = core.doc_store().write().unwrap();
+        store.get_mut(doc_id).unwrap().dirty_tiles.clear();
+    }
+    assert!(
+        core.dispatch_inner(env(
+            "8b",
+            EditorCommand::SetLayerMaskLinked {
+                layer_id: l0,
+                linked: false,
+            },
+        ))
+        .ok
+    );
+    assert!(!core.state().active_document().unwrap().layers[0].mask_linked);
+    {
+        let store = core.doc_store().read().unwrap();
+        assert_eq!(store.get(doc_id).unwrap().dirty_tiles.len(), 0);
+    }
+
+    // Mask thumbnail & preview helpers
+    let thumb = fetch_layer_mask_thumbnail(core.doc_store(), doc_id, l0).unwrap();
+    assert_eq!(thumb.size, 48);
+    assert_eq!(thumb.rgba8.len(), 48 * 48 * 4);
+    let (pw, ph, preview) =
+        fetch_layer_mask_preview(core.doc_store(), doc_id, l0, 50, true).unwrap();
+    assert_eq!((pw, ph), (50, 50));
+    assert_eq!(preview.len(), 50 * 50 * 4);
+
+    // TransferLayerMask (copy = true) shares CoW Arc tile pointers!
+    assert!(
+        core.dispatch_inner(env(
+            "9",
+            EditorCommand::AddEmptyLayer {
+                name: Some("Dest".to_owned()),
+            },
+        ))
+        .ok
+    );
+    let l1 = core.state().active_document().unwrap().layers[1].id;
+    assert!(
+        core.dispatch_inner(env(
+            "10",
+            EditorCommand::TransferLayerMask {
+                from_layer_id: l0,
+                to_layer_id: l1,
+                copy: true,
+            },
+        ))
+        .ok
+    );
+    {
+        let store = core.doc_store().read().unwrap();
+        let doc = store.get(doc_id).unwrap();
+        let m0 = doc.layers[0].mask.as_ref().unwrap();
+        let m1 = doc.layers[1].mask.as_ref().unwrap();
+        assert_eq!(doc.layers[1].meta.mask_offset_x, 10);
+        let p0 = m0.get_tile(TileCoord::new(0, 0)).unwrap().ptr_id();
+        let p1 = m1.get_tile(TileCoord::new(0, 0)).unwrap().ptr_id();
+        assert_eq!(p0, p1, "copying mask must share CoW Arc tile pointers");
+    }
+
+    // ApplyLayerMask on l0 bakes mask alpha into pixels and removes mask in 1 Undo step
+    assert!(
+        core.dispatch_inner(env("11", EditorCommand::ApplyLayerMask { layer_id: l0 }))
+            .ok
+    );
+    {
+        let store = core.doc_store().read().unwrap();
+        let layer = &store.get(doc_id).unwrap().layers[0];
+        assert!(layer.mask.is_none());
+        // At canvas (15, 10), mask_offset_x = 10 -> mask local (5, 10) == 128
+        assert_eq!(
+            layer.raster_surface().unwrap().get_pixel(15, 10),
+            [255, 0, 0, 128]
+        );
+        // At canvas (35, 10), mask_offset_x = 10 -> mask local (25, 10) == 255
+        assert_eq!(
+            layer.raster_surface().unwrap().get_pixel(35, 10),
+            [255, 0, 0, 255]
+        );
+    }
+    // Single Undo restores both mask and original pixel alpha
+    assert!(core.dispatch_inner(env("12", EditorCommand::Undo)).ok);
+    {
+        let store = core.doc_store().read().unwrap();
+        let layer = &store.get(doc_id).unwrap().layers[0];
+        assert!(layer.mask.is_some());
+        assert_eq!(
+            layer.raster_surface().unwrap().get_pixel(15, 10),
+            [255, 0, 0, 255]
+        );
+    }
+}
+
+#[test]
+fn rename_document_updates_title_without_dirtying_tiles_and_rejects_empty() {
+    let mut core = EditorCore::new(EditorConfig::default());
+    assert!(
+        core.dispatch_inner(env(
+            "1",
+            EditorCommand::NewDocument {
+                title: Some("Original Title".to_owned()),
+                width: 512,
+                height: 512,
+            },
+        ))
+        .ok
+    );
+    let doc_id = core.state().active_doc_id.unwrap();
+
+    // Populate a tile and clear dirty_tiles so we can verify 0 dirty tiles & no pixel reallocation.
+    let tile_ptr_before = {
+        let mut store = core.doc_store().write().unwrap();
+        let doc = store.get_mut(doc_id).unwrap();
+        doc.layers[0]
+            .raster_surface_mut()
+            .unwrap()
+            .fill_rect(0, 0, 64, 64, [10, 20, 30, 255]);
+        doc.dirty_tiles.clear();
+        doc.layers[0]
+            .raster_surface()
+            .unwrap()
+            .get_tile(TileCoord::new(0, 0))
+            .unwrap()
+            .ptr_id()
+    };
+    let metrics_before = core.doc_store().read().unwrap().compute_ram_metrics();
+
+    // Reject empty and whitespace-only titles with `invalid_name`.
+    for (idx, bad_title) in ["", "   ", "\t\n"].iter().enumerate() {
+        let err = core.dispatch_inner(env(
+            &format!("bad-{idx}"),
+            EditorCommand::RenameDocument {
+                doc_id: None,
+                title: (*bad_title).to_owned(),
+            },
+        ));
+        assert!(!err.ok);
+        assert_eq!(
+            err.error.as_ref().map(|e| e.code.as_str()),
+            Some("invalid_name")
+        );
+    }
+    assert_eq!(
+        core.state().active_document().unwrap().title,
+        "Original Title"
+    );
+
+    // Valid rename trims whitespace and updates active doc title.
+    let ok = core.dispatch_inner(env(
+        "rename-ok",
+        EditorCommand::RenameDocument {
+            doc_id: None,
+            title: "  Renamed Canvas  ".to_owned(),
+        },
+    ));
+    assert!(ok.ok, "rename failed: {:?}", ok.error);
+    assert_eq!(
+        core.state().active_document().unwrap().title,
+        "Renamed Canvas"
+    );
+
+    // Metadata-only op: 0 dirty tiles and exact same tile allocation pointer / RAM metrics.
+    let (dirty_count, tile_ptr_after) = {
+        let store = core.doc_store().read().unwrap();
+        let doc = store.get(doc_id).unwrap();
+        let ptr = doc.layers[0]
+            .raster_surface()
+            .unwrap()
+            .get_tile(TileCoord::new(0, 0))
+            .unwrap()
+            .ptr_id();
+        (doc.dirty_tiles.len(), ptr)
+    };
+    assert_eq!(dirty_count, 0);
+    assert_eq!(tile_ptr_after, tile_ptr_before);
+    let metrics_after = core.doc_store().read().unwrap().compute_ram_metrics();
+    assert_eq!(
+        metrics_after.allocated_layer_tiles,
+        metrics_before.allocated_layer_tiles
+    );
+    assert_eq!(
+        metrics_after.unique_layer_tiles,
+        metrics_before.unique_layer_tiles
+    );
+    assert_eq!(
+        metrics_after.layer_tile_bytes,
+        metrics_before.layer_tile_bytes
+    );
+}
+
+#[test]
+fn rename_document_file_renames_on_disk_and_validates_errors() {
+    let dir = make_temp_test_dir("rename-doc-file");
+
+    let mut core = EditorCore::new(EditorConfig::default());
+    assert!(
+        core.dispatch_inner(env(
+            "new-1",
+            EditorCommand::NewDocument {
+                title: Some("Unsaved".to_owned()),
+                width: 128,
+                height: 128,
+            },
+        ))
+        .ok
+    );
+
+    // Unsaved document must fail with `no_file_path`.
+    let unsaved_err = core.dispatch_inner(env(
+        "err-unsaved",
+        EditorCommand::RenameDocumentFile {
+            doc_id: None,
+            new_file_name: "renamed.ora".to_owned(),
+        },
+    ));
+    assert!(!unsaved_err.ok);
+    assert_eq!(
+        unsaved_err.error.as_ref().map(|e| e.code.as_str()),
+        Some("no_file_path")
+    );
+
+    // Save document to a temp `.ora` file.
+    let old_path = dir.join("original.ora");
+    let save_res = core.dispatch_inner(env(
+        "save-1",
+        EditorCommand::SaveDocument {
+            path: Some(old_path.to_string_lossy().into_owned()),
+        },
+    ));
+    assert!(save_res.ok, "save failed: {:?}", save_res.error);
+    assert!(old_path.is_file());
+
+    // Invalid file names (`/` and `..`) must fail with `invalid_file_name`.
+    for (idx, bad_name) in ["sub/file.ora", "..", "../escape.ora", ""]
+        .iter()
+        .enumerate()
+    {
+        let err = core.dispatch_inner(env(
+            &format!("err-name-{idx}"),
+            EditorCommand::RenameDocumentFile {
+                doc_id: None,
+                new_file_name: (*bad_name).to_owned(),
+            },
+        ));
+        assert!(!err.ok, "expected invalid_file_name for {bad_name:?}");
+        assert_eq!(
+            err.error.as_ref().map(|e| e.code.as_str()),
+            Some("invalid_file_name")
+        );
+    }
+
+    // Collision with an existing file must fail with `file_exists`.
+    let existing_path = dir.join("existing.ora");
+    std::fs::write(&existing_path, b"occupied").expect("write collision file");
+    let exists_err = core.dispatch_inner(env(
+        "err-exists",
+        EditorCommand::RenameDocumentFile {
+            doc_id: None,
+            new_file_name: "existing.ora".to_owned(),
+        },
+    ));
+    assert!(!exists_err.ok);
+    assert_eq!(
+        exists_err.error.as_ref().map(|e| e.code.as_str()),
+        Some("file_exists")
+    );
+    assert!(old_path.is_file());
+
+    // Valid rename updates on-disk file and doc.title, doc.path, doc.save_path.
+    let new_path = dir.join("renamed_project.ora");
+    let rename_res = core.dispatch_inner(env(
+        "rename-file-ok",
+        EditorCommand::RenameDocumentFile {
+            doc_id: None,
+            new_file_name: "renamed_project.ora".to_owned(),
+        },
+    ));
+    assert!(rename_res.ok, "rename file failed: {:?}", rename_res.error);
+    assert!(!old_path.exists());
+    assert!(new_path.is_file());
+
+    let doc = core.state().active_document().unwrap();
+    let expected_path = new_path.to_string_lossy().into_owned();
+    assert_eq!(doc.title, "renamed_project.ora");
+    assert_eq!(doc.path.as_deref(), Some(expected_path.as_str()));
+    assert_eq!(doc.save_path.as_deref(), Some(expected_path.as_str()));
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

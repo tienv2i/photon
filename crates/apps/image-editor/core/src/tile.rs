@@ -738,4 +738,116 @@ impl TiledMask {
         }
         self.content_revision += 1;
     }
+
+    /// Returns a new inverted `TiledMask` (`default_value = 255 - default_value`, every byte in
+    /// allocated tiles flipped to `255 - b`, `content_revision` bumped). Empty masks stay 0-byte.
+    pub fn inverted(&self) -> Self {
+        let mut out = Self {
+            default_value: 255 - self.default_value,
+            tiles: HashMap::with_capacity(self.tiles.len()),
+            next_tile_rev: self.next_tile_rev,
+            content_revision: self.content_revision.saturating_add(1),
+        };
+        for (&coord, entry) in &self.tiles {
+            let flipped: Vec<u8> = entry.data.iter().map(|&b| 255 - b).collect();
+            let rev = out.next_tile_rev;
+            out.next_tile_rev += 1;
+            out.tiles.insert(
+                coord,
+                MaskTileEntry {
+                    data: Arc::new(flipped),
+                    revision: rev,
+                },
+            );
+        }
+        out
+    }
+
+    /// Renders a `thumb_size × thumb_size` RGBA8 opaque grayscale image (`[v, v, v, 255]`)
+    /// mapping canvas coordinates `[0..canvas_w, 0..canvas_h]` into the thumbnail.
+    pub fn render_thumbnail(
+        &self,
+        thumb_size: u32,
+        canvas_w: u32,
+        canvas_h: u32,
+        offset_x: i32,
+        offset_y: i32,
+    ) -> Vec<u8> {
+        let ts = thumb_size.max(1) as usize;
+        let mut out = vec![0u8; ts * ts * 4];
+        if canvas_w == 0 || canvas_h == 0 {
+            return out;
+        }
+        let scale = (f64::from(canvas_w) / ts as f64).max(f64::from(canvas_h) / ts as f64);
+        let draw_w = ((f64::from(canvas_w) / scale).round() as usize).clamp(1, ts);
+        let draw_h = ((f64::from(canvas_h) / scale).round() as usize).clamp(1, ts);
+        let pad_x = (ts - draw_w) / 2;
+        let pad_y = (ts - draw_h) / 2;
+
+        for ty in 0..draw_h {
+            let cy = (((ty as f64 + 0.5) / draw_h as f64) * f64::from(canvas_h)).floor() as i64;
+            let ly = cy - i64::from(offset_y);
+            for tx in 0..draw_w {
+                let cx = (((tx as f64 + 0.5) / draw_w as f64) * f64::from(canvas_w)).floor() as i64;
+                let lx = cx - i64::from(offset_x);
+                let v = self.get_alpha(lx, ly);
+                let off = ((pad_y + ty) * ts + (pad_x + tx)) * 4;
+                out[off] = v;
+                out[off + 1] = v;
+                out[off + 2] = v;
+                out[off + 3] = 255;
+            }
+        }
+        out
+    }
+
+    /// Samples the mask over `[0..canvas_w, 0..canvas_h]` downscaled proportionally to fit `max_dim`
+    /// (at least `1×1`). When `rubylith == false`, writes opaque grayscale `[v, v, v, 255]`; when
+    /// `rubylith == true`, writes red overlay `[220, 32, 32, ((255 - v) * 130 / 255) as u8]`.
+    pub fn sample_canvas_preview_rgba(
+        &self,
+        canvas_w: u32,
+        canvas_h: u32,
+        offset_x: i32,
+        offset_y: i32,
+        max_dim: u32,
+        rubylith: bool,
+    ) -> (u32, u32, Vec<u8>) {
+        if canvas_w == 0 || canvas_h == 0 || max_dim == 0 {
+            return (0, 0, Vec::new());
+        }
+        let max_side = canvas_w.max(canvas_h);
+        let scale = (max_side as f32 / max_dim as f32).max(1.0);
+        let tw = ((canvas_w as f32 / scale).round() as u32).clamp(1, max_dim);
+        let th = ((canvas_h as f32 / scale).round() as u32).clamp(1, max_dim);
+        let mut out = vec![0u8; (tw as usize) * (th as usize) * 4];
+        let sx = canvas_w as f32 / tw as f32;
+        let sy = canvas_h as f32 / th as f32;
+        let max_x = i64::from(canvas_w - 1);
+        let max_y = i64::from(canvas_h - 1);
+
+        for py in 0..th {
+            let cy = (((py as f32 + 0.5) * sy).floor() as i64).clamp(0, max_y);
+            let ly = cy - i64::from(offset_y);
+            let row_off = (py as usize) * (tw as usize) * 4;
+            for px in 0..tw {
+                let cx = (((px as f32 + 0.5) * sx).floor() as i64).clamp(0, max_x);
+                let lx = cx - i64::from(offset_x);
+                let v = self.get_alpha(lx, ly);
+                let off = row_off + (px as usize) * 4;
+                if rubylith {
+                    out[off] = 220;
+                    out[off + 1] = 32;
+                    out[off + 2] = 32;
+                    out[off + 3] = ((u16::from(255 - v) * 130) / 255) as u8;
+                } else {
+                    out[off] = v;
+                    out[off + 1] = v;
+                    out[off + 2] = v;
+                    out[off + 3] = 255;
+                }
+            }
+        }
+        (tw, th, out)
+    }
 }

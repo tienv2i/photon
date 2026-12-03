@@ -48,6 +48,20 @@ pub enum ColorPickerTarget {
     GridColor,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MaskViewMode {
+    Normal,
+    Solo,
+    Rubylith,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LayerContextTarget {
+    Layer(LayerId),
+    Mask(LayerId),
+    Background,
+}
+
 #[derive(Debug, Clone)]
 pub struct PasteOptionsState {
     pub doc_id: DocumentId,
@@ -92,6 +106,7 @@ impl Default for SelectionToolOptions {
 pub enum EditorUiIntent {
     Command(EditorCommand),
     OpenNewDocModal,
+    OpenNewLayerModal,
     OpenCanvasSizeModal,
     OpenGridOptionsModal,
     OpenNewGuideModal,
@@ -112,7 +127,21 @@ pub enum EditorUiIntent {
     RequestCloseOtherDocuments {
         keep_doc_id: DocumentId,
     },
+    RequestCloseDocumentsToRight {
+        doc_id: DocumentId,
+    },
     RequestCloseAllDocuments,
+    StartRenameTab {
+        doc_id: DocumentId,
+        current_title: String,
+    },
+    StartRenameFile {
+        doc_id: DocumentId,
+        current_name: String,
+    },
+    CopyDocumentPath {
+        doc_id: DocumentId,
+    },
     DuplicateDocumentRequested {
         doc_id: Option<DocumentId>,
     },
@@ -147,6 +176,14 @@ pub enum EditorUiIntent {
         anchor: egui::Pos2,
     },
     StartRenameLayer(LayerId, String),
+    OpenLayerContextMenu {
+        target: LayerContextTarget,
+        pos: egui::Pos2,
+    },
+    ToggleMaskViewMode {
+        layer_id: LayerId,
+        mode: MaskViewMode,
+    },
     QuitApp,
     Notice(String),
 }

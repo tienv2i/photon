@@ -559,7 +559,10 @@ mod tests {
             &mut live_core,
             &journal,
             "6",
-            EditorCommand::AddLayerMask { layer_id: top_id },
+            EditorCommand::AddLayerMask {
+                layer_id: top_id,
+                mode: editor_protocol::LayerMaskMode::RevealAll,
+            },
         );
         dispatch_and_record(
             &mut live_core,

@@ -85,6 +85,21 @@ pub enum HistoryOp {
         old: bool,
         new: bool,
     },
+    SetMaskLinked {
+        layer_id: LayerId,
+        old: bool,
+        new: bool,
+    },
+    MoveLayerMask {
+        layer_id: LayerId,
+        old_x: i32,
+        old_y: i32,
+        new_x: i32,
+        new_y: i32,
+    },
+    SetLayersVisibility {
+        changes: Vec<(LayerId, bool, bool)>,
+    },
     SetClipped {
         layer_id: LayerId,
         old: bool,
@@ -207,6 +222,7 @@ impl HistoryOp {
                         .as_ref()
                         .map_or(0, |m| m.tile_count() * CPU_TILE_MASK_BYTES)
             }
+            Self::SetLayersVisibility { changes } => 64 + changes.len() * 16,
             _ => 128,
         }
     }
@@ -419,6 +435,24 @@ impl DocumentHistory {
                         ..
                     },
                     HistoryOp::MoveLayer {
+                        layer_id: lid_b,
+                        new_x: nx_b,
+                        new_y: ny_b,
+                        ..
+                    },
+                ) if lid_a == lid_b => {
+                    *nx_a = *nx_b;
+                    *ny_a = *ny_b;
+                    true
+                }
+                (
+                    HistoryOp::MoveLayerMask {
+                        layer_id: lid_a,
+                        new_x: nx_a,
+                        new_y: ny_a,
+                        ..
+                    },
+                    HistoryOp::MoveLayerMask {
                         layer_id: lid_b,
                         new_x: nx_b,
                         new_y: ny_b,

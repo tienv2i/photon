@@ -19,17 +19,17 @@ use comp_egui_viewport::{
 };
 use editor_core::{
     DiagnosticsSlot, SharedDocumentStore, build_level_dims, dirty_tiles_canvas_rect,
-    snap_magnetic_segment,
+    fetch_layer_mask_preview, snap_magnetic_segment,
 };
 use editor_protocol::{
     CanvasBackgroundMode, DocumentId, DocumentSummary, EditorCommand, EditorConfig, EditorState,
-    EditorTool, GridStyle, GuideOrientation, LayerId, SelectionMode,
+    EditorTool, GridStyle, GuideOrientation, LayerEditTarget, LayerId, SelectionMode,
 };
 use egui::{
     Align2, Color32, CursorIcon, FontId, Key, PointerButton, Pos2, Rect, Sense, Stroke, Ui, Vec2,
 };
 
-use super::{EditorUiIntent, SelectionToolOptions, push_semantic};
+use super::{EditorUiIntent, MaskViewMode, SelectionToolOptions, push_semantic};
 use crate::compositor_worker::{
     CompletedCanvasWork, CompositorWorker, OverviewJob, OverviewJobKind, TileJob,
 };
@@ -71,6 +71,8 @@ pub struct MoveLayerDragState {
     pub active_snaps: Vec<ActiveSnapLine>,
     /// `true` when Move Tool is dragging pixels inside the active selection (`MoveSelectedPixels`).
     pub moving_selection: bool,
+    /// `true` when Move Tool is dragging an unlinked layer mask (`MoveLayerMask`).
+    pub moving_mask: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -264,6 +266,8 @@ pub struct CanvasPipelineState {
     last_frame_instant: Option<Instant>,
     quick_mask_cache_key: Option<(DocumentId, u64)>,
     quick_mask_tex: Option<egui::TextureHandle>,
+    mask_view_cache_key: Option<(DocumentId, LayerId, u64, MaskViewMode)>,
+    mask_view_tex: Option<egui::TextureHandle>,
 }
 
 impl CanvasPipelineState {
@@ -293,6 +297,8 @@ impl CanvasPipelineState {
             last_frame_instant: None,
             quick_mask_cache_key: None,
             quick_mask_tex: None,
+            mask_view_cache_key: None,
+            mask_view_tex: None,
         }
     }
 
@@ -317,6 +323,8 @@ impl CanvasPipelineState {
             self.deferred_overview_dirty_rect = None;
             self.quick_mask_cache_key = None;
             self.quick_mask_tex = None;
+            self.mask_view_cache_key = None;
+            self.mask_view_tex = None;
         }
     }
 
@@ -418,6 +426,7 @@ pub fn render_canvas_stage(
     guide_drag: &mut Option<GuideDragState>,
     selection_drag: &mut Option<SelectionDragState>,
     selection_opts: SelectionToolOptions,
+    mask_view: Option<(LayerId, MaskViewMode)>,
     next_gesture_seq: &mut u64,
     semantics: &mut SemanticCollector,
 ) -> CanvasInteractionOutput {
@@ -453,6 +462,10 @@ pub fn render_canvas_stage(
             pipeline.in_flight_tiles.clear();
             pipeline.in_flight_overview = false;
             pipeline.deferred_overview_dirty_rect = None;
+            pipeline.quick_mask_cache_key = None;
+            pipeline.quick_mask_tex = None;
+            pipeline.mask_view_cache_key = None;
+            pipeline.mask_view_tex = None;
         }
         sync_diagnostics_slot(diag_slot, pipeline, (p50, p95, p99));
         let empty_out = empty_state(
@@ -563,6 +576,22 @@ pub fn render_canvas_stage(
     // Phase 2.5: Quick Mask Mode (Q) Rubylith overlay (cached GPU texture, 0 idle repaints)
     if state.quick_mask_mode {
         paint_quick_mask_overlay(ui.ctx(), &stage_painter, doc, doc_store, pipeline, tf);
+    }
+
+    // Phase 2.6: Layer Mask View overlay (Alt+Click Solo grayscale / `\` Rubylith)
+    if let Some((lid, mode)) = mask_view
+        && mode != MaskViewMode::Normal
+    {
+        paint_layer_mask_view_overlay(
+            ui.ctx(),
+            &stage_painter,
+            doc,
+            doc_store,
+            pipeline,
+            tf,
+            lid,
+            mode,
+        );
     }
 
     // Phase 3: Crisp Overlays via egui::Painter (never passed through image AA/filters)
@@ -1114,8 +1143,29 @@ fn handle_canvas_input(
             && let Some(layer) = doc.layers.iter().find(|l| l.id == aid)
             && !layer.locked
         {
+            let moving_unlinked_mask = doc.active_edit_target == LayerEditTarget::Mask
+                && layer.has_mask
+                && !layer.mask_linked;
             let has_sel = doc.selection.is_some();
-            if !has_sel || (layer.visible && layer.kind == editor_protocol::LayerKind::Raster) {
+            if moving_unlinked_mask {
+                *next_gesture_seq += 1;
+                *move_drag = Some(MoveLayerDragState {
+                    layer_id: layer.id,
+                    start_offset_x: layer.mask_offset_x,
+                    start_offset_y: layer.mask_offset_y,
+                    base_bounds_px: None,
+                    accum_dx: 0.0,
+                    accum_dy: 0.0,
+                    last_sent_x: layer.mask_offset_x,
+                    last_sent_y: layer.mask_offset_y,
+                    gesture_id: format!("move-mask-{}", *next_gesture_seq),
+                    active_snaps: Vec::new(),
+                    moving_selection: false,
+                    moving_mask: true,
+                });
+            } else if !has_sel
+                || (layer.visible && layer.kind == editor_protocol::LayerKind::Raster)
+            {
                 *next_gesture_seq += 1;
                 if has_sel {
                     *move_drag = Some(MoveLayerDragState {
@@ -1130,6 +1180,7 @@ fn handle_canvas_input(
                         gesture_id: format!("move-sel-{}", *next_gesture_seq),
                         active_snaps: Vec::new(),
                         moving_selection: true,
+                        moving_mask: false,
                     });
                 } else {
                     *move_drag = Some(MoveLayerDragState {
@@ -1144,6 +1195,7 @@ fn handle_canvas_input(
                         gesture_id: format!("move-{}", *next_gesture_seq),
                         active_snaps: Vec::new(),
                         moving_selection: false,
+                        moving_mask: false,
                     });
                 }
             }
@@ -1181,7 +1233,14 @@ fn handle_canvas_input(
                 let step_dy = ny.saturating_sub(drag.last_sent_y);
                 drag.last_sent_x = nx;
                 drag.last_sent_y = ny;
-                if drag.moving_selection {
+                if drag.moving_mask {
+                    intents.push(EditorUiIntent::Command(EditorCommand::MoveLayerMask {
+                        layer_id: drag.layer_id,
+                        offset_x: nx,
+                        offset_y: ny,
+                        gesture_id: Some(drag.gesture_id.clone()),
+                    }));
+                } else if drag.moving_selection {
                     intents.push(EditorUiIntent::Command(EditorCommand::MoveSelectedPixels {
                         dx: step_dx,
                         dy: step_dy,
@@ -2662,6 +2721,54 @@ fn paint_quick_mask_overlay(
     }
 }
 
+/// Paints the layer mask preview overlay (`MaskViewMode::Solo` grayscale or `MaskViewMode::Rubylith`
+/// translucent red) over the canvas, cached by `(doc_id, layer_id, mask_thumb_revision, mode)` so
+/// stationary frames perform zero CPU sampling and zero GPU uploads.
+#[allow(clippy::too_many_arguments)]
+fn paint_layer_mask_view_overlay(
+    ctx: &egui::Context,
+    stage_painter: &egui::Painter,
+    doc: &DocumentSummary,
+    doc_store: &SharedDocumentStore,
+    pipeline: &mut CanvasPipelineState,
+    tf: ViewportTransform,
+    layer_id: LayerId,
+    mode: MaskViewMode,
+) {
+    let Some(layer) = doc.layers.iter().find(|l| l.id == layer_id && l.has_mask) else {
+        return;
+    };
+    let cache_key = (doc.id, layer_id, layer.mask_thumb_revision, mode);
+    if pipeline.mask_view_cache_key != Some(cache_key) || pipeline.mask_view_tex.is_none() {
+        let rubylith = mode == MaskViewMode::Rubylith;
+        if let Some((tw, th, rgba)) =
+            fetch_layer_mask_preview(doc_store, doc.id, layer_id, 1024, rubylith)
+            && tw > 0
+            && th > 0
+        {
+            let img = egui::ColorImage::from_rgba_unmultiplied([tw as usize, th as usize], &rgba);
+            let tex = ctx.load_texture(
+                format!(
+                    "layer_mask_view_{}_{}_{}",
+                    doc.id.0, layer_id.0, layer.mask_thumb_revision
+                ),
+                img,
+                egui::TextureOptions::LINEAR,
+            );
+            pipeline.mask_view_tex = Some(tex);
+            pipeline.mask_view_cache_key = Some(cache_key);
+        }
+    }
+    if let Some(tex) = pipeline.mask_view_tex.as_ref() {
+        stage_painter.image(
+            tex.id(),
+            tf.image_rect,
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+            Color32::WHITE,
+        );
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_selection_marching_ants(
     ctx: &egui::Context,
@@ -3253,6 +3360,10 @@ mod tests {
             offset_y: bounds[1],
             has_mask: false,
             mask_enabled: true,
+            mask_linked: true,
+            mask_offset_x: 0,
+            mask_offset_y: 0,
+            mask_thumb_revision: 0,
             clipped_to_below: false,
             pixel_tile_count: 1,
             bounds_px: Some(bounds),
@@ -3270,6 +3381,7 @@ mod tests {
             canvas_background_visible: true,
             dirty: false,
             active_layer_id: Some(LayerId(1)),
+            active_edit_target: LayerEditTarget::Pixels,
             selected_layer_ids: vec![LayerId(1)],
             layers: vec![
                 make_layer(1, [0, 0, 100, 100]),

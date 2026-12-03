@@ -348,29 +348,42 @@ photon-image-editorctl save [--path <PATH>]
 photon-image-editorctl export <PATH> [--confirm-flatten] [--quality 92]
 photon-image-editorctl close-doc <DOC_ID>
 photon-image-editorctl select-doc <DOC_ID>
+photon-image-editorctl rename-doc "Tiêu đề mới" [--doc-id <DOC_ID>]
+photon-image-editorctl rename-file "ten-moi.ora" [--doc-id <DOC_ID>]
 ```
 
 `export` từ chối ghi định dạng phẳng (PNG/JPEG…) khi tài liệu còn nhiều layer trừ khi có
-`--confirm-flatten`; **luôn** chặn ghi đè lên tệp nguồn.
+`--confirm-flatten`; **luôn** chặn ghi đè lên tệp nguồn. `rename-file` đổi tên tệp thực tế cùng
+thư mục (chặn ký tự đường dẫn và trùng tên) rồi đồng bộ `path`, `save_path`, `title`.
 
 ### 4.3 Layer, mask, clipping, history
 
 ```bash
 photon-image-editorctl add-layer [--name "Ink"]
+photon-image-editorctl add-layer-options [--name "Glow"] [--blend screen] [--opacity 0.8] [--clipped]
 photon-image-editorctl delete-layer <ID>
 photon-image-editorctl duplicate-layer <ID>
 photon-image-editorctl rename-layer <ID> "Tên mới"
 photon-image-editorctl reorder-layer <ID> <NEW_INDEX>
 photon-image-editorctl select-layers <ID>... [--active <ID>]
 photon-image-editorctl set-visibility <ID> true|false
+photon-image-editorctl solo-visibility <ID>
 photon-image-editorctl set-locked <ID> true|false
 photon-image-editorctl set-alpha-lock <ID> true|false
 photon-image-editorctl set-opacity <ID> 0.75 [--gesture-id op-1]
 photon-image-editorctl set-blend-mode <ID> normal|multiply|screen|overlay|darken|lighten|difference
 photon-image-editorctl move-layer <ID> <DX> <DY> [--gesture-id mv-1]
-photon-image-editorctl add-mask <ID>
+photon-image-editorctl add-mask <ID> [--mode reveal_all|hide_all|reveal_selection|hide_selection]
 photon-image-editorctl remove-mask <ID>
+photon-image-editorctl apply-mask <ID>
+photon-image-editorctl invert-mask <ID>
 photon-image-editorctl set-mask-enabled <ID> true|false
+photon-image-editorctl set-mask-linked <ID> true|false
+photon-image-editorctl move-mask <ID> <DX> <DY> [--gesture-id mm-1]
+photon-image-editorctl set-edit-target <ID> pixels|mask
+photon-image-editorctl load-selection-from-layer <ID> [--mode replace|add|subtract|intersect]
+photon-image-editorctl load-selection-from-mask <ID> [--mode replace|add|subtract|intersect]
+photon-image-editorctl transfer-mask <FROM_ID> <TO_ID> [--copy]
 photon-image-editorctl set-clipped <ID> true|false
 photon-image-editorctl set-tool move|hand|zoom|select-rect|crop|brush|eraser|gradient|eyedropper|text|shape
 photon-image-editorctl undo
@@ -379,10 +392,9 @@ photon-image-editorctl jump-history <INDEX>
 photon-image-editorctl toggle-rulers | toggle-guides | toggle-grid
 ```
 
-`--gesture-id` gộp nhiều lệnh liên tiếp (kéo opacity, kéo layer) thành **một** bước undo.
+`--gesture-id` gộp nhiều lệnh liên tiếp (kéo opacity, kéo layer, kéo mask) thành **một** bước undo.
 
-> Chỉ `move` / `hand` / `zoom` là tool đã hoạt động ở `0.1.7-dev`; các tool còn lại được protocol
-> chấp nhận nhưng GUI đang vô hiệu (xem `STATE.md`).
+> `move` / `hand` / `zoom` và nhóm `select-*` đã hoạt động ở `0.1.7-dev`; các tool vẽ (`brush`, `eraser`, `gradient`, `crop`, `text`, `shape`) được protocol chấp nhận nhưng GUI đang vô hiệu (xem `STATE.md`).
 
 ### 4.4 Debug, journal, scenario, MCP
 

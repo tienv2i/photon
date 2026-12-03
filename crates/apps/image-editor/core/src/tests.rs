@@ -4235,4 +4235,250 @@ mod selection_s1 {
             );
         });
     }
+
+    #[test]
+    fn quick_mask_toggle_and_rubylith_sampling() {
+        let mut core = EditorCore::new(EditorConfig::default());
+        assert!(!core.state().quick_mask_mode);
+        ok(&mut core, EditorCommand::ToggleQuickMask);
+        assert!(core.state().quick_mask_mode);
+        ok(&mut core, EditorCommand::ToggleQuickMask);
+        assert!(!core.state().quick_mask_mode);
+
+        ok(
+            &mut core,
+            EditorCommand::NewDocument {
+                title: Some("QM".to_owned()),
+                width: 100,
+                height: 100,
+            },
+        );
+        let id = core.state().active_doc_id.unwrap();
+        ok(
+            &mut core,
+            EditorCommand::SelectRect {
+                rect: [20, 20, 80, 80],
+                mode: SelectionMode::Replace,
+                feather_px: 4.0,
+            },
+        );
+        with_doc(&core, id, |d| {
+            let sel = d.selection().unwrap();
+            let (tw, th, rgba) = sel.sample_quick_mask_rgba(100, 100, 100);
+            assert_eq!((tw, th), (100, 100));
+            let px = |x: usize, y: usize| {
+                let o = (y * 100 + x) * 4;
+                [rgba[o], rgba[o + 1], rgba[o + 2], rgba[o + 3]]
+            };
+            // Inside selection center: transparent rubylith (alpha 0)
+            assert_eq!(px(50, 50)[3], 0);
+            // Far outside selection: full rubylith tint [220, 32, 32, 130]
+            assert_eq!(px(2, 2), [220, 32, 32, 130]);
+            // On feathered boundary: partial alpha
+            let edge_a = px(20, 50)[3];
+            assert!(
+                edge_a > 0 && edge_a < 130,
+                "expected partial feather alpha, got {edge_a}"
+            );
+        });
+    }
+
+    #[test]
+    fn paste_into_selection_creates_masked_layer_and_atomic_undo() {
+        let mut core = EditorCore::new(EditorConfig::default());
+        ok(
+            &mut core,
+            EditorCommand::NewDocument {
+                title: Some("PasteInto".to_owned()),
+                width: 120,
+                height: 100,
+            },
+        );
+        let id = core.state().active_doc_id.unwrap();
+        let clip_slot = core.clipboard_slot.clone();
+        // Prepare a 100x80 solid green image in clipboard slot
+        assert!(crate::set_shared_clipboard_rgba8(
+            &clip_slot,
+            100,
+            80,
+            [20u8, 210, 60, 255].repeat(100 * 80),
+        ));
+
+        // Without selection, PasteIntoSelection must fail with no_selection
+        let resp = core.dispatch_inner(env(
+            "no-sel",
+            EditorCommand::PasteIntoSelection {
+                name: Some("Into".to_owned()),
+            },
+        ));
+        assert!(!resp.ok);
+        assert_eq!(
+            resp.error.as_ref().map(|e| e.code.as_str()),
+            Some("no_selection")
+        );
+
+        // Select [20, 20, 80, 70] and Paste Into
+        ok(
+            &mut core,
+            EditorCommand::SelectRect {
+                rect: [20, 20, 80, 70],
+                mode: SelectionMode::Replace,
+                feather_px: 0.0,
+            },
+        );
+        ok(
+            &mut core,
+            EditorCommand::PasteIntoSelection {
+                name: Some("Into".to_owned()),
+            },
+        );
+        let doc_sum = core.state().active_document().unwrap();
+        assert_eq!(doc_sum.layers.len(), 2);
+        assert!(doc_sum.selection.is_none());
+        let pasted = &doc_sum.layers[1];
+        assert_eq!(pasted.name, "Into");
+        assert!(pasted.has_mask);
+        assert!(pasted.mask_enabled);
+
+        // Composited canvas must show green inside [20..80, 20..70] and transparent outside
+        with_doc(&core, id, |d| {
+            let mut buf = vec![0u8; 120 * 100 * 4];
+            crate::blend::composite_rect_layers(
+                &d.layers,
+                d.effective_background(),
+                0,
+                0,
+                120,
+                100,
+                &mut buf,
+            );
+            let px = |x: usize, y: usize| {
+                let o = (y * 120 + x) * 4;
+                [buf[o], buf[o + 1], buf[o + 2], buf[o + 3]]
+            };
+            assert_eq!(px(50, 45), [20, 210, 60, 255]);
+            assert_eq!(px(5, 5)[3], 0);
+            assert_eq!(px(95, 85)[3], 0);
+        });
+
+        // Single Undo removes the pasted layer AND restores the selection
+        ok(&mut core, EditorCommand::Undo);
+        let doc_sum = core.state().active_document().unwrap();
+        assert_eq!(doc_sum.layers.len(), 1);
+        assert_eq!(doc_sum.selection.unwrap().bounds_px, [20, 20, 80, 70]);
+
+        // Redo restores the masked layer and clears selection again
+        ok(&mut core, EditorCommand::Redo);
+        let doc_sum = core.state().active_document().unwrap();
+        assert_eq!(doc_sum.layers.len(), 2);
+        assert!(doc_sum.layers[1].has_mask);
+        assert!(doc_sum.selection.is_none());
+    }
+
+    #[test]
+    fn move_selected_pixels_coalesces_gesture_preserves_outside_and_undos() {
+        let mut core = EditorCore::new(EditorConfig::default());
+        ok(
+            &mut core,
+            EditorCommand::NewDocument {
+                title: Some("FloatMove".to_owned()),
+                width: 100,
+                height: 100,
+            },
+        );
+        let id = core.state().active_doc_id.unwrap();
+        // Fill whole canvas red
+        ok(&mut core, EditorCommand::SelectAll);
+        ok(
+            &mut core,
+            EditorCommand::FillSelection {
+                rgba: [200, 40, 40, 255],
+            },
+        );
+        // Select [10..30, 10..30] and fill blue
+        ok(
+            &mut core,
+            EditorCommand::SelectRect {
+                rect: [10, 10, 30, 30],
+                mode: SelectionMode::Replace,
+                feather_px: 0.0,
+            },
+        );
+        ok(
+            &mut core,
+            EditorCommand::FillSelection {
+                rgba: [30, 80, 240, 255],
+            },
+        );
+        let hist_before = core.state().active_document().unwrap().history.len();
+
+        // Coalesced 2-step drag: (+15, +10) then (+10, +5) => total (+25, +15)
+        ok(
+            &mut core,
+            EditorCommand::MoveSelectedPixels {
+                dx: 15,
+                dy: 10,
+                gesture_id: Some("drag-1".to_owned()),
+            },
+        );
+        ok(
+            &mut core,
+            EditorCommand::MoveSelectedPixels {
+                dx: 10,
+                dy: 5,
+                gesture_id: Some("drag-1".to_owned()),
+            },
+        );
+
+        let doc_sum = core.state().active_document().unwrap();
+        // Must coalesce into 1 history entry
+        assert_eq!(doc_sum.history.len(), hist_before + 1);
+        assert_eq!(doc_sum.selection.unwrap().bounds_px, [35, 25, 55, 45]);
+
+        with_doc(&core, id, |d| {
+            let surf = d.layers[0].raster_surface().unwrap();
+            // Destination has moved blue pixels
+            assert_eq!(surf.get_pixel(45, 35), [30, 80, 240, 255]);
+            // Source hole was cleared
+            assert_eq!(surf.get_pixel(15, 15)[3], 0);
+            // Outside pixels completely untouched (still red)
+            assert_eq!(surf.get_pixel(5, 5), [200, 40, 40, 255]);
+            assert_eq!(surf.get_pixel(80, 80), [200, 40, 40, 255]);
+            // Intermediate drag position (25, 20) was NOT left with a trail
+            assert_eq!(surf.get_pixel(25, 20)[3], 0);
+        });
+
+        // Single Undo restores original blue square, red destination, and original selection
+        ok(&mut core, EditorCommand::Undo);
+        let doc_sum = core.state().active_document().unwrap();
+        assert_eq!(doc_sum.selection.unwrap().bounds_px, [10, 10, 30, 30]);
+        with_doc(&core, id, |d| {
+            let surf = d.layers[0].raster_surface().unwrap();
+            assert_eq!(surf.get_pixel(15, 15), [30, 80, 240, 255]);
+            assert_eq!(surf.get_pixel(45, 35), [200, 40, 40, 255]);
+        });
+
+        // Locked layer blocks MoveSelectedPixels
+        let lid = core.state().active_document().unwrap().layers[0].id;
+        ok(
+            &mut core,
+            EditorCommand::SetLayerLocked {
+                layer_id: lid,
+                locked: true,
+            },
+        );
+        let locked_resp = core.dispatch_inner(env(
+            "locked",
+            EditorCommand::MoveSelectedPixels {
+                dx: 5,
+                dy: 5,
+                gesture_id: None,
+            },
+        ));
+        assert!(!locked_resp.ok);
+        assert_eq!(
+            locked_resp.error.as_ref().map(|e| e.code.as_str()),
+            Some("layer_locked")
+        );
+    }
 }

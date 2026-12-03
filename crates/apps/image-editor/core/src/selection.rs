@@ -248,6 +248,50 @@ impl SelectionMask {
         self.revision
     }
 
+    /// Samples the selection mask into a compact straight-RGBA8 Rubylith overlay texture
+    /// (`max_dim` cap on the longer edge) for Quick Mask Mode (`Q`).
+    /// Unselected pixels (`s == 0`) get `[220, 32, 32, 130]`; fully selected pixels (`s == 255`)
+    /// are transparent `[220, 32, 32, 0]`; feathered/AA edges smoothly interpolate alpha.
+    pub fn sample_quick_mask_rgba(
+        &self,
+        doc_w: u32,
+        doc_h: u32,
+        max_dim: u32,
+    ) -> (u32, u32, Vec<u8>) {
+        if doc_w == 0 || doc_h == 0 || max_dim == 0 {
+            return (0, 0, Vec::new());
+        }
+        let max_side = doc_w.max(doc_h);
+        let scale = (max_side as f32 / max_dim as f32).max(1.0);
+        let tw = ((doc_w as f32 / scale).round() as u32).clamp(1, max_dim);
+        let th = ((doc_h as f32 / scale).round() as u32).clamp(1, max_dim);
+        let mut rgba = vec![0u8; (tw as usize) * (th as usize) * 4];
+        let mut rd = SelectionReader::new(self);
+        let max_x = (doc_w - 1).min(i32::MAX as u32) as i32;
+        let max_y = (doc_h - 1).min(i32::MAX as u32) as i32;
+        let sx = doc_w as f32 / tw as f32;
+        let sy = doc_h as f32 / th as f32;
+        for py in 0..th {
+            let cy = (((py as f32 + 0.5) * sy).floor() as i32).clamp(0, max_y);
+            let row_off = (py as usize) * (tw as usize) * 4;
+            for px in 0..tw {
+                let cx = (((px as f32 + 0.5) * sx).floor() as i32).clamp(0, max_x);
+                let s = rd.get(cx, cy);
+                let unselected = 255u32 - u32::from(s);
+                if unselected == 0 {
+                    continue;
+                }
+                let alpha = ((unselected * 130 + 127) / 255) as u8;
+                let off = row_off + (px as usize) * 4;
+                rgba[off] = 220;
+                rgba[off + 1] = 32;
+                rgba[off + 2] = 32;
+                rgba[off + 3] = alpha;
+            }
+        }
+        (tw, th, rgba)
+    }
+
     #[inline]
     pub fn mask(&self) -> &TiledMask {
         &self.mask
@@ -2000,6 +2044,124 @@ fn extract_selected_surface(layer: &Layer, sel: &SelectionMask, region: [i32; 4]
     TiledSurface::from_tile_buffers(bufs)
 }
 
+/// Ephemeral CoW state for an in-progress Move Tool drag with an active selection
+/// (`MoveSelectedPixels` with matching `gesture_id`). Keeps original base surface & selection
+/// so repeated drag updates never leave trails or double-resample feathered edges, and coalesce
+/// into a single Undo step.
+#[derive(Debug, Clone)]
+pub struct FloatingMoveSession {
+    pub gesture_id: String,
+    pub layer_id: LayerId,
+    pub base_surface: TiledSurface,
+    pub base_selection: SelectionMask,
+    pub floating_surface: TiledSurface,
+    pub base_region: [i32; 4],
+    pub cleared_surface: TiledSurface,
+    pub total_dx: i32,
+    pub total_dy: i32,
+}
+
+/// Composites `floating` (whose local `(0, 0)` corresponds to `dst_rect[0..2]` in canvas coords)
+/// over a CoW clone of `base` (whose layer offset is `layer_offset`).
+fn composite_floating_over(
+    base: &TiledSurface,
+    layer_offset: [i32; 2],
+    floating: &TiledSurface,
+    dst_rect: [i32; 4],
+) -> TiledSurface {
+    let mut out = base.clone();
+    let float_w = dst_rect[2] - dst_rect[0];
+    let float_h = dst_rect[3] - dst_rect[1];
+    if floating.is_empty() || float_w <= 0 || float_h <= 0 {
+        return out;
+    }
+    let local_x0 = dst_rect[0].saturating_sub(layer_offset[0]);
+    let local_y0 = dst_rect[1].saturating_sub(layer_offset[1]);
+    let local_rect = [
+        local_x0,
+        local_y0,
+        local_x0.saturating_add(float_w),
+        local_y0.saturating_add(float_h),
+    ];
+    for coord in tiles_in_rect(local_rect) {
+        let tr = tile_rect(coord);
+        let Some(sub) = rect_isect(tr, local_rect) else {
+            continue;
+        };
+        let old_entry = out.get_tile(coord);
+        let mut new_buf: Option<Vec<u8>> = None;
+        for ly in sub[1]..sub[3] {
+            let fy = i64::from(ly) - i64::from(local_y0);
+            let row = ((ly - tr[1]) as usize) * TSU;
+            for lx in sub[0]..sub[2] {
+                let fx = i64::from(lx) - i64::from(local_x0);
+                let src = floating.get_pixel(fx, fy);
+                if src[3] == 0 {
+                    continue;
+                }
+                let off = (row + (lx - tr[0]) as usize) * 4;
+                let dst = match (&new_buf, old_entry) {
+                    (Some(b), _) => [b[off], b[off + 1], b[off + 2], b[off + 3]],
+                    (None, Some(e)) => [
+                        e.data[off],
+                        e.data[off + 1],
+                        e.data[off + 2],
+                        e.data[off + 3],
+                    ],
+                    (None, None) => [0, 0, 0, 0],
+                };
+                let mixed = source_over(dst, src);
+                if mixed == dst {
+                    continue;
+                }
+                let buf = new_buf.get_or_insert_with(|| match old_entry {
+                    Some(e) => (*e.data).clone(),
+                    None => vec![0u8; CPU_TILE_RGBA_BYTES],
+                });
+                buf[off..off + 4].copy_from_slice(&mixed);
+            }
+        }
+        if let Some(buf) = new_buf {
+            let entry = if buf.as_chunks::<4>().0.iter().all(|p| p[3] == 0) {
+                None
+            } else {
+                Some(TileEntry::from_bytes(buf, next_write_rev()))
+            };
+            out.set_tile(coord, entry);
+        }
+    }
+    out
+}
+
+/// Builds a sparse `TilePixelDelta` representing every tile that differs between `before` and `after`.
+fn diff_surfaces_to_delta(
+    layer_id: LayerId,
+    before: &TiledSurface,
+    after: &TiledSurface,
+) -> Option<HistoryOp> {
+    let mut coords: HashSet<TileCoord> = HashSet::new();
+    coords.extend(before.tiles().keys().copied());
+    coords.extend(after.tiles().keys().copied());
+    let mut tiles: Vec<(TileCoord, Option<TileEntry>, Option<TileEntry>)> = Vec::new();
+    for coord in coords {
+        let a = before.get_tile(coord);
+        let b = after.get_tile(coord);
+        let same = match (a, b) {
+            (None, None) => true,
+            (Some(ea), Some(eb)) => ea.ptr_id() == eb.ptr_id(),
+            _ => false,
+        };
+        if !same {
+            tiles.push((coord, a.cloned(), b.cloned()));
+        }
+    }
+    if tiles.is_empty() {
+        return None;
+    }
+    tiles.sort_by_key(|(c, _, _)| (c.ty, c.tx));
+    Some(HistoryOp::TilePixelDelta { layer_id, tiles })
+}
+
 // ─────────────────────────────── document integration ───────────────────────────────
 
 /// Interior-mutable contour cache keyed by `selection_revision` (shared-read friendly).
@@ -2205,6 +2367,119 @@ impl EditorDocument {
         Ok(())
     }
 
+    fn move_selected_pixels(&mut self, dx: i32, dy: i32, gesture_id: Option<&str>) -> CmdResult {
+        let idx = self.writable_active_layer_index()?;
+        let layer_id = self.layers[idx].meta.id;
+        let (w, h) = (self.canvas_width, self.canvas_height);
+        if dx == 0 && dy == 0 {
+            self.require_selection()?;
+            return Ok(());
+        }
+
+        // Continue an active floating move session when gesture_id & layer_id match.
+        let reusing = gesture_id.is_some_and(|gid| {
+            self.floating_move
+                .as_ref()
+                .is_some_and(|s| s.gesture_id == gid && s.layer_id == layer_id)
+        });
+
+        if !reusing {
+            self.floating_move = None;
+            let sel = self.require_selection()?.clone();
+            let canvas = canvas_rect(w, h);
+            let region = sel
+                .bounds_px()
+                .and_then(|b| rect_isect(b, canvas))
+                .ok_or(("no_selection", "selection is empty".to_owned()))?;
+            let base_surface = self.layers[idx]
+                .raster_surface()
+                .cloned()
+                .ok_or(("unsupported_layer_kind", "not a raster layer".to_owned()))?;
+            let floating_surface = extract_selected_surface(&self.layers[idx], &sel, region);
+            let mut cleared_surface = base_surface.clone();
+            if !floating_surface.is_empty()
+                && let Some(HistoryOp::TilePixelDelta { tiles, .. }) =
+                    MaskedPixelWriter::new(&self.layers[idx], Some(&sel), region)
+                        .apply(|_, _, p| [p[0], p[1], p[2], 0])
+                        .map_err(|_| ("unsupported_layer_kind", "not a raster layer".to_owned()))?
+            {
+                for (coord, _, after) in tiles {
+                    cleared_surface.set_tile(coord, after);
+                }
+            }
+            self.floating_move = Some(FloatingMoveSession {
+                gesture_id: gesture_id.unwrap_or_default().to_owned(),
+                layer_id,
+                base_surface,
+                base_selection: sel,
+                floating_surface,
+                base_region: region,
+                cleared_surface,
+                total_dx: 0,
+                total_dy: 0,
+            });
+        }
+
+        let (ox, oy) = (
+            self.layers[idx].meta.offset_x,
+            self.layers[idx].meta.offset_y,
+        );
+        let session = self.floating_move.as_mut().expect("session initialized");
+        let new_dx = session.total_dx.saturating_add(dx);
+        let new_dy = session.total_dy.saturating_add(dy);
+        let float_w = session.base_region[2] - session.base_region[0];
+        let float_h = session.base_region[3] - session.base_region[1];
+        let dst_x = session.base_region[0].saturating_add(new_dx);
+        let dst_y = session.base_region[1].saturating_add(new_dy);
+
+        let new_surface = if session.floating_surface.is_empty() {
+            session.base_surface.clone()
+        } else {
+            composite_floating_over(
+                &session.cleared_surface,
+                [ox, oy],
+                &session.floating_surface,
+                [
+                    dst_x,
+                    dst_y,
+                    dst_x.saturating_add(float_w),
+                    dst_y.saturating_add(float_h),
+                ],
+            )
+        };
+        let delta_op = diff_surfaces_to_delta(layer_id, &session.base_surface, &new_surface);
+        let new_sel = session.base_selection.offset(new_dx, new_dy, w, h);
+        let sel_op = HistoryOp::SetSelection {
+            old: Some(session.base_selection.clone()),
+            new: new_sel.clone(),
+        };
+        session.total_dx = new_dx;
+        session.total_dy = new_dy;
+
+        // Apply new surface and selection directly to the live document.
+        let prev_bounds = self.layers[idx].canvas_bounds_px();
+        if let Some(surf) = self.layers[idx].raster_surface_mut() {
+            *surf = new_surface;
+        }
+        if delta_op.is_some() {
+            self.layers[idx].thumb_revision += 1;
+            self.invalidate_layer_region(idx, prev_bounds);
+            self.doc_revision += 1;
+        }
+        self.install_selection(new_sel);
+
+        let full_op = match delta_op {
+            Some(d) => HistoryOp::Batch(vec![d, sel_op]),
+            None => sel_op,
+        };
+        let gkey = gesture_id.map(str::to_owned);
+        self.push_history(HistoryRecord::new("Move Selection Pixels", full_op, gkey));
+        if gesture_id.is_none() {
+            self.floating_move = None;
+        }
+        Ok(())
+    }
+
     fn crop_to_selection(&mut self) -> CmdResult {
         let canvas = canvas_rect(self.canvas_width, self.canvas_height);
         let b = self
@@ -2354,6 +2629,9 @@ impl EditorDocument {
                 }
                 let moved = sel.offset(*dx, *dy, w, h);
                 self.commit_selection(moved, "Move Selection");
+            }
+            EditorCommand::MoveSelectedPixels { dx, dy, gesture_id } => {
+                self.move_selected_pixels(*dx, *dy, gesture_id.as_deref())?;
             }
             EditorCommand::LoadSelectionFromLayer { layer_id, mode } => {
                 let layer = self

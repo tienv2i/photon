@@ -69,6 +69,8 @@ pub struct MoveLayerDragState {
     pub last_sent_y: i32,
     pub gesture_id: String,
     pub active_snaps: Vec<ActiveSnapLine>,
+    /// `true` when Move Tool is dragging pixels inside the active selection (`MoveSelectedPixels`).
+    pub moving_selection: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -253,6 +255,8 @@ pub struct CanvasPipelineState {
     last_zoom: f32,
     frame_times_ms: VecDeque<f32>,
     last_frame_instant: Option<Instant>,
+    quick_mask_cache_key: Option<(DocumentId, u64)>,
+    quick_mask_tex: Option<egui::TextureHandle>,
 }
 
 impl CanvasPipelineState {
@@ -280,6 +284,8 @@ impl CanvasPipelineState {
             last_zoom: 1.0,
             frame_times_ms: VecDeque::with_capacity(FRAME_TIME_HISTORY_CAP),
             last_frame_instant: None,
+            quick_mask_cache_key: None,
+            quick_mask_tex: None,
         }
     }
 
@@ -302,6 +308,8 @@ impl CanvasPipelineState {
             self.in_flight_tiles.clear();
             self.in_flight_overview = false;
             self.deferred_overview_dirty_rect = None;
+            self.quick_mask_cache_key = None;
+            self.quick_mask_tex = None;
         }
     }
 
@@ -544,6 +552,11 @@ pub fn render_canvas_stage(
         *zoom,
         is_interacting,
     );
+
+    // Phase 2.5: Quick Mask Mode (Q) Rubylith overlay (cached GPU texture, 0 idle repaints)
+    if state.quick_mask_mode {
+        paint_quick_mask_overlay(ui.ctx(), &stage_painter, doc, doc_store, pipeline, tf);
+    }
 
     // Phase 3: Crisp Overlays via egui::Painter (never passed through image AA/filters)
     let active_snaps: &[ActiveSnapLine] = move_drag
@@ -1067,7 +1080,7 @@ fn handle_canvas_input(
         }
     }
 
-    // Move tool interactive layer drag (coalesced into 1 Undo entry via gesture_id, with snapping)
+    // Move tool interactive layer / floating-selection drag (coalesced into 1 Undo entry via gesture_id, with snapping)
     if state.active_tool == EditorTool::Move && !space_down && guide_drag.is_none() {
         if resp.drag_started_by(PointerButton::Primary)
             && ui
@@ -1078,19 +1091,39 @@ fn handle_canvas_input(
             && let Some(layer) = doc.layers.iter().find(|l| l.id == aid)
             && !layer.locked
         {
-            *next_gesture_seq += 1;
-            *move_drag = Some(MoveLayerDragState {
-                layer_id: layer.id,
-                start_offset_x: layer.offset_x,
-                start_offset_y: layer.offset_y,
-                base_bounds_px: layer.bounds_px,
-                accum_dx: 0.0,
-                accum_dy: 0.0,
-                last_sent_x: layer.offset_x,
-                last_sent_y: layer.offset_y,
-                gesture_id: format!("move-{}", *next_gesture_seq),
-                active_snaps: Vec::new(),
-            });
+            let has_sel = doc.selection.is_some();
+            if !has_sel || (layer.visible && layer.kind == editor_protocol::LayerKind::Raster) {
+                *next_gesture_seq += 1;
+                if has_sel {
+                    *move_drag = Some(MoveLayerDragState {
+                        layer_id: layer.id,
+                        start_offset_x: 0,
+                        start_offset_y: 0,
+                        base_bounds_px: doc.selection.map(|s| s.bounds_px),
+                        accum_dx: 0.0,
+                        accum_dy: 0.0,
+                        last_sent_x: 0,
+                        last_sent_y: 0,
+                        gesture_id: format!("move-sel-{}", *next_gesture_seq),
+                        active_snaps: Vec::new(),
+                        moving_selection: true,
+                    });
+                } else {
+                    *move_drag = Some(MoveLayerDragState {
+                        layer_id: layer.id,
+                        start_offset_x: layer.offset_x,
+                        start_offset_y: layer.offset_y,
+                        base_bounds_px: layer.bounds_px,
+                        accum_dx: 0.0,
+                        accum_dy: 0.0,
+                        last_sent_x: layer.offset_x,
+                        last_sent_y: layer.offset_y,
+                        gesture_id: format!("move-{}", *next_gesture_seq),
+                        active_snaps: Vec::new(),
+                        moving_selection: false,
+                    });
+                }
+            }
         }
         if resp.dragged_by(PointerButton::Primary)
             && let Some(drag) = move_drag.as_mut()
@@ -1121,14 +1154,24 @@ fn handle_canvas_input(
             };
             drag.active_snaps = snaps;
             if nx != drag.last_sent_x || ny != drag.last_sent_y {
+                let step_dx = nx.saturating_sub(drag.last_sent_x);
+                let step_dy = ny.saturating_sub(drag.last_sent_y);
                 drag.last_sent_x = nx;
                 drag.last_sent_y = ny;
-                intents.push(EditorUiIntent::Command(EditorCommand::MoveLayer {
-                    layer_id: drag.layer_id,
-                    offset_x: nx,
-                    offset_y: ny,
-                    gesture_id: Some(drag.gesture_id.clone()),
-                }));
+                if drag.moving_selection {
+                    intents.push(EditorUiIntent::Command(EditorCommand::MoveSelectedPixels {
+                        dx: step_dx,
+                        dy: step_dy,
+                        gesture_id: Some(drag.gesture_id.clone()),
+                    }));
+                } else {
+                    intents.push(EditorUiIntent::Command(EditorCommand::MoveLayer {
+                        layer_id: drag.layer_id,
+                        offset_x: nx,
+                        offset_y: ny,
+                        gesture_id: Some(drag.gesture_id.clone()),
+                    }));
+                }
             }
         }
         if resp.drag_stopped_by(PointerButton::Primary) || !ui.input(|i| i.pointer.primary_down()) {
@@ -2191,7 +2234,11 @@ fn paint_canvas_overlays(
     }
 
     // Crisp 1px screen-space Marching Ants for active selection + live selection drag preview
-    if state.show_selection_edges && (doc.selection.is_some() || selection_drag.is_some()) {
+    // (Hidden while Quick Mask Mode is active, matching Photoshop)
+    if !state.quick_mask_mode
+        && state.show_selection_edges
+        && (doc.selection.is_some() || selection_drag.is_some())
+    {
         paint_selection_marching_ants(
             ctx,
             stage_painter,
@@ -2425,6 +2472,57 @@ fn paint_dashed_segment(
         let t1 = (t + dash_pt).min(len);
         painter.line_segment([a + dir * t, a + dir * t1], stroke);
         t += period;
+    }
+}
+
+/// Paints the Photoshop-style translucent Rubylith red overlay for Quick Mask Mode (`Q`).
+/// Caches the sampled RGBA texture by `(doc_id, selection_revision)` so stationary frames
+/// perform zero CPU sampling and zero GPU uploads.
+fn paint_quick_mask_overlay(
+    ctx: &egui::Context,
+    stage_painter: &egui::Painter,
+    doc: &DocumentSummary,
+    doc_store: &SharedDocumentStore,
+    pipeline: &mut CanvasPipelineState,
+    tf: ViewportTransform,
+) {
+    let Some(sel_summary) = doc.selection else {
+        // No selection -> all pixels are masked (translucent rubylith over entire canvas)
+        stage_painter.rect_filled(
+            tf.image_rect,
+            0.0,
+            Color32::from_rgba_unmultiplied(220, 32, 32, 130),
+        );
+        return;
+    };
+    let cache_key = (doc.id, sel_summary.revision);
+    if pipeline.quick_mask_cache_key != Some(cache_key) || pipeline.quick_mask_tex.is_none() {
+        let sampled = doc_store.read().ok().and_then(|store| {
+            let d = store.get(doc.id)?;
+            let sel = d.selection()?;
+            Some(sel.sample_quick_mask_rgba(d.canvas_width, d.canvas_height, 1024))
+        });
+        if let Some((tw, th, rgba)) = sampled
+            && tw > 0
+            && th > 0
+        {
+            let img = egui::ColorImage::from_rgba_unmultiplied([tw as usize, th as usize], &rgba);
+            let tex = ctx.load_texture(
+                format!("quick_mask_{}_{}", doc.id.0, sel_summary.revision),
+                img,
+                egui::TextureOptions::LINEAR,
+            );
+            pipeline.quick_mask_tex = Some(tex);
+            pipeline.quick_mask_cache_key = Some(cache_key);
+        }
+    }
+    if let Some(tex) = pipeline.quick_mask_tex.as_ref() {
+        stage_painter.image(
+            tex.id(),
+            tf.image_rect,
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+            Color32::WHITE,
+        );
     }
 }
 

@@ -900,6 +900,24 @@ impl EditorEguiApp {
                         );
                     }
                 }
+                EditorUiIntent::PasteIntoSelectionRequested => {
+                    if let Some(clipboard_import::ClipboardProbe::Ready(img)) =
+                        clipboard_import::probe_clipboard_source(
+                            &mut self.clipboard,
+                            &self.clipboard_slot,
+                        )
+                    {
+                        let _ = set_shared_clipboard_rgba8(
+                            &self.clipboard_slot,
+                            img.width,
+                            img.height,
+                            img.rgba8,
+                        );
+                    }
+                    self.dispatch_cmd(EditorCommand::PasteIntoSelection {
+                        name: Some("Pasted Layer".to_owned()),
+                    });
+                }
                 EditorUiIntent::PasteClipboardRequested { at_doc_pos } => {
                     match clipboard_import::probe_clipboard_source(
                         &mut self.clipboard,
@@ -1203,6 +1221,10 @@ impl EditorEguiApp {
                 intents.push(EditorUiIntent::CopyLayerRequested);
             } else if (ctrl && !shift && !alt && i.key_pressed(Key::X)) || has_cut_evt {
                 intents.push(EditorUiIntent::CutLayerRequested);
+            } else if ctrl && shift && alt && i.key_pressed(Key::V) {
+                // Photoshop: Edit > Paste Special > Paste Into
+                self.ctrl_v_handled_on_press = true;
+                intents.push(EditorUiIntent::PasteIntoSelectionRequested);
             } else if ctrl && shift && !alt && i.key_pressed(Key::V) {
                 // Photoshop: Edit > Paste Special > Paste in Place
                 self.ctrl_v_handled_on_press = true;
@@ -1472,6 +1494,8 @@ impl EditorEguiApp {
                 intents.push(EditorUiIntent::Command(EditorCommand::SetActiveTool {
                     tool: EditorTool::Zoom,
                 }));
+            } else if no_mods && i.key_pressed(Key::Q) {
+                intents.push(EditorUiIntent::Command(EditorCommand::ToggleQuickMask));
             } else if no_mods && i.key_pressed(Key::X) {
                 intents.push(EditorUiIntent::Command(EditorCommand::SwapColors));
             } else if no_mods && i.key_pressed(Key::D) {
@@ -1497,12 +1521,20 @@ impl EditorEguiApp {
                     && let Some(layer) = doc.layers.iter().find(|l| l.id == layer_id)
                     && !layer.locked
                 {
-                    intents.push(EditorUiIntent::Command(EditorCommand::MoveLayer {
-                        layer_id,
-                        offset_x: layer.offset_x.saturating_add(dx),
-                        offset_y: layer.offset_y.saturating_add(dy),
-                        gesture_id: None,
-                    }));
+                    if doc.selection.is_some() {
+                        intents.push(EditorUiIntent::Command(EditorCommand::MoveSelectedPixels {
+                            dx,
+                            dy,
+                            gesture_id: None,
+                        }));
+                    } else {
+                        intents.push(EditorUiIntent::Command(EditorCommand::MoveLayer {
+                            layer_id,
+                            offset_x: layer.offset_x.saturating_add(dx),
+                            offset_y: layer.offset_y.saturating_add(dy),
+                            gesture_id: None,
+                        }));
+                    }
                 }
             }
         });

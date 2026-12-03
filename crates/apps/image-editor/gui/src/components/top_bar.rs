@@ -881,6 +881,15 @@ fn render_desktop_menu(
                 active: false,
                 danger: false,
             }),
+            PopupMenuEntry::Item(PopupMenuItem {
+                id: "paste-into",
+                label: "Paste Into",
+                shortcut: "Ctrl+Alt+Shift+V",
+                icon: Some(Icon::Mask),
+                enabled: has_selection,
+                active: false,
+                danger: false,
+            }),
             PopupMenuEntry::Separator,
             PopupMenuEntry::Item(PopupMenuItem {
                 id: "edit-fill-fg",
@@ -1226,6 +1235,15 @@ fn render_desktop_menu(
                 active: state.show_selection_edges,
                 danger: false,
             }),
+            PopupMenuEntry::Item(PopupMenuItem {
+                id: "sel-quick-mask",
+                label: "Edit in Quick Mask Mode",
+                shortcut: "Q",
+                icon: Some(Icon::Mask),
+                enabled: has_doc,
+                active: state.quick_mask_mode,
+                danger: false,
+            }),
             PopupMenuEntry::Separator,
             PopupMenuEntry::Item(PopupMenuItem {
                 id: "sel-crop",
@@ -1502,6 +1520,7 @@ fn render_desktop_menu(
             "paste-in-place" => intents.push(EditorUiIntent::PasteClipboardRequested {
                 at_doc_pos: Some([0, 0]),
             }),
+            "paste-into" => intents.push(EditorUiIntent::PasteIntoSelectionRequested),
             "settings" => intents.push(EditorUiIntent::OpenSettingsDialog),
             "img-canvas-size" => intents.push(EditorUiIntent::OpenCanvasSizeModal),
             "img-duplicate" => intents.push(EditorUiIntent::DuplicateDocumentRequested {
@@ -1699,6 +1718,9 @@ fn render_desktop_menu(
             }
             "sel-show-edges" => {
                 intents.push(EditorUiIntent::Command(EditorCommand::ToggleSelectionEdges));
+            }
+            "sel-quick-mask" => {
+                intents.push(EditorUiIntent::Command(EditorCommand::ToggleQuickMask));
             }
             "sel-crop" => {
                 intents.push(EditorUiIntent::Command(EditorCommand::CropToSelection));

@@ -962,6 +962,115 @@ impl EditorCore {
                     Err((c, m)) => self.err_response(&env, c, m),
                 }
             }
+            EditorCommand::PasteIntoSelection { name } => {
+                if self.state.active_doc_id.is_none() {
+                    return self.err_response(&env, "no_active_document", "no active document");
+                }
+                let has_selection = self
+                    .doc_store
+                    .read()
+                    .ok()
+                    .and_then(|s| {
+                        self.state
+                            .active_doc_id
+                            .and_then(|id| s.get(id))
+                            .map(|d| d.selection().is_some())
+                    })
+                    .unwrap_or(false);
+                if !has_selection {
+                    return self.err_response(
+                        &env,
+                        "no_selection",
+                        "Paste Into requires an active selection",
+                    );
+                }
+                let payload = match self.clipboard_slot.read() {
+                    Ok(g) => g.clone(),
+                    Err(_) => None,
+                };
+                let Some(clip) = payload else {
+                    return self.err_response(
+                        &env,
+                        "clipboard_empty",
+                        "clipboard does not contain an image",
+                    );
+                };
+                if clip.width == 0 || clip.height == 0 {
+                    return self.err_response(&env, "clipboard_empty", "clipboard image is empty");
+                }
+                let current_bytes = self
+                    .doc_store
+                    .read()
+                    .map(|s| s.compute_ram_metrics().layer_tile_bytes)
+                    .unwrap_or(0);
+                let surface = TiledSurface::from_rgba8(clip.width, clip.height, &clip.rgba8);
+                let new_bytes = (surface.tile_count() as u64) * (CPU_TILE_RGBA_BYTES as u64);
+                let ram_budget = self.layer_ram_budget_bytes();
+                if current_bytes.saturating_add(new_bytes) > ram_budget {
+                    return self.err_response(
+                        &env,
+                        "ram_budget_exceeded",
+                        format!(
+                            "pasted layer ({} MiB) would exceed layer RAM budget ({} MiB)",
+                            new_bytes.div_ceil(1024 * 1024),
+                            ram_budget / (1024 * 1024)
+                        ),
+                    );
+                }
+                let layer_name = name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Pasted Layer")
+                    .to_owned();
+                let layer_id = self.alloc_layer_id();
+                let mut layer = Layer::new_raster_with_surface(layer_id, layer_name, surface);
+                let res = self.with_active_doc_mut(|doc| {
+                    let Some(sel) = doc.selection().cloned() else {
+                        return Err((
+                            "no_selection",
+                            "Paste Into requires an active selection".to_owned(),
+                        ));
+                    };
+                    let Some([sx0, sy0, sx1, sy1]) = sel.bounds_px() else {
+                        return Err(("no_selection", "selection is empty".to_owned()));
+                    };
+                    let cx = (sx0 + sx1) / 2;
+                    let cy = (sy0 + sy1) / 2;
+                    layer.meta.offset_x = cx - (clip.width as i32) / 2;
+                    layer.meta.offset_y = cy - (clip.height as i32) / 2;
+                    layer.meta.mask_offset_x = 0;
+                    layer.meta.mask_offset_y = 0;
+                    layer.meta.mask_enabled = true;
+                    layer.mask = Some(sel.to_layer_mask(0, 0));
+
+                    let prev_active = doc.active_layer_id;
+                    let prev_selected = doc.selected_layer_ids.clone();
+                    let insert_idx = prev_active
+                        .and_then(|aid| doc.layers.iter().position(|l| l.meta.id == aid))
+                        .map(|i| i + 1)
+                        .unwrap_or(doc.layers.len());
+                    let label = format!("Paste Into '{}'", layer.meta.name);
+                    let add_op = HistoryOp::AddLayer {
+                        index: insert_idx,
+                        layer,
+                        prev_active,
+                        prev_selected,
+                    };
+                    let clear_sel_op = HistoryOp::SetSelection {
+                        old: Some(sel),
+                        new: None,
+                    };
+                    let op = HistoryOp::Batch(vec![add_op, clear_sel_op]);
+                    doc.apply_history_op(&op, true);
+                    doc.push_history(HistoryRecord::new(label, op, None));
+                    Ok(())
+                });
+                match res {
+                    Ok(()) => self.ok_response(&env),
+                    Err((c, m)) => self.err_response(&env, c, m),
+                }
+            }
             EditorCommand::SaveDocument { path } => {
                 let backup = self.config.workspace.backup_on_save;
                 let budget = self.layer_ram_budget_bytes();
@@ -1714,6 +1823,10 @@ impl EditorCore {
                 self.state.show_selection_edges = !self.state.show_selection_edges;
                 self.ok_response(&env)
             }
+            EditorCommand::ToggleQuickMask => {
+                self.state.quick_mask_mode = !self.state.quick_mask_mode;
+                self.ok_response(&env)
+            }
             cmd @ (EditorCommand::SelectAll
             | EditorCommand::Deselect
             | EditorCommand::Reselect
@@ -1725,6 +1838,7 @@ impl EditorCore {
             | EditorCommand::ExpandSelection { .. }
             | EditorCommand::ContractSelection { .. }
             | EditorCommand::OffsetSelection { .. }
+            | EditorCommand::MoveSelectedPixels { .. }
             | EditorCommand::LoadSelectionFromLayer { .. }
             | EditorCommand::FeatherSelection { .. }
             | EditorCommand::ClearSelectionPixels
@@ -1750,6 +1864,7 @@ impl EditorCore {
             }
             EditorCommand::Undo => {
                 let res = self.with_active_doc_mut(|doc| {
+                    doc.floating_move = None;
                     let Some(rec) = doc.history.step_undo() else {
                         return Err((
                             "nothing_to_undo",
@@ -1766,6 +1881,7 @@ impl EditorCore {
             }
             EditorCommand::Redo => {
                 let res = self.with_active_doc_mut(|doc| {
+                    doc.floating_move = None;
                     let Some(rec) = doc.history.step_redo() else {
                         return Err((
                             "nothing_to_redo",
@@ -1782,6 +1898,7 @@ impl EditorCore {
             }
             EditorCommand::JumpHistory { index } => {
                 let res = self.with_active_doc_mut(|doc| {
+                    doc.floating_move = None;
                     let max_idx = doc.history.entry_count().saturating_sub(1);
                     if index > max_idx {
                         return Err((

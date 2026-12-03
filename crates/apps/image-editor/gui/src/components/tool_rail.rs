@@ -431,6 +431,28 @@ pub fn render_tool_rail(
                         intents.push(EditorUiIntent::Command(EditorCommand::ResetColors));
                     }
                 });
+
+                ui.add_space(6.0);
+                let qm_active = state.quick_mask_mode;
+                let qm_resp = toolbar_icon_button(
+                    ui,
+                    Icon::Mask,
+                    qm_active,
+                    true,
+                    "Edit in Quick Mask Mode (Q)",
+                    TOOLBAR_BTN_SIZE,
+                );
+                push_semantic(
+                    semantics,
+                    "tool-quick-mask",
+                    "button",
+                    "Quick Mask Mode",
+                    qm_resp.rect,
+                    qm_active,
+                );
+                if qm_resp.clicked() {
+                    intents.push(EditorUiIntent::Command(EditorCommand::ToggleQuickMask));
+                }
             });
         });
 

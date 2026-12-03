@@ -11,7 +11,7 @@ use editor_protocol::{
 
 use crate::blend::composite_rect_layers;
 use crate::history::{DocumentHistory, HistoryOp, HistoryRecord};
-use crate::selection::{ContourCache, SelectionMask};
+use crate::selection::{ContourCache, FloatingMoveSession, SelectionMask};
 use crate::tile::{
     CPU_TILE_MASK_BYTES, CPU_TILE_RGBA_BYTES, CPU_TILE_SIZE, CPU_TILE_SIZE_I64, TileCoord,
     TiledMask, TiledSurface,
@@ -237,6 +237,7 @@ pub struct EditorDocument {
     /// Monotonic counter bumped on every selection change (incl. Undo/Redo).
     pub selection_revision: u64,
     pub(crate) contour_cache: ContourCache,
+    pub(crate) floating_move: Option<FloatingMoveSession>,
     thumb_cache: HashMap<LayerId, CachedLayerThumb>,
 }
 
@@ -289,6 +290,7 @@ impl EditorDocument {
             last_selection: None,
             selection_revision: 0,
             contour_cache: ContourCache::default(),
+            floating_move: None,
             thumb_cache: HashMap::new(),
         }
     }
@@ -406,6 +408,11 @@ impl EditorDocument {
 
     /// Push a committed history record using current live pointer sets for RAM deduplication.
     pub fn push_history(&mut self, record: HistoryRecord) {
+        if let Some(ref fm) = self.floating_move
+            && record.gesture_key.as_deref() != Some(fm.gesture_id.as_str())
+        {
+            self.floating_move = None;
+        }
         let mut live_rgba = HashSet::new();
         let mut live_mask = HashSet::new();
         self.collect_live_tile_ptrs(&mut live_rgba, &mut live_mask);

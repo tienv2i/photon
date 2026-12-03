@@ -444,6 +444,15 @@ impl DocumentHistory {
                     *new_a = *new_b;
                     true
                 }
+                (HistoryOp::Batch(_), HistoryOp::Batch(_))
+                | (HistoryOp::SetSelection { .. }, HistoryOp::SetSelection { .. }) => {
+                    // Floating selection move builds each update directly from the gesture's
+                    // initial base_surface & base_selection, so replacing the op preserves the
+                    // exact before->after delta for 1-step Undo/Redo.
+                    last.op = record.op.clone();
+                    last.approx_bytes = record.approx_bytes;
+                    true
+                }
                 _ => false,
             };
             if coalesced {

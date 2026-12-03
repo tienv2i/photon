@@ -365,6 +365,8 @@ pub struct EditorState {
     pub snap_tolerance_pt: u8,
     #[serde(default = "default_true")]
     pub show_selection_edges: bool,
+    #[serde(default)]
+    pub quick_mask_mode: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<ProtocolError>,
     #[serde(default)]
@@ -396,6 +398,7 @@ impl Default for EditorState {
             snap_to_layers: true,
             snap_tolerance_pt: default_snap_tolerance_pt(),
             show_selection_edges: true,
+            quick_mask_mode: false,
             last_error: None,
             focus_request_seq: 0,
         }
@@ -467,6 +470,13 @@ pub enum EditorCommand {
         offset_x: i32,
         offset_y: i32,
         center_in_canvas: bool,
+    },
+    /// Pastes clipboard pixels as a new raster layer centered in the active selection,
+    /// attaches the active selection as that layer's mask, and clears the selection
+    /// (single atomic Undo step).
+    PasteIntoSelection {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
     },
     SaveDocument {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -615,6 +625,7 @@ pub enum EditorCommand {
     Reselect,
     InvertSelection,
     ToggleSelectionEdges,
+    ToggleQuickMask,
     /// Rectangular marquee in canvas pixel coordinates `[x0, y0, x1, y1]`.
     SelectRect {
         rect: [i32; 4],
@@ -672,6 +683,15 @@ pub enum EditorCommand {
         dx: i32,
         dy: i32,
     },
+    /// Moves pixels inside the active selection on the active raster layer by `(dx, dy)` canvas
+    /// pixels and shifts the selection outline along with them. Consecutive calls sharing the
+    /// same `gesture_id` coalesce into one Undo step without trails or double resampling.
+    MoveSelectedPixels {
+        dx: i32,
+        dy: i32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gesture_id: Option<String>,
+    },
     /// Builds a selection from the layer's alpha channel (Ctrl+Click layer thumbnail).
     LoadSelectionFromLayer {
         layer_id: LayerId,
@@ -723,6 +743,7 @@ impl ProtocolCommand for EditorCommand {
             Self::OpenFile { .. } => "open_file",
             Self::ImportLayer { .. } => "import_layer",
             Self::PasteClipboardLayer { .. } => "paste_clipboard_layer",
+            Self::PasteIntoSelection { .. } => "paste_into_selection",
             Self::SaveDocument { .. } => "save_document",
             Self::ExportDocument { .. } => "export_document",
             Self::SetActiveTool { .. } => "set_active_tool",
@@ -766,6 +787,7 @@ impl ProtocolCommand for EditorCommand {
             Self::Reselect => "reselect",
             Self::InvertSelection => "invert_selection",
             Self::ToggleSelectionEdges => "toggle_selection_edges",
+            Self::ToggleQuickMask => "toggle_quick_mask",
             Self::SelectRect { .. } => "select_rect",
             Self::SelectEllipse { .. } => "select_ellipse",
             Self::SelectPolygon { .. } => "select_polygon",
@@ -773,6 +795,7 @@ impl ProtocolCommand for EditorCommand {
             Self::ExpandSelection { .. } => "expand_selection",
             Self::ContractSelection { .. } => "contract_selection",
             Self::OffsetSelection { .. } => "offset_selection",
+            Self::MoveSelectedPixels { .. } => "move_selected_pixels",
             Self::LoadSelectionFromLayer { .. } => "load_selection_from_layer",
             Self::FeatherSelection { .. } => "feather_selection",
             Self::ClearSelectionPixels => "clear_selection_pixels",
@@ -804,6 +827,7 @@ impl ProtocolCommand for EditorCommand {
         !matches!(
             self,
             Self::PasteClipboardLayer { .. }
+                | Self::PasteIntoSelection { .. }
                 | Self::DebugUiAction { .. }
                 | Self::FocusWindow
                 | Self::ActivateWindow { .. }
@@ -990,5 +1014,18 @@ mod tests {
             EditorCommand::ContractSelection { radius_px: 3 }.command_name(),
             "contract_selection"
         );
+        assert!(!EditorState::default().quick_mask_mode);
+        assert_eq!(
+            EditorCommand::ToggleQuickMask.command_name(),
+            "toggle_quick_mask"
+        );
+        let paste_into: EditorCommand =
+            serde_json::from_str(r#"{"op":"paste_into_selection"}"#).unwrap();
+        assert_eq!(paste_into.command_name(), "paste_into_selection");
+        assert!(!paste_into.is_replayable());
+        let move_sel: EditorCommand =
+            serde_json::from_str(r#"{"op":"move_selected_pixels","dx":12,"dy":-8}"#).unwrap();
+        assert_eq!(move_sel.command_name(), "move_selected_pixels");
+        assert!(move_sel.is_replayable());
     }
 }

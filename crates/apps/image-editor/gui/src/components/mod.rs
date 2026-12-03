@@ -97,6 +97,7 @@ pub enum EditorUiIntent {
     OpenFeatherSelectionModal,
     OpenExpandSelectionModal,
     OpenContractSelectionModal,
+    PasteIntoSelectionRequested,
     OpenFileDialog,
     ImportLayerDialog,
     SaveDialog,

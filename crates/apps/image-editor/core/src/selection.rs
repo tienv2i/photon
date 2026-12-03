@@ -9,12 +9,14 @@
 //!   values are always correct inside the canvas and `bounds_px` gates reads outside it.
 //! - Masked writes never touch (never CoW-detach) tiles whose selection coverage is `0`.
 
-use std::collections::HashSet;
+use std::cmp::Ordering as CmpOrdering;
+use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use editor_protocol::{EditorCommand, LayerId, SelectionMode, SelectionSummary};
 
+use crate::blend::composite_rect_layers;
 use crate::document::{EditorDocument, Layer, LayerContent};
 use crate::history::{HistoryOp, HistoryRecord};
 use crate::tile::{
@@ -377,6 +379,314 @@ impl SelectionMask {
         } else {
             Some(sel)
         }
+    }
+
+    /// Scanline polygon rasterizer (even-odd rule) in canvas pixel coordinates with optional
+    /// 4×4 supersampled anti-aliasing and feathering.
+    pub fn from_polygon(
+        points: &[[f32; 2]],
+        w: u32,
+        h: u32,
+        feather_px: f32,
+        anti_alias: bool,
+    ) -> Option<Self> {
+        if points.len() < 3 {
+            return None;
+        }
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for &[x, y] in points {
+            if !x.is_finite() || !y.is_finite() {
+                return None;
+            }
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x);
+            max_y = max_y.max(y);
+        }
+        let bbox = [
+            min_x.floor() as i32,
+            min_y.floor() as i32,
+            max_x.ceil() as i32 + 1,
+            max_y.ceil() as i32 + 1,
+        ];
+        let clip = rect_isect(bbox, canvas_rect(w, h))?;
+        let clip_w = (clip[2] - clip[0]) as usize;
+
+        // Precompute non-horizontal edges `(y0, y1, x0, inv_slope)` with `y0 < y1`.
+        let mut edges: Vec<(f32, f32, f32, f32)> = Vec::with_capacity(points.len());
+        for i in 0..points.len() {
+            let a = points[i];
+            let b = points[(i + 1) % points.len()];
+            let dy = b[1] - a[1];
+            if dy.abs() < 1e-6 {
+                continue;
+            }
+            if a[1] < b[1] {
+                edges.push((a[1], b[1], a[0], (b[0] - a[0]) / dy));
+            } else {
+                edges.push((b[1], a[1], b[0], (a[0] - b[0]) / -dy));
+            }
+        }
+        if edges.is_empty() {
+            return None;
+        }
+
+        let (tx0, ty0, tx1, ty1) = tile_range(clip);
+        let tile_cols = (tx1 - tx0 + 1) as usize;
+        let mut mask = TiledMask::with_default(0);
+        let mut xs: Vec<f32> = Vec::with_capacity(edges.len());
+        let mut accum: Vec<u8> = vec![0; clip_w];
+        let mut row_tiles: Vec<Option<Vec<u8>>> = Vec::with_capacity(tile_cols);
+
+        for ty in ty0..=ty1 {
+            let tile_y0 = ty * TS;
+            let y_start = clip[1].max(tile_y0);
+            let y_end = clip[3].min(tile_y0 + TS);
+            if y_start >= y_end {
+                continue;
+            }
+            row_tiles.clear();
+            row_tiles.resize_with(tile_cols, || None);
+
+            for y in y_start..y_end {
+                accum.fill(0);
+                if anti_alias {
+                    const SUBS: [f32; 4] = [0.125, 0.375, 0.625, 0.875];
+                    for &sy_off in &SUBS {
+                        let sy = y as f32 + sy_off;
+                        xs.clear();
+                        for &(ey0, ey1, ex0, inv_slope) in &edges {
+                            if ey0 <= sy && sy < ey1 {
+                                xs.push(ex0 + (sy - ey0) * inv_slope);
+                            }
+                        }
+                        if xs.len() < 2 {
+                            continue;
+                        }
+                        xs.sort_by(f32::total_cmp);
+                        for pair in xs.as_chunks::<2>().0 {
+                            let x_in = pair[0];
+                            let x_out = pair[1];
+                            if x_out <= clip[0] as f32 || x_in >= clip[2] as f32 {
+                                continue;
+                            }
+                            let px0 = (x_in.floor() as i32).max(clip[0]);
+                            let px1 = (x_out.ceil() as i32).min(clip[2]);
+                            for px in px0..px1 {
+                                let pxf = px as f32;
+                                let mut hits = 0u8;
+                                if pxf + 0.125 >= x_in && pxf + 0.125 < x_out {
+                                    hits += 1;
+                                }
+                                if pxf + 0.375 >= x_in && pxf + 0.375 < x_out {
+                                    hits += 1;
+                                }
+                                if pxf + 0.625 >= x_in && pxf + 0.625 < x_out {
+                                    hits += 1;
+                                }
+                                if pxf + 0.875 >= x_in && pxf + 0.875 < x_out {
+                                    hits += 1;
+                                }
+                                if hits > 0 {
+                                    let idx = (px - clip[0]) as usize;
+                                    accum[idx] = accum[idx].saturating_add(hits);
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    let sy = y as f32 + 0.5;
+                    xs.clear();
+                    for &(ey0, ey1, ex0, inv_slope) in &edges {
+                        if ey0 <= sy && sy < ey1 {
+                            xs.push(ex0 + (sy - ey0) * inv_slope);
+                        }
+                    }
+                    if xs.len() >= 2 {
+                        xs.sort_by(f32::total_cmp);
+                        for pair in xs.as_chunks::<2>().0 {
+                            let x_in = pair[0];
+                            let x_out = pair[1];
+                            let px0 = ((x_in - 0.5).ceil() as i32).max(clip[0]);
+                            let px1 = ((x_out - 0.5).ceil() as i32).min(clip[2]);
+                            if px0 < px1 {
+                                let lo = (px0 - clip[0]) as usize;
+                                let hi = (px1 - clip[0]) as usize;
+                                accum[lo..hi].fill(16);
+                            }
+                        }
+                    }
+                }
+
+                let ly = (y - tile_y0) as usize;
+                for (col_idx, tx) in (tx0..=tx1).enumerate() {
+                    let tile_x0 = tx * TS;
+                    let x_start = clip[0].max(tile_x0);
+                    let x_end = clip[2].min(tile_x0 + TS);
+                    if x_start >= x_end {
+                        continue;
+                    }
+                    let lo = (x_start - clip[0]) as usize;
+                    let hi = (x_end - clip[0]) as usize;
+                    if !accum[lo..hi].iter().any(|&v| v > 0) {
+                        continue;
+                    }
+                    let tb =
+                        row_tiles[col_idx].get_or_insert_with(|| vec![0u8; CPU_TILE_MASK_BYTES]);
+                    let dst_base = ly * TSU + (x_start - tile_x0) as usize;
+                    for (k, &n) in accum[lo..hi].iter().enumerate() {
+                        if n > 0 {
+                            tb[dst_base + k] = ((u32::from(n) * 255 + 8) / 16) as u8;
+                        }
+                    }
+                }
+            }
+
+            for (col_idx, maybe_buf) in row_tiles.drain(..).enumerate() {
+                if let Some(buf) = maybe_buf {
+                    mask.set_tile_bytes(TileCoord::new(tx0 + col_idx as i32, ty), buf);
+                }
+            }
+        }
+
+        let sel = Self::finish(mask, w, h, None)?;
+        if feather_px > 0.0 {
+            sel.feathered(feather_px, w, h)
+        } else {
+            Some(sel)
+        }
+    }
+
+    /// Expands the selection outward by `radius_px` (circular Euclidean dilation).
+    pub fn expand(&self, radius_px: u32, w: u32, h: u32) -> Option<Self> {
+        let r = radius_px.min(256);
+        if r == 0 {
+            return Some(self.clone());
+        }
+        let canvas = canvas_rect(w, h);
+        if let Some([x0, y0, x1, y1]) = self.rect_hint {
+            let ri = r as i32;
+            return Self::from_rect([x0 - ri, y0 - ri, x1 + ri, y1 + ri], w, h, 0.0);
+        }
+        let bounds = self.bounds_px?;
+        let pad = r as i32 + 1;
+        let region = rect_isect(
+            [
+                bounds[0].saturating_sub(pad),
+                bounds[1].saturating_sub(pad),
+                bounds[2].saturating_add(pad),
+                bounds[3].saturating_add(pad),
+            ],
+            canvas,
+        )?;
+        let rw = (region[2] - region[0]) as usize;
+        let rh = (region[3] - region[1]) as usize;
+        let mut src = vec![0u8; rw * rh];
+        {
+            let mut rd = SelectionReader::new(self);
+            for y in region[1]..region[3] {
+                let row = ((y - region[1]) as usize) * rw;
+                for x in region[0]..region[2] {
+                    src[row + (x - region[0]) as usize] = rd.get(x, y);
+                }
+            }
+        }
+        let dist2 = euclidean_distance_sq_2d(rw, rh, |idx| src[idx] >= 128);
+        let rf = r as f32;
+        let max_d = rf + 0.5;
+        let max_d2 = max_d * max_d;
+        let mut out = vec![0u8; rw * rh];
+        for i in 0..src.len() {
+            let d2 = dist2[i];
+            let v = if d2 <= max_d2 {
+                let d = d2.sqrt();
+                ((max_d - d).clamp(0.0, 1.0) * 255.0).round() as u8
+            } else {
+                0
+            };
+            out[i] = src[i].max(v);
+        }
+        Self::from_region_buffer(region, &out, w, h)
+    }
+
+    /// Contracts the selection inward by `radius_px` (circular Euclidean erosion).
+    pub fn contract(&self, radius_px: u32, w: u32, h: u32) -> Option<Self> {
+        let r = radius_px.min(256);
+        if r == 0 {
+            return Some(self.clone());
+        }
+        if let Some([x0, y0, x1, y1]) = self.rect_hint {
+            let ri = r as i32;
+            if x0 + ri >= x1 - ri || y0 + ri >= y1 - ri {
+                return None;
+            }
+            return Self::from_rect([x0 + ri, y0 + ri, x1 - ri, y1 - ri], w, h, 0.0);
+        }
+        let bounds = self.bounds_px?;
+        let bw = (bounds[2] - bounds[0]) as usize;
+        let bh = (bounds[3] - bounds[1]) as usize;
+        // Pad by 1 pixel all around so pixels outside `bounds` act as 0-seeds for erosion.
+        let pw = bw + 2;
+        let ph = bh + 2;
+        let mut src = vec![0u8; pw * ph];
+        {
+            let mut rd = SelectionReader::new(self);
+            for y in 0..bh {
+                let row = (y + 1) * pw + 1;
+                for x in 0..bw {
+                    src[row + x] = rd.get(bounds[0] + x as i32, bounds[1] + y as i32);
+                }
+            }
+        }
+        let dist2 = euclidean_distance_sq_2d(pw, ph, |idx| src[idx] < 128);
+        let rf = r as f32;
+        let min_d = (rf - 0.5).max(0.0);
+        let min_d2 = min_d * min_d;
+        let mut out = vec![0u8; bw * bh];
+        for y in 0..bh {
+            for x in 0..bw {
+                let pidx = (y + 1) * pw + (x + 1);
+                let d2 = dist2[pidx];
+                let v = if d2 <= min_d2 {
+                    0
+                } else {
+                    let d = d2.sqrt();
+                    (((d - min_d).clamp(0.0, 1.0)) * 255.0).round() as u8
+                };
+                out[y * bw + x] = src[pidx].min(v);
+            }
+        }
+        Self::from_region_buffer(bounds, &out, w, h)
+    }
+
+    fn from_region_buffer(region: [i32; 4], buf: &[u8], w: u32, h: u32) -> Option<Self> {
+        let rw = (region[2] - region[0]) as usize;
+        let mut mask = TiledMask::with_default(0);
+        for coord in tiles_in_rect(region) {
+            let Some(sub) = rect_isect(tile_rect(coord), region) else {
+                continue;
+            };
+            let tr = tile_rect(coord);
+            let mut tb = vec![0u8; CPU_TILE_MASK_BYTES];
+            let mut any = false;
+            for y in sub[1]..sub[3] {
+                let src_off = ((y - region[1]) as usize) * rw + (sub[0] - region[0]) as usize;
+                let dst_off = ((y - tr[1]) as usize) * TSU + (sub[0] - tr[0]) as usize;
+                let n = (sub[2] - sub[0]) as usize;
+                let slice = &buf[src_off..src_off + n];
+                if slice.iter().any(|&v| v != 0) {
+                    any = true;
+                }
+                tb[dst_off..dst_off + n].copy_from_slice(slice);
+            }
+            if any {
+                mask.set_tile_bytes(coord, tb);
+            }
+        }
+        Self::finish(mask, w, h, None)
     }
 
     /// Selection from the layer's alpha channel (canvas coordinates, clipped to the canvas).
@@ -850,6 +1160,585 @@ fn march_cell(i: i32, j: i32, v: [u8; 4], out: &mut ContourSegments) {
         }
         _ => {}
     }
+}
+
+/// Felzenszwalb-Huttenlocher linear-time 1D squared distance transform (`O(n)`).
+fn edt_1d(f: &[f32], d: &mut [f32], v: &mut [usize], z: &mut [f32]) {
+    let n = f.len();
+    if n == 0 {
+        return;
+    }
+    let mut k = 0usize;
+    v[0] = 0;
+    z[0] = f32::NEG_INFINITY;
+    z[1] = f32::INFINITY;
+    for q in 1..n {
+        let fq = f[q];
+        if fq >= 1e18 {
+            continue;
+        }
+        loop {
+            let vk = v[k];
+            let s = ((fq + (q * q) as f32) - (f[vk] + (vk * vk) as f32))
+                / (2.0 * (q as f32 - vk as f32));
+            if s <= z[k] {
+                if k == 0 {
+                    v[0] = q;
+                    z[0] = f32::NEG_INFINITY;
+                    z[1] = f32::INFINITY;
+                    break;
+                }
+                k -= 1;
+            } else {
+                k += 1;
+                v[k] = q;
+                z[k] = s;
+                z[k + 1] = f32::INFINITY;
+                break;
+            }
+        }
+    }
+    let mut k = 0usize;
+    for (q, dq) in d.iter_mut().enumerate().take(n) {
+        let qf = q as f32;
+        while z[k + 1] < qf {
+            k += 1;
+        }
+        let dx = qf - v[k] as f32;
+        *dq = dx * dx + f[v[k]];
+    }
+}
+
+/// 2D exact squared Euclidean distance transform (`O(w * h)`).
+fn euclidean_distance_sq_2d(w: usize, h: usize, is_seed: impl Fn(usize) -> bool) -> Vec<f32> {
+    const INF: f32 = 1e20;
+    let mut tmp = vec![INF; w * h];
+    let max_dim = w.max(h);
+    let mut f = vec![INF; max_dim];
+    let mut d = vec![INF; max_dim];
+    let mut v = vec![0usize; max_dim];
+    let mut z = vec![0.0f32; max_dim + 1];
+
+    // Pass 1: columns
+    for x in 0..w {
+        for (y, fy) in f.iter_mut().enumerate().take(h) {
+            *fy = if is_seed(y * w + x) { 0.0 } else { INF };
+        }
+        edt_1d(&f[..h], &mut d[..h], &mut v[..h], &mut z[..=h]);
+        for y in 0..h {
+            tmp[y * w + x] = d[y];
+        }
+    }
+    // Pass 2: rows
+    let mut out = vec![INF; w * h];
+    for y in 0..h {
+        let row = &tmp[y * w..(y + 1) * w];
+        edt_1d(row, &mut out[y * w..(y + 1) * w], &mut v[..w], &mut z[..=w]);
+    }
+    out
+}
+
+// ─────────────────────────────── Magic Wand & Magnetic Lasso ───────────────────────────────
+
+enum WandSource<'a> {
+    Layer {
+        surf: &'a TiledSurface,
+        ox: i32,
+        oy: i32,
+    },
+    Composite {
+        layers: &'a [Layer],
+        canvas_bg: Option<[u8; 3]>,
+        tile_cache: HashMap<TileCoord, Vec<u8>>,
+    },
+}
+
+impl<'a> WandSource<'a> {
+    fn from_document(
+        doc: &'a EditorDocument,
+        sample_all_layers: bool,
+    ) -> Result<Self, (&'static str, String)> {
+        if sample_all_layers {
+            let bg = doc.effective_background();
+            Ok(Self::Composite {
+                layers: &doc.layers,
+                canvas_bg: bg,
+                tile_cache: HashMap::new(),
+            })
+        } else {
+            let idx = doc.active_layer_index()?;
+            let layer = &doc.layers[idx];
+            let Some(surf) = layer.raster_surface() else {
+                return Err((
+                    "unsupported_layer_kind",
+                    format!("layer '{}' is not a raster layer", layer.meta.name),
+                ));
+            };
+            Ok(Self::Layer {
+                surf,
+                ox: layer.meta.offset_x,
+                oy: layer.meta.offset_y,
+            })
+        }
+    }
+
+    #[inline]
+    fn get_pixel(&mut self, x: i32, y: i32) -> [u8; 4] {
+        match self {
+            Self::Layer { surf, ox, oy } => {
+                surf.get_pixel(i64::from(x) - i64::from(*ox), i64::from(y) - i64::from(*oy))
+            }
+            Self::Composite {
+                layers,
+                canvas_bg,
+                tile_cache,
+            } => {
+                let (coord, lx, ly) = pixel_to_tile(i64::from(x), i64::from(y));
+                let buf = tile_cache.entry(coord).or_insert_with(|| {
+                    let mut b = vec![0u8; CPU_TILE_RGBA_BYTES];
+                    composite_rect_layers(
+                        layers,
+                        *canvas_bg,
+                        coord.tx * TS,
+                        coord.ty * TS,
+                        CPU_TILE_SIZE,
+                        CPU_TILE_SIZE,
+                        &mut b,
+                    );
+                    b
+                });
+                let off = (ly * TSU + lx) * 4;
+                [buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]
+            }
+        }
+    }
+}
+
+#[inline]
+fn magic_wand_color_dist(a: [u8; 4], b: [u8; 4]) -> u8 {
+    if a[3] == 0 && b[3] == 0 {
+        return 0;
+    }
+    a[0].abs_diff(b[0])
+        .max(a[1].abs_diff(b[1]))
+        .max(a[2].abs_diff(b[2]))
+        .max(a[3].abs_diff(b[3]))
+}
+
+/// Builds a [`SelectionMask`] via Magic Wand color-tolerance flood fill or global scan.
+pub fn select_magic_wand_mask(
+    doc: &EditorDocument,
+    seed_px: [i32; 2],
+    tolerance: u8,
+    contiguous: bool,
+    sample_all_layers: bool,
+    anti_alias: bool,
+    feather_px: f32,
+) -> Result<Option<SelectionMask>, (&'static str, String)> {
+    let w = doc.canvas_width;
+    let h = doc.canvas_height;
+    let canvas = canvas_rect(w, h);
+    let [sx, sy] = seed_px;
+    if sx < canvas[0] || sx >= canvas[2] || sy < canvas[1] || sy >= canvas[3] {
+        return Ok(None);
+    }
+
+    let mut source = WandSource::from_document(doc, sample_all_layers)?;
+    let seed = source.get_pixel(sx, sy);
+
+    let mut tile_masks: HashMap<TileCoord, Vec<u8>> = HashMap::new();
+    let mut border_candidates: Vec<(i32, i32)> = Vec::new();
+
+    if contiguous {
+        // Tile-based visited map (0 = unvisited, 1 = visited).
+        let mut visited: HashMap<TileCoord, Vec<u8>> = HashMap::new();
+        let mut queue: VecDeque<(i32, i32)> = VecDeque::new();
+        {
+            let (c, lx, ly) = pixel_to_tile(i64::from(sx), i64::from(sy));
+            let vbuf = visited
+                .entry(c)
+                .or_insert_with(|| vec![0u8; CPU_TILE_MASK_BYTES]);
+            vbuf[ly * TSU + lx] = 1;
+            let mbuf = tile_masks
+                .entry(c)
+                .or_insert_with(|| vec![0u8; CPU_TILE_MASK_BYTES]);
+            mbuf[ly * TSU + lx] = 255;
+        }
+        queue.push_back((sx, sy));
+
+        while let Some((cx, cy)) = queue.pop_front() {
+            for (nx, ny) in [(cx - 1, cy), (cx + 1, cy), (cx, cy - 1), (cx, cy + 1)] {
+                if nx < canvas[0] || nx >= canvas[2] || ny < canvas[1] || ny >= canvas[3] {
+                    continue;
+                }
+                let (c, lx, ly) = pixel_to_tile(i64::from(nx), i64::from(ny));
+                let idx = ly * TSU + lx;
+                let vbuf = visited
+                    .entry(c)
+                    .or_insert_with(|| vec![0u8; CPU_TILE_MASK_BYTES]);
+                if vbuf[idx] != 0 {
+                    continue;
+                }
+                vbuf[idx] = 1;
+                let dist = magic_wand_color_dist(source.get_pixel(nx, ny), seed);
+                if dist <= tolerance {
+                    let mbuf = tile_masks
+                        .entry(c)
+                        .or_insert_with(|| vec![0u8; CPU_TILE_MASK_BYTES]);
+                    mbuf[idx] = 255;
+                    queue.push_back((nx, ny));
+                } else if anti_alias && dist <= tolerance.saturating_add(16) {
+                    border_candidates.push((nx, ny));
+                }
+            }
+        }
+    } else {
+        // Non-contiguous: scan all canvas tiles (fast-path skip empty tiles when active layer & seed opaque).
+        let skip_empty_layer_tiles = !sample_all_layers && seed[3] > tolerance;
+        for coord in tiles_in_rect(canvas) {
+            let Some(sub) = rect_isect(tile_rect(coord), canvas) else {
+                continue;
+            };
+            if skip_empty_layer_tiles && let WandSource::Layer { surf, ox, oy } = &source {
+                let local = shift_rect(sub, -*ox, -*oy);
+                let any_src = tiles_in_rect(local).any(|lc| surf.get_tile(lc).is_some());
+                if !any_src {
+                    continue;
+                }
+            }
+            let tr = tile_rect(coord);
+            let mut buf = vec![0u8; CPU_TILE_MASK_BYTES];
+            let mut any = false;
+            for y in sub[1]..sub[3] {
+                let row = ((y - tr[1]) as usize) * TSU;
+                for x in sub[0]..sub[2] {
+                    let dist = magic_wand_color_dist(source.get_pixel(x, y), seed);
+                    if dist <= tolerance {
+                        buf[row + (x - tr[0]) as usize] = 255;
+                        any = true;
+                    } else if anti_alias && dist <= tolerance.saturating_add(16) {
+                        border_candidates.push((x, y));
+                    }
+                }
+            }
+            if any {
+                tile_masks.insert(coord, buf);
+            }
+        }
+    }
+
+    if anti_alias && !border_candidates.is_empty() {
+        let aa_band = 16.0f32;
+        for (bx, by) in border_candidates {
+            // Only soften pixels directly adjacent to a selected pixel.
+            let mut touches_selected = false;
+            for (nx, ny) in [(bx - 1, by), (bx + 1, by), (bx, by - 1), (bx, by + 1)] {
+                let (nc, nlx, nly) = pixel_to_tile(i64::from(nx), i64::from(ny));
+                if tile_masks
+                    .get(&nc)
+                    .is_some_and(|b| b[nly * TSU + nlx] == 255)
+                {
+                    touches_selected = true;
+                    break;
+                }
+            }
+            if !touches_selected {
+                continue;
+            }
+            let dist = magic_wand_color_dist(source.get_pixel(bx, by), seed);
+            let excess = f32::from(dist.saturating_sub(tolerance));
+            if excess > 0.0 && excess < aa_band {
+                let alpha = ((1.0 - excess / aa_band) * 192.0).round().clamp(1.0, 254.0) as u8;
+                let (c, lx, ly) = pixel_to_tile(i64::from(bx), i64::from(by));
+                let mbuf = tile_masks
+                    .entry(c)
+                    .or_insert_with(|| vec![0u8; CPU_TILE_MASK_BYTES]);
+                let idx = ly * TSU + lx;
+                mbuf[idx] = mbuf[idx].max(alpha);
+            }
+        }
+    }
+
+    let mut mask = TiledMask::with_default(0);
+    for (coord, buf) in tile_masks {
+        mask.set_tile_bytes(coord, buf);
+    }
+    let Some(sel) = SelectionMask::finish(mask, w, h, None) else {
+        return Ok(None);
+    };
+    if feather_px > 0.0 {
+        Ok(sel.feathered(feather_px, w, h))
+    } else {
+        Ok(Some(sel))
+    }
+}
+
+#[derive(Copy, Clone)]
+struct DijkstraNode {
+    cost: f32,
+    idx: usize,
+}
+
+impl PartialEq for DijkstraNode {
+    fn eq(&self, other: &Self) -> bool {
+        self.idx == other.idx && self.cost.to_bits() == other.cost.to_bits()
+    }
+}
+impl Eq for DijkstraNode {}
+
+impl Ord for DijkstraNode {
+    fn cmp(&self, other: &Self) -> CmpOrdering {
+        other
+            .cost
+            .total_cmp(&self.cost)
+            .then_with(|| self.idx.cmp(&other.idx))
+    }
+}
+impl PartialOrd for DijkstraNode {
+    fn partial_cmp(&self, other: &Self) -> Option<CmpOrdering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Magnetic Lasso local edge-snapping (Intelligent Scissors): runs Sobel gradient + Dijkstra
+/// shortest path inside a bounded local window around `[from_px, to_px]`, returning simplified
+/// canvas-pixel waypoints from `from_px` to `to_px`.
+pub fn snap_magnetic_segment(
+    doc: &EditorDocument,
+    from_px: [f32; 2],
+    to_px: [f32; 2],
+    width_px: u32,
+    contrast_pct: u8,
+    sample_all_layers: bool,
+) -> Vec<[f32; 2]> {
+    let dx_seg = to_px[0] - from_px[0];
+    let dy_seg = to_px[1] - from_px[1];
+    let seg_len = (dx_seg * dx_seg + dy_seg * dy_seg).sqrt();
+    if !seg_len.is_finite() || seg_len < 3.0 {
+        return vec![from_px, to_px];
+    }
+
+    let canvas = canvas_rect(doc.canvas_width, doc.canvas_height);
+    let margin = width_px.clamp(2, 40) as i32;
+    let raw_win = [
+        from_px[0].min(to_px[0]).floor() as i32 - margin,
+        from_px[1].min(to_px[1]).floor() as i32 - margin,
+        from_px[0].max(to_px[0]).ceil() as i32 + margin + 1,
+        from_px[1].max(to_px[1]).ceil() as i32 + margin + 1,
+    ];
+    let Some(win) = rect_isect(raw_win, canvas) else {
+        return vec![from_px, to_px];
+    };
+    let win_w = (win[2] - win[0]) as usize;
+    let win_h = (win[3] - win[1]) as usize;
+    if win_w < 3 || win_h < 3 {
+        return vec![from_px, to_px];
+    }
+
+    // Keep Dijkstra grid bounded to ~160×160 nodes so interactive mouse move stays < 1.5 ms even on 16K.
+    let step = ((win_w.max(win_h) as f32) / 160.0).ceil().max(1.0) as usize;
+    let gw = win_w.div_ceil(step);
+    let gh = win_h.div_ceil(step);
+    if gw < 2 || gh < 2 {
+        return vec![from_px, to_px];
+    }
+
+    let Ok(mut source) = WandSource::from_document(doc, sample_all_layers) else {
+        return vec![from_px, to_px];
+    };
+
+    // Sample luminance grid (premultiplied by alpha so transparent-to-opaque edges have strong gradients).
+    let mut luma = vec![0.0f32; gw * gh];
+    for gy in 0..gh {
+        let py = (win[1] + (gy * step) as i32).min(win[3] - 1);
+        for gx in 0..gw {
+            let px = (win[0] + (gx * step) as i32).min(win[2] - 1);
+            let rgba = source.get_pixel(px, py);
+            let a = f32::from(rgba[3]) / 255.0;
+            let y_val = (0.299 * f32::from(rgba[0])
+                + 0.587 * f32::from(rgba[1])
+                + 0.114 * f32::from(rgba[2]))
+                / 255.0;
+            // Combine luminance and alpha so both color edges and silhouette edges attract the lasso.
+            luma[gy * gw + gx] = y_val * a + 0.5 * a;
+        }
+    }
+
+    // Compute normalized Sobel gradient magnitude.
+    let mut grad = vec![0.0f32; gw * gh];
+    let mut max_g = 0.0f32;
+    for gy in 1..gh - 1 {
+        for gx in 1..gw - 1 {
+            let tl = luma[(gy - 1) * gw + (gx - 1)];
+            let tc = luma[(gy - 1) * gw + gx];
+            let tr = luma[(gy - 1) * gw + (gx + 1)];
+            let ml = luma[gy * gw + (gx - 1)];
+            let mr = luma[gy * gw + (gx + 1)];
+            let bl = luma[(gy + 1) * gw + (gx - 1)];
+            let bc = luma[(gy + 1) * gw + gx];
+            let br = luma[(gy + 1) * gw + (gx + 1)];
+            let gx_v = (tr + 2.0 * mr + br) - (tl + 2.0 * ml + bl);
+            let gy_v = (bl + 2.0 * bc + br) - (tl + 2.0 * tc + tr);
+            let mag = (gx_v * gx_v + gy_v * gy_v).sqrt();
+            grad[gy * gw + gx] = mag;
+            if mag > max_g {
+                max_g = mag;
+            }
+        }
+    }
+    if max_g < 1e-4 {
+        return vec![from_px, to_px];
+    }
+
+    let min_contrast = (f32::from(contrast_pct.clamp(1, 100)) / 100.0) * 0.18;
+    let to_grid = |p: [f32; 2]| -> (usize, usize) {
+        let gx = (((p[0] - win[0] as f32) / step as f32).round() as isize)
+            .clamp(0, (gw - 1) as isize) as usize;
+        let gy = (((p[1] - win[1] as f32) / step as f32).round() as isize)
+            .clamp(0, (gh - 1) as isize) as usize;
+        (gx, gy)
+    };
+    let (sx, sy) = to_grid(from_px);
+    let (ex, ey) = to_grid(to_px);
+    if sx == ex && sy == ey {
+        return vec![from_px, to_px];
+    }
+
+    let start_idx = sy * gw + sx;
+    let end_idx = ey * gw + ex;
+    let n = gw * gh;
+    let mut dist = vec![f32::INFINITY; n];
+    let mut prev = vec![usize::MAX; n];
+    let mut heap = BinaryHeap::new();
+    dist[start_idx] = 0.0;
+    heap.push(DijkstraNode {
+        cost: 0.0,
+        idx: start_idx,
+    });
+
+    // Unit normal of straight segment `from -> to` for gentle corridor bias.
+    let inv_len = 1.0 / seg_len;
+    let nx_line = -dy_seg * inv_len;
+    let ny_line = dx_seg * inv_len;
+    let width_f = margin as f32;
+
+    const DIRS: [(isize, isize, f32); 8] = [
+        (-1, 0, 1.0),
+        (1, 0, 1.0),
+        (0, -1, 1.0),
+        (0, 1, 1.0),
+        (-1, -1, std::f32::consts::SQRT_2),
+        (1, -1, std::f32::consts::SQRT_2),
+        (-1, 1, std::f32::consts::SQRT_2),
+        (1, 1, std::f32::consts::SQRT_2),
+    ];
+
+    while let Some(DijkstraNode { cost, idx }) = heap.pop() {
+        if idx == end_idx {
+            break;
+        }
+        if cost > dist[idx] {
+            continue;
+        }
+        let cx = (idx % gw) as isize;
+        let cy = (idx / gw) as isize;
+        for &(ddx, ddy, base_d) in &DIRS {
+            let nx = cx + ddx;
+            let ny = cy + ddy;
+            if nx < 0 || nx >= gw as isize || ny < 0 || ny >= gh as isize {
+                continue;
+            }
+            let nidx = (ny as usize) * gw + (nx as usize);
+            let g_norm = (grad[nidx] / max_g).clamp(0.0, 1.0);
+            let edge_cost = if grad[nidx] >= min_contrast {
+                1.0 - g_norm
+            } else {
+                1.0
+            };
+            let px = win[0] as f32 + (nx as usize * step) as f32;
+            let py = win[1] as f32 + (ny as usize * step) as f32;
+            let perp = ((px - from_px[0]) * nx_line + (py - from_px[1]) * ny_line).abs();
+            let corridor_pen = (perp / width_f).min(2.0) * 0.25;
+            let next_cost = cost + base_d * (0.06 + 0.94 * edge_cost + corridor_pen);
+            if next_cost < dist[nidx] {
+                dist[nidx] = next_cost;
+                prev[nidx] = idx;
+                heap.push(DijkstraNode {
+                    cost: next_cost,
+                    idx: nidx,
+                });
+            }
+        }
+    }
+
+    if prev[end_idx] == usize::MAX {
+        return vec![from_px, to_px];
+    }
+
+    let mut path_rev = Vec::new();
+    let mut cur = end_idx;
+    while cur != usize::MAX && cur != start_idx {
+        let gx = cur % gw;
+        let gy = cur / gw;
+        path_rev.push([
+            win[0] as f32 + (gx * step) as f32 + 0.5,
+            win[1] as f32 + (gy * step) as f32 + 0.5,
+        ]);
+        cur = prev[cur];
+    }
+    path_rev.push(from_px);
+    path_rev.reverse();
+    if let Some(last) = path_rev.last_mut() {
+        *last = to_px;
+    }
+
+    simplify_polyline_rdp(&path_rev, 0.75)
+}
+
+fn simplify_polyline_rdp(pts: &[[f32; 2]], epsilon: f32) -> Vec<[f32; 2]> {
+    if pts.len() <= 2 {
+        return pts.to_vec();
+    }
+    let eps2 = epsilon * epsilon;
+    let mut keep = vec![false; pts.len()];
+    keep[0] = true;
+    keep[pts.len() - 1] = true;
+    let mut stack = vec![(0usize, pts.len() - 1)];
+    while let Some((a, b)) = stack.pop() {
+        if b <= a + 1 {
+            continue;
+        }
+        let pa = pts[a];
+        let pb = pts[b];
+        let dx = pb[0] - pa[0];
+        let dy = pb[1] - pa[1];
+        let len2 = dx * dx + dy * dy;
+        let mut max_d2 = -1.0f32;
+        let mut max_i = a;
+        for (i, &p) in pts.iter().enumerate().take(b).skip(a + 1) {
+            let d2 = if len2 < 1e-6 {
+                (p[0] - pa[0]).powi(2) + (p[1] - pa[1]).powi(2)
+            } else {
+                let t = (((p[0] - pa[0]) * dx + (p[1] - pa[1]) * dy) / len2).clamp(0.0, 1.0);
+                let proj_x = pa[0] + t * dx;
+                let proj_y = pa[1] + t * dy;
+                (p[0] - proj_x).powi(2) + (p[1] - proj_y).powi(2)
+            };
+            if d2 > max_d2 {
+                max_d2 = d2;
+                max_i = i;
+            }
+        }
+        if max_d2 > eps2 {
+            keep[max_i] = true;
+            stack.push((a, max_i));
+            stack.push((max_i, b));
+        }
+    }
+    pts.iter()
+        .enumerate()
+        .filter_map(|(i, &p)| keep[i].then_some(p))
+        .collect()
 }
 
 // ─────────────────────────────── masked writes ───────────────────────────────
@@ -1404,6 +2293,59 @@ impl EditorDocument {
                     *anti_alias,
                 );
                 self.apply_shape(shape, *mode, "Elliptical Marquee");
+            }
+            EditorCommand::SelectPolygon {
+                points,
+                mode,
+                feather_px,
+                anti_alias,
+            } => {
+                let shape = SelectionMask::from_polygon(
+                    points,
+                    w,
+                    h,
+                    feather_px.clamp(0.0, 1000.0),
+                    *anti_alias,
+                );
+                self.apply_shape(shape, *mode, "Lasso Selection");
+            }
+            EditorCommand::SelectMagicWand {
+                seed_px,
+                tolerance,
+                contiguous,
+                sample_all_layers,
+                anti_alias,
+                mode,
+                feather_px,
+            } => {
+                let shape = select_magic_wand_mask(
+                    self,
+                    *seed_px,
+                    *tolerance,
+                    *contiguous,
+                    *sample_all_layers,
+                    *anti_alias,
+                    feather_px.clamp(0.0, 1000.0),
+                )?;
+                self.apply_shape(shape, *mode, "Magic Wand");
+            }
+            EditorCommand::ExpandSelection { radius_px } => {
+                let sel = self.require_selection()?;
+                if *radius_px == 0 {
+                    return Ok(());
+                }
+                let r = (*radius_px).min(256);
+                let expanded = sel.expand(r, w, h);
+                self.commit_selection(expanded, format!("Expand Selection {r} px"));
+            }
+            EditorCommand::ContractSelection { radius_px } => {
+                let sel = self.require_selection()?;
+                if *radius_px == 0 {
+                    return Ok(());
+                }
+                let r = (*radius_px).min(256);
+                let contracted = sel.contract(r, w, h);
+                self.commit_selection(contracted, format!("Contract Selection {r} px"));
             }
             EditorCommand::OffsetSelection { dx, dy } => {
                 let sel = self.require_selection()?;

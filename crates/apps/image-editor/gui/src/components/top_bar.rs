@@ -1200,6 +1200,24 @@ fn render_desktop_menu(
                 danger: false,
             }),
             PopupMenuEntry::Item(PopupMenuItem {
+                id: "sel-expand",
+                label: "Modify: Expand…",
+                shortcut: "",
+                icon: Some(Icon::Plus),
+                enabled: has_selection,
+                active: false,
+                danger: false,
+            }),
+            PopupMenuEntry::Item(PopupMenuItem {
+                id: "sel-contract",
+                label: "Modify: Contract…",
+                shortcut: "",
+                icon: Some(Icon::Sliders),
+                enabled: has_selection,
+                active: false,
+                danger: false,
+            }),
+            PopupMenuEntry::Item(PopupMenuItem {
                 id: "sel-show-edges",
                 label: "Show Selection Edges",
                 shortcut: "Ctrl+H",
@@ -1672,6 +1690,12 @@ fn render_desktop_menu(
             }
             "sel-feather" => {
                 intents.push(EditorUiIntent::OpenFeatherSelectionModal);
+            }
+            "sel-expand" => {
+                intents.push(EditorUiIntent::OpenExpandSelectionModal);
+            }
+            "sel-contract" => {
+                intents.push(EditorUiIntent::OpenContractSelectionModal);
             }
             "sel-show-edges" => {
                 intents.push(EditorUiIntent::Command(EditorCommand::ToggleSelectionEdges));

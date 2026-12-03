@@ -53,7 +53,8 @@ pub use history::{DocumentHistory, HistoryOp, HistoryRecord};
 pub use pyramid::{TileMipCache, composite_layers_range_lod_onto, composite_rect_layers_lod};
 pub use selection::{
     ContourCache, ContourSegments, MaskedPixelWriter, MaskedWriteError, SelectionMask,
-    SelectionReader, apply_masked_write, apply_selection_alpha,
+    SelectionReader, apply_masked_write, apply_selection_alpha, select_magic_wand_mask,
+    snap_magnetic_segment,
 };
 pub use tile::{
     CPU_TILE_MASK_BYTES, CPU_TILE_PIXELS, CPU_TILE_RGBA_BYTES, CPU_TILE_SIZE, MaskTileEntry,
@@ -1719,6 +1720,10 @@ impl EditorCore {
             | EditorCommand::InvertSelection
             | EditorCommand::SelectRect { .. }
             | EditorCommand::SelectEllipse { .. }
+            | EditorCommand::SelectPolygon { .. }
+            | EditorCommand::SelectMagicWand { .. }
+            | EditorCommand::ExpandSelection { .. }
+            | EditorCommand::ContractSelection { .. }
             | EditorCommand::OffsetSelection { .. }
             | EditorCommand::LoadSelectionFromLayer { .. }
             | EditorCommand::FeatherSelection { .. }

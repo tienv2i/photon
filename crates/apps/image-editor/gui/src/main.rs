@@ -308,6 +308,10 @@ struct EditorEguiApp {
     new_guide_position_input: String,
     feather_modal_open: bool,
     feather_radius_input: String,
+    expand_modal_open: bool,
+    expand_radius_input: String,
+    contract_modal_open: bool,
+    contract_radius_input: String,
     canvas_size_modal_open: bool,
     canvas_size_width: u32,
     canvas_size_height: u32,
@@ -657,6 +661,22 @@ impl EditorEguiApp {
                         .is_some_and(|d| d.selection.is_some())
                     {
                         self.feather_modal_open = true;
+                    }
+                }
+                EditorUiIntent::OpenExpandSelectionModal => {
+                    if state
+                        .active_document()
+                        .is_some_and(|d| d.selection.is_some())
+                    {
+                        self.expand_modal_open = true;
+                    }
+                }
+                EditorUiIntent::OpenContractSelectionModal => {
+                    if state
+                        .active_document()
+                        .is_some_and(|d| d.selection.is_some())
+                    {
+                        self.contract_modal_open = true;
                     }
                 }
                 EditorUiIntent::OpenCanvasSizeModal => {
@@ -1353,7 +1373,10 @@ impl EditorEguiApp {
                         active_layer_id: Some(prev_id),
                     }));
                 }
-            } else if no_mods && (i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace)) {
+            } else if no_mods
+                && self.selection_drag.is_none()
+                && (i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace))
+            {
                 if let Some(doc) = state.active_document()
                     && let Some(layer_id) = doc.active_layer_id
                     && doc
@@ -1428,6 +1451,19 @@ impl EditorEguiApp {
                 intents.push(EditorUiIntent::Command(EditorCommand::SetActiveTool {
                     tool,
                 }));
+            } else if no_mods && i.key_pressed(Key::L) {
+                let tool = self
+                    .last_tool_per_group
+                    .get("grp-lasso")
+                    .copied()
+                    .unwrap_or(EditorTool::SelectLasso);
+                intents.push(EditorUiIntent::Command(EditorCommand::SetActiveTool {
+                    tool,
+                }));
+            } else if no_mods && i.key_pressed(Key::W) {
+                intents.push(EditorUiIntent::Command(EditorCommand::SetActiveTool {
+                    tool: EditorTool::SelectMagicWand,
+                }));
             } else if no_mods && i.key_pressed(Key::H) {
                 intents.push(EditorUiIntent::Command(EditorCommand::SetActiveTool {
                     tool: EditorTool::Hand,
@@ -1480,6 +1516,8 @@ impl EditorEguiApp {
             || self.grid_options_modal_open
             || self.new_guide_modal_open
             || self.feather_modal_open
+            || self.expand_modal_open
+            || self.contract_modal_open
             || self.canvas_size_modal_open
             || self.unsaved_confirm_modal.is_some()
             || self.color_picker_open
@@ -3251,6 +3289,134 @@ impl eframe::App for EditorEguiApp {
             }
         }
 
+        if self.expand_modal_open {
+            let mut open = true;
+            let mut enter_confirm = false;
+            let parsed_radius = self
+                .expand_radius_input
+                .trim()
+                .parse::<u32>()
+                .ok()
+                .filter(|&v| (1..=256).contains(&v));
+            let can_confirm = parsed_radius.is_some()
+                && state
+                    .active_document()
+                    .is_some_and(|d| d.selection.is_some());
+            let footer = DialogFooterSpec::custom(
+                Vec::new(),
+                vec![
+                    DialogFooterButton::new(DialogAction::Ok, "OK", ButtonVariant::Primary)
+                        .with_enabled(can_confirm),
+                    DialogFooterButton::new(
+                        DialogAction::Cancel,
+                        "Cancel",
+                        ButtonVariant::Secondary,
+                    ),
+                ],
+            );
+            let out = modal_dialog_with_footer(
+                &ctx,
+                "Expand Selection",
+                340.0,
+                &mut open,
+                &footer,
+                |ui| {
+                    setting_row(ui, "Expand By (px)", |ui, ctrl_w| {
+                        let resp = ui.add_sized(
+                            Vec2::new(ctrl_w, DesignTokens::CONTROL_HEIGHT),
+                            egui::TextEdit::singleline(&mut self.expand_radius_input)
+                                .hint_text("1 – 256"),
+                        );
+                        if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                            enter_confirm = true;
+                        }
+                    });
+                },
+            );
+            let act = out
+                .as_ref()
+                .and_then(|o| o.action)
+                .or(if enter_confirm && can_confirm {
+                    Some(DialogAction::Ok)
+                } else {
+                    None
+                });
+            if act == Some(DialogAction::Ok)
+                && let Some(radius_px) = parsed_radius
+            {
+                all_intents.push(EditorUiIntent::Command(EditorCommand::ExpandSelection {
+                    radius_px,
+                }));
+                self.expand_modal_open = false;
+            } else if act == Some(DialogAction::Cancel) || !open {
+                self.expand_modal_open = false;
+            }
+        }
+
+        if self.contract_modal_open {
+            let mut open = true;
+            let mut enter_confirm = false;
+            let parsed_radius = self
+                .contract_radius_input
+                .trim()
+                .parse::<u32>()
+                .ok()
+                .filter(|&v| (1..=256).contains(&v));
+            let can_confirm = parsed_radius.is_some()
+                && state
+                    .active_document()
+                    .is_some_and(|d| d.selection.is_some());
+            let footer = DialogFooterSpec::custom(
+                Vec::new(),
+                vec![
+                    DialogFooterButton::new(DialogAction::Ok, "OK", ButtonVariant::Primary)
+                        .with_enabled(can_confirm),
+                    DialogFooterButton::new(
+                        DialogAction::Cancel,
+                        "Cancel",
+                        ButtonVariant::Secondary,
+                    ),
+                ],
+            );
+            let out = modal_dialog_with_footer(
+                &ctx,
+                "Contract Selection",
+                340.0,
+                &mut open,
+                &footer,
+                |ui| {
+                    setting_row(ui, "Contract By (px)", |ui, ctrl_w| {
+                        let resp = ui.add_sized(
+                            Vec2::new(ctrl_w, DesignTokens::CONTROL_HEIGHT),
+                            egui::TextEdit::singleline(&mut self.contract_radius_input)
+                                .hint_text("1 – 256"),
+                        );
+                        if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                            enter_confirm = true;
+                        }
+                    });
+                },
+            );
+            let act = out
+                .as_ref()
+                .and_then(|o| o.action)
+                .or(if enter_confirm && can_confirm {
+                    Some(DialogAction::Ok)
+                } else {
+                    None
+                });
+            if act == Some(DialogAction::Ok)
+                && let Some(radius_px) = parsed_radius
+            {
+                all_intents.push(EditorUiIntent::Command(EditorCommand::ContractSelection {
+                    radius_px,
+                }));
+                self.contract_modal_open = false;
+            } else if act == Some(DialogAction::Cancel) || !open {
+                self.contract_modal_open = false;
+            }
+        }
+
         if self.color_picker_open {
             let cp_out = color_picker_dialog(
                 &ctx,
@@ -4078,6 +4244,10 @@ fn main() -> ExitCode {
                 new_guide_position_input: "50".to_owned(),
                 feather_modal_open: false,
                 feather_radius_input: "5".to_owned(),
+                expand_modal_open: false,
+                expand_radius_input: "5".to_owned(),
+                contract_modal_open: false,
+                contract_radius_input: "5".to_owned(),
                 canvas_size_modal_open: false,
                 canvas_size_width: 1920,
                 canvas_size_height: 1080,

@@ -63,6 +63,12 @@ pub struct SelectionToolOptions {
     pub mode: SelectionMode,
     pub feather_px: f32,
     pub anti_alias: bool,
+    pub wand_tolerance: u8,
+    pub wand_contiguous: bool,
+    pub sample_all_layers: bool,
+    pub magnetic_width_px: u32,
+    pub magnetic_contrast_pct: u8,
+    pub magnetic_frequency: u8,
 }
 
 impl Default for SelectionToolOptions {
@@ -71,6 +77,12 @@ impl Default for SelectionToolOptions {
             mode: SelectionMode::Replace,
             feather_px: 0.0,
             anti_alias: true,
+            wand_tolerance: 32,
+            wand_contiguous: true,
+            sample_all_layers: false,
+            magnetic_width_px: 10,
+            magnetic_contrast_pct: 10,
+            magnetic_frequency: 57,
         }
     }
 }
@@ -83,6 +95,8 @@ pub enum EditorUiIntent {
     OpenGridOptionsModal,
     OpenNewGuideModal,
     OpenFeatherSelectionModal,
+    OpenExpandSelectionModal,
+    OpenContractSelectionModal,
     OpenFileDialog,
     ImportLayerDialog,
     SaveDialog,

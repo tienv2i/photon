@@ -678,7 +678,12 @@ fn render_tool_options_body(
                 }
             });
         }
-        EditorTool::SelectRect | EditorTool::SelectEllipse => {
+        EditorTool::SelectRect
+        | EditorTool::SelectEllipse
+        | EditorTool::SelectLasso
+        | EditorTool::SelectPolyLasso
+        | EditorTool::SelectMagneticLasso
+        | EditorTool::SelectMagicWand => {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 let modes = [
@@ -759,7 +764,130 @@ fn render_tool_options_body(
                 selection_opts.feather_px = feather.clamp(0.0, 100.0);
             }
 
-            if state.active_tool == EditorTool::SelectEllipse {
+            if state.active_tool == EditorTool::SelectMagicWand {
+                let mut tol = f32::from(selection_opts.wand_tolerance);
+                let t_out = labeled_scrubber(
+                    ui,
+                    &mut tol,
+                    &ScrubberSpec {
+                        id_salt: "editor_wand_tolerance",
+                        label: "Tolerance",
+                        min: 0.0,
+                        max: 255.0,
+                        default_value: 32.0,
+                        step: 1.0,
+                        decimals: 0,
+                        suffix: "",
+                    },
+                );
+                if t_out.changed() {
+                    selection_opts.wand_tolerance = tol.round().clamp(0.0, 255.0) as u8;
+                }
+
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("Contiguous")
+                            .size(DesignTokens::TEXT_CAPTION)
+                            .color(pal.text_secondary),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let resp = toggle_switch(ui, &mut selection_opts.wand_contiguous);
+                        push_semantic(
+                            semantics,
+                            "sel-opt-contiguous",
+                            "switch",
+                            "Contiguous",
+                            resp.rect,
+                            selection_opts.wand_contiguous,
+                        );
+                    });
+                });
+            }
+
+            if state.active_tool == EditorTool::SelectMagneticLasso {
+                let mut width = selection_opts.magnetic_width_px as f32;
+                let w_out = labeled_scrubber(
+                    ui,
+                    &mut width,
+                    &ScrubberSpec {
+                        id_salt: "editor_mag_width",
+                        label: "Width",
+                        min: 1.0,
+                        max: 40.0,
+                        default_value: 10.0,
+                        step: 1.0,
+                        decimals: 0,
+                        suffix: " px",
+                    },
+                );
+                if w_out.changed() {
+                    selection_opts.magnetic_width_px = width.round().clamp(1.0, 40.0) as u32;
+                }
+
+                let mut contrast = f32::from(selection_opts.magnetic_contrast_pct);
+                let c_out = labeled_scrubber(
+                    ui,
+                    &mut contrast,
+                    &ScrubberSpec {
+                        id_salt: "editor_mag_contrast",
+                        label: "Contrast",
+                        min: 1.0,
+                        max: 100.0,
+                        default_value: 10.0,
+                        step: 1.0,
+                        decimals: 0,
+                        suffix: "%",
+                    },
+                );
+                if c_out.changed() {
+                    selection_opts.magnetic_contrast_pct = contrast.round().clamp(1.0, 100.0) as u8;
+                }
+
+                let mut freq = f32::from(selection_opts.magnetic_frequency);
+                let fr_out = labeled_scrubber(
+                    ui,
+                    &mut freq,
+                    &ScrubberSpec {
+                        id_salt: "editor_mag_frequency",
+                        label: "Frequency",
+                        min: 0.0,
+                        max: 100.0,
+                        default_value: 57.0,
+                        step: 1.0,
+                        decimals: 0,
+                        suffix: "",
+                    },
+                );
+                if fr_out.changed() {
+                    selection_opts.magnetic_frequency = freq.round().clamp(0.0, 100.0) as u8;
+                }
+            }
+
+            if matches!(
+                state.active_tool,
+                EditorTool::SelectMagicWand | EditorTool::SelectMagneticLasso
+            ) {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("Sample All Layers")
+                            .size(DesignTokens::TEXT_CAPTION)
+                            .color(pal.text_secondary),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let resp = toggle_switch(ui, &mut selection_opts.sample_all_layers);
+                        push_semantic(
+                            semantics,
+                            "sel-opt-sample-all",
+                            "switch",
+                            "Sample All Layers",
+                            resp.rect,
+                            selection_opts.sample_all_layers,
+                        );
+                    });
+                });
+            }
+
+            if state.active_tool != EditorTool::SelectRect {
                 ui.horizontal(|ui| {
                     ui.label(
                         egui::RichText::new("Anti-alias")

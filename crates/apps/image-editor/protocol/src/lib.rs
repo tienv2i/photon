@@ -109,7 +109,15 @@ impl EditorTool {
     pub const fn is_implemented_phase9(self) -> bool {
         matches!(
             self,
-            Self::Move | Self::Hand | Self::Zoom | Self::SelectRect | Self::SelectEllipse
+            Self::Move
+                | Self::Hand
+                | Self::Zoom
+                | Self::SelectRect
+                | Self::SelectEllipse
+                | Self::SelectLasso
+                | Self::SelectPolyLasso
+                | Self::SelectMagneticLasso
+                | Self::SelectMagicWand
         )
     }
 
@@ -120,10 +128,10 @@ impl EditorTool {
             Self::Zoom => "Zoom (Z)",
             Self::SelectRect => "Rectangular Marquee (M)",
             Self::SelectEllipse => "Elliptical Marquee (M)",
-            Self::SelectLasso => "Lasso (L) — Phase S2",
-            Self::SelectPolyLasso => "Polygonal Lasso (L) — Phase S2",
-            Self::SelectMagneticLasso => "Magnetic Lasso (L) — Phase S2",
-            Self::SelectMagicWand => "Magic Wand (W) — Phase S2",
+            Self::SelectLasso => "Lasso (L)",
+            Self::SelectPolyLasso => "Polygonal Lasso (L)",
+            Self::SelectMagneticLasso => "Magnetic Lasso (L)",
+            Self::SelectMagicWand => "Magic Wand (W)",
             Self::Crop => "Crop (C) — Post-Phase 9",
             Self::Brush => "Brush (B) — Post-Phase 9",
             Self::Eraser => "Eraser (E) — Post-Phase 9",
@@ -239,6 +247,10 @@ fn default_grid_opacity_pct() -> u8 {
 
 fn default_snap_tolerance_pt() -> u8 {
     8
+}
+
+fn default_magic_wand_tolerance() -> u8 {
+    32
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -621,6 +633,40 @@ pub enum EditorCommand {
         #[serde(default = "default_true")]
         anti_alias: bool,
     },
+    /// Polygonal / freehand / magnetic lasso closed polygon in canvas pixel coordinates.
+    SelectPolygon {
+        points: Vec<[f32; 2]>,
+        #[serde(default)]
+        mode: SelectionMode,
+        #[serde(default)]
+        feather_px: f32,
+        #[serde(default = "default_true")]
+        anti_alias: bool,
+    },
+    /// Magic Wand color-tolerance selection starting at `seed_px` (canvas pixel coordinates).
+    SelectMagicWand {
+        seed_px: [i32; 2],
+        #[serde(default = "default_magic_wand_tolerance")]
+        tolerance: u8,
+        #[serde(default = "default_true")]
+        contiguous: bool,
+        #[serde(default)]
+        sample_all_layers: bool,
+        #[serde(default = "default_true")]
+        anti_alias: bool,
+        #[serde(default)]
+        mode: SelectionMode,
+        #[serde(default)]
+        feather_px: f32,
+    },
+    /// Expands the active selection outward by `radius_px` pixels (morphological dilation).
+    ExpandSelection {
+        radius_px: u32,
+    },
+    /// Contracts the active selection inward by `radius_px` pixels (morphological erosion).
+    ContractSelection {
+        radius_px: u32,
+    },
     /// Moves the selection outline (not the pixels) by `(dx, dy)` canvas pixels.
     OffsetSelection {
         dx: i32,
@@ -722,6 +768,10 @@ impl ProtocolCommand for EditorCommand {
             Self::ToggleSelectionEdges => "toggle_selection_edges",
             Self::SelectRect { .. } => "select_rect",
             Self::SelectEllipse { .. } => "select_ellipse",
+            Self::SelectPolygon { .. } => "select_polygon",
+            Self::SelectMagicWand { .. } => "select_magic_wand",
+            Self::ExpandSelection { .. } => "expand_selection",
+            Self::ContractSelection { .. } => "contract_selection",
             Self::OffsetSelection { .. } => "offset_selection",
             Self::LoadSelectionFromLayer { .. } => "load_selection_from_layer",
             Self::FeatherSelection { .. } => "feather_selection",
@@ -834,10 +884,10 @@ mod tests {
         assert!(!EditorTool::Brush.is_implemented_phase9());
         assert!(EditorTool::SelectRect.is_implemented_phase9());
         assert!(EditorTool::SelectEllipse.is_implemented_phase9());
-        assert!(!EditorTool::SelectLasso.is_implemented_phase9());
-        assert!(!EditorTool::SelectPolyLasso.is_implemented_phase9());
-        assert!(!EditorTool::SelectMagneticLasso.is_implemented_phase9());
-        assert!(!EditorTool::SelectMagicWand.is_implemented_phase9());
+        assert!(EditorTool::SelectLasso.is_implemented_phase9());
+        assert!(EditorTool::SelectPolyLasso.is_implemented_phase9());
+        assert!(EditorTool::SelectMagneticLasso.is_implemented_phase9());
+        assert!(EditorTool::SelectMagicWand.is_implemented_phase9());
 
         let state = EditorState {
             revision: 7,
@@ -904,5 +954,41 @@ mod tests {
         .unwrap();
         assert!(st.show_selection_edges);
         assert!(EditorCommand::SelectAll.is_replayable());
+        let poly: EditorCommand = serde_json::from_str(
+            r#"{"op":"select_polygon","points":[[0.0,0.0],[10.0,0.0],[10.0,10.0]]}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            poly,
+            EditorCommand::SelectPolygon {
+                mode: SelectionMode::Replace,
+                anti_alias: true,
+                ..
+            }
+        ));
+        assert_eq!(poly.command_name(), "select_polygon");
+        let wand: EditorCommand =
+            serde_json::from_str(r#"{"op":"select_magic_wand","seed_px":[5,6]}"#).unwrap();
+        assert!(matches!(
+            wand,
+            EditorCommand::SelectMagicWand {
+                seed_px: [5, 6],
+                tolerance: 32,
+                contiguous: true,
+                sample_all_layers: false,
+                anti_alias: true,
+                mode: SelectionMode::Replace,
+                ..
+            }
+        ));
+        assert_eq!(wand.command_name(), "select_magic_wand");
+        assert_eq!(
+            EditorCommand::ExpandSelection { radius_px: 4 }.command_name(),
+            "expand_selection"
+        );
+        assert_eq!(
+            EditorCommand::ContractSelection { radius_px: 3 }.command_name(),
+            "contract_selection"
+        );
     }
 }

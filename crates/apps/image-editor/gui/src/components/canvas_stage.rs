@@ -19,6 +19,7 @@ use comp_egui_viewport::{
 };
 use editor_core::{
     DiagnosticsSlot, SharedDocumentStore, build_level_dims, dirty_tiles_canvas_rect,
+    snap_magnetic_segment,
 };
 use editor_protocol::{
     CanvasBackgroundMode, DocumentId, DocumentSummary, EditorCommand, EditorConfig, EditorState,
@@ -96,6 +97,91 @@ pub enum SelectionDragState {
         dx: i32,
         dy: i32,
     },
+    Lasso {
+        points: Vec<[f32; 2]>,
+        effective_mode: SelectionMode,
+        feather_px: f32,
+        anti_alias: bool,
+    },
+    PolyLasso {
+        points: Vec<[f32; 2]>,
+        cursor_px: [f32; 2],
+        effective_mode: SelectionMode,
+        feather_px: f32,
+        anti_alias: bool,
+        last_click_time: f64,
+    },
+    MagneticLasso {
+        anchors: Vec<[f32; 2]>,
+        committed_segments: Vec<Vec<[f32; 2]>>,
+        preview_segment: Vec<[f32; 2]>,
+        cursor_px: [f32; 2],
+        effective_mode: SelectionMode,
+        feather_px: f32,
+        anti_alias: bool,
+        last_click_time: f64,
+        last_snap_cursor: [f32; 2],
+    },
+}
+
+#[inline]
+fn img_to_screen(tf: ViewportTransform, pt: [f32; 2]) -> Pos2 {
+    Pos2::new(
+        tf.image_rect.left() + pt[0] * tf.effective_scale,
+        tf.image_rect.top() + pt[1] * tf.effective_scale,
+    )
+}
+
+fn snap_angle_45(origin: [f32; 2], target: [f32; 2]) -> [f32; 2] {
+    let dx = target[0] - origin[0];
+    let dy = target[1] - origin[1];
+    let len = (dx * dx + dy * dy).sqrt();
+    if len < 1e-3 {
+        return target;
+    }
+    let angle = dy.atan2(dx);
+    let step = std::f32::consts::FRAC_PI_4;
+    let snapped = (angle / step).round() * step;
+    [
+        origin[0] + len * snapped.cos(),
+        origin[1] + len * snapped.sin(),
+    ]
+}
+
+fn polyline_length(pts: &[[f32; 2]]) -> f32 {
+    pts.windows(2)
+        .map(|w| {
+            let dx = w[1][0] - w[0][0];
+            let dy = w[1][1] - w[0][1];
+            (dx * dx + dy * dy).sqrt()
+        })
+        .sum()
+}
+
+fn flatten_magnetic_polygon(
+    committed_segments: &[Vec<[f32; 2]>],
+    closing_segment: &[[f32; 2]],
+) -> Vec<[f32; 2]> {
+    let mut pts: Vec<[f32; 2]> = Vec::new();
+    for seg in committed_segments {
+        for &p in seg {
+            if pts
+                .last()
+                .is_none_or(|&last| (last[0] - p[0]).abs() > 0.25 || (last[1] - p[1]).abs() > 0.25)
+            {
+                pts.push(p);
+            }
+        }
+    }
+    for &p in closing_segment {
+        if pts
+            .last()
+            .is_none_or(|&last| (last[0] - p[0]).abs() > 0.25 || (last[1] - p[1]).abs() > 0.25)
+        {
+            pts.push(p);
+        }
+    }
+    pts
 }
 
 impl SelectionDragState {
@@ -1172,6 +1258,7 @@ fn handle_canvas_input(
                         *dy = (img_pt.y - start_px.y).round() as i32;
                         ui.ctx().set_cursor_icon(CursorIcon::Move);
                     }
+                    _ => {}
                 }
             }
             if resp.drag_stopped_by(PointerButton::Primary)
@@ -1209,14 +1296,13 @@ fn handle_canvas_input(
                             }
                         }
                     }
-                    SelectionDragState::MoveSelection { dx, dy, .. } => {
-                        if dx != 0 || dy != 0 {
-                            intents.push(EditorUiIntent::Command(EditorCommand::OffsetSelection {
-                                dx,
-                                dy,
-                            }));
-                        }
+                    SelectionDragState::MoveSelection { dx, dy, .. } if dx != 0 || dy != 0 => {
+                        intents.push(EditorUiIntent::Command(EditorCommand::OffsetSelection {
+                            dx,
+                            dy,
+                        }));
                     }
+                    _ => {}
                 }
             }
         } else if resp.clicked_by(PointerButton::Primary)
@@ -1230,6 +1316,450 @@ fn handle_canvas_input(
                 .is_some_and(|p| canvas_area.contains(p))
         {
             intents.push(EditorUiIntent::Command(EditorCommand::Deselect));
+        }
+    } else if state.active_tool == EditorTool::SelectLasso && guide_drag.is_none() {
+        // Drop any incompatible drag state from another tool
+        if !matches!(
+            selection_drag,
+            None | Some(SelectionDragState::Lasso { .. })
+        ) {
+            *selection_drag = None;
+        }
+        if !space_down
+            && ui
+                .input(|i| i.pointer.hover_pos())
+                .is_some_and(|p| canvas_area.contains(p))
+        {
+            ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
+        }
+        if ui.input(|i| i.key_pressed(Key::Escape)) && selection_drag.is_some() {
+            *selection_drag = None;
+        }
+        if resp.drag_started_by(PointerButton::Primary)
+            && !space_down
+            && let Some(press_pos) = ui
+                .input(|i| i.pointer.press_origin())
+                .or_else(|| resp.interact_pointer_pos())
+            && canvas_area.contains(press_pos)
+        {
+            let img_pt = tf.screen_to_image_px(press_pos);
+            let effective_mode = if shift_down && alt_down {
+                SelectionMode::Intersect
+            } else if shift_down {
+                SelectionMode::Add
+            } else if alt_down {
+                SelectionMode::Subtract
+            } else {
+                selection_opts.mode
+            };
+            *selection_drag = Some(SelectionDragState::Lasso {
+                points: vec![[img_pt.x, img_pt.y]],
+                effective_mode,
+                feather_px: selection_opts.feather_px,
+                anti_alias: selection_opts.anti_alias,
+            });
+        }
+        if let Some(SelectionDragState::Lasso { points, .. }) = selection_drag.as_mut() {
+            if let Some(pos) = ui
+                .input(|i| i.pointer.interact_pos())
+                .or_else(|| resp.interact_pointer_pos())
+            {
+                let img_pt = tf.screen_to_image_px(pos);
+                let min_step = (2.0 / tf.effective_scale.max(0.05)).clamp(1.0, 6.0);
+                let should_push = points.last().is_none_or(|&last| {
+                    let dx = img_pt.x - last[0];
+                    let dy = img_pt.y - last[1];
+                    dx * dx + dy * dy >= min_step * min_step
+                });
+                if should_push {
+                    points.push([img_pt.x, img_pt.y]);
+                }
+                ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
+            }
+            if (resp.drag_stopped_by(PointerButton::Primary)
+                || !ui.input(|i| i.pointer.primary_down()))
+                && let Some(SelectionDragState::Lasso {
+                    points,
+                    effective_mode,
+                    feather_px,
+                    anti_alias,
+                }) = selection_drag.take()
+            {
+                if points.len() >= 3 {
+                    intents.push(EditorUiIntent::Command(EditorCommand::SelectPolygon {
+                        points,
+                        mode: effective_mode,
+                        feather_px,
+                        anti_alias,
+                    }));
+                } else if effective_mode == SelectionMode::Replace && doc.selection.is_some() {
+                    intents.push(EditorUiIntent::Command(EditorCommand::Deselect));
+                }
+            }
+        } else if resp.clicked_by(PointerButton::Primary)
+            && !space_down
+            && !shift_down
+            && !alt_down
+            && selection_opts.mode == SelectionMode::Replace
+            && doc.selection.is_some()
+            && resp
+                .interact_pointer_pos()
+                .is_some_and(|p| canvas_area.contains(p))
+        {
+            intents.push(EditorUiIntent::Command(EditorCommand::Deselect));
+        }
+    } else if state.active_tool == EditorTool::SelectPolyLasso && guide_drag.is_none() {
+        if !matches!(
+            selection_drag,
+            None | Some(SelectionDragState::PolyLasso { .. })
+        ) {
+            *selection_drag = None;
+        }
+        let hover_pos = ui.input(|i| i.pointer.hover_pos());
+        if !space_down && hover_pos.is_some_and(|p| canvas_area.contains(p)) {
+            ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
+        }
+        let now = ui.input(|i| i.time);
+        let esc_pressed = ui.input(|i| i.key_pressed(Key::Escape));
+        let enter_pressed = ui.input(|i| i.key_pressed(Key::Enter));
+        let pop_pressed = ui.input(|i| i.key_pressed(Key::Backspace) || i.key_pressed(Key::Delete));
+
+        if esc_pressed && selection_drag.is_some() {
+            *selection_drag = None;
+        } else if pop_pressed
+            && let Some(SelectionDragState::PolyLasso { points, .. }) = selection_drag.as_mut()
+        {
+            points.pop();
+            if points.is_empty() {
+                *selection_drag = None;
+            }
+        } else if enter_pressed
+            && let Some(SelectionDragState::PolyLasso {
+                points,
+                effective_mode,
+                feather_px,
+                anti_alias,
+                ..
+            }) = selection_drag.take()
+        {
+            if points.len() >= 3 {
+                intents.push(EditorUiIntent::Command(EditorCommand::SelectPolygon {
+                    points,
+                    mode: effective_mode,
+                    feather_px,
+                    anti_alias,
+                }));
+            }
+        } else {
+            if let Some(SelectionDragState::PolyLasso {
+                points, cursor_px, ..
+            }) = selection_drag.as_mut()
+                && let Some(hpos) = hover_pos
+            {
+                let raw = tf.screen_to_image_px(hpos);
+                let mut pt = [raw.x, raw.y];
+                if shift_down && let Some(&last) = points.last() {
+                    pt = snap_angle_45(last, pt);
+                }
+                *cursor_px = pt;
+            }
+
+            if resp.clicked_by(PointerButton::Primary)
+                && !space_down
+                && let Some(click_pos) = resp
+                    .interact_pointer_pos()
+                    .or(hover_pos)
+                    .filter(|p| canvas_area.contains(*p))
+            {
+                let raw = tf.screen_to_image_px(click_pos);
+                let mut pt = [raw.x, raw.y];
+                if let Some(SelectionDragState::PolyLasso {
+                    points,
+                    cursor_px,
+                    effective_mode,
+                    feather_px,
+                    anti_alias,
+                    last_click_time,
+                }) = selection_drag.as_mut()
+                {
+                    if shift_down && let Some(&last) = points.last() {
+                        pt = snap_angle_45(last, pt);
+                    }
+                    let first_screen = img_to_screen(tf, points[0]);
+                    let near_first = points.len() >= 3 && click_pos.distance(first_screen) <= 9.0;
+                    let is_dbl = (now - *last_click_time) <= 0.32;
+                    if near_first || (is_dbl && points.len() >= 3) {
+                        let pts = std::mem::take(points);
+                        let mode = *effective_mode;
+                        let feather = *feather_px;
+                        let aa = *anti_alias;
+                        *selection_drag = None;
+                        intents.push(EditorUiIntent::Command(EditorCommand::SelectPolygon {
+                            points: pts,
+                            mode,
+                            feather_px: feather,
+                            anti_alias: aa,
+                        }));
+                    } else {
+                        points.push(pt);
+                        *cursor_px = pt;
+                        *last_click_time = now;
+                    }
+                } else {
+                    let effective_mode = if shift_down && alt_down {
+                        SelectionMode::Intersect
+                    } else if shift_down {
+                        SelectionMode::Add
+                    } else if alt_down {
+                        SelectionMode::Subtract
+                    } else {
+                        selection_opts.mode
+                    };
+                    *selection_drag = Some(SelectionDragState::PolyLasso {
+                        points: vec![pt],
+                        cursor_px: pt,
+                        effective_mode,
+                        feather_px: selection_opts.feather_px,
+                        anti_alias: selection_opts.anti_alias,
+                        last_click_time: now,
+                    });
+                }
+            }
+        }
+    } else if state.active_tool == EditorTool::SelectMagneticLasso && guide_drag.is_none() {
+        if !matches!(
+            selection_drag,
+            None | Some(SelectionDragState::MagneticLasso { .. })
+        ) {
+            *selection_drag = None;
+        }
+        let hover_pos = ui.input(|i| i.pointer.hover_pos());
+        if !space_down && hover_pos.is_some_and(|p| canvas_area.contains(p)) {
+            ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
+        }
+        let now = ui.input(|i| i.time);
+        let esc_pressed = ui.input(|i| i.key_pressed(Key::Escape));
+        let enter_pressed = ui.input(|i| i.key_pressed(Key::Enter));
+        let pop_pressed = ui.input(|i| i.key_pressed(Key::Backspace) || i.key_pressed(Key::Delete));
+
+        let snap_between = |from: [f32; 2], to: [f32; 2], straight: bool| -> Vec<[f32; 2]> {
+            if straight {
+                return vec![from, to];
+            }
+            doc_store
+                .read()
+                .ok()
+                .and_then(|s| {
+                    s.get(doc.id).map(|d| {
+                        snap_magnetic_segment(
+                            d,
+                            from,
+                            to,
+                            selection_opts.magnetic_width_px,
+                            selection_opts.magnetic_contrast_pct,
+                            selection_opts.sample_all_layers,
+                        )
+                    })
+                })
+                .unwrap_or_else(|| vec![from, to])
+        };
+
+        if esc_pressed && selection_drag.is_some() {
+            *selection_drag = None;
+        } else if pop_pressed
+            && let Some(SelectionDragState::MagneticLasso {
+                anchors,
+                committed_segments,
+                preview_segment,
+                ..
+            }) = selection_drag.as_mut()
+        {
+            anchors.pop();
+            committed_segments.pop();
+            preview_segment.clear();
+            if anchors.is_empty() {
+                *selection_drag = None;
+            }
+        } else if enter_pressed
+            && let Some(SelectionDragState::MagneticLasso {
+                anchors,
+                mut committed_segments,
+                preview_segment,
+                effective_mode,
+                feather_px,
+                anti_alias,
+                ..
+            }) = selection_drag.take()
+        {
+            if !preview_segment.is_empty() {
+                committed_segments.push(preview_segment);
+            }
+            let closing = if let (Some(&first), Some(&last)) = (anchors.first(), anchors.last()) {
+                snap_between(last, first, alt_down)
+            } else {
+                Vec::new()
+            };
+            let pts = flatten_magnetic_polygon(&committed_segments, &closing);
+            if pts.len() >= 3 {
+                intents.push(EditorUiIntent::Command(EditorCommand::SelectPolygon {
+                    points: pts,
+                    mode: effective_mode,
+                    feather_px,
+                    anti_alias,
+                }));
+            }
+        } else {
+            if let Some(SelectionDragState::MagneticLasso {
+                anchors,
+                committed_segments,
+                preview_segment,
+                cursor_px,
+                last_snap_cursor,
+                ..
+            }) = selection_drag.as_mut()
+                && let Some(hpos) = hover_pos
+                && let Some(&last_anchor) = anchors.last()
+            {
+                let raw = tf.screen_to_image_px(hpos);
+                let pt = [raw.x, raw.y];
+                *cursor_px = pt;
+                let moved2 =
+                    (pt[0] - last_snap_cursor[0]).powi(2) + (pt[1] - last_snap_cursor[1]).powi(2);
+                if moved2 >= 4.0 || preview_segment.is_empty() {
+                    *preview_segment = snap_between(last_anchor, pt, alt_down);
+                    *last_snap_cursor = pt;
+
+                    // Automatic anchor placement based on Frequency (1..=100)
+                    let freq = selection_opts.magnetic_frequency;
+                    if freq > 0 && !alt_down {
+                        let auto_dist = (130.0 - f32::from(freq)).max(20.0);
+                        if polyline_length(preview_segment) >= auto_dist {
+                            let seg = std::mem::take(preview_segment);
+                            if let Some(&end_pt) = seg.last() {
+                                committed_segments.push(seg);
+                                anchors.push(end_pt);
+                                *preview_segment = vec![end_pt];
+                            }
+                        }
+                    }
+                }
+            }
+
+            if resp.clicked_by(PointerButton::Primary)
+                && !space_down
+                && let Some(click_pos) = resp
+                    .interact_pointer_pos()
+                    .or(hover_pos)
+                    .filter(|p| canvas_area.contains(*p))
+            {
+                let raw = tf.screen_to_image_px(click_pos);
+                let pt = [raw.x, raw.y];
+                if let Some(SelectionDragState::MagneticLasso {
+                    anchors,
+                    committed_segments,
+                    preview_segment,
+                    effective_mode,
+                    feather_px,
+                    anti_alias,
+                    last_click_time,
+                    ..
+                }) = selection_drag.as_mut()
+                {
+                    let first_screen = img_to_screen(tf, anchors[0]);
+                    let total_pts: usize = committed_segments.iter().map(Vec::len).sum::<usize>()
+                        + preview_segment.len();
+                    let near_first = total_pts >= 3 && click_pos.distance(first_screen) <= 9.0;
+                    let is_dbl = (now - *last_click_time) <= 0.32;
+                    if near_first || (is_dbl && total_pts >= 3) {
+                        let first = anchors[0];
+                        let last = anchors.last().copied().unwrap_or(first);
+                        let mut segs = std::mem::take(committed_segments);
+                        let closing = snap_between(last, first, alt_down);
+                        let pts = flatten_magnetic_polygon(&segs, &closing);
+                        segs.clear();
+                        let mode = *effective_mode;
+                        let feather = *feather_px;
+                        let aa = *anti_alias;
+                        *selection_drag = None;
+                        if pts.len() >= 3 {
+                            intents.push(EditorUiIntent::Command(EditorCommand::SelectPolygon {
+                                points: pts,
+                                mode,
+                                feather_px: feather,
+                                anti_alias: aa,
+                            }));
+                        }
+                    } else {
+                        let last = anchors.last().copied().unwrap_or(pt);
+                        let seg = if preview_segment.len() >= 2 {
+                            std::mem::take(preview_segment)
+                        } else {
+                            snap_between(last, pt, alt_down)
+                        };
+                        let end_pt = seg.last().copied().unwrap_or(pt);
+                        committed_segments.push(seg);
+                        anchors.push(end_pt);
+                        *preview_segment = vec![end_pt];
+                        *last_click_time = now;
+                    }
+                } else {
+                    let effective_mode = if shift_down && alt_down {
+                        SelectionMode::Intersect
+                    } else if shift_down {
+                        SelectionMode::Add
+                    } else if alt_down {
+                        SelectionMode::Subtract
+                    } else {
+                        selection_opts.mode
+                    };
+                    *selection_drag = Some(SelectionDragState::MagneticLasso {
+                        anchors: vec![pt],
+                        committed_segments: Vec::new(),
+                        preview_segment: vec![pt],
+                        cursor_px: pt,
+                        effective_mode,
+                        feather_px: selection_opts.feather_px,
+                        anti_alias: selection_opts.anti_alias,
+                        last_click_time: now,
+                        last_snap_cursor: pt,
+                    });
+                }
+            }
+        }
+    } else if state.active_tool == EditorTool::SelectMagicWand && guide_drag.is_none() {
+        *selection_drag = None;
+        if !space_down
+            && ui
+                .input(|i| i.pointer.hover_pos())
+                .is_some_and(|p| canvas_area.contains(p))
+        {
+            ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
+        }
+        if resp.clicked_by(PointerButton::Primary)
+            && !space_down
+            && let Some(click_pos) = resp
+                .interact_pointer_pos()
+                .filter(|p| canvas_area.contains(*p))
+        {
+            let img_pt = tf.screen_to_image_px(click_pos);
+            let effective_mode = if shift_down && alt_down {
+                SelectionMode::Intersect
+            } else if shift_down {
+                SelectionMode::Add
+            } else if alt_down {
+                SelectionMode::Subtract
+            } else {
+                selection_opts.mode
+            };
+            intents.push(EditorUiIntent::Command(EditorCommand::SelectMagicWand {
+                seed_px: [img_pt.x.floor() as i32, img_pt.y.floor() as i32],
+                tolerance: selection_opts.wand_tolerance,
+                contiguous: selection_opts.wand_contiguous,
+                sample_all_layers: selection_opts.sample_all_layers,
+                anti_alias: selection_opts.anti_alias,
+                mode: effective_mode,
+                feather_px: selection_opts.feather_px,
+            }));
         }
     } else if !ui.input(|i| i.pointer.primary_down()) {
         *selection_drag = None;
@@ -2007,6 +2537,77 @@ fn paint_selection_marching_ants(
                 paint_ant_segment(bl, tl);
             }
         }
+    }
+
+    let paint_contrast_polyline = |pts: &[[f32; 2]], close: bool| {
+        if pts.len() < 2 {
+            return;
+        }
+        let mut screen_pts: Vec<Pos2> = pts.iter().map(|&p| img_to_screen(tf, p)).collect();
+        if close && let Some(&first) = screen_pts.first() {
+            screen_pts.push(first);
+        }
+        for w in screen_pts.windows(2) {
+            stage_painter.line_segment([w[0], w[1]], Stroke::new(2.0, Color32::BLACK));
+            stage_painter.line_segment([w[0], w[1]], Stroke::new(1.0, Color32::WHITE));
+        }
+    };
+
+    let paint_anchor_dot = |img_pt: [f32; 2], highlight_close: bool| {
+        let p = img_to_screen(tf, img_pt);
+        if highlight_close {
+            stage_painter.circle_stroke(p, 6.0, Stroke::new(2.0, Color32::BLACK));
+            stage_painter.circle_stroke(p, 6.0, Stroke::new(1.2, Color32::from_rgb(80, 220, 255)));
+        }
+        let r = Rect::from_center_size(p, Vec2::splat(5.0));
+        stage_painter.rect_filled(r, 0.0, Color32::WHITE);
+        stage_painter.rect_stroke(
+            r,
+            0.0,
+            Stroke::new(1.0, Color32::BLACK),
+            egui::StrokeKind::Outside,
+        );
+    };
+
+    match selection_drag {
+        Some(SelectionDragState::Lasso { points, .. }) => {
+            paint_contrast_polyline(points, true);
+        }
+        Some(SelectionDragState::PolyLasso {
+            points, cursor_px, ..
+        }) => {
+            paint_contrast_polyline(points, false);
+            if let Some(&last) = points.last() {
+                paint_contrast_polyline(&[last, *cursor_px], false);
+            }
+            let cur_screen = img_to_screen(tf, *cursor_px);
+            for (i, &p) in points.iter().enumerate() {
+                let first_s = img_to_screen(tf, p);
+                let close_ring = i == 0 && points.len() >= 3 && cur_screen.distance(first_s) <= 9.0;
+                paint_anchor_dot(p, close_ring);
+            }
+        }
+        Some(SelectionDragState::MagneticLasso {
+            anchors,
+            committed_segments,
+            preview_segment,
+            cursor_px,
+            ..
+        }) => {
+            for seg in committed_segments {
+                paint_contrast_polyline(seg, false);
+            }
+            paint_contrast_polyline(preview_segment, false);
+            let cur_screen = img_to_screen(tf, *cursor_px);
+            let total_pts: usize =
+                committed_segments.iter().map(Vec::len).sum::<usize>() + preview_segment.len();
+            for (i, &a) in anchors.iter().enumerate() {
+                let a_screen = img_to_screen(tf, a);
+                let close_ring = i == 0 && total_pts >= 3 && cur_screen.distance(a_screen) <= 9.0;
+                paint_anchor_dot(a, close_ring);
+            }
+        }
+        _ => {}
     }
 }
 

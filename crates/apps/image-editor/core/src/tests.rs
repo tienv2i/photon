@@ -3932,8 +3932,12 @@ mod selection_s1 {
             EditorTool::SelectMagneticLasso,
             EditorTool::SelectMagicWand,
         ] {
+            ok(&mut core, EditorCommand::SetActiveTool { tool: t });
+            assert_eq!(core.state().active_tool, t);
+        }
+        for t in [EditorTool::Crop, EditorTool::Brush] {
             let r = run(&mut core, EditorCommand::SetActiveTool { tool: t });
-            assert!(!r.ok, "{t:?} must stay disabled until Phase S2");
+            assert!(!r.ok, "{t:?} must stay disabled post-Phase 9");
         }
         assert!(core.state().show_selection_edges);
         ok(&mut core, EditorCommand::ToggleSelectionEdges);
@@ -3965,5 +3969,270 @@ mod selection_s1 {
         });
         let metrics = core.doc_store().read().unwrap().compute_ram_metrics();
         assert!(metrics.undo_bytes > 0);
+    }
+
+    #[test]
+    fn select_polygon_aa_feather_and_boolean_modes() {
+        let (mut core, id, _) = red_doc(128, 128);
+        // Right triangle (10,10) -> (110,10) -> (10,110)
+        ok(
+            &mut core,
+            EditorCommand::SelectPolygon {
+                points: vec![[10.0, 10.0], [110.0, 10.0], [10.0, 110.0]],
+                mode: SelectionMode::Replace,
+                feather_px: 0.0,
+                anti_alias: true,
+            },
+        );
+        with_doc(&core, id, |d| {
+            let s = d.selection().unwrap();
+            assert_eq!(s.alpha_at(20, 20), 255);
+            assert_eq!(s.alpha_at(100, 100), 0);
+            // Hypotenuse passes through (60, 60): anti-aliased edge pixel should be partial (1..=254)
+            let edge_a = s.alpha_at(59, 60);
+            assert!(
+                edge_a > 0 && edge_a < 255,
+                "expected AA hypotenuse pixel in 1..254, got {edge_a}"
+            );
+        });
+        // Hard edge (anti_alias = false) produces only 0 or 255
+        ok(
+            &mut core,
+            EditorCommand::SelectPolygon {
+                points: vec![[10.0, 10.0], [110.0, 10.0], [10.0, 110.0]],
+                mode: SelectionMode::Replace,
+                feather_px: 0.0,
+                anti_alias: false,
+            },
+        );
+        with_doc(&core, id, |d| {
+            let s = d.selection().unwrap();
+            for y in 10..110 {
+                for x in 10..110 {
+                    let a = s.alpha_at(x, y);
+                    assert!(a == 0 || a == 255, "hard polygon must be binary, got {a}");
+                }
+            }
+        });
+        // Add a second triangle in the bottom-right corner
+        ok(
+            &mut core,
+            EditorCommand::SelectPolygon {
+                points: vec![[110.0, 110.0], [70.0, 110.0], [110.0, 70.0]],
+                mode: SelectionMode::Add,
+                feather_px: 0.0,
+                anti_alias: false,
+            },
+        );
+        with_doc(&core, id, |d| {
+            let s = d.selection().unwrap();
+            assert_eq!(s.alpha_at(20, 20), 255);
+            assert_eq!(s.alpha_at(100, 100), 255);
+        });
+    }
+
+    #[test]
+    fn select_magic_wand_contiguous_global_and_sample_all_layers() {
+        let mut core = EditorCore::new(EditorConfig::default());
+        ok(
+            &mut core,
+            EditorCommand::NewDocument {
+                title: Some("Wand".to_owned()),
+                width: 64,
+                height: 64,
+            },
+        );
+        let id = core.state().active_doc_id.unwrap();
+        // Paint two separated blue squares on layer 1: [4..20, 4..20] and [40..56, 40..56]
+        ok(
+            &mut core,
+            EditorCommand::SelectRect {
+                rect: [4, 4, 20, 20],
+                mode: SelectionMode::Replace,
+                feather_px: 0.0,
+            },
+        );
+        ok(
+            &mut core,
+            EditorCommand::FillSelection {
+                rgba: [20, 80, 220, 255],
+            },
+        );
+        ok(
+            &mut core,
+            EditorCommand::SelectRect {
+                rect: [40, 40, 56, 56],
+                mode: SelectionMode::Replace,
+                feather_px: 0.0,
+            },
+        );
+        ok(
+            &mut core,
+            EditorCommand::FillSelection {
+                rgba: [25, 85, 225, 255],
+            },
+        );
+        ok(&mut core, EditorCommand::Deselect);
+
+        // Contiguous Magic Wand on first square should NOT select second square
+        ok(
+            &mut core,
+            EditorCommand::SelectMagicWand {
+                seed_px: [10, 10],
+                tolerance: 15,
+                contiguous: true,
+                sample_all_layers: false,
+                anti_alias: false,
+                mode: SelectionMode::Replace,
+                feather_px: 0.0,
+            },
+        );
+        with_doc(&core, id, |d| {
+            let s = d.selection().unwrap();
+            assert_eq!(s.alpha_at(10, 10), 255);
+            assert_eq!(s.alpha_at(48, 48), 0);
+            assert_eq!(s.bounds_px(), Some([4, 4, 20, 20]));
+        });
+
+        // Non-contiguous Magic Wand should select BOTH squares
+        ok(
+            &mut core,
+            EditorCommand::SelectMagicWand {
+                seed_px: [10, 10],
+                tolerance: 15,
+                contiguous: false,
+                sample_all_layers: false,
+                anti_alias: false,
+                mode: SelectionMode::Replace,
+                feather_px: 0.0,
+            },
+        );
+        with_doc(&core, id, |d| {
+            let s = d.selection().unwrap();
+            assert_eq!(s.alpha_at(10, 10), 255);
+            assert_eq!(s.alpha_at(48, 48), 255);
+            assert_eq!(s.alpha_at(30, 30), 0);
+        });
+
+        // Add empty layer 2 on top; sample_all_layers = true still sees blue square below
+        ok(
+            &mut core,
+            EditorCommand::AddEmptyLayer {
+                name: Some("Top".to_owned()),
+            },
+        );
+        ok(
+            &mut core,
+            EditorCommand::SelectMagicWand {
+                seed_px: [10, 10],
+                tolerance: 10,
+                contiguous: true,
+                sample_all_layers: true,
+                anti_alias: false,
+                mode: SelectionMode::Replace,
+                feather_px: 0.0,
+            },
+        );
+        with_doc(&core, id, |d| {
+            let s = d.selection().unwrap();
+            assert_eq!(s.bounds_px(), Some([4, 4, 20, 20]));
+        });
+    }
+
+    #[test]
+    fn expand_and_contract_selection_rect_and_ellipse_undo() {
+        let (mut core, id, _) = red_doc(128, 128);
+        ok(
+            &mut core,
+            EditorCommand::SelectRect {
+                rect: [30, 30, 70, 70],
+                mode: SelectionMode::Replace,
+                feather_px: 0.0,
+            },
+        );
+        ok(&mut core, EditorCommand::ExpandSelection { radius_px: 5 });
+        with_doc(&core, id, |d| {
+            assert_eq!(d.selection_bounds(), Some([25, 25, 75, 75]));
+        });
+        ok(
+            &mut core,
+            EditorCommand::ContractSelection { radius_px: 10 },
+        );
+        with_doc(&core, id, |d| {
+            assert_eq!(d.selection_bounds(), Some([35, 35, 65, 65]));
+        });
+        ok(&mut core, EditorCommand::Undo);
+        with_doc(&core, id, |d| {
+            assert_eq!(d.selection_bounds(), Some([25, 25, 75, 75]));
+        });
+
+        // Non-rect (ellipse) circular EDT expand & contract
+        ok(
+            &mut core,
+            EditorCommand::SelectEllipse {
+                rect: [40, 40, 80, 80],
+                mode: SelectionMode::Replace,
+                feather_px: 0.0,
+                anti_alias: true,
+            },
+        );
+        ok(&mut core, EditorCommand::ExpandSelection { radius_px: 6 });
+        with_doc(&core, id, |d| {
+            let b = d.selection_bounds().unwrap();
+            assert!(
+                b[0] <= 35 && b[2] >= 85 && b[1] <= 35 && b[3] >= 85,
+                "expanded bounds {b:?}"
+            );
+        });
+        ok(&mut core, EditorCommand::ContractSelection { radius_px: 6 });
+        with_doc(&core, id, |d| {
+            let b = d.selection_bounds().unwrap();
+            assert!(
+                b[0] >= 39 && b[2] <= 81 && b[1] >= 39 && b[3] <= 81,
+                "contracted bounds {b:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn magnetic_lasso_snaps_to_high_contrast_edge() {
+        let mut core = EditorCore::new(EditorConfig::default());
+        ok(
+            &mut core,
+            EditorCommand::NewDocument {
+                title: Some("Mag".to_owned()),
+                width: 120,
+                height: 120,
+            },
+        );
+        let id = core.state().active_doc_id.unwrap();
+        // Paint a sharp high-contrast white square [30..90, 30..90] on transparent background
+        ok(
+            &mut core,
+            EditorCommand::SelectRect {
+                rect: [30, 30, 90, 90],
+                mode: SelectionMode::Replace,
+                feather_px: 0.0,
+            },
+        );
+        ok(
+            &mut core,
+            EditorCommand::FillSelection {
+                rgba: [255, 255, 255, 255],
+            },
+        );
+        ok(&mut core, EditorCommand::Deselect);
+
+        // Ask magnetic snapper to route from (36, 30) to (84, 30) with slightly offset endpoints (36, 34) -> (84, 34)
+        // The high-contrast top edge sits at y = 30, within width = 12 px; midpoint should pull toward y = 30.
+        with_doc(&core, id, |d| {
+            let pts = crate::snap_magnetic_segment(d, [36.0, 34.0], [84.0, 34.0], 12, 10, false);
+            assert!(pts.len() >= 2);
+            let min_y = pts.iter().map(|p| p[1]).fold(f32::INFINITY, f32::min);
+            assert!(
+                min_y <= 32.0,
+                "expected magnetic path to pull toward sharp edge y=30, got min_y={min_y} ({pts:?})"
+            );
+        });
     }
 }

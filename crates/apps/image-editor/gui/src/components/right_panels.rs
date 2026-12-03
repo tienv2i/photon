@@ -453,73 +453,107 @@ fn render_tool_options_body(
             .size(DesignTokens::TEXT_CAPTION)
             .color(pal.text_secondary),
         );
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
-            if ui
-                .add_enabled(!layer_locked, egui::Button::new("Center"))
-                .clicked()
-            {
-                intents.push(EditorUiIntent::Command(EditorCommand::MoveLayer {
-                    layer_id: po.layer_id,
-                    offset_x: (doc.width as i32 - cur_w as i32) / 2,
-                    offset_y: (doc.height as i32 - cur_h as i32) / 2,
-                    gesture_id: None,
-                }));
-            }
-            if ui
-                .add_enabled(!layer_locked, egui::Button::new("Origin (0, 0)"))
-                .clicked()
-            {
-                intents.push(EditorUiIntent::Command(EditorCommand::MoveLayer {
-                    layer_id: po.layer_id,
-                    offset_x: 0,
-                    offset_y: 0,
-                    gesture_id: None,
-                }));
-            }
-            if let Some([cx, cy]) = po.paste_cursor_offset
-                && ui
-                    .add_enabled(!layer_locked, egui::Button::new("At Cursor"))
+        let gap = 6.0;
+        let avail_w = ui.available_width();
+        let col_w = ((avail_w - gap) * 0.5).max(72.0);
+        let btn_size = Vec2::new(col_w, DesignTokens::CONTROL_HEIGHT);
+
+        // Symmetrical 2-column × 3-row grid, flush on both left and right edges
+        egui::Grid::new("paste_options_grid")
+            .num_columns(2)
+            .spacing(Vec2::new(gap, 4.0))
+            .show(ui, |ui| {
+                // Row 1: Position
+                if ui
+                    .add_enabled(
+                        !layer_locked,
+                        egui::Button::new("Center").min_size(btn_size),
+                    )
                     .clicked()
-            {
-                intents.push(EditorUiIntent::Command(EditorCommand::MoveLayer {
-                    layer_id: po.layer_id,
-                    offset_x: cx - (cur_w as i32) / 2,
-                    offset_y: cy - (cur_h as i32) / 2,
-                    gesture_id: None,
-                }));
-            }
-            if ui
-                .add_enabled(!layer_locked, egui::Button::new("Fit to Canvas"))
-                .clicked()
-            {
-                intents.push(EditorUiIntent::Command(EditorCommand::FitLayerToCanvas {
-                    layer_id: po.layer_id,
-                }));
-            }
-            if ui
-                .add_enabled(can_expand, egui::Button::new("Expand Canvas"))
-                .clicked()
-            {
-                intents.push(EditorUiIntent::ExpandCanvasToFitLayer {
-                    layer_id: po.layer_id,
-                });
-            }
-            if ui.button("New Doc from Paste").clicked() {
-                intents.push(EditorUiIntent::NewDocumentFromClipboardRequested);
-            }
-            if ui
-                .add_enabled(
-                    state.active_tool != EditorTool::Move,
-                    egui::Button::new("Move Tool"),
-                )
-                .clicked()
-            {
-                intents.push(EditorUiIntent::Command(EditorCommand::SetActiveTool {
-                    tool: EditorTool::Move,
-                }));
-            }
-        });
+                {
+                    intents.push(EditorUiIntent::Command(EditorCommand::MoveLayer {
+                        layer_id: po.layer_id,
+                        offset_x: (doc.width as i32 - cur_w as i32) / 2,
+                        offset_y: (doc.height as i32 - cur_h as i32) / 2,
+                        gesture_id: None,
+                    }));
+                }
+                if ui
+                    .add_enabled(
+                        !layer_locked,
+                        egui::Button::new("Origin (0, 0)").min_size(btn_size),
+                    )
+                    .clicked()
+                {
+                    intents.push(EditorUiIntent::Command(EditorCommand::MoveLayer {
+                        layer_id: po.layer_id,
+                        offset_x: 0,
+                        offset_y: 0,
+                        gesture_id: None,
+                    }));
+                }
+                ui.end_row();
+
+                // Row 2: Sizing
+                if ui
+                    .add_enabled(
+                        !layer_locked,
+                        egui::Button::new("Fit to Canvas").min_size(btn_size),
+                    )
+                    .clicked()
+                {
+                    intents.push(EditorUiIntent::Command(EditorCommand::FitLayerToCanvas {
+                        layer_id: po.layer_id,
+                    }));
+                }
+                if ui
+                    .add_enabled(
+                        can_expand,
+                        egui::Button::new("Expand Canvas").min_size(btn_size),
+                    )
+                    .clicked()
+                {
+                    intents.push(EditorUiIntent::ExpandCanvasToFitLayer {
+                        layer_id: po.layer_id,
+                    });
+                }
+                ui.end_row();
+
+                // Row 3: Document / Tool
+                if ui
+                    .add(egui::Button::new("New Document").min_size(btn_size))
+                    .clicked()
+                {
+                    intents.push(EditorUiIntent::NewDocumentFromClipboardRequested);
+                }
+                if let Some([cx, cy]) = po.paste_cursor_offset {
+                    if ui
+                        .add_enabled(
+                            !layer_locked,
+                            egui::Button::new("At Cursor").min_size(btn_size),
+                        )
+                        .clicked()
+                    {
+                        intents.push(EditorUiIntent::Command(EditorCommand::MoveLayer {
+                            layer_id: po.layer_id,
+                            offset_x: cx - (cur_w as i32) / 2,
+                            offset_y: cy - (cur_h as i32) / 2,
+                            gesture_id: None,
+                        }));
+                    }
+                } else if ui
+                    .add_enabled(
+                        state.active_tool != EditorTool::Move,
+                        egui::Button::new("Move Tool").min_size(btn_size),
+                    )
+                    .clicked()
+                {
+                    intents.push(EditorUiIntent::Command(EditorCommand::SetActiveTool {
+                        tool: EditorTool::Move,
+                    }));
+                }
+                ui.end_row();
+            });
         ui.separator();
     }
 

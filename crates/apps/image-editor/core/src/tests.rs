@@ -9251,4 +9251,60 @@ fn path_node_ops_delete_add_corner_smooth_round_join_break_and_undo() {
             assert!(!closed, "Undo should restore open path");
         }
     }
+
+    // 6. DeleteSegment on an open path splits it into 2 separate open paths omitting the segment
+    let n2 = VectorPathNodeRef {
+        layer_id,
+        item_id,
+        cmd_idx: 2,
+        slot: 0,
+    };
+    let n3 = VectorPathNodeRef {
+        layer_id,
+        item_id,
+        cmd_idx: 3,
+        slot: 0,
+    };
+    assert!(
+        core.dispatch_inner(env(
+            "12",
+            EditorCommand::EditVectorPathNodes {
+                layer_id,
+                nodes: vec![n2, n3],
+                node_op: PathNodeOp::DeleteSegment,
+            },
+        ))
+        .ok
+    );
+    {
+        let g = core.doc_store().read().unwrap();
+        let l = g
+            .get(doc_id)
+            .unwrap()
+            .layers
+            .iter()
+            .find(|l| l.meta.id == layer_id)
+            .unwrap();
+        assert_eq!(
+            l.vector_data().unwrap().items.len(),
+            2,
+            "DeleteSegment in middle of open path splits into 2 open paths"
+        );
+    }
+    assert!(core.dispatch_inner(env("13", EditorCommand::Undo)).ok);
+    {
+        let g = core.doc_store().read().unwrap();
+        let l = g
+            .get(doc_id)
+            .unwrap()
+            .layers
+            .iter()
+            .find(|l| l.meta.id == layer_id)
+            .unwrap();
+        assert_eq!(
+            l.vector_data().unwrap().items.len(),
+            1,
+            "Undo restores single open path"
+        );
+    }
 }

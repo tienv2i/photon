@@ -2246,6 +2246,15 @@ fn render_desktop_menu(
                     danger: false,
                 }),
                 PopupMenuEntry::Item(PopupMenuItem {
+                    id: "node-delete-segment",
+                    label: "Delete Segment Between Nodes",
+                    shortcut: "",
+                    icon: Some(Icon::Trash),
+                    enabled: is_vector_editable,
+                    active: false,
+                    danger: false,
+                }),
+                PopupMenuEntry::Item(PopupMenuItem {
                     id: "node-add",
                     label: "Add Midpoint Node",
                     shortcut: "",
@@ -3361,6 +3370,9 @@ fn render_desktop_menu(
             "node-deselect" => intents.push(EditorUiIntent::DeselectPathNodes),
             "node-delete" => intents.push(EditorUiIntent::PathNodeOpRequested(
                 editor_protocol::PathNodeOp::Delete,
+            )),
+            "node-delete-segment" => intents.push(EditorUiIntent::PathNodeOpRequested(
+                editor_protocol::PathNodeOp::DeleteSegment,
             )),
             "node-add" => intents.push(EditorUiIntent::PathNodeOpRequested(
                 editor_protocol::PathNodeOp::AddMidpoint,

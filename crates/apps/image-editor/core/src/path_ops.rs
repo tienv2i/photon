@@ -1259,6 +1259,129 @@ pub fn edit_vector_path_nodes(
                 }
             }
         }
+        PathNodeOp::DeleteSegment => {
+            if layer_nodes.len() < 2 {
+                return Err((
+                    "need_two_nodes",
+                    "select 2 adjacent path nodes to delete the segment between them".to_owned(),
+                ));
+            }
+            let a = layer_nodes[0];
+            let b = layer_nodes[1];
+            if a.item_id != b.item_id {
+                return Err((
+                    "different_items",
+                    "selected nodes must belong to the same path".to_owned(),
+                ));
+            }
+            if let Some(idx) = new_vdata.items.iter().position(|it| it.id == a.item_id) {
+                let item = new_vdata.items[idx].clone();
+                let (mut cmds, closed) = geometry_to_bezier_path(&item.geometry);
+                cmds.retain(|c| !matches!(c, VectorPathCommand::Close));
+                let anchors = anchor_cmd_indices(&cmds);
+                let n = anchors.len();
+                if n >= 2
+                    && let (Some(pa), Some(pb)) = (
+                        anchors.iter().position(|&ci| ci == a.cmd_idx),
+                        anchors.iter().position(|&ci| ci == b.cmd_idx),
+                    )
+                {
+                    let is_closing_edge =
+                        closed && ((pa == n - 1 && pb == 0) || (pb == n - 1 && pa == 0));
+                    let adj = if pa + 1 == pb {
+                        Some((pa, pb))
+                    } else if pb + 1 == pa {
+                        Some((pb, pa))
+                    } else {
+                        None
+                    };
+                    if is_closing_edge {
+                        new_vdata.items[idx].geometry = VectorGeometry::Path {
+                            commands: cmds,
+                            closed: false,
+                        };
+                        changed = true;
+                    } else if let Some((lo, hi)) = adj {
+                        let lo_ci = anchors[lo];
+                        let hi_ci = anchors[hi];
+                        if closed {
+                            let start_pt = cmd_anchor_pt(&cmds[hi_ci]).unwrap_or([0.0, 0.0]);
+                            let mut reopened = Vec::with_capacity(cmds.len());
+                            reopened.push(VectorPathCommand::MoveTo {
+                                x: start_pt[0],
+                                y: start_pt[1],
+                            });
+                            for cmd in cmds.iter().skip(hi_ci + 1) {
+                                reopened.push(*cmd);
+                            }
+                            if let Some(p0) = cmd_anchor_pt(&cmds[0]) {
+                                reopened.push(VectorPathCommand::LineTo { x: p0[0], y: p0[1] });
+                            }
+                            for cmd in cmds.iter().take(lo_ci + 1).skip(1) {
+                                reopened.push(*cmd);
+                            }
+                            new_vdata.items[idx].geometry = VectorGeometry::Path {
+                                commands: reopened,
+                                closed: false,
+                            };
+                            changed = true;
+                        } else {
+                            let left_cmds = cmds[..=lo_ci].to_vec();
+                            let right_start = cmd_anchor_pt(&cmds[hi_ci]).unwrap_or([0.0, 0.0]);
+                            let mut right_cmds = Vec::with_capacity(cmds.len() - hi_ci);
+                            right_cmds.push(VectorPathCommand::MoveTo {
+                                x: right_start[0],
+                                y: right_start[1],
+                            });
+                            right_cmds.extend_from_slice(&cmds[(hi_ci + 1)..]);
+
+                            let keep_left = anchor_cmd_indices(&left_cmds).len() >= 2;
+                            let keep_right = anchor_cmd_indices(&right_cmds).len() >= 2;
+                            match (keep_left, keep_right) {
+                                (true, true) => {
+                                    new_vdata.items[idx].geometry = VectorGeometry::Path {
+                                        commands: left_cmds,
+                                        closed: false,
+                                    };
+                                    let next_id = VectorItemId(new_vdata.next_item_id);
+                                    new_vdata.next_item_id += 1;
+                                    let mut right_item = item;
+                                    right_item.id = next_id;
+                                    right_item.name =
+                                        right_item.name.map(|nm| format!("{nm} (Split)"));
+                                    right_item.geometry = VectorGeometry::Path {
+                                        commands: right_cmds,
+                                        closed: false,
+                                    };
+                                    new_vdata.items.insert(idx + 1, right_item);
+                                }
+                                (true, false) => {
+                                    new_vdata.items[idx].geometry = VectorGeometry::Path {
+                                        commands: left_cmds,
+                                        closed: false,
+                                    };
+                                }
+                                (false, true) => {
+                                    new_vdata.items[idx].geometry = VectorGeometry::Path {
+                                        commands: right_cmds,
+                                        closed: false,
+                                    };
+                                }
+                                (false, false) => {
+                                    new_vdata.items.remove(idx);
+                                }
+                            }
+                            changed = true;
+                        }
+                    } else {
+                        return Err((
+                            "non_adjacent_nodes",
+                            "select 2 adjacent nodes to delete the segment between them".to_owned(),
+                        ));
+                    }
+                }
+            }
+        }
         PathNodeOp::Delete
         | PathNodeOp::AddMidpoint
         | PathNodeOp::ToCorner
@@ -1594,7 +1717,7 @@ pub fn edit_vector_path_nodes(
                             changed = true;
                         }
                     }
-                    PathNodeOp::Join | PathNodeOp::Break => {}
+                    PathNodeOp::DeleteSegment | PathNodeOp::Join | PathNodeOp::Break => {}
                 }
 
                 if closed {
@@ -1620,6 +1743,7 @@ pub fn edit_vector_path_nodes(
     let old_oy = doc.layers[pos].meta.offset_y;
     let label = match node_op {
         PathNodeOp::Delete => "Delete Path Node",
+        PathNodeOp::DeleteSegment => "Delete Path Segment",
         PathNodeOp::AddMidpoint => "Add Path Node",
         PathNodeOp::ToCorner => "Convert Node to Corner",
         PathNodeOp::ToSmooth => "Convert Node to Smooth",

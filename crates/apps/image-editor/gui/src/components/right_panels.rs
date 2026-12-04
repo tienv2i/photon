@@ -2948,7 +2948,7 @@ fn render_path_select_options(
         if ui
             .add_enabled(
                 has_node,
-                egui::Button::new("Break Path")
+                egui::Button::new("Cut / Break")
                     .min_size(Vec2::new(half_w, DesignTokens::CONTROL_HEIGHT)),
             )
             .on_hover_text("Open closed path or split open path at selected node")
@@ -2959,6 +2959,22 @@ fn render_path_select_options(
             ));
         }
     });
+    ui.add_space(4.0);
+    if ui
+        .add_enabled(
+            has_two_nodes,
+            egui::Button::new("Delete Segment").min_size(Vec2::new(
+                ui.available_width(),
+                DesignTokens::CONTROL_HEIGHT,
+            )),
+        )
+        .on_hover_text("Delete the segment between two adjacent selected nodes")
+        .clicked()
+    {
+        intents.push(EditorUiIntent::PathNodeOpRequested(
+            editor_protocol::PathNodeOp::DeleteSegment,
+        ));
+    }
 
     ui.add_space(DesignTokens::SPACE_SM);
     let active_layer = doc
@@ -7365,12 +7381,17 @@ fn render_vector_properties_inspector(
         .position(|it| it.id == selected_id)
         .unwrap_or(0);
 
+    let is_path_item = matches!(items[selected_idx].geometry, VectorGeometry::Path { .. });
     ui.horizontal(|ui| {
         ui.label(
-            egui::RichText::new("Shape Properties")
-                .size(DesignTokens::TEXT_CAPTION)
-                .strong()
-                .color(pal.text_primary),
+            egui::RichText::new(if is_path_item {
+                "Path Properties"
+            } else {
+                "Shape Properties"
+            })
+            .size(DesignTokens::TEXT_CAPTION)
+            .strong()
+            .color(pal.text_primary),
         );
         if items.len() > 1 {
             ComboBox::from_id_salt("vec_prop_item_combo")
@@ -7451,7 +7472,7 @@ fn render_vector_properties_inspector(
                 if ui
                     .add(
                         egui::DragValue::new(&mut st.width_px)
-                            .range(0.5..=64.0)
+                            .range(0.5..=256.0)
                             .speed(0.2)
                             .suffix(" px"),
                     )
@@ -7632,7 +7653,102 @@ fn render_vector_properties_inspector(
                     }
                 });
             }
-            VectorGeometry::Path { .. } => {}
+            VectorGeometry::Path { commands, closed } => {
+                let anchor_count = commands
+                    .iter()
+                    .filter(|c| !matches!(c, editor_protocol::VectorPathCommand::Close))
+                    .count();
+                let seg_count = if *closed {
+                    anchor_count
+                } else {
+                    anchor_count.saturating_sub(1)
+                };
+                setting_row(ui, "Nodes", |ui, ctrl_w| {
+                    ui.add_sized(
+                        [ctrl_w, DesignTokens::CONTROL_HEIGHT],
+                        egui::Label::new(
+                            egui::RichText::new(format!("{anchor_count} nodes · {seg_count} segs"))
+                                .monospace()
+                                .color(pal.text_secondary),
+                        )
+                        .truncate(),
+                    );
+                });
+                let mut is_closed = *closed;
+                if setting_toggle_row(ui, "Closed", &mut is_closed, "path_prop_closed").changed() {
+                    *closed = is_closed;
+                    if is_closed {
+                        if !matches!(
+                            commands.last(),
+                            Some(editor_protocol::VectorPathCommand::Close)
+                        ) {
+                            commands.push(editor_protocol::VectorPathCommand::Close);
+                        }
+                    } else {
+                        commands
+                            .retain(|c| !matches!(c, editor_protocol::VectorPathCommand::Close));
+                    }
+                    changed = true;
+                }
+                let fr_idx = match item.fill_rule {
+                    editor_protocol::VectorFillRule::NonZero => 0,
+                    editor_protocol::VectorFillRule::EvenOdd => 1,
+                };
+                setting_row(ui, "Fill Rule", |ui, ctrl_w| {
+                    let fr_opts = [
+                        SegmentOption {
+                            id: "path-fr-nonzero",
+                            label: "NonZero",
+                            icon: None,
+                            tooltip: "Non-zero winding rule",
+                        },
+                        SegmentOption {
+                            id: "path-fr-evenodd",
+                            label: "EvenOdd",
+                            icon: None,
+                            tooltip: "Even-odd fill rule",
+                        },
+                    ];
+                    let out = segmented_control_sized(
+                        ui,
+                        &fr_opts,
+                        fr_idx,
+                        ctrl_w,
+                        DesignTokens::CONTROL_HEIGHT,
+                    );
+                    if let Some(idx) = out.clicked_index {
+                        item.fill_rule = if idx == 1 {
+                            editor_protocol::VectorFillRule::EvenOdd
+                        } else {
+                            editor_protocol::VectorFillRule::NonZero
+                        };
+                        changed = true;
+                    }
+                });
+                ui.horizontal(|ui| {
+                    if ui.button("Reverse").clicked() {
+                        intents.push(EditorUiIntent::Command(EditorCommand::ReverseVectorPath {
+                            layer_id: aid,
+                            item_id: item.id,
+                        }));
+                    }
+                    if ui.button("Simplify").clicked() {
+                        intents.push(EditorUiIntent::Command(EditorCommand::SimplifyVectorPath {
+                            layer_id: aid,
+                            item_id: item.id,
+                            tolerance_px: 1.5,
+                        }));
+                    }
+                    if ui.button("Stroke → Path").clicked() {
+                        intents.push(EditorUiIntent::Command(
+                            EditorCommand::StrokeVectorItemToPath {
+                                layer_id: aid,
+                                item_id: item.id,
+                            },
+                        ));
+                    }
+                });
+            }
         }
 
         ui.horizontal(|ui| {

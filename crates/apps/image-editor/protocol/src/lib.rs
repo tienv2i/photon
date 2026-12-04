@@ -394,6 +394,8 @@ pub enum PathBooleanOp {
 pub enum PathNodeOp {
     /// Delete selected anchor node(s), reconnecting adjacent segments.
     Delete,
+    /// Delete the segment between two adjacent selected nodes (opens closed path or splits open path).
+    DeleteSegment,
     /// Insert a midpoint node on the segment following each selected node (De Casteljau for curves).
     AddMidpoint,
     /// Convert selected node(s) to sharp corner nodes (collapse incoming/outgoing Bézier handles).

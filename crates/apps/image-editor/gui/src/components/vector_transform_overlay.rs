@@ -735,6 +735,13 @@ pub fn resolve_shape_output(
         item.geometry = VectorGeometry::Path { commands, closed };
     }
 
+    if active_kind == Some(LayerKind::Raster) && editable && !opts.new_layer_per_shape {
+        return (
+            EditorCommand::RasterizeShapeToLayer { item },
+            ObjectCommitSelection::Clear,
+        );
+    }
+
     if active_kind == Some(LayerKind::Vector) && editable {
         return (
             EditorCommand::AddVectorItem {

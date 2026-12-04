@@ -1118,6 +1118,7 @@ impl EditorEguiApp {
                         if matches!(
                             node_op,
                             editor_protocol::PathNodeOp::Delete
+                                | editor_protocol::PathNodeOp::DeleteSegment
                                 | editor_protocol::PathNodeOp::AddMidpoint
                                 | editor_protocol::PathNodeOp::RoundCorner { .. }
                                 | editor_protocol::PathNodeOp::Join

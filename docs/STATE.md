@@ -1,6 +1,6 @@
 # Trạng thái Dự án — Photon Image Suite (`STATE.md`)
 
-- **Phiên bản**: `0.1.8-dev` (`main` @ `1d380d4` + working tree, 2026-12-04)
+- **Phiên bản**: `0.1.9-dev` (2026-12-04)
 - **Mô hình repo**: monorepo 3 tầng trong **một** workspace — L1 `crates/framework/fw-*` (9 crate, gồm `fw-mcp`),
   L2 `crates/components/comp-*` (5 crate), L3 `crates/apps/image-{viewer,manager,editor}` (18 crate).
   L1/L2 nối bằng `path` dependency; việc tách sang repo `photon-framework` **chưa thực hiện**.
@@ -60,12 +60,12 @@
 | Clipboard: Copy Layer / Copy Merged / Cut / Paste / Paste in Place / Paste Into + context menu + `Paste Options` | ✅ Verified |
 | Panel nhiều tab (`Layers` / `History` / `<Tool> Options`), Seamless IDE Dock | ✅ Verified |
 | Layer đa loại (`Paint` / `Vector` / `Text` / `Adjustment`) + `.ora` round-trip (`photon:text`, `photon:adjustment`, `photon:vector`) + popover `+ New Layer` ở thanh đáy Layers + full-row selection | ✅ Implemented & Verified (2026-12-04) |
-| Công cụ hoạt động đầy đủ | **`Move` · `Hand` · `Zoom` · `SelectRect/Ellipse/Lasso/Poly/Magnetic/MagicWand` · `Crop` · `Brush` · `Eraser` · `Gradient` · `Eyedropper` · `Pen` · `PathSelect` · `Text` · `Shape`** + **`Free Transform (Ctrl+T)`** | ✅ Verified (2026-12-04) |
-| Vector Shape & Path Editing | Auto-naming (`Rectangle 1`, `Star 1`…), `Add to Layer` / `New Layer`, 8 handle resize, smart handles (`Corner Radius`, `Star Inner`, `Polygon Radius+Rotate`, `Line Endpoints`), Bézier anchor/handle drag, `Shift+Click` add anchor, `Alt+Click` Corner↔Smooth, `Convert to Path`, Live Shape Properties Inspector | ✅ Verified (2026-12-04) |
+| Công cụ Editor | Select, Hand, Zoom, công cụ chọn pixel, Crop, Brush, Eraser, Eyedropper, Pen, Path Select, Text, Shape, Free Transform | Build dev và E2E Editor đã qua |
+| Vector Shape & Path Editing | Shape có 5 loại và smart handles. Path Select (`Shift+P`) chọn và di chuyển node xuyên Vector Layer. Chỉnh node trên shape chuyển thành path có Undo. | Core test, UI smoke Dark/Light đã qua |
 | Adjustments, Auto Tone & Filters (menu `Filter`) | `Auto Tone/Contrast/Color`, 12 Adjustments (gồm `Curves` spline+histogram, `Levels`), 10 Spatial Filters (`Gaussian/Box/Motion Blur`, `Unsharp Mask`, `Sharpen`, `High Pass`, `Add Noise`, `Median`, `Mosaic`, `Vignette`), modal Rule #15–#16 (`transparent_backdrop` + `Live Preview` + giữ viền Selection) | ✅ Verified (2026-12-04) |
 | Align / Distribute / Numeric Position | 6 phép Align, 2 phép Distribute, nhập tọa độ X/Y | ✅ Verified (2026-12-04) |
-| Object Select + multi-object Align/Distribute | `A`/`Shift+A` flyout; `Move (V)` layer-only; marquee, group bbox, batch delete/nudge; object align/distribute commands + CLI; [`docs/plans/editor-object-select-multiple-align-plan.md`](plans/editor-object-select-multiple-align-plan.md) | ✅ Implemented & Verified (2026-12-04, visual GUI) |
-| Kế hoạch UX Editor (Shape flyout/Object vs Node Select/Dynamic Tabbed Dock) | `Shift+U` + flyout 5 loại shape; `V` = Object Select, `A` = Node Select (shared helpers); dock 4 tab độc lập, `+` có điều kiện, context menu + `Float Tab`, kéo-thả tab (Insert/Split), `Properties` context-sensitive (Vector/Text/Adjustment/layer info), migration `ui_state.json` — [`docs/plans/editor-tools-select-and-dock-plan.md`](plans/editor-tools-select-and-dock-plan.md) | ✅ Implemented & Verified (2026-12-04, visual screenshots) |
+| Select xuyên layer và Align / Distribute | `V` mặc định, click, kéo, marquee và nudge object, align/distribute vùng chọn gồm layer và vector item. Move là alias tương thích. | Đã triển khai |
+| Sidebar phải hai hàng | Tab riêng lẻ có thể đổi thứ tự, chuyển hàng, tách nhóm, thả nổi. Bố cục lưu qua `ui_state.json`. | Test egui drop zone và GUI bố cục mặc định đã qua |
 
 ---
 

@@ -1,6 +1,6 @@
 # Kiến trúc Photon Image Suite (`ARCHITECTURE.md`)
 
-> Phiên bản `0.1.8-dev` · Cập nhật 2026-12-04, đối chiếu trực tiếp `Cargo.toml` và mã nguồn.
+> Phiên bản `0.1.9-dev` · Cập nhật 2026-12-04, đối chiếu trực tiếp `Cargo.toml` và mã nguồn.
 >
 > **Đính chính so với bản tài liệu cũ**: L1 (`fw-*`) và L2 (`comp-*`) **nằm ngay trong repo này**
 > (`crates/framework/`, `crates/components/`) dưới dạng `path` dependency. Repository
@@ -152,6 +152,12 @@ Với định dạng nén khối phức tạp (WebP/AVIF/JXL/EXR) vượt budget
 - `TiledMask` (alpha tile 256×256), liên kết/ngắt liên kết mask, clipping chain.
 - 7 chế độ hoà trộn W3C Straight-RGBA8: Normal, Multiply, Screen, Overlay, Darken, Lighten, Difference.
 - Undo/redo dùng `TilePixelDelta` + `gesture_id` để gộp thao tác kéo liên tục thành một bước.
+
+Selection của object và node nằm trong `editor-gui` và có phạm vi theo document. Định danh
+vector item mang cả layer và item ID. `VectorPathNodeRef` bổ sung chỉ số lệnh path và slot
+anchor hoặc tay nắm Bézier. `editor-core` áp dụng `MoveVectorPathNodes` xuyên layer bằng một
+batch lịch sử. Các cập nhật liên tiếp cùng `gesture_id` giữ trạng thái trước lần kéo để Undo
+khôi phục cả path lẫn shape tham số nếu có chuyển đổi.
 
 ### 4.6 Compositor ngoài luồng & Tối ưu Ảnh Lớn (8K–16K+)
 

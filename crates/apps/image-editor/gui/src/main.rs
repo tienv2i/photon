@@ -90,12 +90,14 @@ use components::status_bar::render_status_bar;
 use components::tool_rail::render_tool_rail;
 use components::top_bar::render_top_bar;
 use components::vector_transform_overlay::{
-    VectorCanvasState, build_pen_vector_item, clear_vector_selection, resolve_shape_output,
-    set_selected_layer_objects, set_selected_objects, set_selected_vector_items,
+    VectorCanvasState, build_pen_vector_item, clear_path_node_selection, clear_vector_selection,
+    collect_path_anchor_refs, resolve_shape_output, set_selected_layer_objects,
+    set_selected_objects, set_selected_path_nodes, set_selected_vector_items,
 };
 use components::{
     AlignToolOptions, CanvasResizePreview, CanvasSizeModalState, ColorPickerTarget, CropToolState,
-    EditorMenuKind, EditorUiIntent, ImageSizeModalState, LayerContextTarget, MaskViewMode,
+    EditorMenuKind, EditorUiIntent, FillToolOptions, GradientDraftState, GradientToolOptions,
+    ImageSizeModalState, LayerContextTarget, LiquifyDragState, LiquifyToolOptions, MaskViewMode,
     ObjectCommitSelection, ObjectSelectOptions, PaintToolOptions, PasteOptionsState, PenDraftState,
     ResizeBackgroundChoice, SelectionToolOptions, ShapeToolOptions, TextToolOptions, TransformMode,
     TransformSession,
@@ -287,6 +289,11 @@ struct EditorEguiApp {
     selection_opts: SelectionToolOptions,
     paint_opts: PaintToolOptions,
     brush_canvas: BrushCanvasState,
+    fill_opts: FillToolOptions,
+    gradient_opts: GradientToolOptions,
+    gradient_draft: Option<GradientDraftState>,
+    liquify_opts: LiquifyToolOptions,
+    liquify_drag: Option<LiquifyDragState>,
     crop_tool: CropToolState,
     shape_opts: ShapeToolOptions,
     pen_draft: PenDraftState,
@@ -298,6 +305,7 @@ struct EditorEguiApp {
     last_filter_spec: Option<FilterSpec>,
     filter_preview_cache: FilterPreviewCache,
     transform_session: Option<TransformSession>,
+    last_transform_mode: TransformMode,
     last_transform: Option<(TransformSpec, EditorResample)>,
     vector_canvas: VectorCanvasState,
     opacity_digit_buf: Option<(u8, f64)>,
@@ -657,11 +665,16 @@ impl EditorEguiApp {
         for intent in intents {
             match intent {
                 EditorUiIntent::Command(cmd) => {
-                    // Dismiss Paste Options only when switching to a different tool (not Move)
-                    if let EditorCommand::SetActiveTool { tool } = &cmd
-                        && *tool != EditorTool::Move
-                    {
-                        self.paste_options = None;
+                    // Dismiss Paste Options, Transform, Liquify, & Gradient draft when switching tools
+                    if let EditorCommand::SetActiveTool { tool } = &cmd {
+                        self.transform_session = None;
+                        self.liquify_drag = None;
+                        if *tool != EditorTool::Gradient {
+                            self.gradient_draft = None;
+                        }
+                        if *tool != EditorTool::Move {
+                            self.paste_options = None;
+                        }
                     }
                     // Object selection is document-scoped and survives tool changes (Path Select
                     // needs the selected object). Clear it only when switching documents.
@@ -978,6 +991,15 @@ impl EditorEguiApp {
                 }
                 EditorUiIntent::DeselectObjects => {
                     clear_vector_selection(&mut self.vector_canvas);
+                }
+                EditorUiIntent::SelectAllPathNodes => {
+                    if let Some(doc) = state.active_document() {
+                        let nodes = collect_path_anchor_refs(doc, &self.doc_store);
+                        set_selected_path_nodes(&mut self.vector_canvas, doc.id, nodes);
+                    }
+                }
+                EditorUiIntent::DeselectPathNodes => {
+                    clear_path_node_selection(&mut self.vector_canvas);
                 }
                 EditorUiIntent::ObjectSelectionAfterCommit(kind) => {
                     self.pending_object_selection = Some(kind);
@@ -1343,6 +1365,12 @@ impl EditorEguiApp {
                             self.image_size_modal.picker_open = true;
                             self.image_size_modal.custom_rgb
                         }
+                        ColorPickerTarget::GradientStop(idx) => self
+                            .gradient_opts
+                            .stops
+                            .get(idx)
+                            .map(|s| s.color)
+                            .unwrap_or([state.fg_color[0], state.fg_color[1], state.fg_color[2]]),
                     };
                     self.color_picker_open = true;
                 }
@@ -1406,15 +1434,70 @@ impl EditorEguiApp {
                     }
                 }
                 EditorUiIntent::BeginFreeTransform { mode, target } => {
+                    self.last_transform_mode = mode;
+                    self.gradient_draft = None;
+                    self.liquify_drag = None;
                     if let Some(doc) = state.active_document() {
-                        let bounds_opt = if target == TransformTargetKind::SelectionOnly {
-                            doc.selection.map(|s| s.bounds_px)
-                        } else if let Some(sb) = doc.selection.map(|s| s.bounds_px) {
+                        // Preserve in-flight transform if switching modes on the same document & target
+                        if let Some(sess) = self.transform_session.as_mut()
+                            && sess.doc_id == doc.id
+                            && sess.target == target
+                        {
+                            sess.switch_mode(mode);
+                            self.prefs.focus_panel("tool_options");
+                            continue;
+                        }
+                        if target == TransformTargetKind::SelectionOnly {
+                            if let Some(bounds) = doc.selection.map(|s| s.bounds_px) {
+                                self.transform_session =
+                                    Some(TransformSession::new(doc.id, bounds, mode, target));
+                                self.prefs.focus_panel("tool_options");
+                            } else {
+                                self.status_is_error = true;
+                                self.status_notice =
+                                    Some("No active selection to transform".to_owned());
+                            }
+                            continue;
+                        }
+                        let active_layer = doc
+                            .active_layer_id
+                            .and_then(|aid| doc.layers.iter().find(|l| l.id == aid));
+                        if active_layer.is_some_and(|l| l.locked) {
+                            self.status_is_error = true;
+                            self.status_notice = Some("Cannot transform a locked layer".to_owned());
+                            continue;
+                        }
+                        let bounds_opt = if doc.active_edit_target == LayerEditTarget::Mask {
+                            active_layer
+                                .filter(|l| l.has_mask)
+                                .map(|_| [0, 0, doc.width as i32, doc.height as i32])
+                        } else if let Some(sb) = doc.selection.map(|s| s.bounds_px)
+                            && active_layer.is_some_and(|l| l.kind == LayerKind::Raster)
+                        {
                             Some(sb)
+                        } else if doc.selected_layer_ids.len() > 1 {
+                            let mut u: Option<[i32; 4]> = None;
+                            for lid in &doc.selected_layer_ids {
+                                if let Some(b) = doc
+                                    .layers
+                                    .iter()
+                                    .find(|l| l.id == *lid && !l.locked)
+                                    .and_then(|l| l.bounds_px)
+                                {
+                                    u = Some(match u {
+                                        None => b,
+                                        Some(a) => [
+                                            a[0].min(b[0]),
+                                            a[1].min(b[1]),
+                                            a[2].max(b[2]),
+                                            a[3].max(b[3]),
+                                        ],
+                                    });
+                                }
+                            }
+                            u
                         } else {
-                            doc.active_layer_id
-                                .and_then(|aid| doc.layers.iter().find(|l| l.id == aid))
-                                .and_then(|l| l.bounds_px)
+                            active_layer.and_then(|l| l.bounds_px)
                         };
                         if let Some(bounds) = bounds_opt {
                             self.transform_session =
@@ -1453,6 +1536,305 @@ impl EditorEguiApp {
                 }
                 EditorUiIntent::CancelTransformRequested => {
                     self.transform_session = None;
+                }
+                EditorUiIntent::CommitGradientRequested => {
+                    if let Some(draft) = self.gradient_draft.take() {
+                        let params = self.gradient_opts.to_params(
+                            draft.start,
+                            draft.end,
+                            state.fg_color,
+                            state.bg_color,
+                        );
+                        self.dispatch_cmd(EditorCommand::DrawGradient { params });
+                    }
+                }
+                EditorUiIntent::CancelGradientRequested => {
+                    self.gradient_draft = None;
+                }
+                EditorUiIntent::PathBooleanRequested(op) => {
+                    if let Some(doc) = state.active_document()
+                        && let Some(aid) = doc.active_layer_id
+                        && let Some(layer) = doc.layers.iter().find(|l| l.id == aid)
+                        && layer.kind == LayerKind::Vector
+                    {
+                        let mut ids: Vec<editor_protocol::VectorItemId> = self
+                            .vector_canvas
+                            .selected_objects
+                            .iter()
+                            .filter_map(|o| match o {
+                                editor_protocol::EditorObjectRef::VectorItem {
+                                    layer_id,
+                                    item_id,
+                                } if *layer_id == aid => Some(*item_id),
+                                _ => None,
+                            })
+                            .collect();
+                        if ids.len() < 2 && layer.vector_items.len() == 2 {
+                            ids = layer.vector_items.iter().map(|i| i.id).collect();
+                        }
+                        if ids.len() >= 2 {
+                            self.dispatch_cmd(EditorCommand::BooleanVectorPaths {
+                                layer_id: aid,
+                                item_ids: ids,
+                                boolean_op: op,
+                            });
+                            clear_vector_selection(&mut self.vector_canvas);
+                        } else {
+                            self.status_is_error = true;
+                            self.status_notice = Some(
+                                "Select 2 or more vector items on the active layer".to_owned(),
+                            );
+                        }
+                    }
+                }
+                EditorUiIntent::PathObjectToPathRequested => {
+                    if let Some(doc) = state.active_document()
+                        && let Some(aid) = doc.active_layer_id
+                        && let Some(layer) = doc.layers.iter().find(|l| l.id == aid)
+                        && layer.kind == LayerKind::Vector
+                    {
+                        let item_id = self
+                            .vector_canvas
+                            .selected_objects
+                            .iter()
+                            .rev()
+                            .find_map(|o| match o {
+                                editor_protocol::EditorObjectRef::VectorItem {
+                                    layer_id,
+                                    item_id,
+                                } if *layer_id == aid => Some(*item_id),
+                                _ => None,
+                            })
+                            .or_else(|| layer.vector_items.last().map(|i| i.id));
+                        if let Some(item_id) = item_id
+                            && let Ok(guard) = self.doc_store.read()
+                            && let Some(mut item) = guard
+                                .get(doc.id)
+                                .and_then(|d| d.layers.iter().find(|l| l.meta.id == aid))
+                                .and_then(|l| l.vector_data())
+                                .and_then(|v| v.items.iter().find(|it| it.id == item_id))
+                                .cloned()
+                        {
+                            drop(guard);
+                            let (commands, closed) =
+                                editor_core::vector::geometry_to_bezier_path(&item.geometry);
+                            item.geometry =
+                                editor_protocol::VectorGeometry::Path { commands, closed };
+                            self.dispatch_cmd(EditorCommand::UpdateVectorItem {
+                                layer_id: aid,
+                                item,
+                                gesture_id: None,
+                            });
+                        }
+                    }
+                }
+                EditorUiIntent::PathStrokeToPathRequested => {
+                    if let Some(doc) = state.active_document()
+                        && let Some(aid) = doc.active_layer_id
+                        && let Some(layer) = doc.layers.iter().find(|l| l.id == aid)
+                        && layer.kind == LayerKind::Vector
+                    {
+                        let item_id = self
+                            .vector_canvas
+                            .selected_objects
+                            .iter()
+                            .rev()
+                            .find_map(|o| match o {
+                                editor_protocol::EditorObjectRef::VectorItem {
+                                    layer_id,
+                                    item_id,
+                                } if *layer_id == aid => Some(*item_id),
+                                _ => None,
+                            })
+                            .or_else(|| layer.vector_items.last().map(|i| i.id));
+                        if let Some(item_id) = item_id {
+                            self.dispatch_cmd(EditorCommand::StrokeVectorItemToPath {
+                                layer_id: aid,
+                                item_id,
+                            });
+                        }
+                    }
+                }
+                EditorUiIntent::PathReverseRequested => {
+                    if let Some(doc) = state.active_document()
+                        && let Some(aid) = doc.active_layer_id
+                        && let Some(layer) = doc.layers.iter().find(|l| l.id == aid)
+                        && layer.kind == LayerKind::Vector
+                    {
+                        let item_id = self
+                            .vector_canvas
+                            .selected_objects
+                            .iter()
+                            .rev()
+                            .find_map(|o| match o {
+                                editor_protocol::EditorObjectRef::VectorItem {
+                                    layer_id,
+                                    item_id,
+                                } if *layer_id == aid => Some(*item_id),
+                                _ => None,
+                            })
+                            .or_else(|| layer.vector_items.last().map(|i| i.id));
+                        if let Some(item_id) = item_id {
+                            self.dispatch_cmd(EditorCommand::ReverseVectorPath {
+                                layer_id: aid,
+                                item_id,
+                            });
+                        }
+                    }
+                }
+                EditorUiIntent::PathSimplifyRequested => {
+                    if let Some(doc) = state.active_document()
+                        && let Some(aid) = doc.active_layer_id
+                        && let Some(layer) = doc.layers.iter().find(|l| l.id == aid)
+                        && layer.kind == LayerKind::Vector
+                    {
+                        let item_id = self
+                            .vector_canvas
+                            .selected_objects
+                            .iter()
+                            .rev()
+                            .find_map(|o| match o {
+                                editor_protocol::EditorObjectRef::VectorItem {
+                                    layer_id,
+                                    item_id,
+                                } if *layer_id == aid => Some(*item_id),
+                                _ => None,
+                            })
+                            .or_else(|| layer.vector_items.last().map(|i| i.id));
+                        if let Some(item_id) = item_id {
+                            self.dispatch_cmd(EditorCommand::SimplifyVectorPath {
+                                layer_id: aid,
+                                item_id,
+                                tolerance_px: 1.5,
+                            });
+                        }
+                    }
+                }
+                EditorUiIntent::PathBlendRequested(steps) => {
+                    if let Some(doc) = state.active_document()
+                        && let Some(aid) = doc.active_layer_id
+                        && let Some(layer) = doc.layers.iter().find(|l| l.id == aid)
+                        && layer.kind == LayerKind::Vector
+                    {
+                        let mut ids: Vec<editor_protocol::VectorItemId> = self
+                            .vector_canvas
+                            .selected_objects
+                            .iter()
+                            .filter_map(|o| match o {
+                                editor_protocol::EditorObjectRef::VectorItem {
+                                    layer_id,
+                                    item_id,
+                                } if *layer_id == aid => Some(*item_id),
+                                _ => None,
+                            })
+                            .collect();
+                        if ids.len() < 2 && layer.vector_items.len() == 2 {
+                            ids = layer.vector_items.iter().map(|i| i.id).collect();
+                        }
+                        if ids.len() >= 2 {
+                            self.dispatch_cmd(EditorCommand::BlendVectorItems {
+                                layer_id: aid,
+                                item_a: ids[0],
+                                item_b: ids[1],
+                                steps,
+                            });
+                        } else {
+                            self.status_is_error = true;
+                            self.status_notice = Some(
+                                "Select 2 vector items on the active layer to blend".to_owned(),
+                            );
+                        }
+                    }
+                }
+                EditorUiIntent::PathToSelectionRequested => {
+                    if let Some(doc) = state.active_document()
+                        && let Some(aid) = doc.active_layer_id
+                        && let Some(layer) = doc.layers.iter().find(|l| l.id == aid)
+                        && layer.kind == LayerKind::Vector
+                    {
+                        let item_id = self
+                            .vector_canvas
+                            .selected_objects
+                            .iter()
+                            .rev()
+                            .find_map(|o| match o {
+                                editor_protocol::EditorObjectRef::VectorItem {
+                                    layer_id,
+                                    item_id,
+                                } if *layer_id == aid => Some(*item_id),
+                                _ => None,
+                            })
+                            .or_else(|| layer.vector_items.last().map(|i| i.id));
+                        if let Some(item_id) = item_id
+                            && let Ok(guard) = self.doc_store.read()
+                            && let Some(item) = guard
+                                .get(doc.id)
+                                .and_then(|d| d.layers.iter().find(|l| l.meta.id == aid))
+                                .and_then(|l| l.vector_data())
+                                .and_then(|v| v.items.iter().find(|it| it.id == item_id))
+                                .cloned()
+                        {
+                            drop(guard);
+                            let (commands, closed) =
+                                editor_core::vector::geometry_to_bezier_path(&item.geometry);
+                            self.dispatch_cmd(EditorCommand::ConvertPathToSelection {
+                                commands,
+                                closed,
+                                mode: SelectionMode::Replace,
+                                feather_px: 0.0,
+                                anti_alias: true,
+                            });
+                        }
+                    }
+                }
+                EditorUiIntent::PathStrokeWithBrushRequested => {
+                    if let Some(doc) = state.active_document()
+                        && let Some(aid) = doc.active_layer_id
+                        && let Some(layer) = doc.layers.iter().find(|l| l.id == aid)
+                        && layer.kind == LayerKind::Vector
+                    {
+                        let item_id = self
+                            .vector_canvas
+                            .selected_objects
+                            .iter()
+                            .rev()
+                            .find_map(|o| match o {
+                                editor_protocol::EditorObjectRef::VectorItem {
+                                    layer_id,
+                                    item_id,
+                                } if *layer_id == aid => Some(*item_id),
+                                _ => None,
+                            })
+                            .or_else(|| layer.vector_items.last().map(|i| i.id));
+                        if let Some(item_id) = item_id
+                            && let Ok(guard) = self.doc_store.read()
+                            && let Some(item) = guard
+                                .get(doc.id)
+                                .and_then(|d| d.layers.iter().find(|l| l.meta.id == aid))
+                                .and_then(|l| l.vector_data())
+                                .and_then(|v| v.items.iter().find(|it| it.id == item_id))
+                                .cloned()
+                        {
+                            drop(guard);
+                            let (cmds, closed) =
+                                editor_core::vector::geometry_to_bezier_path(&item.geometry);
+                            let b = &self.paint_opts.brush;
+                            let params = editor_protocol::BrushStrokeParams {
+                                kind: editor_protocol::BrushKind::Brush,
+                                size_px: b.size_px,
+                                hardness: b.hardness,
+                                opacity: b.opacity,
+                                flow: b.flow,
+                                spacing: b.spacing,
+                                rgba: state.fg_color,
+                            };
+                            self.dispatch_cmd(EditorCommand::StrokePathWithBrush {
+                                commands: cmds,
+                                closed,
+                                params,
+                            });
+                        }
+                    }
                 }
                 EditorUiIntent::PenCommitRequested => {
                     if self.pen_draft.anchors.len() >= 2 {
@@ -1939,6 +2321,7 @@ impl EditorEguiApp {
                     }));
                 }
             } else if no_mods
+                && state.active_tool != EditorTool::PathSelect
                 && self.selection_drag.is_none()
                 && (i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace))
             {
@@ -1975,6 +2358,19 @@ impl EditorEguiApp {
                     }
                     self.brush_canvas.hud_preview_until = Some(i.time + 0.6);
                 }
+            } else if !ctrl
+                && !alt
+                && !shift
+                && state.active_tool == EditorTool::Liquify
+                && (i.key_pressed(Key::OpenBracket) || i.key_pressed(Key::CloseBracket))
+            {
+                let step = if i.key_pressed(Key::CloseBracket) {
+                    6.0
+                } else {
+                    -6.0
+                };
+                self.liquify_opts.radius_px =
+                    (self.liquify_opts.radius_px + step).clamp(4.0, 400.0);
             } else if !ctrl
                 && !alt
                 && matches!(state.active_tool, EditorTool::Brush | EditorTool::Eraser)
@@ -2094,6 +2490,19 @@ impl EditorEguiApp {
                 intents.push(EditorUiIntent::Command(EditorCommand::SetActiveTool {
                     tool: EditorTool::Eraser,
                 }));
+            } else if no_mods && !wants_kb && i.key_pressed(Key::G) {
+                let target_tool = self
+                    .last_tool_per_group
+                    .get("grp-fill")
+                    .copied()
+                    .unwrap_or(EditorTool::PaintBucket);
+                intents.push(EditorUiIntent::Command(EditorCommand::SetActiveTool {
+                    tool: target_tool,
+                }));
+            } else if !ctrl && shift && !alt && !wants_kb && i.key_pressed(Key::X) {
+                intents.push(EditorUiIntent::Command(EditorCommand::SetActiveTool {
+                    tool: EditorTool::Liquify,
+                }));
             } else if no_mods && i.key_pressed(Key::I) {
                 intents.push(EditorUiIntent::Command(EditorCommand::SetActiveTool {
                     tool: EditorTool::Eyedropper,
@@ -2152,6 +2561,10 @@ impl EditorEguiApp {
             } else if no_mods && i.key_pressed(Key::U) {
                 intents.push(EditorUiIntent::Command(EditorCommand::SetActiveTool {
                     tool: EditorTool::Shape,
+                }));
+            } else if shift && !ctrl && !alt && i.key_pressed(Key::P) {
+                intents.push(EditorUiIntent::Command(EditorCommand::SetActiveTool {
+                    tool: EditorTool::PathSelect,
                 }));
             } else if no_mods && i.key_pressed(Key::P) {
                 let tool = self
@@ -4074,6 +4487,8 @@ impl eframe::App for EditorEguiApp {
                     &state,
                     &mut self.prefs.tool_rail_two_columns,
                     &mut self.shape_opts,
+                    self.transform_session.as_ref().map(|s| s.mode),
+                    &mut self.last_transform_mode,
                     &mut self.last_tool_per_group,
                     &mut self.open_flyout_group,
                     &mut self.flyout_anchor,
@@ -4103,6 +4518,10 @@ impl eframe::App for EditorEguiApp {
                 &mut self.paste_options,
                 &mut self.selection_opts,
                 &mut self.paint_opts,
+                &mut self.fill_opts,
+                &mut self.gradient_opts,
+                &self.gradient_draft,
+                &mut self.liquify_opts,
                 &mut self.crop_tool,
                 &mut self.shape_opts,
                 &self.pen_draft,
@@ -4218,6 +4637,11 @@ impl eframe::App for EditorEguiApp {
                     self.selection_opts,
                     &mut self.paint_opts,
                     &mut self.brush_canvas,
+                    &self.fill_opts,
+                    &self.gradient_opts,
+                    &mut self.gradient_draft,
+                    self.liquify_opts,
+                    &mut self.liquify_drag,
                     &mut self.crop_tool,
                     &self.shape_opts,
                     &mut self.pen_draft,
@@ -5602,6 +6026,13 @@ impl eframe::App for EditorEguiApp {
                     ColorPickerTarget::ImageSizePadBackground => {
                         self.image_size_modal.custom_rgb = [r, g, b];
                         self.image_size_modal.pad_choice = ResizeBackgroundChoice::Custom;
+                    }
+                    ColorPickerTarget::GradientStop(idx) => {
+                        self.gradient_opts
+                            .ensure_custom_stops(state.fg_color, state.bg_color);
+                        if let Some(stop) = self.gradient_opts.stops.get_mut(idx) {
+                            stop.color = [r, g, b];
+                        }
                     }
                 }
             }
@@ -7101,6 +7532,11 @@ fn main() -> ExitCode {
                 selection_opts: SelectionToolOptions::default(),
                 paint_opts: PaintToolOptions::default(),
                 brush_canvas: BrushCanvasState::default(),
+                fill_opts: FillToolOptions::default(),
+                gradient_opts: GradientToolOptions::default(),
+                gradient_draft: None,
+                liquify_opts: LiquifyToolOptions::default(),
+                liquify_drag: None,
                 crop_tool: CropToolState::default(),
                 shape_opts: ShapeToolOptions::default(),
                 pen_draft: PenDraftState::default(),
@@ -7112,6 +7548,7 @@ fn main() -> ExitCode {
                 last_filter_spec: None,
                 filter_preview_cache: FilterPreviewCache::default(),
                 transform_session: None,
+                last_transform_mode: TransformMode::Free,
                 last_transform: None,
                 vector_canvas: VectorCanvasState::default(),
                 opacity_digit_buf: None,

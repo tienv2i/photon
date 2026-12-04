@@ -7,13 +7,14 @@
 use comp_egui_viewport::ViewportTransform;
 use editor_core::{
     SharedDocumentStore, flatten_path_commands, geometry_to_subpaths,
-    vector::geometry_to_bezier_path, vector_item_bounds,
+    vector::{closing_anchor_alias, geometry_path_commands, geometry_to_bezier_path},
+    vector_item_bounds,
 };
 use editor_protocol::{
     AlignAxis, AlignKind, DocumentId, DocumentSummary, EditorCommand, EditorObjectRef, EditorState,
     EditorTool, IDENTITY_AFFINE_2D, LayerEditTarget, LayerId, LayerKind, ObjectAlignReference,
     ObjectTransformTarget, VectorFillRule, VectorGeometry, VectorItem, VectorItemId,
-    VectorPathCommand, VectorStrokeStyle,
+    VectorPathCommand, VectorPathNodeRef, VectorPathNodeTarget, VectorStrokeStyle,
 };
 use egui::{
     Color32, CornerRadius, CursorIcon, Key, Mesh, Pos2, Rect, Stroke, TextureHandle, Ui, Vec2,
@@ -46,9 +47,6 @@ pub enum PathDragKind {
     PolygonRadiusRotate,
     /// Dragging endpoint 0 `(x1, y1)` or endpoint 1 `(x2, y2)` of a `Line`.
     LineEndpoint { end_idx: u8 },
-    /// Dragging a specific point inside `VectorGeometry::Path { commands, .. }`.
-    /// `slot`: 0 = endpoint `(x, y)`, 1 = `cx1, cy1`, 2 = `cx2, cy2`.
-    PathControlPoint { cmd_idx: usize, slot: u8 },
 }
 
 /// Base state for one object participating in a cross-layer drag.
@@ -64,6 +62,23 @@ pub enum ObjectDragBase {
         item_id: VectorItemId,
         transform: [f64; 6],
     },
+}
+
+/// One node captured at the start of a Path Select drag. Local coordinates are expressed in
+/// the owning item's geometry space so multi-node drags can span transformed items/layers.
+#[derive(Debug, Clone)]
+pub struct PathNodeDragBase {
+    pub node: VectorPathNodeRef,
+    pub local: [f32; 2],
+    pub transform: [f64; 6],
+}
+
+/// Multi-node drag shared by a single anchor or a whole node selection.
+#[derive(Debug, Clone)]
+pub struct PathNodeDragState {
+    pub bases: Vec<PathNodeDragBase>,
+    pub start_px: [f32; 2],
+    pub gesture_id: String,
 }
 
 /// Drag state for multi-object selection (move / group bbox resize).
@@ -85,6 +100,7 @@ pub enum VectorDragKind {
 #[derive(Debug, Clone)]
 pub struct PathSelectDragState {
     pub layer_id: LayerId,
+    layer_offset: [f32; 2],
     pub base_item: VectorItem,
     pub kind: PathDragKind,
     pub start_px: [f32; 2],
@@ -101,6 +117,10 @@ pub struct VectorCanvasState {
     pub selection_doc: Option<DocumentId>,
     /// Last active layer for the primary selection; used by Path Select.
     pub selection_layer: Option<LayerId>,
+    /// Bézier nodes selected as individual elements (cross-layer, independent of the active layer).
+    pub selected_nodes: Vec<VectorPathNodeRef>,
+    pub node_drag: Option<PathNodeDragState>,
+    pub node_marquee_rect: Option<(Pos2, Rect)>,
     pub object_drag: Option<VectorDragState>,
     pub marquee_rect: Option<Rect>,
     /// Tool Options selection mode; pointer modifiers can override it.
@@ -150,6 +170,67 @@ pub fn set_selected_layer_objects(
             .map(|layer_id| EditorObjectRef::Layer { layer_id })
             .collect(),
     );
+}
+
+pub fn set_selected_path_nodes(
+    canvas: &mut VectorCanvasState,
+    doc_id: DocumentId,
+    nodes: Vec<VectorPathNodeRef>,
+) {
+    canvas.selection_doc = Some(doc_id);
+    let mut unique = Vec::new();
+    for node in nodes {
+        if !unique.contains(&node) {
+            unique.push(node);
+        }
+    }
+    canvas.selected_nodes = unique;
+}
+
+pub fn select_path_node(
+    canvas: &mut VectorCanvasState,
+    doc_id: DocumentId,
+    node: VectorPathNodeRef,
+    additive: bool,
+    subtractive: bool,
+) {
+    if !additive && !subtractive && canvas.selected_nodes.contains(&node) {
+        return;
+    }
+    let mut nodes = if additive || subtractive {
+        canvas.selected_nodes.clone()
+    } else {
+        Vec::new()
+    };
+    if subtractive {
+        nodes.retain(|n| *n != node);
+    } else if let Some(pos) = nodes.iter().position(|n| *n == node) {
+        if additive {
+            nodes.remove(pos);
+        }
+    } else {
+        nodes.push(node);
+    }
+    set_selected_path_nodes(canvas, doc_id, nodes);
+}
+
+pub fn clear_path_node_selection(canvas: &mut VectorCanvasState) {
+    canvas.selected_nodes.clear();
+    canvas.node_drag = None;
+    canvas.node_marquee_rect = None;
+}
+
+pub fn selected_nodes_for_item(
+    canvas: &VectorCanvasState,
+    layer_id: LayerId,
+    item_id: VectorItemId,
+) -> Vec<VectorPathNodeRef> {
+    canvas
+        .selected_nodes
+        .iter()
+        .copied()
+        .filter(|n| n.layer_id == layer_id && n.item_id == item_id)
+        .collect()
 }
 
 pub fn selected_vector_refs(canvas: &VectorCanvasState) -> Vec<(LayerId, VectorItemId)> {
@@ -280,8 +361,12 @@ fn hit_canvas_object(
     doc: &DocumentSummary,
     doc_store: &SharedDocumentStore,
     doc_p: [f32; 2],
+    vector_only: bool,
 ) -> Option<CanvasObject> {
     for object in collect_canvas_objects(doc, doc_store) {
+        if vector_only && object.item.is_none() {
+            continue;
+        }
         let [x0, y0, x1, y1] = object.bounds;
         let inside_bounds = doc_p[0] >= x0 - 6.0
             && doc_p[0] <= x1 + 6.0
@@ -388,24 +473,6 @@ fn push_activate_layer_intent(intents: &mut Vec<EditorUiIntent>, layer_id: Layer
     }));
 }
 
-fn primary_selected_item<'a>(
-    items: &'a [VectorItem],
-    canvas: &VectorCanvasState,
-    layer_id: LayerId,
-) -> Option<&'a VectorItem> {
-    canvas
-        .selected_objects
-        .iter()
-        .rev()
-        .find_map(|object| match object {
-            EditorObjectRef::VectorItem {
-                layer_id: lid,
-                item_id,
-            } if *lid == layer_id => items.iter().find(|it| it.id == *item_id),
-            _ => None,
-        })
-}
-
 pub fn primary_selected_object(canvas: &VectorCanvasState) -> Option<EditorObjectRef> {
     canvas.selected_objects.last().copied()
 }
@@ -440,6 +507,8 @@ pub fn clear_vector_selection(canvas: &mut VectorCanvasState) {
     canvas.selected_objects.clear();
     canvas.marquee_rect = None;
     canvas.object_drag = None;
+    canvas.path_drag = None;
+    clear_path_node_selection(canvas);
 }
 
 #[inline]
@@ -705,7 +774,7 @@ fn hit_test_transform_handle(
     tf: &ViewportTransform,
     sess: &TransformSession,
     pointer: Pos2,
-) -> TransformHandle {
+) -> Option<TransformHandle> {
     let quad = sess.current_quad();
     let sc: [Pos2; 4] = [
         doc_to_screen(tf, quad[0][0] as f32, quad[0][1] as f32),
@@ -714,39 +783,50 @@ fn hit_test_transform_handle(
         doc_to_screen(tf, quad[3][0] as f32, quad[3][1] as f32),
     ];
 
-    // Pivot hit
-    let pivot_doc = [
-        sess.pivot[0] + sess.translate[0],
-        sess.pivot[1] + sess.translate[1],
-    ];
-    let pivot_sc = doc_to_screen(tf, pivot_doc[0] as f32, pivot_doc[1] as f32);
-    if pointer.distance(pivot_sc) <= 9.0 {
-        return TransformHandle::Pivot;
-    }
-
-    // Corner handles
-    for (i, &c) in sc.iter().enumerate() {
-        if pointer.distance(c) <= 10.0 {
-            return TransformHandle::Corner(i);
+    // Pivot hit (affine modes)
+    if !sess.use_homography {
+        let pivot_doc = [
+            sess.pivot[0] + sess.translate[0],
+            sess.pivot[1] + sess.translate[1],
+        ];
+        let pivot_sc = doc_to_screen(tf, pivot_doc[0] as f32, pivot_doc[1] as f32);
+        if pointer.distance(pivot_sc) <= 9.0 {
+            return Some(TransformHandle::Pivot);
         }
     }
 
-    // Edge midpoint handles
-    for e in 0..4 {
-        let mid = Pos2::new(
-            (sc[e].x + sc[(e + 1) % 4].x) * 0.5,
-            (sc[e].y + sc[(e + 1) % 4].y) * 0.5,
-        );
-        if pointer.distance(mid) <= 9.0 {
-            return TransformHandle::Edge(e);
+    // Corner handles (all modes except Rotate & Skew)
+    if !matches!(sess.mode, TransformMode::Rotate | TransformMode::Skew) {
+        for (i, &c) in sc.iter().enumerate() {
+            if pointer.distance(c) <= 10.0 {
+                return Some(TransformHandle::Corner(i));
+            }
+        }
+    }
+
+    // Edge midpoint handles (Free, Scale, Skew, Distort)
+    if !matches!(
+        sess.mode,
+        TransformMode::Rotate | TransformMode::Perspective
+    ) {
+        for e in 0..4 {
+            let mid = Pos2::new(
+                (sc[e].x + sc[(e + 1) % 4].x) * 0.5,
+                (sc[e].y + sc[(e + 1) % 4].y) * 0.5,
+            );
+            if pointer.distance(mid) <= 9.0 {
+                return Some(TransformHandle::Edge(e));
+            }
         }
     }
 
     let doc_p = screen_to_doc(tf, pointer);
     if point_in_quad([f64::from(doc_p[0]), f64::from(doc_p[1])], quad) {
-        TransformHandle::Move
+        Some(TransformHandle::Move)
+    } else if matches!(sess.mode, TransformMode::Free | TransformMode::Rotate) {
+        Some(TransformHandle::Rotate)
     } else {
-        TransformHandle::Rotate
+        None
     }
 }
 
@@ -809,21 +889,22 @@ pub fn handle_vector_and_transform_input(
         {
             let h = sess
                 .active_handle
-                .unwrap_or_else(|| hit_test_transform_handle(tf, sess, pos));
+                .or_else(|| hit_test_transform_handle(tf, sess, pos));
             let cursor = match h {
-                TransformHandle::Move | TransformHandle::Pivot => CursorIcon::Move,
-                TransformHandle::Rotate => CursorIcon::Alias,
-                TransformHandle::Corner(0 | 2) => CursorIcon::ResizeNwSe,
-                TransformHandle::Corner(1 | 3) => CursorIcon::ResizeNeSw,
-                TransformHandle::Edge(0 | 2) => CursorIcon::ResizeVertical,
-                TransformHandle::Edge(1 | 3) => CursorIcon::ResizeHorizontal,
+                Some(TransformHandle::Move | TransformHandle::Pivot) => CursorIcon::Move,
+                Some(TransformHandle::Rotate) => CursorIcon::Alias,
+                Some(TransformHandle::Corner(0 | 2)) => CursorIcon::ResizeNwSe,
+                Some(TransformHandle::Corner(1 | 3)) => CursorIcon::ResizeNeSw,
+                Some(TransformHandle::Edge(0 | 2)) => CursorIcon::ResizeVertical,
+                Some(TransformHandle::Edge(1 | 3)) => CursorIcon::ResizeHorizontal,
                 _ => CursorIcon::Default,
             };
             ui.ctx().set_cursor_icon(cursor);
 
             if primary_pressed && resp.hovered() {
                 let doc_p = screen_to_doc(tf, pos);
-                sess.active_handle = Some(hit_test_transform_handle(tf, sess, pos));
+                sess.active_handle = hit_test_transform_handle(tf, sess, pos);
+                sess.perspective_axis = None;
                 sess.drag_start_px = [f64::from(doc_p[0]), f64::from(doc_p[1])];
                 sess.drag_start_translate = sess.translate;
                 sess.drag_start_scale = sess.scale;
@@ -831,6 +912,7 @@ pub fn handle_vector_and_transform_input(
                 sess.drag_start_skew_deg = sess.skew_deg;
                 sess.drag_start_quad = sess.current_quad();
                 sess.drag_start_pivot = sess.pivot;
+                sess.drag_start_affine = sess.compute_affine_matrix();
             }
         }
 
@@ -842,12 +924,24 @@ pub fn handle_vector_and_transform_input(
             let cur = [f64::from(doc_p[0]), f64::from(doc_p[1])];
             let dx = cur[0] - sess.drag_start_px[0];
             let dy = cur[1] - sess.drag_start_px[1];
-            let src_w = (sess.src_rect[2] - sess.src_rect[0]).max(1.0);
-            let src_h = (sess.src_rect[3] - sess.src_rect[1]).max(1.0);
+            let [sx0, sy0, sx1, sy1] = sess.src_rect;
+            let src_w = (sx1 - sx0).max(1.0);
+            let src_h = (sy1 - sy0).max(1.0);
+            let rad = sess.drag_start_angle_deg.to_radians();
+            let (cos_a, sin_a) = (rad.cos(), rad.sin());
+            // Delta projected into the box's unrotated local axes
+            let ldx = cos_a * dx + sin_a * dy;
+            let ldy = -sin_a * dx + cos_a * dy;
 
             match handle {
                 TransformHandle::Pivot => {
-                    sess.pivot = [sess.drag_start_pivot[0] + dx, sess.drag_start_pivot[1] + dy];
+                    let world_pivot = [
+                        sess.drag_start_pivot[0] + sess.drag_start_translate[0] + dx,
+                        sess.drag_start_pivot[1] + sess.drag_start_translate[1] + dy,
+                    ];
+                    sess.pivot = sess.drag_start_pivot;
+                    sess.translate = sess.drag_start_translate;
+                    sess.set_world_pivot_preserving_quad(world_pivot);
                 }
                 TransformHandle::Move => {
                     if sess.use_homography {
@@ -866,17 +960,40 @@ pub fn handle_vector_and_transform_input(
                     }
                 }
                 TransformHandle::Rotate => {
-                    let cx = sess.pivot[0] + sess.translate[0];
-                    let cy = sess.pivot[1] + sess.translate[1];
-                    let a0 = (sess.drag_start_px[1] - cy).atan2(sess.drag_start_px[0] - cx);
-                    let a1 = (cur[1] - cy).atan2(cur[0] - cx);
-                    let mut deg = sess.drag_start_angle_deg + (a1 - a0).to_degrees();
-                    if shift_down {
-                        deg = (deg / 15.0).round() * 15.0;
+                    if sess.use_homography {
+                        // Rotate the 4 homography corners around their centroid without wiping homography
+                        let cx = sess.drag_start_quad.iter().map(|p| p[0]).sum::<f64>() * 0.25;
+                        let cy = sess.drag_start_quad.iter().map(|p| p[1]).sum::<f64>() * 0.25;
+                        let a0 = (sess.drag_start_px[1] - cy).atan2(sess.drag_start_px[0] - cx);
+                        let a1 = (cur[1] - cy).atan2(cur[0] - cx);
+                        let mut delta_deg = (a1 - a0).to_degrees();
+                        if shift_down {
+                            delta_deg = (delta_deg / 15.0).round() * 15.0;
+                        }
+                        let drad = delta_deg.to_radians();
+                        let (rc, rs) = (drad.cos(), drad.sin());
+                        let mut q = sess.drag_start_quad;
+                        for p in &mut q {
+                            let rx = p[0] - cx;
+                            let ry = p[1] - cy;
+                            p[0] = cx + rc * rx - rs * ry;
+                            p[1] = cy + rs * rx + rc * ry;
+                        }
+                        if editor_core::is_convex_quad(q) {
+                            sess.dst_quad = q;
+                        }
+                    } else {
+                        let cx = sess.pivot[0] + sess.translate[0];
+                        let cy = sess.pivot[1] + sess.translate[1];
+                        let a0 = (sess.drag_start_px[1] - cy).atan2(sess.drag_start_px[0] - cx);
+                        let a1 = (cur[1] - cy).atan2(cur[0] - cx);
+                        let mut deg = sess.drag_start_angle_deg + (a1 - a0).to_degrees();
+                        if shift_down {
+                            deg = (deg / 15.0).round() * 15.0;
+                        }
+                        sess.angle_deg = deg;
+                        sess.sync_quad_from_affine();
                     }
-                    sess.angle_deg = deg;
-                    sess.use_homography = false;
-                    sess.sync_quad_from_affine();
                 }
                 TransformHandle::Corner(ci) => {
                     let perspective = sess.mode == TransformMode::Perspective
@@ -886,29 +1003,33 @@ pub fn handle_vector_and_transform_input(
                     if perspective || distort {
                         sess.use_homography = true;
                         let mut q = sess.drag_start_quad;
-                        q[ci] = [q[ci][0] + dx, q[ci][1] + dy];
                         if perspective {
-                            // Mirror opposite horizontal/vertical partner on dominant drag axis
-                            let partner = if dx.abs() >= dy.abs() {
-                                match ci {
+                            // Lock perspective axis once pointer moves >= 3 px so partner never jumps
+                            if sess.perspective_axis.is_none() && dx.abs().max(dy.abs()) >= 3.0 {
+                                sess.perspective_axis = Some(dx.abs() >= dy.abs());
+                            }
+                            let horiz = sess.perspective_axis.unwrap_or(dx.abs() >= dy.abs());
+                            if horiz {
+                                let partner = match ci {
                                     0 => 1,
                                     1 => 0,
                                     2 => 3,
                                     _ => 2,
-                                }
+                                };
+                                q[ci][0] += dx;
+                                q[partner][0] -= dx;
                             } else {
-                                match ci {
+                                let partner = match ci {
                                     0 => 3,
                                     3 => 0,
                                     1 => 2,
                                     _ => 1,
-                                }
-                            };
-                            if dx.abs() >= dy.abs() {
-                                q[partner][0] -= dx;
-                            } else {
+                                };
+                                q[ci][1] += dy;
                                 q[partner][1] -= dy;
                             }
+                        } else {
+                            q[ci] = [q[ci][0] + dx, q[ci][1] + dy];
                         }
                         if editor_core::is_convex_quad(q) {
                             sess.dst_quad = q;
@@ -918,58 +1039,111 @@ pub fn handle_vector_and_transform_input(
                         let sign_y = if ci == 2 || ci == 3 { 1.0 } else { -1.0 };
                         let factor = if alt_down { 2.0 } else { 1.0 };
                         let mut sx =
-                            (sess.drag_start_scale[0] + (sign_x * dx * factor) / src_w).max(0.02);
+                            (sess.drag_start_scale[0] + (sign_x * ldx * factor) / src_w).max(0.02);
                         let mut sy =
-                            (sess.drag_start_scale[1] + (sign_y * dy * factor) / src_h).max(0.02);
-                        if shift_down {
-                            let avg = ((sx / sess.drag_start_scale[0])
-                                + (sy / sess.drag_start_scale[1]))
-                                * 0.5;
-                            sx = (sess.drag_start_scale[0] * avg).max(0.02);
-                            sy = (sess.drag_start_scale[1] * avg).max(0.02);
+                            (sess.drag_start_scale[1] + (sign_y * ldy * factor) / src_h).max(0.02);
+                        if shift_down || sess.lock_aspect {
+                            let rx = sx / sess.drag_start_scale[0].max(1e-4);
+                            let ry = sy / sess.drag_start_scale[1].max(1e-4);
+                            let ratio = if (rx - 1.0).abs() >= (ry - 1.0).abs() {
+                                rx
+                            } else {
+                                ry
+                            };
+                            sx = (sess.drag_start_scale[0] * ratio).max(0.02);
+                            sy = (sess.drag_start_scale[1] * ratio).max(0.02);
                         }
                         sess.scale = [sx, sy];
+                        sess.translate = sess.drag_start_translate;
+                        if !alt_down {
+                            // Keep opposite corner pinned at its pre-drag world position
+                            let opp_src = match ci {
+                                0 => [sx1, sy1],
+                                1 => [sx0, sy1],
+                                2 => [sx0, sy0],
+                                _ => [sx1, sy0],
+                            };
+                            let before =
+                                editor_core::apply_affine_point(sess.drag_start_affine, opp_src);
+                            let after = editor_core::apply_affine_point(
+                                sess.compute_affine_matrix(),
+                                opp_src,
+                            );
+                            sess.translate[0] += before[0] - after[0];
+                            sess.translate[1] += before[1] - after[1];
+                        }
                         sess.sync_quad_from_affine();
                     }
                 }
                 TransformHandle::Edge(ei) => {
-                    let skew = sess.mode == TransformMode::Skew || (ctrl_down && shift_down);
-                    if skew {
+                    if sess.mode == TransformMode::Distort || sess.use_homography {
+                        sess.use_homography = true;
+                        let mut q = sess.drag_start_quad;
+                        let i0 = ei;
+                        let i1 = (ei + 1) % 4;
+                        q[i0] = [q[i0][0] + dx, q[i0][1] + dy];
+                        q[i1] = [q[i1][0] + dx, q[i1][1] + dy];
+                        if editor_core::is_convex_quad(q) {
+                            sess.dst_quad = q;
+                        }
+                    } else if sess.mode == TransformMode::Skew || (ctrl_down && shift_down) {
                         sess.use_homography = false;
                         match ei {
                             0 | 2 => {
                                 let sign = if ei == 0 { -1.0 } else { 1.0 };
+                                let eff_h = (src_h * sess.drag_start_scale[1]).max(1.0);
                                 sess.skew_deg[0] = (sess.drag_start_skew_deg[0]
-                                    + (sign * dx / src_h).atan().to_degrees())
+                                    + (sign * ldx / eff_h).atan().to_degrees())
                                 .clamp(-75.0, 75.0);
                             }
                             _ => {
                                 let sign = if ei == 3 { -1.0 } else { 1.0 };
+                                let eff_w = (src_w * sess.drag_start_scale[0]).max(1.0);
                                 sess.skew_deg[1] = (sess.drag_start_skew_deg[1]
-                                    + (sign * dy / src_w).atan().to_degrees())
+                                    + (sign * ldy / eff_w).atan().to_degrees())
                                 .clamp(-75.0, 75.0);
                             }
                         }
                         sess.sync_quad_from_affine();
                     } else {
                         let factor = if alt_down { 2.0 } else { 1.0 };
+                        sess.scale = sess.drag_start_scale;
+                        sess.translate = sess.drag_start_translate;
                         match ei {
                             0 => {
                                 sess.scale[1] =
-                                    (sess.drag_start_scale[1] - (dy * factor) / src_h).max(0.02);
+                                    (sess.drag_start_scale[1] - (ldy * factor) / src_h).max(0.02);
                             }
                             2 => {
                                 sess.scale[1] =
-                                    (sess.drag_start_scale[1] + (dy * factor) / src_h).max(0.02);
+                                    (sess.drag_start_scale[1] + (ldy * factor) / src_h).max(0.02);
                             }
                             3 => {
                                 sess.scale[0] =
-                                    (sess.drag_start_scale[0] - (dx * factor) / src_w).max(0.02);
+                                    (sess.drag_start_scale[0] - (ldx * factor) / src_w).max(0.02);
                             }
                             _ => {
                                 sess.scale[0] =
-                                    (sess.drag_start_scale[0] + (dx * factor) / src_w).max(0.02);
+                                    (sess.drag_start_scale[0] + (ldx * factor) / src_w).max(0.02);
                             }
+                        }
+                        if !alt_down {
+                            let mx = (sx0 + sx1) * 0.5;
+                            let my = (sy0 + sy1) * 0.5;
+                            let opp_src = match ei {
+                                0 => [mx, sy1],
+                                1 => [sx0, my],
+                                2 => [mx, sy0],
+                                _ => [sx1, my],
+                            };
+                            let before =
+                                editor_core::apply_affine_point(sess.drag_start_affine, opp_src);
+                            let after = editor_core::apply_affine_point(
+                                sess.compute_affine_matrix(),
+                                opp_src,
+                            );
+                            sess.translate[0] += before[0] - after[0];
+                            sess.translate[1] += before[1] - after[1];
                         }
                         sess.sync_quad_from_affine();
                     }
@@ -978,6 +1152,7 @@ pub fn handle_vector_and_transform_input(
         }
         if primary_released {
             sess.active_handle = None;
+            sess.perspective_axis = None;
         }
         return true;
     }
@@ -1114,7 +1289,7 @@ pub fn handle_vector_and_transform_input(
         return true;
     }
 
-    // 4. Vector item editing: `ObjectSelect (A)` = whole shape, `PathSelect (Shift+A)` = nodes.
+    // Select handles whole objects. Path Select handles individual nodes.
     if matches!(
         state.active_tool,
         EditorTool::ObjectSelect | EditorTool::PathSelect
@@ -1183,6 +1358,231 @@ fn active_vector_layer_items(
     })
 }
 
+/// All visible, editable Vector Layers in top-to-bottom order. Path Select is cross-layer:
+/// the active layer is not special and every visible vector layer contributes selectable nodes.
+fn visible_vector_layer_items(
+    doc: &DocumentSummary,
+    doc_store: &SharedDocumentStore,
+) -> Vec<ActiveVectorItems> {
+    let guard = doc_store.read().ok();
+    let mut out = Vec::new();
+    for layer in doc.layers.iter().rev() {
+        if !layer.visible || layer.locked || layer.kind != LayerKind::Vector {
+            continue;
+        }
+        let Some(items) = guard
+            .as_ref()
+            .and_then(|g| g.get(doc.id))
+            .and_then(|d| d.layers.iter().find(|l| l.meta.id == layer.id))
+            .and_then(|l| l.vector_data())
+            .map(|v| {
+                v.items
+                    .iter()
+                    .filter(|item| item.visible && !item.locked)
+                    .cloned()
+                    .collect()
+            })
+        else {
+            continue;
+        };
+        out.push(ActiveVectorItems {
+            layer_id: layer.id,
+            off_x: layer.offset_x as f32,
+            off_y: layer.offset_y as f32,
+            items,
+        });
+    }
+    out
+}
+
+fn node_local_position(cmd: &VectorPathCommand, slot: u8) -> Option<[f32; 2]> {
+    match (cmd, slot) {
+        (VectorPathCommand::MoveTo { x, y }, 0)
+        | (VectorPathCommand::LineTo { x, y }, 0)
+        | (VectorPathCommand::CubicTo { x, y, .. }, 0) => Some([*x, *y]),
+        (VectorPathCommand::CubicTo { cx1, cy1, .. }, 1) => Some([*cx1, *cy1]),
+        (VectorPathCommand::CubicTo { cx2, cy2, .. }, 2) => Some([*cx2, *cy2]),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone)]
+struct PathNodeHit {
+    layer_id: LayerId,
+    item: VectorItem,
+    node: VectorPathNodeRef,
+}
+
+fn hit_canvas_path_node(
+    layers: &[ActiveVectorItems],
+    tf: &ViewportTransform,
+    pointer: Pos2,
+) -> Option<PathNodeHit> {
+    let mut closest = None;
+    let mut max_distance = 9.0;
+    for active in layers {
+        for item in active.items.iter().rev() {
+            let commands = geometry_path_commands(&item.geometry);
+            let closing_alias = closing_anchor_alias(&commands);
+            for (cmd_idx, cmd) in commands.iter().enumerate() {
+                for slot in 0..=2 {
+                    if slot == 0 && closing_alias == Some(cmd_idx) {
+                        continue;
+                    }
+                    let Some([x, y]) = node_local_position(cmd, slot) else {
+                        continue;
+                    };
+                    let distance = pointer.distance(item_point_to_screen(
+                        item,
+                        x,
+                        y,
+                        active.off_x,
+                        active.off_y,
+                        tf,
+                    ));
+                    if distance < max_distance {
+                        max_distance = distance;
+                        closest = Some(PathNodeHit {
+                            layer_id: active.layer_id,
+                            item: item.clone(),
+                            node: VectorPathNodeRef {
+                                layer_id: active.layer_id,
+                                item_id: item.id,
+                                cmd_idx,
+                                slot,
+                            },
+                        });
+                    }
+                }
+            }
+        }
+    }
+    closest
+}
+
+#[derive(Debug, Clone)]
+struct PathNodeVisual {
+    node: VectorPathNodeRef,
+    screen: Pos2,
+}
+
+fn collect_path_node_visuals(
+    layers: &[ActiveVectorItems],
+    tf: &ViewportTransform,
+) -> Vec<PathNodeVisual> {
+    let mut out = Vec::new();
+    for active in layers {
+        for item in &active.items {
+            if item.locked {
+                continue;
+            }
+            let commands = geometry_path_commands(&item.geometry);
+            let closing_alias = closing_anchor_alias(&commands);
+            for (ci, cmd) in commands.iter().enumerate() {
+                for slot in 0..=2 {
+                    if slot == 0 && closing_alias == Some(ci) {
+                        continue;
+                    }
+                    let Some([x, y]) = node_local_position(cmd, slot) else {
+                        continue;
+                    };
+                    out.push(PathNodeVisual {
+                        node: VectorPathNodeRef {
+                            layer_id: active.layer_id,
+                            item_id: item.id,
+                            cmd_idx: ci,
+                            slot,
+                        },
+                        screen: item_point_to_screen(item, x, y, active.off_x, active.off_y, tf),
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
+fn build_node_drag_bases(
+    layers: &[ActiveVectorItems],
+    nodes: &[VectorPathNodeRef],
+) -> Vec<PathNodeDragBase> {
+    let mut bases = Vec::new();
+    for node in nodes {
+        let Some(active) = layers.iter().find(|a| a.layer_id == node.layer_id) else {
+            continue;
+        };
+        let Some(item) = active.items.iter().find(|it| it.id == node.item_id) else {
+            continue;
+        };
+        let commands = geometry_path_commands(&item.geometry);
+        let Some(cmd) = commands.get(node.cmd_idx) else {
+            continue;
+        };
+        let Some(local) = node_local_position(cmd, node.slot) else {
+            continue;
+        };
+        bases.push(PathNodeDragBase {
+            node: *node,
+            local,
+            transform: item.transform,
+        });
+    }
+    bases
+}
+
+/// Converts a document-space delta into each item's local geometry delta through the inverse
+/// linear part of its affine transform (translation cancels because this is a delta vector).
+fn local_delta_for_transform(transform: [f64; 6], dx: f64, dy: f64) -> [f32; 2] {
+    let det = transform[0] * transform[3] - transform[1] * transform[2];
+    if det.abs() < 1e-12 {
+        return [dx as f32, dy as f32];
+    }
+    let inv = [
+        transform[3] / det,
+        -transform[2] / det,
+        -transform[1] / det,
+        transform[0] / det,
+    ];
+    [
+        (inv[0] * dx + inv[1] * dy) as f32,
+        (inv[2] * dx + inv[3] * dy) as f32,
+    ]
+}
+
+fn node_targets_from_drag(drag: &PathNodeDragState, doc_p: [f32; 2]) -> Vec<VectorPathNodeTarget> {
+    let dx = f64::from(doc_p[0] - drag.start_px[0]);
+    let dy = f64::from(doc_p[1] - drag.start_px[1]);
+    drag.bases
+        .iter()
+        .map(|base| {
+            let [ldx, ldy] = local_delta_for_transform(base.transform, dx, dy);
+            VectorPathNodeTarget {
+                layer_id: base.node.layer_id,
+                item_id: base.node.item_id,
+                cmd_idx: base.node.cmd_idx,
+                slot: base.node.slot,
+                x: base.local[0] + ldx,
+                y: base.local[1] + ldy,
+            }
+        })
+        .collect()
+}
+
+fn nudge_node_targets(
+    layers: &[ActiveVectorItems],
+    nodes: &[VectorPathNodeRef],
+    dx: f32,
+    dy: f32,
+) -> Vec<VectorPathNodeTarget> {
+    let bases = build_node_drag_bases(layers, nodes);
+    let pseudo = PathNodeDragState {
+        bases,
+        start_px: [0.0, 0.0],
+        gesture_id: String::new(),
+    };
+    node_targets_from_drag(&pseudo, [dx, dy])
+}
+
 fn drag_cursor(kind: &PathDragKind) -> CursorIcon {
     match kind {
         PathDragKind::ResizeHandle { handle_idx, .. } => match handle_idx {
@@ -1194,8 +1594,7 @@ fn drag_cursor(kind: &PathDragKind) -> CursorIcon {
         PathDragKind::LineEndpoint { .. }
         | PathDragKind::RectCornerRadius
         | PathDragKind::StarInnerRatio
-        | PathDragKind::PolygonRadiusRotate
-        | PathDragKind::PathControlPoint { .. } => CursorIcon::Grab,
+        | PathDragKind::PolygonRadiusRotate => CursorIcon::Grab,
     }
 }
 
@@ -1445,9 +1844,9 @@ fn handle_vector_item_edit(
     if has_modal || guide_dragging {
         return false;
     }
-    // Object selection is document-scoped, not layer-scoped.
     if vector_canvas.selection_doc != Some(doc.id) {
         clear_vector_selection(vector_canvas);
+        vector_canvas.selection_doc = Some(doc.id);
     }
     let active = active_vector_layer_items(doc, doc_store);
     if mode == VectorEditMode::Object
@@ -1469,9 +1868,13 @@ fn handle_vector_item_edit(
                     return true;
                 }
                 VectorEditMode::Node => {
-                    intents.push(EditorUiIntent::Command(EditorCommand::SetActiveTool {
-                        tool: EditorTool::ObjectSelect,
-                    }));
+                    if !vector_canvas.selected_nodes.is_empty() {
+                        clear_path_node_selection(vector_canvas);
+                    } else {
+                        intents.push(EditorUiIntent::Command(EditorCommand::SetActiveTool {
+                            tool: EditorTool::ObjectSelect,
+                        }));
+                    }
                     return true;
                 }
             }
@@ -1515,6 +1918,34 @@ fn handle_vector_item_edit(
                         targets,
                         gesture_id: Some("object-nudge".to_owned()),
                     }));
+                    return true;
+                }
+            }
+        }
+        // Arrow-key nudge of Bézier nodes (1 px / Shift = 10 px), one Undo step for all nodes.
+        if mode == VectorEditMode::Node && !vector_canvas.selected_nodes.is_empty() {
+            let step = if shift_down { 10.0 } else { 1.0 };
+            let (dx, dy) = if ui.input(|i| i.key_pressed(Key::ArrowLeft)) {
+                (-step, 0.0)
+            } else if ui.input(|i| i.key_pressed(Key::ArrowRight)) {
+                (step, 0.0)
+            } else if ui.input(|i| i.key_pressed(Key::ArrowUp)) {
+                (0.0, -step)
+            } else if ui.input(|i| i.key_pressed(Key::ArrowDown)) {
+                (0.0, step)
+            } else {
+                (0.0, 0.0)
+            };
+            if dx != 0.0 || dy != 0.0 {
+                let layers = visible_vector_layer_items(doc, doc_store);
+                let nodes = nudge_node_targets(&layers, &vector_canvas.selected_nodes, dx, dy);
+                if !nodes.is_empty() {
+                    intents.push(EditorUiIntent::Command(
+                        EditorCommand::MoveVectorPathNodes {
+                            nodes,
+                            gesture_id: None,
+                        },
+                    ));
                     return true;
                 }
             }
@@ -1626,7 +2057,7 @@ fn handle_vector_item_edit(
                         gesture_id: format!("object-drag-{}", *next_gesture_seq),
                     });
                     *next_gesture_seq = next_gesture_seq.saturating_add(1);
-                } else if let Some(hit) = hit_canvas_object(doc, doc_store, doc_p) {
+                } else if let Some(hit) = hit_canvas_object(doc, doc_store, doc_p, false) {
                     let additive = vector_canvas.object_mode == super::ObjectSelectMode::Add
                         || shift_down
                         || ctrl_down;
@@ -1764,12 +2195,80 @@ fn handle_vector_item_edit(
                     Pos2::new(doc_p[0], doc_p[1]),
                 );
             }
-        } else if let Some(active) = active.as_ref()
-            && primary_pressed
-        {
-            if let Some((base_item, kind)) =
-                hit_node_anchor(active, pos, alt_down, intents, tf, shift_down)
-            {
+        } else if mode == VectorEditMode::Node && primary_pressed {
+            let layers = visible_vector_layer_items(doc, doc_store);
+            if let Some(hit) = hit_canvas_path_node(&layers, tf, pos) {
+                let additive = vector_canvas.object_mode == super::ObjectSelectMode::Add
+                    || shift_down
+                    || ctrl_down;
+                let subtractive =
+                    vector_canvas.object_mode == super::ObjectSelectMode::Subtract || alt_down;
+                // Double-click toggles Corner <-> Smooth; Alt is reserved for subtracting nodes.
+                let double_click = ui.input(|i| {
+                    i.pointer
+                        .button_double_clicked(egui::PointerButton::Primary)
+                });
+                if double_click && hit.node.slot == 0 && hit.node.cmd_idx > 0 {
+                    let mut toggled = hit.item.clone();
+                    if toggle_path_anchor_smooth(&mut toggled, hit.node.cmd_idx) {
+                        intents.push(EditorUiIntent::Command(EditorCommand::UpdateVectorItem {
+                            layer_id: hit.layer_id,
+                            item: toggled,
+                            gesture_id: None,
+                        }));
+                    }
+                    return true;
+                }
+                select_path_node(vector_canvas, doc.id, hit.node, additive, subtractive);
+                if subtractive {
+                    return true;
+                }
+                push_activate_layer_intent(intents, hit.layer_id);
+                ui.ctx().data_mut(|d| {
+                    d.insert_temp(
+                        egui::Id::unique("editor_vector_inspector_item_id"),
+                        hit.item.id,
+                    )
+                });
+                let bases = build_node_drag_bases(&layers, &vector_canvas.selected_nodes);
+                if !bases.is_empty() {
+                    *next_gesture_seq = next_gesture_seq.saturating_add(1);
+                    vector_canvas.node_drag = Some(PathNodeDragState {
+                        bases,
+                        start_px: doc_p,
+                        gesture_id: format!("node-drag-{}", *next_gesture_seq),
+                    });
+                }
+                ui.ctx().set_cursor_icon(CursorIcon::Grab);
+                return true;
+            }
+            // Legacy convenience: Shift+Click on a segment inserts a new anchor on the
+            // topmost path under the pointer.
+            if shift_down {
+                for layer in &layers {
+                    for item in layer.items.iter().rev() {
+                        if let Some(inserted) =
+                            try_insert_path_anchor_at(item, layer.off_x, layer.off_y, tf, pos)
+                        {
+                            intents.push(EditorUiIntent::Command(
+                                EditorCommand::UpdateVectorItem {
+                                    layer_id: layer.layer_id,
+                                    item: inserted,
+                                    gesture_id: None,
+                                },
+                            ));
+                            return true;
+                        }
+                    }
+                }
+            }
+            // Parametric shapes keep their smart handles in Path Select mode.
+            if let Some((layer, base_item, kind)) = layers.iter().find_map(|layer| {
+                layer.items.iter().rev().find_map(|item| {
+                    hit_test_parametric_handles(item, layer.off_x, layer.off_y, tf, pos)
+                        .map(|(_, kind)| (layer, item.clone(), kind))
+                })
+            }) {
                 ui.ctx().set_cursor_icon(drag_cursor(&kind));
                 ui.ctx().data_mut(|d| {
                     d.insert_temp(
@@ -1779,7 +2278,8 @@ fn handle_vector_item_edit(
                 });
                 *next_gesture_seq = next_gesture_seq.saturating_add(1);
                 vector_canvas.path_drag = Some(PathSelectDragState {
-                    layer_id: active.layer_id,
+                    layer_id: layer.layer_id,
+                    layer_offset: [layer.off_x, layer.off_y],
                     base_item,
                     kind,
                     start_px: doc_p,
@@ -1787,11 +2287,47 @@ fn handle_vector_item_edit(
                 });
                 return true;
             }
-            if let Some(hit) = hit_canvas_object(doc, doc_store, doc_p) {
-                select_object(vector_canvas, doc.id, hit.reference, false, false);
+            if let Some(hit) = hit_canvas_object(doc, doc_store, doc_p, true) {
+                if !shift_down && !ctrl_down && !alt_down {
+                    clear_path_node_selection(vector_canvas);
+                }
+                select_object(
+                    vector_canvas,
+                    doc.id,
+                    hit.reference,
+                    shift_down || ctrl_down,
+                    alt_down,
+                );
                 push_activate_layer_intent(intents, hit.layer_id);
+            } else {
+                let p = Pos2::new(doc_p[0], doc_p[1]);
+                vector_canvas.node_marquee_rect = Some((p, Rect::from_min_max(p, p)));
             }
             return true;
+        }
+    }
+
+    if (primary_down || primary_released)
+        && let Some(pos) = hover_pos
+        && let Some((origin, marquee)) = vector_canvas.node_marquee_rect.as_mut()
+    {
+        let [x, y] = screen_to_doc(tf, pos);
+        *marquee = Rect::from_two_pos(*origin, Pos2::new(x, y));
+    }
+
+    if (primary_down || primary_released)
+        && let Some(drag) = vector_canvas.node_drag.as_ref()
+        && let Some(pos) = hover_pos
+    {
+        let doc_p = screen_to_doc(tf, pos);
+        let nodes = node_targets_from_drag(drag, doc_p);
+        if !nodes.is_empty() {
+            intents.push(EditorUiIntent::Command(
+                EditorCommand::MoveVectorPathNodes {
+                    nodes,
+                    gesture_id: Some(drag.gesture_id.clone()),
+                },
+            ));
         }
     }
 
@@ -1800,10 +2336,7 @@ fn handle_vector_item_edit(
         && let Some(pos) = hover_pos
     {
         let doc_p = screen_to_doc(tf, pos);
-        let (off_x, off_y) = active
-            .as_ref()
-            .map(|active| (active.off_x, active.off_y))
-            .unwrap_or((0.0, 0.0));
+        let [off_x, off_y] = drag.layer_offset;
         let updated = apply_path_select_drag(drag, doc_p, off_x, off_y, shift_down, alt_down);
         intents.push(EditorUiIntent::Command(EditorCommand::UpdateVectorItem {
             layer_id: drag.layer_id,
@@ -1813,6 +2346,43 @@ fn handle_vector_item_edit(
     }
 
     if primary_released {
+        if let Some((_, marquee)) = vector_canvas.node_marquee_rect.take() {
+            let additive = vector_canvas.object_mode == super::ObjectSelectMode::Add
+                || shift_down
+                || ctrl_down;
+            let subtractive =
+                vector_canvas.object_mode == super::ObjectSelectMode::Subtract || alt_down;
+            let layers = visible_vector_layer_items(doc, doc_store);
+            let hits: Vec<VectorPathNodeRef> = collect_path_node_visuals(&layers, tf)
+                .into_iter()
+                .filter(|visual| visual.node.slot == 0)
+                .filter(|visual| {
+                    let p = screen_to_doc(tf, visual.screen);
+                    marquee.contains(Pos2::new(p[0], p[1]))
+                })
+                .map(|visual| visual.node)
+                .collect();
+            let mut nodes = if additive || subtractive {
+                vector_canvas.selected_nodes.clone()
+            } else {
+                Vec::new()
+            };
+            if subtractive {
+                nodes.retain(|node| !hits.contains(node));
+            } else {
+                for node in hits {
+                    if !nodes.contains(&node) {
+                        nodes.push(node);
+                    }
+                }
+            }
+            if marquee.width() < 1.0 && marquee.height() < 1.0 && !additive && !subtractive {
+                clear_path_node_selection(vector_canvas);
+            } else {
+                set_selected_path_nodes(vector_canvas, doc.id, nodes);
+            }
+        }
+        vector_canvas.node_drag = None;
         if let Some(marquee) = vector_canvas.marquee_rect.take() {
             let additive = vector_canvas.object_mode == super::ObjectSelectMode::Add || shift_down;
             let mut objects: Vec<EditorObjectRef> = if additive {
@@ -1840,92 +2410,46 @@ fn handle_vector_item_edit(
     if !primary_down {
         vector_canvas.object_drag = None;
         vector_canvas.path_drag = None;
+        vector_canvas.node_drag = None;
+        vector_canvas.node_marquee_rect = None;
     }
     true
 }
 
-/// Hit-test + commit helper for Bézier anchors (Node Select); returns the drag target if any.
-#[allow(clippy::too_many_arguments)]
-fn hit_node_anchor(
-    active: &ActiveVectorItems,
-    pointer: Pos2,
-    alt_down: bool,
-    intents: &mut Vec<EditorUiIntent>,
-    tf: &ViewportTransform,
-    shift_down: bool,
-) -> Option<(VectorItem, PathDragKind)> {
-    for item in active.items.iter().rev() {
-        if let VectorGeometry::Path { commands, .. } = &item.geometry {
-            for (ci, cmd) in commands.iter().enumerate() {
-                let pts: Vec<(u8, [f32; 2])> = match *cmd {
-                    VectorPathCommand::MoveTo { x, y } | VectorPathCommand::LineTo { x, y } => {
-                        vec![(0, [x, y])]
-                    }
-                    VectorPathCommand::CubicTo {
-                        cx1,
-                        cy1,
-                        cx2,
-                        cy2,
-                        x,
-                        y,
-                    } => vec![(0, [x, y]), (1, [cx1, cy1]), (2, [cx2, cy2])],
-                    VectorPathCommand::Close => Vec::new(),
-                };
-                for (slot, lp) in pts {
-                    let tp = editor_core::apply_affine_point(
-                        item.transform,
-                        [f64::from(lp[0]), f64::from(lp[1])],
-                    );
-                    let sp =
-                        doc_to_screen(tf, tp[0] as f32 + active.off_x, tp[1] as f32 + active.off_y);
-                    if pointer.distance(sp) <= 9.0 {
-                        if alt_down && slot == 0 && ci > 0 {
-                            let mut toggled = item.clone();
-                            if toggle_path_anchor_smooth(&mut toggled, ci) {
-                                intents.push(EditorUiIntent::Command(
-                                    EditorCommand::UpdateVectorItem {
-                                        layer_id: active.layer_id,
-                                        item: toggled.clone(),
-                                        gesture_id: None,
-                                    },
-                                ));
-                                return Some((
-                                    toggled,
-                                    PathDragKind::PathControlPoint { cmd_idx: ci, slot },
-                                ));
-                            }
-                        }
-                        return Some((
-                            item.clone(),
-                            PathDragKind::PathControlPoint { cmd_idx: ci, slot },
-                        ));
-                    }
-                }
-            }
-        }
-    }
-    if shift_down {
-        for item in active.items.iter().rev() {
-            if let Some(inserted) =
-                try_insert_path_anchor_at(item, active.off_x, active.off_y, tf, pointer)
-            {
-                intents.push(EditorUiIntent::Command(EditorCommand::UpdateVectorItem {
-                    layer_id: active.layer_id,
-                    item: inserted.clone(),
-                    gesture_id: None,
-                }));
-                return Some((
-                    inserted,
-                    PathDragKind::PathControlPoint {
-                        cmd_idx: 0,
-                        slot: 0,
-                    },
-                ));
-            }
-        }
-    }
-    None
+/// All selectable anchor nodes (slot 0) across visible, editable Vector Layers.
+pub fn collect_path_anchor_refs(
+    doc: &DocumentSummary,
+    doc_store: &SharedDocumentStore,
+) -> Vec<VectorPathNodeRef> {
+    visible_vector_layer_items(doc, doc_store)
+        .into_iter()
+        .flat_map(|active| {
+            active
+                .items
+                .into_iter()
+                .filter(|item| item.visible)
+                .map(move |item| {
+                    let commands = geometry_path_commands(&item.geometry);
+                    let closing_alias = closing_anchor_alias(&commands);
+                    commands
+                        .iter()
+                        .enumerate()
+                        .filter(|(index, cmd)| {
+                            closing_alias != Some(*index) && node_local_position(cmd, 0).is_some()
+                        })
+                        .map(move |(ci, _)| VectorPathNodeRef {
+                            layer_id: active.layer_id,
+                            item_id: item.id,
+                            cmd_idx: ci,
+                            slot: 0,
+                        })
+                        .collect::<Vec<_>>()
+                })
+        })
+        .flatten()
+        .collect()
 }
+
 /// Paints crisp `egui::Painter` overlays for Shape preview, Pen/Bézier path, PathSelect nodes,
 /// and Free Transform (`Ctrl+T`) quad + handles + pivot.
 #[allow(clippy::too_many_arguments)]
@@ -2070,121 +2594,131 @@ pub fn paint_vector_and_transform_overlays(
         }
     }
 
-    // 3. Object (`A`) / Node (`Shift+A`) overlays on active Vector Layer
+    // 3. Select / Path Select overlays across every visible Vector Layer.
     if matches!(
         state.active_tool,
         EditorTool::ObjectSelect | EditorTool::PathSelect
-    ) && let Some(layer_sum) = doc
-        .active_layer_id
-        .and_then(|aid| doc.layers.iter().find(|l| l.id == aid))
-        .filter(|l| l.kind == LayerKind::Vector)
-    {
-        let off_x = layer_sum.offset_x as f32;
-        let off_y = layer_sum.offset_y as f32;
-        let items: Vec<VectorItem> = doc_store
-            .read()
-            .ok()
-            .map(|s| {
-                s.get(doc.id)
-                    .and_then(|d| d.layers.iter().find(|l| l.meta.id == layer_sum.id))
-                    .and_then(|l| l.vector_data())
-                    .map(|v| v.items.clone())
-                    .unwrap_or_default()
-            })
-            .unwrap_or_default();
-
-        let sel_id: Option<VectorItemId> =
-            primary_selected_item(&items, vector_canvas, layer_sum.id).map(|it| it.id);
-        let active_item_id = sel_id.or_else(|| items.last().map(|it| it.id));
-
-        for item in &items {
-            let is_selected = Some(item.id) == active_item_id;
-            let outline_col = if is_selected {
-                accent
-            } else {
-                accent.gamma_multiply(0.55)
-            };
-            let sps = geometry_to_subpaths(&item.geometry, item.transform, 1.0);
-            for sp in sps {
-                if sp.points.len() >= 2 {
-                    let mut pts: Vec<Pos2> = sp
-                        .points
-                        .iter()
-                        .map(|&[x, y]| doc_to_screen(tf, x as f32 + off_x, y as f32 + off_y))
-                        .collect();
-                    if sp.closed && pts.len() >= 3 {
-                        pts.push(pts[0]);
+    ) {
+        let layers = visible_vector_layer_items(doc, doc_store);
+        for active in &layers {
+            for item in &active.items {
+                let is_selected =
+                    vector_canvas
+                        .selected_objects
+                        .contains(&EditorObjectRef::VectorItem {
+                            layer_id: active.layer_id,
+                            item_id: item.id,
+                        });
+                let outline_col = if is_selected {
+                    accent
+                } else {
+                    accent.gamma_multiply(0.55)
+                };
+                let sps = geometry_to_subpaths(&item.geometry, item.transform, 1.0);
+                for sp in sps {
+                    if sp.points.len() >= 2 {
+                        let mut pts: Vec<Pos2> = sp
+                            .points
+                            .iter()
+                            .map(|&[x, y]| {
+                                doc_to_screen(tf, x as f32 + active.off_x, y as f32 + active.off_y)
+                            })
+                            .collect();
+                        if sp.closed && pts.len() >= 3 {
+                            pts.push(pts[0]);
+                        }
+                        stage_painter.add(egui::Shape::line(pts, Stroke::new(1.2, outline_col)));
                     }
-                    stage_painter.add(egui::Shape::line(pts, Stroke::new(1.2, outline_col)));
                 }
-            }
-            if is_selected && state.active_tool == EditorTool::ObjectSelect {
-                paint_parametric_handles(stage_painter, item, off_x, off_y, tf, accent);
-            }
-            if state.active_tool == EditorTool::PathSelect
-                && let VectorGeometry::Path { commands, .. } = &item.geometry
-            {
-                for cmd in commands {
-                    match *cmd {
-                        VectorPathCommand::MoveTo { x, y } | VectorPathCommand::LineTo { x, y } => {
+                if is_selected {
+                    paint_parametric_handles(
+                        stage_painter,
+                        item,
+                        active.off_x,
+                        active.off_y,
+                        tf,
+                        accent,
+                    );
+                }
+                if state.active_tool == EditorTool::PathSelect {
+                    let commands = geometry_path_commands(&item.geometry);
+                    let closing_alias = closing_anchor_alias(&commands);
+                    let item_nodes =
+                        selected_nodes_for_item(vector_canvas, active.layer_id, item.id);
+                    for (ci, cmd) in commands.iter().enumerate() {
+                        let screen = |p: [f32; 2]| -> Pos2 {
                             let tp = editor_core::apply_affine_point(
                                 item.transform,
-                                [f64::from(x), f64::from(y)],
+                                [f64::from(p[0]), f64::from(p[1])],
                             );
-                            let p = doc_to_screen(tf, tp[0] as f32 + off_x, tp[1] as f32 + off_y);
-                            let r = Rect::from_center_size(p, Vec2::splat(7.0));
-                            stage_painter.rect_filled(r, CornerRadius::same(1), Color32::WHITE);
-                            stage_painter.rect_stroke(
-                                r,
-                                CornerRadius::same(1),
-                                Stroke::new(1.5, accent),
-                                egui::StrokeKind::Middle,
-                            );
+                            doc_to_screen(
+                                tf,
+                                tp[0] as f32 + active.off_x,
+                                tp[1] as f32 + active.off_y,
+                            )
+                        };
+                        let is_node_selected =
+                            |slot: u8| item_nodes.iter().any(|n| n.cmd_idx == ci && n.slot == slot);
+                        match *cmd {
+                            VectorPathCommand::MoveTo { x, y }
+                            | VectorPathCommand::LineTo { x, y } => {
+                                let p = screen([x, y]);
+                                paint_path_anchor(stage_painter, p, is_node_selected(0), accent);
+                            }
+                            VectorPathCommand::CubicTo {
+                                cx1,
+                                cy1,
+                                cx2,
+                                cy2,
+                                x,
+                                y,
+                            } => {
+                                let p_ep = screen([x, y]);
+                                let p_c1 = screen([cx1, cy1]);
+                                let p_c2 = screen([cx2, cy2]);
+                                stage_painter.line_segment(
+                                    [p_ep, p_c2],
+                                    Stroke::new(1.0, accent.gamma_multiply(0.8)),
+                                );
+                                paint_path_tangent(
+                                    stage_painter,
+                                    p_c1,
+                                    is_node_selected(1),
+                                    accent,
+                                );
+                                paint_path_tangent(
+                                    stage_painter,
+                                    p_c2,
+                                    is_node_selected(2),
+                                    accent,
+                                );
+                                if closing_alias != Some(ci) {
+                                    paint_path_anchor(
+                                        stage_painter,
+                                        p_ep,
+                                        is_node_selected(0),
+                                        accent,
+                                    );
+                                }
+                            }
+                            VectorPathCommand::Close => {}
                         }
-                        VectorPathCommand::CubicTo {
-                            cx1,
-                            cy1,
-                            cx2,
-                            cy2,
-                            x,
-                            y,
-                        } => {
-                            let ep = editor_core::apply_affine_point(
-                                item.transform,
-                                [f64::from(x), f64::from(y)],
-                            );
-                            let c1 = editor_core::apply_affine_point(
-                                item.transform,
-                                [f64::from(cx1), f64::from(cy1)],
-                            );
-                            let c2 = editor_core::apply_affine_point(
-                                item.transform,
-                                [f64::from(cx2), f64::from(cy2)],
-                            );
-                            let p_ep =
-                                doc_to_screen(tf, ep[0] as f32 + off_x, ep[1] as f32 + off_y);
-                            let p_c1 =
-                                doc_to_screen(tf, c1[0] as f32 + off_x, c1[1] as f32 + off_y);
-                            let p_c2 =
-                                doc_to_screen(tf, c2[0] as f32 + off_x, c2[1] as f32 + off_y);
-                            stage_painter.line_segment([p_ep, p_c2], Stroke::new(1.0, accent));
-                            stage_painter.circle_filled(p_c1, 3.0, Color32::WHITE);
-                            stage_painter.circle_stroke(p_c1, 3.0, Stroke::new(1.0, accent));
-                            stage_painter.circle_filled(p_c2, 3.0, Color32::WHITE);
-                            stage_painter.circle_stroke(p_c2, 3.0, Stroke::new(1.0, accent));
-                            let r = Rect::from_center_size(p_ep, Vec2::splat(7.0));
-                            stage_painter.rect_filled(r, CornerRadius::same(1), Color32::WHITE);
-                            stage_painter.rect_stroke(
-                                r,
-                                CornerRadius::same(1),
-                                Stroke::new(1.5, accent),
-                                egui::StrokeKind::Middle,
-                            );
-                        }
-                        VectorPathCommand::Close => {}
                     }
                 }
             }
+        }
+        if state.active_tool == EditorTool::PathSelect
+            && let Some((_, marquee)) = vector_canvas.node_marquee_rect
+        {
+            stage_painter.rect_stroke(
+                Rect::from_two_pos(
+                    doc_to_screen(tf, marquee.min.x, marquee.min.y),
+                    doc_to_screen(tf, marquee.max.x, marquee.max.y),
+                ),
+                0.0,
+                Stroke::new(1.0, accent),
+                egui::StrokeKind::Middle,
+            );
         }
     }
 
@@ -2266,29 +2800,58 @@ pub fn paint_vector_and_transform_overlays(
             doc_to_screen(tf, quad[3][0] as f32, quad[3][1] as f32),
         ];
 
-        // Live transform preview: map the source region through the current quad.
-        if let Some(texture) = transform_preview {
+        // Live transform preview: map the source region through the compiled transform
+        // (subdivided 12×12 projective grid for Homography so Distort/Perspective have zero diagonal crease).
+        if let Some(texture) = transform_preview
+            && let Ok(compiled) = editor_core::CompiledTransform::compile(&sess.to_transform_spec())
+        {
+            let grid_n: usize = if sess.use_homography { 12 } else { 1 };
+            let stride = grid_n + 1;
+            let [x0, y0, x1, y1] = sess.src_rect;
+            let w = x1 - x0;
+            let h = y1 - y0;
             let mut mesh = Mesh::default();
-            for (screen_pos, uv) in sc
-                .iter()
-                .zip([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]])
-            {
-                mesh.vertices.push(egui::epaint::Vertex {
-                    pos: *screen_pos,
-                    uv: Pos2::new(uv[0], uv[1]),
-                    color: Color32::from_rgba_unmultiplied(255, 255, 255, 220),
-                });
+            let mut valid = true;
+            for iy in 0..=grid_n {
+                let v = iy as f64 / grid_n as f64;
+                let sy = y0 + v * h;
+                for ix in 0..=grid_n {
+                    let u = ix as f64 / grid_n as f64;
+                    let sx = x0 + u * w;
+                    let Some(dst) = compiled.forward(sx, sy) else {
+                        valid = false;
+                        break;
+                    };
+                    mesh.vertices.push(egui::epaint::Vertex {
+                        pos: doc_to_screen(tf, dst[0] as f32, dst[1] as f32),
+                        uv: Pos2::new(u as f32, v as f32),
+                        color: Color32::WHITE,
+                    });
+                }
+                if !valid {
+                    break;
+                }
             }
-            mesh.add_triangle(0, 1, 2);
-            mesh.add_triangle(0, 2, 3);
-            mesh.texture_id = texture.id();
-            stage_painter.add(egui::Shape::mesh(mesh));
+            if valid {
+                for iy in 0..grid_n {
+                    for ix in 0..grid_n {
+                        let tl = (iy * stride + ix) as u32;
+                        let tr = tl + 1;
+                        let bl = ((iy + 1) * stride + ix) as u32;
+                        let br = bl + 1;
+                        mesh.add_triangle(tl, tr, br);
+                        mesh.add_triangle(tl, br, bl);
+                    }
+                }
+                mesh.texture_id = texture.id();
+                stage_painter.add(egui::Shape::mesh(mesh));
+            }
         }
 
         // Subtle translucent tint inside quad
         stage_painter.add(egui::Shape::convex_polygon(
             sc.to_vec(),
-            accent.gamma_multiply(0.06),
+            accent.gamma_multiply(0.05),
             Stroke::NONE,
         ));
 
@@ -2308,47 +2871,56 @@ pub fn paint_vector_and_transform_overlays(
         ));
         stage_painter.add(egui::Shape::line(border, Stroke::new(1.5, accent)));
 
-        // 4 corner + 4 edge midpoint handles
-        for &c in &sc {
-            let r = Rect::from_center_size(c, Vec2::splat(8.0));
-            stage_painter.rect_filled(r, CornerRadius::same(1), Color32::WHITE);
-            stage_painter.rect_stroke(
-                r,
-                CornerRadius::same(1),
-                Stroke::new(1.5, accent),
-                egui::StrokeKind::Middle,
-            );
+        // Mode-appropriate handles (corners / edges / pivot)
+        if !matches!(sess.mode, TransformMode::Rotate | TransformMode::Skew) {
+            for &c in &sc {
+                let r = Rect::from_center_size(c, Vec2::splat(8.0));
+                stage_painter.rect_filled(r, CornerRadius::same(1), Color32::WHITE);
+                stage_painter.rect_stroke(
+                    r,
+                    CornerRadius::same(1),
+                    Stroke::new(1.5, accent),
+                    egui::StrokeKind::Middle,
+                );
+            }
         }
-        for e in 0..4 {
-            let mid = Pos2::new(
-                (sc[e].x + sc[(e + 1) % 4].x) * 0.5,
-                (sc[e].y + sc[(e + 1) % 4].y) * 0.5,
-            );
-            let r = Rect::from_center_size(mid, Vec2::splat(7.0));
-            stage_painter.rect_filled(r, CornerRadius::same(1), Color32::WHITE);
-            stage_painter.rect_stroke(
-                r,
-                CornerRadius::same(1),
-                Stroke::new(1.2, accent),
-                egui::StrokeKind::Middle,
-            );
+        if !matches!(
+            sess.mode,
+            TransformMode::Rotate | TransformMode::Perspective
+        ) {
+            for e in 0..4 {
+                let mid = Pos2::new(
+                    (sc[e].x + sc[(e + 1) % 4].x) * 0.5,
+                    (sc[e].y + sc[(e + 1) % 4].y) * 0.5,
+                );
+                let r = Rect::from_center_size(mid, Vec2::splat(7.0));
+                stage_painter.rect_filled(r, CornerRadius::same(1), Color32::WHITE);
+                stage_painter.rect_stroke(
+                    r,
+                    CornerRadius::same(1),
+                    Stroke::new(1.2, accent),
+                    egui::StrokeKind::Middle,
+                );
+            }
         }
 
-        // Pivot / Reference point crosshair
-        let pivot_doc = [
-            sess.pivot[0] + sess.translate[0],
-            sess.pivot[1] + sess.translate[1],
-        ];
-        let pv = doc_to_screen(tf, pivot_doc[0] as f32, pivot_doc[1] as f32);
-        stage_painter.circle_stroke(pv, 5.0, Stroke::new(1.5, accent));
-        stage_painter.line_segment(
-            [Pos2::new(pv.x - 8.0, pv.y), Pos2::new(pv.x + 8.0, pv.y)],
-            Stroke::new(1.2, accent),
-        );
-        stage_painter.line_segment(
-            [Pos2::new(pv.x, pv.y - 8.0), Pos2::new(pv.x, pv.y + 8.0)],
-            Stroke::new(1.2, accent),
-        );
+        // Pivot / Reference point crosshair (affine modes)
+        if !sess.use_homography {
+            let pivot_doc = [
+                sess.pivot[0] + sess.translate[0],
+                sess.pivot[1] + sess.translate[1],
+            ];
+            let pv = doc_to_screen(tf, pivot_doc[0] as f32, pivot_doc[1] as f32);
+            stage_painter.circle_stroke(pv, 5.0, Stroke::new(1.5, accent));
+            stage_painter.line_segment(
+                [Pos2::new(pv.x - 8.0, pv.y), Pos2::new(pv.x + 8.0, pv.y)],
+                Stroke::new(1.2, accent),
+            );
+            stage_painter.line_segment(
+                [Pos2::new(pv.x, pv.y - 8.0), Pos2::new(pv.x, pv.y + 8.0)],
+                Stroke::new(1.2, accent),
+            );
+        }
     }
 }
 
@@ -2474,6 +3046,30 @@ fn polygon_special_handles_screen(
         None
     };
     Some((apex, inner))
+}
+
+fn paint_path_anchor(painter: &egui::Painter, p: Pos2, selected: bool, accent: Color32) {
+    let r = Rect::from_center_size(p, Vec2::splat(if selected { 9.0 } else { 7.0 }));
+    painter.rect_filled(
+        r,
+        CornerRadius::same(1),
+        if selected { accent } else { Color32::WHITE },
+    );
+    painter.rect_stroke(
+        r,
+        CornerRadius::same(1),
+        Stroke::new(1.5, accent),
+        egui::StrokeKind::Middle,
+    );
+}
+
+fn paint_path_tangent(painter: &egui::Painter, p: Pos2, selected: bool, accent: Color32) {
+    painter.circle_filled(
+        p,
+        if selected { 4.2 } else { 3.0 },
+        if selected { accent } else { Color32::WHITE },
+    );
+    painter.circle_stroke(p, 3.0, Stroke::new(1.0, accent));
 }
 
 fn paint_parametric_handles(
@@ -2838,35 +3434,6 @@ fn apply_path_select_drag(
                     f64::from(ny0) - f64::from(oy0) * sy,
                 ];
                 updated.transform = editor_core::mul_affine_2d(m, updated.transform);
-            }
-        }
-        PathDragKind::PathControlPoint { cmd_idx, slot } => {
-            if let Ok(inv) = editor_core::invert_affine_2d(updated.transform) {
-                let local = editor_core::apply_affine_point(
-                    inv,
-                    [f64::from(doc_p[0] - off_x), f64::from(doc_p[1] - off_y)],
-                );
-                if let VectorGeometry::Path { commands, .. } = &mut updated.geometry
-                    && let Some(cmd) = commands.get_mut(cmd_idx)
-                {
-                    match (cmd, slot) {
-                        (VectorPathCommand::MoveTo { x, y }, 0)
-                        | (VectorPathCommand::LineTo { x, y }, 0)
-                        | (VectorPathCommand::CubicTo { x, y, .. }, 0) => {
-                            *x = local[0] as f32;
-                            *y = local[1] as f32;
-                        }
-                        (VectorPathCommand::CubicTo { cx1, cy1, .. }, 1) => {
-                            *cx1 = local[0] as f32;
-                            *cy1 = local[1] as f32;
-                        }
-                        (VectorPathCommand::CubicTo { cx2, cy2, .. }, 2) => {
-                            *cx2 = local[0] as f32;
-                            *cy2 = local[1] as f32;
-                        }
-                        _ => {}
-                    }
-                }
             }
         }
     }

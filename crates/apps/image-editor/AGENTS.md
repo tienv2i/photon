@@ -35,15 +35,15 @@ Tuân thủ đồng thời `AGENTS.md` gốc và `.agents/skills/image-editor-en
    - **Bất biến kiểm chứng**: `(upper.bottom() - lower.top()).abs() <= 0.5`, `divider_count == 1`, `content_inset >= 8`, `controls.bottom() <= panel.bottom() - 8`; screenshot Dark/Light `[auto]` ở `1920×988` và kích thước nhỏ nhất hợp lệ `1200×775` (min `960×620 pt`), DPI `1.25×`, trạng thái docked/collapsed/floating/kéo splitter. `1024×620` là `[manual]` (dưới min size, cần người dùng tự resize).
    - **Ngoại lệ liền khối có chủ đích**: tab strip trong header, `segmented_control`, toolbar group — không áp gap.
 5. **Object Select & Multi-object Align**:
-   - `Move (V)` chỉ thao tác layer/selection/mask; không hit-test vector item. `Object Select (A)` và `Path / Node Select (Shift+A)` nằm chung flyout `grp-select` (`Icon::ObjectSelect` / `Icon::DirectSelect`).
-   - Selection object là ephemeral, scope theo `DocumentId` + `LayerId`, clear khi đổi document/layer/tool. Multi-select: `Shift/Ctrl+Click` toggle, `Alt+Click` bớt, marquee bbox, group bbox 8 handle, `Ctrl+Shift+A` select all, `Esc` deselect, `Delete` batch delete, arrow nudge.
-   - Align/distribute object dùng lệnh `AlignVectorItems`, `DistributeVectorItems`, `DistributeVectorItemSpacing`, `TransformVectorItems`, `DeleteVectorItems` — mỗi lệnh 1 undo step, replay `0` divergence; UI dùng chung nút với Move nhưng đổi target theo tool active.
+   - `Select (V)` là công cụ mặc định, chọn và kéo object xuyên layer. `Move` là alias legacy cho protocol/replay. `Path Select (Shift+P)` nằm cùng `Pen / Bézier (P)` trong `grp-path` và chỉ chọn shape/path trên Vector Layer.
+   - Path Select hỗ trợ chọn anchor và tay nắm Bézier riêng lẻ bằng click, mở rộng hoặc bớt vùng chọn bằng modifier, và quét nhiều anchor xuyên layer. Kéo hoặc dùng phím mũi tên để di chuyển các node đã chọn. Sửa hình học node trên shape chuyển shape sang path, có thể Undo trong một bước.
+   - Object selection mang định danh layer cho từng item. Align/Distribute hỗ trợ layer-object và vector item trong cùng selection, mỗi lần thực thi một bước Undo.
    - Reference: `Auto` (union bbox ≥2, selection, else canvas), `Canvas`, `Selection`, `KeyObject` (item đầu/được chọn); distribute even ≥3, fixed gap ≥2.
 
 5. **Dynamic Tabbed Right Dock (`TabbedSidebarDockState`)**:
    - **4 panel độc lập**: `tool_options`, `properties`, `history`, `layers`; group mặc định `["tool_options", "properties", "history"]` + `["layers"]`.
    - **`+` add-tab**: chỉ hiện khi còn panel đang đóng (`closed_tabs` khác rỗng); áp dụng cho cả group dock và group floating. Không hiển thị `+` giả khi đủ 4 tab.
-   - **Context menu tab** (chuột phải, fallback chính xác): `Move Left` / `Move Right`, `Move to Group Above` / `Below`, `Split to New Group Above` / `Below`, `Float Tab`, `Close Tab`.
+   - **Context menu tab** (chuột phải, fallback chính xác): `Move Left` / `Move Right`, `Move Up` / `Move Down`, `Split to New Group Above` / `Below`, `Float Tab`, `Close Tab`.
    - **`Float Tab`**: nếu group có `>= 2` tab → tách đúng tab đó thành group mới rồi đặt floating; group chỉ 1 tab → toggle floating cho chính group đó.
    - **Kéo-thả tab**: ghost badge theo con trỏ, vạch dọc tại slot chèn, vạch ngang 3px ở mép tách; thả vào tab bar = Insert/Reorder (`move_tab_to_group`), thả vào mép trên/dưới = Split (`split_tab_to_new_group`).
    - **`Properties` là inspector context-sensitive**: `Vector` → Shape Properties; `Text` → Text Properties (nội dung, cỡ chữ, màu, căn lề, B/I); `Adjustment` → Adjustment Properties (label + `Edit…`); `Raster`/`Group` → thông tin layer (tên, X/Y, W×H, opacity).

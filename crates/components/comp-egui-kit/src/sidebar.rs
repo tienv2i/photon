@@ -211,25 +211,27 @@ impl TabbedSidebarDockState {
         let Some(to_idx) = self.groups.iter().position(|g| g.id == target_group_id) else {
             return false;
         };
-        if from_idx == to_idx && insert_idx.is_none() {
-            return false;
-        }
         // `insert_idx` is a visual slot in the tab bar (before the tab currently at that
         // slot). Moving forward inside one group must account for the removal shift.
         let Some(tab_pos) = self.groups[from_idx].tabs.iter().position(|t| t == tab_id) else {
             return false;
         };
-        let insert_idx = match insert_idx {
-            Some(i) if from_idx == to_idx && i > tab_pos => Some(i - 1),
-            other => other,
-        };
+        if from_idx == to_idx {
+            let Some(slot) = insert_idx else {
+                return false;
+            };
+            let index = slot
+                .saturating_sub(usize::from(slot > tab_pos))
+                .min(self.groups[from_idx].tabs.len() - 1);
+            return self.reorder_tab_in_group(target_group_id, tab_pos, index);
+        }
         let tab = self.groups[from_idx].tabs.remove(tab_pos);
         self.normalize();
         let to_idx = self
             .groups
             .iter()
             .position(|g| g.id == target_group_id)
-            .unwrap_or_else(|| self.groups.len().saturating_sub(1));
+            .expect("destination group remains after removing the source tab");
         let g = &mut self.groups[to_idx];
         let idx = insert_idx.unwrap_or(g.tabs.len()).min(g.tabs.len());
         g.tabs.insert(idx, tab.clone());
@@ -1631,6 +1633,7 @@ fn render_panel_card(
     let mut natural_body_h = 0.0_f32;
     let mut header_h = MIN_SIDEBAR_PANEL_HEIGHT;
     let mut tab_rects: Vec<Rect> = Vec::new();
+    let mut tab_bar_right = 0.0;
     let mut tab_secondary_clicked: Option<usize> = None;
     let mut tab_secondary_pos: Option<Pos2> = None;
     let mut tab_drop: Option<SidebarTabDrop> = None;
@@ -1957,6 +1960,7 @@ fn render_panel_card(
                                 });
                             }
                         }
+                        tab_bar_right = ui.max_rect().right();
                         let trail_w = ui.available_width().max(0.0);
                         let drag_resp = if trail_w > 1.0 {
                             let (_, trail_resp) = ui.allocate_exact_size(
@@ -2076,17 +2080,31 @@ fn render_panel_card(
         && let Some(pointer) = ctx.pointer_latest_pos()
     {
         let card_rect = card_resp.response.rect;
-        let split_strip = 7.0;
-        let over_top_split = !spec.floating && pointer.y <= card_rect.top() + split_strip;
-        let over_bottom_split =
-            !spec.floating && !can_move_down && pointer.y >= card_rect.bottom() - split_strip;
+        let top_split_strip = 5.0;
+        let bottom_split_strip = if *collapsed { 5.0 } else { 12.0 };
+        let top_zone = Rect::from_min_max(
+            card_rect.left_top(),
+            Pos2::new(card_rect.right(), card_rect.top() + top_split_strip),
+        );
+        let bottom_zone = Rect::from_min_max(
+            Pos2::new(card_rect.left(), card_rect.bottom() - bottom_split_strip),
+            card_rect.right_bottom(),
+        );
+        let over_top_split = !spec.floating && top_zone.contains(pointer);
+        let over_bottom_split = !spec.floating && !can_move_down && bottom_zone.contains(pointer);
         let bar_rect = if !*collapsed && !tab_rects.is_empty() {
             Rect::from_min_max(
-                Pos2::new(tab_rects[0].left(), header_rect.top() + 2.0),
+                Pos2::new(header_rect.left() + 2.0, header_rect.top() + 2.0),
                 Pos2::new(
-                    tab_rects[tab_rects.len() - 1].right() + 2.0,
+                    tab_bar_right.max(tab_rects[tab_rects.len() - 1].right()),
                     header_rect.bottom() - 2.0,
                 ),
+            )
+        } else if !spec.tabs.is_empty() {
+            // Collapsed row: still accept tab drops across the header strip.
+            Rect::from_min_max(
+                Pos2::new(header_rect.left() + 2.0, header_rect.top() + 2.0),
+                Pos2::new(header_rect.right() - 2.0, header_rect.bottom() - 2.0),
             )
         } else {
             Rect::NOTHING
@@ -2094,14 +2112,26 @@ fn render_panel_card(
         let over_bar = bar_rect.contains(pointer) && !over_top_split && !over_bottom_split;
 
         if over_bar {
-            let idx = tab_rects
-                .iter()
-                .position(|r| pointer.x < r.center().x)
-                .unwrap_or(tab_rects.len());
-            let line_x = if idx < tab_rects.len() {
-                tab_rects[idx].left()
+            if payload.group_id != spec.id {
+                ui.painter().rect_filled(
+                    header_rect,
+                    CornerRadius::ZERO,
+                    pal.accent.gamma_multiply(0.14),
+                );
+            }
+            let (idx, line_x) = if tab_rects.is_empty() {
+                (spec.tabs.len(), header_rect.right() - 6.0)
             } else {
-                tab_rects[tab_rects.len() - 1].right()
+                let idx = tab_rects
+                    .iter()
+                    .position(|r| pointer.x < r.center().x)
+                    .unwrap_or(tab_rects.len());
+                let line_x = if idx < tab_rects.len() {
+                    tab_rects[idx].left()
+                } else {
+                    tab_rects[tab_rects.len() - 1].right()
+                };
+                (idx, line_x)
             };
             ui.painter().line_segment(
                 [
@@ -2125,10 +2155,6 @@ fn render_panel_card(
         }
 
         if !spec.floating {
-            let top_zone = Rect::from_min_max(
-                card_rect.left_top(),
-                Pos2::new(card_rect.right(), card_rect.top() + split_strip),
-            );
             if over_top_split {
                 ui.painter().line_segment(
                     [
@@ -2151,10 +2177,6 @@ fn render_panel_card(
             }
 
             if !can_move_down {
-                let bottom_zone = Rect::from_min_max(
-                    Pos2::new(card_rect.left(), card_rect.bottom() - split_strip),
-                    card_rect.right_bottom(),
-                );
                 if over_bottom_split {
                     ui.painter().line_segment(
                         [
@@ -2292,12 +2314,26 @@ mod tests {
         assert!(dock.move_tab_to_group("a", "grp_0", Some(2)));
         assert_eq!(dock.groups[0].tabs, vec!["b", "a", "c"]);
 
-        assert!(dock.move_tab_to_group("a", "grp_0", Some(1)));
+        assert!(!dock.move_tab_to_group("a", "grp_0", Some(1)));
         assert_eq!(dock.groups[0].tabs, vec!["b", "a", "c"]);
 
         assert!(dock.move_tab_to_group("a", "grp_1", Some(1)));
         assert_eq!(dock.groups[1].tabs, vec!["d", "a"]);
         assert!(dock.groups[0].tabs == vec!["b", "c"]);
+    }
+
+    #[test]
+    fn dropping_single_tab_in_its_own_row_preserves_the_group() {
+        let mut dock = TabbedSidebarDockState::new(&[&["upper"], &["lower"]]);
+        assert!(!dock.move_tab_to_group("upper", "grp_0", Some(1)));
+        assert_eq!(dock.groups[0].tabs, ["upper"]);
+        assert_eq!(dock.groups[1].tabs, ["lower"]);
+
+        assert!(dock.move_tab_to_group("upper", "grp_1", Some(0)));
+        assert_eq!(dock.groups[0].tabs, ["upper", "lower"]);
+        assert!(dock.split_tab_to_new_group("upper", 0));
+        assert_eq!(dock.groups[0].tabs, ["upper"]);
+        assert_eq!(dock.groups[1].tabs, ["lower"]);
     }
 
     #[test]
@@ -2463,6 +2499,107 @@ mod tests {
             Some(SidebarTabDrop::SplitBefore {
                 tab_id: "b".to_owned(),
                 group_id: "grp1".to_owned(),
+            })
+        );
+    }
+
+    #[test]
+    fn sidebar_tab_drag_drops_into_collapsed_row() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(300.0, 500.0));
+        let tabs0 = [
+            SidebarPanelTab {
+                id: "a",
+                label: "Alpha",
+            },
+            SidebarPanelTab {
+                id: "b",
+                label: "Beta",
+            },
+        ];
+        let tabs1 = [SidebarPanelTab {
+            id: "c",
+            label: "Gamma",
+        }];
+        let mut active0 = 0usize;
+        let mut active1 = 0usize;
+        let mut collapsed0 = false;
+        let mut collapsed1 = true;
+
+        let mut run = |events: Vec<egui::Event>| -> (Vec<Rect>, Rect, Option<SidebarTabDrop>) {
+            let mut rects0 = Vec::new();
+            let mut hdr1 = Rect::NOTHING;
+            let mut drop1 = None;
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let o0 = sidebar_panel_tabbed(
+                        ui,
+                        SidebarPanelSpec {
+                            id: "grp0",
+                            title: "grp0",
+                            tabs: &tabs0,
+                            chrome: PanelChrome::Seamless,
+                            ..Default::default()
+                        },
+                        &mut active0,
+                        &mut collapsed0,
+                        false,
+                        true,
+                        |_, _| {},
+                    );
+                    rects0 = o0.tab_rects;
+                    let o1 = sidebar_panel_tabbed(
+                        ui,
+                        SidebarPanelSpec {
+                            id: "grp1",
+                            title: "grp1",
+                            tabs: &tabs1,
+                            chrome: PanelChrome::Seamless,
+                            ..Default::default()
+                        },
+                        &mut active1,
+                        &mut collapsed1,
+                        true,
+                        false,
+                        |_, _| {},
+                    );
+                    hdr1 = o1.header_rect;
+                    drop1 = o1.tab_drop;
+                },
+            );
+            out.textures_delta.clear();
+            (rects0, hdr1, drop1)
+        };
+
+        let (rects0, hdr1, _) = run(Vec::new());
+        let press = rects0[1].center();
+        let target = Pos2::new(hdr1.center().x, hdr1.center().y + 3.0);
+        let press_ev = |pos| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: Default::default(),
+        };
+        let release_ev = |pos| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: Default::default(),
+        };
+        run(vec![egui::Event::PointerMoved(press), press_ev(press)]);
+        run(vec![egui::Event::PointerMoved(target)]);
+        let (_, _, drop1) = run(vec![release_ev(target)]);
+        assert_eq!(
+            drop1,
+            Some(SidebarTabDrop::Insert {
+                tab_id: "b".to_owned(),
+                group_id: "grp1".to_owned(),
+                index: 1,
             })
         );
     }

@@ -1,4 +1,4 @@
-# Ghi chú Phase kế tiếp — Editor tool/sellection backlog
+# Ghi chú Phase kế tiếp — Editor tool/selection backlog
 
 > Các hạng mục dưới đây được chốt từ phản hồi người dùng trong phiên implement
 > object-first selection. Không implement trong phase hiện tại; giữ lại ở đây để không quên.
@@ -15,12 +15,14 @@
 - Thêm anchor mới tại vị trí click trên segment.
 - Xóa anchor.
 - Convert parametric shape thành path.
-- Các thao tác trên vẫn dùng chung `EditorObjectRef`/selected object và 1 undo step.
+- Dùng định danh node có layer và item, hỗ trợ một hoặc nhiều node, mỗi thao tác một bước Undo.
+- Bổ sung scale và rotate cho nhóm node đang chọn.
 
 ## Transform & paint tools
 - Bổ sung transform tools: **transform không lưới** và **transform có lưới** trong `grp-transform`.
 - Bổ sung **Fill** tool và hoàn thiện **Gradient** tool (hiện Gradient vẫn disabled).
 
 ## Ghi chú hiện tại
-- Phase hiện tại chỉ nối Move + các mode Free Transform có sẵn vào flyout của `grp-transform`.
+- `Select (V)` đảm nhiệm kéo object. `grp-transform` mở Free Transform khi click.
+- `Path Select (Shift+P)` đã kéo và nudge một hoặc nhiều node xuyên Vector Layer. Chỉnh node trên shape tự chuyển sang path có Undo.
 - Không tạo fake UI cho các tool chưa có backend.

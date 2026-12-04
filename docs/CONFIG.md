@@ -1,6 +1,6 @@
 # Cấu hình, Trạng thái & Dữ liệu người dùng (`CONFIG.md`)
 
-> Áp dụng cho **Photon Viewer / Manager / Editor** phiên bản **`0.1.8-dev`**.
+> Áp dụng cho **Photon Viewer / Manager / Editor** phiên bản **`0.1.9-dev`**.
 > Mọi giá trị mặc định, khóa JSON và khoảng hợp lệ dưới đây được đọc **trực tiếp từ mã nguồn**
 > (`crates/apps/*/protocol/src/config.rs`) và đối chiếu với `*ctl config show` chạy trên bản `dev`
 > build từ `main` @ `eefe01e` (2026-12-01).
@@ -258,6 +258,11 @@ khôi phục bố cục mặc định mà giữ nguyên `config.json`.
 | `sidebar_order`, `sidebar_collapsed` | thứ tự & thu gọn panel |
 | `sidebar_floating`, `sidebar_floating_rects` | panel đã tách nổi + toạ độ |
 | `last_monitor_w_pt`, `last_monitor_h_pt`, `last_native_ppp_milli` | cache để `AutoFit` đúng ngay frame đầu |
+
+Editor lưu bố cục sidebar trong `right_dock_groups` của `ui_state.json` theo instance.
+Mỗi nhóm giữ thứ tự tab và tab đang mở. Bố cục mặc định gồm nhóm
+`tool_options`, `properties`, `history` ở trên và `layers` ở dưới. Editor đọc bố cục cũ
+qua migration khi chưa có nhóm tab đã lưu. Dùng **Window → Reset Workspace** để đặt lại.
 
 ---
 

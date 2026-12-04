@@ -51,15 +51,23 @@ fn sparse_empty_layer_allocates_zero_tiles_on_16k_canvas() {
     assert_eq!(metrics.unique_layer_tiles, 0);
     assert_eq!(metrics.layer_tile_bytes, 0);
 
-    // Unimplemented Phase 9 tools remain cleanly rejected
-    let bad = core.dispatch_inner(env(
+    // PaintBucket and Gradient are now implemented tools
+    let ok_grad = core.dispatch_inner(env(
         "2",
         EditorCommand::SetActiveTool {
             tool: EditorTool::Gradient,
         },
     ));
-    assert!(!bad.ok);
-    assert_eq!(core.state().active_tool, EditorTool::ObjectSelect);
+    assert!(ok_grad.ok);
+    assert_eq!(core.state().active_tool, EditorTool::Gradient);
+    let ok_bucket = core.dispatch_inner(env(
+        "3",
+        EditorCommand::SetActiveTool {
+            tool: EditorTool::PaintBucket,
+        },
+    ));
+    assert!(ok_bucket.ok);
+    assert_eq!(core.state().active_tool, EditorTool::PaintBucket);
 }
 
 #[test]
@@ -4095,17 +4103,12 @@ mod selection_s1 {
             EditorTool::Shape,
             EditorTool::Pen,
             EditorTool::PathSelect,
+            EditorTool::PaintBucket,
+            EditorTool::Gradient,
         ] {
             ok(&mut core, EditorCommand::SetActiveTool { tool: t });
             assert_eq!(core.state().active_tool, t);
         }
-        let r = run(
-            &mut core,
-            EditorCommand::SetActiveTool {
-                tool: EditorTool::Gradient,
-            },
-        );
-        assert!(!r.ok, "Gradient must stay disabled post-Phase 9");
         assert!(core.state().show_selection_edges);
         ok(&mut core, EditorCommand::ToggleSelectionEdges);
         assert!(!core.state().show_selection_edges);
@@ -8233,6 +8236,253 @@ fn cross_layer_object_transform_and_child_metadata_use_one_undo_each() {
 }
 
 #[test]
+fn move_vector_path_nodes_cross_layer_is_one_undo_step() {
+    use editor_protocol::{
+        IDENTITY_AFFINE_2D, VectorFillRule, VectorGeometry, VectorItem, VectorItemId,
+        VectorPathCommand, VectorPathNodeRef, VectorPathNodeTarget,
+    };
+
+    fn path_item(id: u64, x: f32) -> VectorItem {
+        VectorItem {
+            id: VectorItemId(id),
+            name: None,
+            visible: true,
+            locked: false,
+            geometry: VectorGeometry::Path {
+                commands: vec![
+                    VectorPathCommand::MoveTo { x, y: 0.0 },
+                    VectorPathCommand::CubicTo {
+                        cx1: x + 10.0,
+                        cy1: 0.0,
+                        cx2: x + 20.0,
+                        cy2: 10.0,
+                        x: x + 20.0,
+                        y: 20.0,
+                    },
+                    VectorPathCommand::LineTo {
+                        x: x + 40.0,
+                        y: 20.0,
+                    },
+                ],
+                closed: false,
+            },
+            fill_rgba: None,
+            fill_rule: VectorFillRule::NonZero,
+            stroke: None,
+            transform: IDENTITY_AFFINE_2D,
+        }
+    }
+
+    let mut core = EditorCore::new(EditorConfig::default());
+    assert!(
+        core.dispatch_inner(env(
+            "new",
+            EditorCommand::NewDocument {
+                title: Some("Path Nodes".to_owned()),
+                width: 240,
+                height: 180,
+            }
+        ))
+        .ok
+    );
+    assert!(
+        core.dispatch_inner(env("vec1", EditorCommand::AddVectorLayer { name: None }))
+            .ok
+    );
+    let layer1 = core
+        .state()
+        .active_document()
+        .unwrap()
+        .active_layer_id
+        .unwrap();
+    assert!(
+        core.dispatch_inner(env(
+            "item1",
+            EditorCommand::AddVectorItem {
+                layer_id: Some(layer1),
+                item: path_item(1, 0.0),
+                force_new_layer: false,
+            }
+        ))
+        .ok
+    );
+    assert!(
+        core.dispatch_inner(env("vec2", EditorCommand::AddVectorLayer { name: None }))
+            .ok
+    );
+    let layer2 = core
+        .state()
+        .active_document()
+        .unwrap()
+        .active_layer_id
+        .unwrap();
+    assert!(
+        core.dispatch_inner(env(
+            "item2",
+            EditorCommand::AddVectorItem {
+                layer_id: Some(layer2),
+                item: VectorItem {
+                    geometry: VectorGeometry::Ellipse {
+                        cx: 80.0,
+                        cy: 20.0,
+                        rx: 10.0,
+                        ry: 20.0,
+                    },
+                    ..path_item(2, 80.0)
+                },
+                force_new_layer: false,
+            }
+        ))
+        .ok
+    );
+
+    let anchor = VectorPathNodeRef {
+        layer_id: layer1,
+        item_id: VectorItemId(1),
+        cmd_idx: 1,
+        slot: 0,
+    };
+    let handle = VectorPathNodeRef {
+        layer_id: layer1,
+        item_id: VectorItemId(1),
+        cmd_idx: 1,
+        slot: 1,
+    };
+    let hist = core.state().active_document().unwrap().history.len();
+    assert!(
+        core.dispatch_inner(env(
+            "move_nodes",
+            EditorCommand::MoveVectorPathNodes {
+                nodes: vec![
+                    VectorPathNodeTarget {
+                        layer_id: anchor.layer_id,
+                        item_id: anchor.item_id,
+                        cmd_idx: anchor.cmd_idx,
+                        slot: anchor.slot,
+                        x: 100.0,
+                        y: 100.0,
+                    },
+                    VectorPathNodeTarget {
+                        layer_id: handle.layer_id,
+                        item_id: handle.item_id,
+                        cmd_idx: handle.cmd_idx,
+                        slot: handle.slot,
+                        x: 5.0,
+                        y: 5.0,
+                    },
+                    VectorPathNodeTarget {
+                        layer_id: layer2,
+                        item_id: VectorItemId(2),
+                        cmd_idx: 0,
+                        slot: 0,
+                        x: 90.0,
+                        y: 30.0,
+                    },
+                ],
+                gesture_id: Some("node-drag-test".to_owned()),
+            }
+        ))
+        .ok
+    );
+    assert!(
+        core.dispatch_inner(env(
+            "move_nodes_next_frame",
+            EditorCommand::MoveVectorPathNodes {
+                nodes: vec![VectorPathNodeTarget {
+                    layer_id: anchor.layer_id,
+                    item_id: anchor.item_id,
+                    cmd_idx: anchor.cmd_idx,
+                    slot: anchor.slot,
+                    x: 110.0,
+                    y: 110.0,
+                }],
+                gesture_id: Some("node-drag-test".to_owned()),
+            }
+        ))
+        .ok
+    );
+    assert_eq!(
+        core.state().active_document().unwrap().history.len(),
+        hist + 1
+    );
+    {
+        let guard = core.doc_store().read().unwrap();
+        let doc = guard
+            .get(core.state().active_document().unwrap().id)
+            .unwrap();
+        let l1 = doc.layers.iter().find(|l| l.meta.id == layer1).unwrap();
+        let l2 = doc.layers.iter().find(|l| l.meta.id == layer2).unwrap();
+        let VectorGeometry::Path { commands, .. } = &l1.vector_data().unwrap().items[0].geometry
+        else {
+            panic!("expected path");
+        };
+        let VectorPathCommand::CubicTo {
+            cx1,
+            cy1,
+            cx2,
+            cy2,
+            x,
+            y,
+        } = commands[1]
+        else {
+            panic!("expected cubic");
+        };
+        assert_eq!((x, y), (110.0, 110.0));
+        // The anchor drag carries its incoming tangent; the explicit handle target then wins.
+        assert_eq!((cx2, cy2), (110.0, 100.0));
+        assert_eq!((cx1, cy1), (5.0, 5.0));
+        let VectorGeometry::Path { commands, .. } = &l2.vector_data().unwrap().items[0].geometry
+        else {
+            panic!("expected path");
+        };
+        assert!(matches!(
+            commands[0],
+            VectorPathCommand::MoveTo { x, y } if x == 90.0 && y == 30.0
+        ));
+        assert!(matches!(
+            commands[4],
+            VectorPathCommand::CubicTo {
+                x: 90.0,
+                y: 30.0,
+                ..
+            }
+        ));
+    }
+    assert!(core.dispatch_inner(env("undo", EditorCommand::Undo)).ok);
+    {
+        let guard = core.doc_store().read().unwrap();
+        let doc = guard
+            .get(core.state().active_document().unwrap().id)
+            .unwrap();
+        let l1 = doc.layers.iter().find(|l| l.meta.id == layer1).unwrap();
+        let l2 = doc.layers.iter().find(|l| l.meta.id == layer2).unwrap();
+        assert!(matches!(
+            l2.vector_data().unwrap().items[0].geometry,
+            VectorGeometry::Ellipse {
+                cx: 80.0,
+                cy: 20.0,
+                ..
+            }
+        ));
+        let VectorGeometry::Path { commands, .. } = &l1.vector_data().unwrap().items[0].geometry
+        else {
+            panic!("expected path");
+        };
+        assert!(matches!(
+            commands[1],
+            VectorPathCommand::CubicTo {
+                cx1: 10.0,
+                cy1: 0.0,
+                cx2: 20.0,
+                cy2: 10.0,
+                x: 20.0,
+                y: 20.0,
+            }
+        ));
+    }
+}
+
+#[test]
 fn rasterize_shape_to_new_layer_is_one_undo_step() {
     use editor_protocol::{
         IDENTITY_AFFINE_2D, VectorFillRule, VectorGeometry, VectorItem, VectorItemId,
@@ -8290,5 +8540,339 @@ fn rasterize_shape_to_new_layer_is_one_undo_step() {
     assert_eq!(
         core.state().active_document().unwrap().layers.len(),
         before_layers
+    );
+}
+
+#[test]
+fn flood_fill_and_gradient_respect_selection_tolerance_and_undo() {
+    use editor_protocol::{
+        GradientKind, GradientParams, GradientRepeat, GradientStop, SelectionMode,
+    };
+
+    let mut core = EditorCore::new(EditorConfig::default());
+    assert!(
+        core.dispatch_inner(env(
+            "1",
+            EditorCommand::NewDocument {
+                title: Some("FillGrad".to_owned()),
+                width: 64,
+                height: 64,
+            },
+        ))
+        .ok
+    );
+    let doc_id = core.state().active_doc_id.unwrap();
+
+    // Flood fill entire transparent canvas with blue
+    assert!(
+        core.dispatch_inner(env(
+            "2",
+            EditorCommand::FloodFill {
+                x: 8,
+                y: 8,
+                rgba: [10, 40, 220, 255],
+                opacity: 1.0,
+                tolerance: 16,
+                contiguous: true,
+                sample_all_layers: false,
+                blend_mode: BlendMode::Normal,
+            },
+        ))
+        .ok
+    );
+    let px_all = sample_document_color(core.doc_store(), doc_id, 50, 50, false).unwrap();
+    assert_eq!(px_all, [10, 40, 220, 255]);
+
+    // Select a 20x20 box and apply a Red->Green linear gradient inside selection only
+    assert!(
+        core.dispatch_inner(env(
+            "3",
+            EditorCommand::SelectRect {
+                rect: [10, 10, 30, 30],
+                mode: SelectionMode::Replace,
+                feather_px: 0.0,
+            },
+        ))
+        .ok
+    );
+    assert!(
+        core.dispatch_inner(env(
+            "4",
+            EditorCommand::DrawGradient {
+                params: GradientParams {
+                    start: [10.0, 20.0],
+                    end: [30.0, 20.0],
+                    stops: vec![
+                        GradientStop {
+                            pos: 0.0,
+                            color: [255, 0, 0],
+                            alpha: 1.0,
+                        },
+                        GradientStop {
+                            pos: 1.0,
+                            color: [0, 255, 0],
+                            alpha: 1.0,
+                        },
+                    ],
+                    kind: GradientKind::Linear,
+                    repeat: GradientRepeat::None,
+                    blend_mode: BlendMode::Normal,
+                    opacity: 1.0,
+                    reverse: false,
+                    dither: false,
+                },
+            },
+        ))
+        .ok
+    );
+    // Outside selection must stay untouched blue
+    assert_eq!(
+        sample_document_color(core.doc_store(), doc_id, 5, 20, false).unwrap(),
+        [10, 40, 220, 255]
+    );
+    // Left edge of selection is reddish, right edge is greenish
+    let left_px = sample_document_color(core.doc_store(), doc_id, 10, 20, false).unwrap();
+    let right_px = sample_document_color(core.doc_store(), doc_id, 29, 20, false).unwrap();
+    assert!(left_px[0] > 230 && left_px[1] < 30);
+    assert!(right_px[1] > 230 && right_px[0] < 30);
+
+    // Undo restores pure blue inside selection
+    assert!(core.dispatch_inner(env("5", EditorCommand::Undo)).ok);
+    assert_eq!(
+        sample_document_color(core.doc_store(), doc_id, 10, 20, false).unwrap(),
+        [10, 40, 220, 255]
+    );
+}
+
+#[test]
+fn path_boolean_ops_blend_reverse_simplify_and_liquify_undo_cleanly() {
+    use editor_protocol::{
+        IDENTITY_AFFINE_2D, LiquifyMode, LiquifyStrokeParams, PathBooleanOp, VectorFillRule,
+        VectorGeometry, VectorItem, VectorItemId, VectorStrokeStyle,
+    };
+
+    let mut core = EditorCore::new(EditorConfig::default());
+    assert!(
+        core.dispatch_inner(env(
+            "1",
+            EditorCommand::NewDocument {
+                title: Some("PathAndLiquify".to_owned()),
+                width: 128,
+                height: 128,
+            },
+        ))
+        .ok
+    );
+    let doc_id = core.state().active_doc_id.unwrap();
+
+    // Liquify test on raster layer: paint a red square in the center, push it right, then reconstruct & undo
+    assert!(
+        core.dispatch_inner(env(
+            "2",
+            EditorCommand::SelectRect {
+                rect: [30, 30, 60, 60],
+                mode: editor_protocol::SelectionMode::Replace,
+                feather_px: 0.0,
+            },
+        ))
+        .ok
+    );
+    assert!(
+        core.dispatch_inner(env(
+            "3",
+            EditorCommand::FillSelection {
+                rgba: [240, 20, 20, 255],
+            },
+        ))
+        .ok
+    );
+    assert!(core.dispatch_inner(env("4", EditorCommand::Deselect)).ok);
+    assert!(
+        core.dispatch_inner(env(
+            "5",
+            EditorCommand::LiquifyStroke {
+                points: vec![[45.0, 45.0], [72.0, 45.0]],
+                params: LiquifyStrokeParams {
+                    mode: LiquifyMode::Push,
+                    radius_px: 24.0,
+                    strength: 0.9,
+                },
+                gesture_id: Some("liq-1".to_owned()),
+            },
+        ))
+        .ok
+    );
+    let pushed = sample_document_color(core.doc_store(), doc_id, 65, 45, false).unwrap();
+    assert!(
+        pushed[0] > 100 && pushed[3] > 100,
+        "liquify push should move red pixels right"
+    );
+    assert!(core.dispatch_inner(env("6", EditorCommand::Undo)).ok);
+    let after_undo = sample_document_color(core.doc_store(), doc_id, 65, 45, false).unwrap();
+    assert_eq!(after_undo[3], 0);
+
+    // Vector Path operations: add 2 overlapping rects -> Union, Divide, Blend, Stroke to Path, Reverse, Simplify
+    let rect_a = VectorItem {
+        id: VectorItemId(0),
+        name: Some("Rect A".to_owned()),
+        visible: true,
+        locked: false,
+        geometry: VectorGeometry::Rect {
+            x: 10.0,
+            y: 10.0,
+            width: 40.0,
+            height: 40.0,
+            corner_radius: 0.0,
+        },
+        fill_rgba: Some([220, 40, 40, 255]),
+        fill_rule: VectorFillRule::NonZero,
+        stroke: Some(VectorStrokeStyle {
+            rgba: [20, 20, 20, 255],
+            width_px: 4.0,
+            ..Default::default()
+        }),
+        transform: IDENTITY_AFFINE_2D,
+    };
+    let rect_b = VectorItem {
+        id: VectorItemId(0),
+        name: Some("Rect B".to_owned()),
+        visible: true,
+        locked: false,
+        geometry: VectorGeometry::Rect {
+            x: 30.0,
+            y: 20.0,
+            width: 40.0,
+            height: 40.0,
+            corner_radius: 0.0,
+        },
+        fill_rgba: Some([40, 80, 220, 255]),
+        fill_rule: VectorFillRule::NonZero,
+        stroke: None,
+        transform: IDENTITY_AFFINE_2D,
+    };
+    assert!(
+        core.dispatch_inner(env(
+            "7",
+            EditorCommand::AddVectorItem {
+                layer_id: None,
+                item: rect_a,
+                force_new_layer: true,
+            },
+        ))
+        .ok
+    );
+    let vlayer_id = core
+        .state()
+        .active_document()
+        .unwrap()
+        .active_layer_id
+        .unwrap();
+    assert!(
+        core.dispatch_inner(env(
+            "8",
+            EditorCommand::AddVectorItem {
+                layer_id: Some(vlayer_id),
+                item: rect_b,
+                force_new_layer: false,
+            },
+        ))
+        .ok
+    );
+    let ids: Vec<VectorItemId> = core
+        .state()
+        .active_document()
+        .unwrap()
+        .layers
+        .iter()
+        .find(|l| l.id == vlayer_id)
+        .unwrap()
+        .vector_items
+        .iter()
+        .map(|i| i.id)
+        .collect();
+    assert_eq!(ids.len(), 2);
+
+    // Blend 3 steps -> 2 + 3 = 5 items, then Undo back to 2
+    assert!(
+        core.dispatch_inner(env(
+            "9",
+            EditorCommand::BlendVectorItems {
+                layer_id: vlayer_id,
+                item_a: ids[0],
+                item_b: ids[1],
+                steps: 3,
+            },
+        ))
+        .ok
+    );
+    assert_eq!(
+        core.state()
+            .active_document()
+            .unwrap()
+            .layers
+            .iter()
+            .find(|l| l.id == vlayer_id)
+            .unwrap()
+            .vector_items
+            .len(),
+        5
+    );
+    assert!(core.dispatch_inner(env("10", EditorCommand::Undo)).ok);
+
+    // Union -> collapses 2 overlapping rects into 1 combined path
+    assert!(
+        core.dispatch_inner(env(
+            "11",
+            EditorCommand::BooleanVectorPaths {
+                layer_id: vlayer_id,
+                item_ids: ids.clone(),
+                boolean_op: PathBooleanOp::Union,
+            },
+        ))
+        .ok
+    );
+    let union_items = &core
+        .state()
+        .active_document()
+        .unwrap()
+        .layers
+        .iter()
+        .find(|l| l.id == vlayer_id)
+        .unwrap()
+        .vector_items;
+    assert_eq!(union_items.len(), 1);
+    let union_id = union_items[0].id;
+
+    // Reverse, Simplify, and Stroke to Path all succeed cleanly
+    assert!(
+        core.dispatch_inner(env(
+            "12",
+            EditorCommand::ReverseVectorPath {
+                layer_id: vlayer_id,
+                item_id: union_id,
+            },
+        ))
+        .ok
+    );
+    assert!(
+        core.dispatch_inner(env(
+            "13",
+            EditorCommand::SimplifyVectorPath {
+                layer_id: vlayer_id,
+                item_id: union_id,
+                tolerance_px: 1.5,
+            },
+        ))
+        .ok
+    );
+    assert!(
+        core.dispatch_inner(env(
+            "14",
+            EditorCommand::StrokeVectorItemToPath {
+                layer_id: vlayer_id,
+                item_id: union_id,
+            },
+        ))
+        .ok
     );
 }

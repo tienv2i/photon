@@ -13,7 +13,8 @@ use comp_egui_viewport::SemanticCollector;
 use editor_protocol::{
     AdjustmentSpec, AlignAxis, AlignKind, AlignReference, AutoAdjustmentKind, DistributeKind,
     EditorCommand, EditorQuickActionConfig, EditorQuickActionId, EditorState, EditorTool,
-    FilterSpec, LayerKind, LayerMaskMode, QuickTransformKind, TextLayerSpec, TransformTargetKind,
+    FilterSpec, LayerKind, LayerMaskMode, PathBooleanOp, QuickTransformKind, TextLayerSpec,
+    TransformTargetKind,
 };
 use egui::{Align, Context, Frame, Layout, Margin, Pos2, Rect, Stroke, Ui, Vec2};
 
@@ -23,11 +24,12 @@ use super::{
 };
 use crate::ui_prefs::EditorUiPrefs;
 
-const MENU_SPECS: [(EditorMenuKind, &str, &str); 9] = [
+const MENU_SPECS: [(EditorMenuKind, &str, &str); 10] = [
     (EditorMenuKind::File, "menu-file", "File"),
     (EditorMenuKind::Edit, "menu-edit", "Edit"),
     (EditorMenuKind::Image, "menu-image", "Image"),
     (EditorMenuKind::Layer, "menu-layer", "Layer"),
+    (EditorMenuKind::Path, "menu-path", "Path"),
     (EditorMenuKind::Select, "menu-select", "Select"),
     (EditorMenuKind::Filter, "menu-filter", "Filter"),
     (EditorMenuKind::View, "menu-view", "View"),
@@ -2006,7 +2008,137 @@ fn render_desktop_menu(
                 enabled: can_filter_pixels,
                 items: &filter_stylize_sub,
             },
+            PopupMenuEntry::Separator,
+            PopupMenuEntry::Item(PopupMenuItem {
+                id: "tool-liquify",
+                label: "Liquify…",
+                shortcut: "Shift+X",
+                icon: Some(Icon::Liquify),
+                enabled: has_doc,
+                active: state.active_tool == EditorTool::Liquify,
+                danger: false,
+            }),
         ],
+        EditorMenuKind::Path => {
+            let is_vector_editable =
+                active_layer.is_some_and(|l| l.kind == LayerKind::Vector && !l.locked);
+            let item_count = active_layer.map(|l| l.vector_items.len()).unwrap_or(0);
+            let has_item = is_vector_editable && item_count >= 1;
+            let has_two_items = is_vector_editable && item_count >= 2;
+            vec![
+                PopupMenuEntry::Item(PopupMenuItem {
+                    id: "path-object-to-path",
+                    label: "Object to Path",
+                    shortcut: "",
+                    icon: Some(Icon::PenTool),
+                    enabled: has_item,
+                    active: false,
+                    danger: false,
+                }),
+                PopupMenuEntry::Item(PopupMenuItem {
+                    id: "path-stroke-to-path",
+                    label: "Stroke to Path",
+                    shortcut: "",
+                    icon: Some(Icon::Shape),
+                    enabled: has_item,
+                    active: false,
+                    danger: false,
+                }),
+                PopupMenuEntry::Separator,
+                PopupMenuEntry::Item(PopupMenuItem {
+                    id: "path-union",
+                    label: "Union",
+                    shortcut: "",
+                    icon: None,
+                    enabled: has_two_items,
+                    active: false,
+                    danger: false,
+                }),
+                PopupMenuEntry::Item(PopupMenuItem {
+                    id: "path-subtract",
+                    label: "Subtract (Difference)",
+                    shortcut: "",
+                    icon: None,
+                    enabled: has_two_items,
+                    active: false,
+                    danger: false,
+                }),
+                PopupMenuEntry::Item(PopupMenuItem {
+                    id: "path-intersect",
+                    label: "Intersect",
+                    shortcut: "",
+                    icon: None,
+                    enabled: has_two_items,
+                    active: false,
+                    danger: false,
+                }),
+                PopupMenuEntry::Item(PopupMenuItem {
+                    id: "path-exclude",
+                    label: "Exclude (XOR)",
+                    shortcut: "",
+                    icon: None,
+                    enabled: has_two_items,
+                    active: false,
+                    danger: false,
+                }),
+                PopupMenuEntry::Item(PopupMenuItem {
+                    id: "path-divide",
+                    label: "Divide",
+                    shortcut: "",
+                    icon: None,
+                    enabled: has_two_items,
+                    active: false,
+                    danger: false,
+                }),
+                PopupMenuEntry::Separator,
+                PopupMenuEntry::Item(PopupMenuItem {
+                    id: "path-blend-5",
+                    label: "Blend Paths (5 Steps)",
+                    shortcut: "",
+                    icon: Some(Icon::Gradient),
+                    enabled: has_two_items,
+                    active: false,
+                    danger: false,
+                }),
+                PopupMenuEntry::Item(PopupMenuItem {
+                    id: "path-reverse",
+                    label: "Reverse Path",
+                    shortcut: "",
+                    icon: Some(Icon::Refresh),
+                    enabled: has_item,
+                    active: false,
+                    danger: false,
+                }),
+                PopupMenuEntry::Item(PopupMenuItem {
+                    id: "path-simplify",
+                    label: "Simplify Path",
+                    shortcut: "",
+                    icon: None,
+                    enabled: has_item,
+                    active: false,
+                    danger: false,
+                }),
+                PopupMenuEntry::Separator,
+                PopupMenuEntry::Item(PopupMenuItem {
+                    id: "path-to-selection",
+                    label: "Path to Selection",
+                    shortcut: "",
+                    icon: Some(Icon::SelectRect),
+                    enabled: has_item,
+                    active: false,
+                    danger: false,
+                }),
+                PopupMenuEntry::Item(PopupMenuItem {
+                    id: "path-stroke-brush",
+                    label: "Stroke Path with Brush",
+                    shortcut: "",
+                    icon: Some(Icon::Brush),
+                    enabled: has_item,
+                    active: false,
+                    danger: false,
+                }),
+            ]
+        }
         EditorMenuKind::Select => vec![
             PopupMenuEntry::Item(PopupMenuItem {
                 id: "sel-all",
@@ -2056,7 +2188,7 @@ fn render_desktop_menu(
             }),
             PopupMenuEntry::Item(PopupMenuItem {
                 id: "tool-path-select",
-                label: "Path / Node Select",
+                label: "Path Select",
                 shortcut: "P / Shift+P",
                 icon: Some(Icon::DirectSelect),
                 enabled: has_doc,
@@ -2078,6 +2210,24 @@ fn render_desktop_menu(
                 shortcut: "Esc",
                 icon: Some(Icon::Close),
                 enabled: has_doc && state.active_tool == EditorTool::ObjectSelect,
+                active: false,
+                danger: false,
+            }),
+            PopupMenuEntry::Item(PopupMenuItem {
+                id: "node-select-all",
+                label: "Select All Nodes",
+                shortcut: "",
+                icon: Some(Icon::DirectSelect),
+                enabled: has_doc && state.active_tool == EditorTool::PathSelect,
+                active: false,
+                danger: false,
+            }),
+            PopupMenuEntry::Item(PopupMenuItem {
+                id: "node-deselect",
+                label: "Deselect Nodes",
+                shortcut: "Esc",
+                icon: Some(Icon::Close),
+                enabled: has_doc && state.active_tool == EditorTool::PathSelect,
                 active: false,
                 danger: false,
             }),
@@ -2346,6 +2496,15 @@ fn render_desktop_menu(
                 danger: false,
             }),
             PopupMenuEntry::Item(PopupMenuItem {
+                id: "panel-align",
+                label: "Align",
+                shortcut: "",
+                icon: Some(Icon::AlignLeft),
+                enabled: true,
+                active: prefs.is_panel_open("align"),
+                danger: false,
+            }),
+            PopupMenuEntry::Item(PopupMenuItem {
                 id: "panel-layers",
                 label: "Layers",
                 shortcut: "F7",
@@ -2416,6 +2575,7 @@ fn render_desktop_menu(
                 kind,
                 EditorMenuKind::Image
                     | EditorMenuKind::Layer
+                    | EditorMenuKind::Path
                     | EditorMenuKind::Select
                     | EditorMenuKind::View
                     | EditorMenuKind::Window
@@ -2906,6 +3066,7 @@ fn render_desktop_menu(
             "panel-properties" => {
                 prefs.set_panel_open("properties", !prefs.is_panel_open("properties"))
             }
+            "panel-align" => prefs.set_panel_open("align", !prefs.is_panel_open("align")),
             "panel-layers" => prefs.set_panel_open("layers", !prefs.is_panel_open("layers")),
             "panel-history" => prefs.set_panel_open("history", !prefs.is_panel_open("history")),
             "tool-object-select" => {
@@ -2918,8 +3079,35 @@ fn render_desktop_menu(
                     tool: EditorTool::PathSelect,
                 }))
             }
+            "tool-liquify" => intents.push(EditorUiIntent::Command(EditorCommand::SetActiveTool {
+                tool: EditorTool::Liquify,
+            })),
+            "path-object-to-path" => intents.push(EditorUiIntent::PathObjectToPathRequested),
+            "path-stroke-to-path" => intents.push(EditorUiIntent::PathStrokeToPathRequested),
+            "path-union" => {
+                intents.push(EditorUiIntent::PathBooleanRequested(PathBooleanOp::Union))
+            }
+            "path-subtract" => intents.push(EditorUiIntent::PathBooleanRequested(
+                PathBooleanOp::Subtract,
+            )),
+            "path-intersect" => intents.push(EditorUiIntent::PathBooleanRequested(
+                PathBooleanOp::Intersect,
+            )),
+            "path-exclude" => {
+                intents.push(EditorUiIntent::PathBooleanRequested(PathBooleanOp::Exclude))
+            }
+            "path-divide" => {
+                intents.push(EditorUiIntent::PathBooleanRequested(PathBooleanOp::Divide))
+            }
+            "path-blend-5" => intents.push(EditorUiIntent::PathBlendRequested(5)),
+            "path-reverse" => intents.push(EditorUiIntent::PathReverseRequested),
+            "path-simplify" => intents.push(EditorUiIntent::PathSimplifyRequested),
+            "path-to-selection" => intents.push(EditorUiIntent::PathToSelectionRequested),
+            "path-stroke-brush" => intents.push(EditorUiIntent::PathStrokeWithBrushRequested),
             "obj-select-all" => intents.push(EditorUiIntent::SelectAllObjects),
             "obj-deselect" => intents.push(EditorUiIntent::DeselectObjects),
+            "node-select-all" => intents.push(EditorUiIntent::SelectAllPathNodes),
+            "node-deselect" => intents.push(EditorUiIntent::DeselectPathNodes),
             "tool-rail-columns" => prefs.tool_rail_two_columns = !prefs.tool_rail_two_columns,
             "reset-layout" => intents.push(EditorUiIntent::ResetPanelLayout),
             "about" => intents.push(EditorUiIntent::Notice(format!(

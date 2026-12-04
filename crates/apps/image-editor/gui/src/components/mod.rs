@@ -15,10 +15,11 @@ use comp_egui_kit::size_binding::SizeField;
 use comp_egui_kit::{SizeBinding, SizeLocks};
 use comp_egui_viewport::SemanticCollector;
 use editor_protocol::{
-    AdjustmentSpec, AlignAxis, AlignKind, AlignReference, AutoAdjustmentKind, DistributeKind,
-    DocumentId, DocumentSummary, EditorCommand, EditorResample, EditorTool, FilterSpec, LayerId,
-    ObjectAlignReference, SelectionMode, TextAlign, TextLayerSpec, TransformSpec,
-    TransformTargetKind, VectorPathCommand,
+    AdjustmentSpec, AlignAxis, AlignKind, AlignReference, AutoAdjustmentKind, BlendMode,
+    DistributeKind, DocumentId, DocumentSummary, EditorCommand, EditorResample, EditorTool,
+    FilterSpec, GradientKind, GradientParams, GradientRepeat, GradientStop, LayerId, LiquifyMode,
+    LiquifyStrokeParams, ObjectAlignReference, PathBooleanOp, SelectionMode, TextAlign,
+    TextLayerSpec, TransformSpec, TransformTargetKind, VectorPathCommand,
 };
 use egui::{Pos2, Rect};
 
@@ -41,6 +42,7 @@ pub enum EditorMenuKind {
     Edit,
     Image,
     Layer,
+    Path,
     Select,
     Filter,
     View,
@@ -58,6 +60,7 @@ pub enum ColorPickerTarget {
     GridColor,
     CanvasSizeBackground,
     ImageSizePadBackground,
+    GradientStop(usize),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -769,15 +772,6 @@ pub enum TransformMode {
 }
 
 impl TransformMode {
-    pub const ALL: [Self; 6] = [
-        Self::Free,
-        Self::Scale,
-        Self::Rotate,
-        Self::Skew,
-        Self::Distort,
-        Self::Perspective,
-    ];
-
     pub const fn label(self) -> &'static str {
         match self {
             Self::Free => "Free Transform",
@@ -799,7 +793,7 @@ pub enum TransformHandle {
     Edge(usize),   // 0=Top, 1=Right, 2=Bottom, 3=Left
 }
 
-/// Interactive Free Transform (`Ctrl+T`) session state (zero core mutations until `Enter`).
+/// Interactive Transform session state (zero core mutations until `Enter`).
 #[derive(Debug, Clone)]
 pub struct TransformSession {
     pub doc_id: DocumentId,
@@ -811,6 +805,7 @@ pub struct TransformSession {
     pub pivot: [f64; 2],
     pub translate: [f64; 2],
     pub scale: [f64; 2],
+    pub lock_aspect: bool,
     pub angle_deg: f64,
     pub skew_deg: [f64; 2],
     /// Destination quad `[TL, TR, BR, BL]` used when `use_homography == true` (Distort/Perspective).
@@ -818,6 +813,8 @@ pub struct TransformSession {
     pub use_homography: bool,
     pub resample: EditorResample,
     pub active_handle: Option<TransformHandle>,
+    /// Locked axis during a Perspective corner drag (`Some(true)` = horizontal, `Some(false)` = vertical).
+    pub perspective_axis: Option<bool>,
     pub drag_start_px: [f64; 2],
     pub drag_start_translate: [f64; 2],
     pub drag_start_scale: [f64; 2],
@@ -825,6 +822,7 @@ pub struct TransformSession {
     pub drag_start_skew_deg: [f64; 2],
     pub drag_start_quad: [[f64; 2]; 4],
     pub drag_start_pivot: [f64; 2],
+    pub drag_start_affine: [f64; 6],
 }
 
 impl TransformSession {
@@ -850,12 +848,14 @@ impl TransformSession {
             pivot,
             translate: [0.0, 0.0],
             scale: [1.0, 1.0],
+            lock_aspect: false,
             angle_deg: 0.0,
             skew_deg: [0.0, 0.0],
             dst_quad: quad,
             use_homography: matches!(mode, TransformMode::Distort | TransformMode::Perspective),
             resample: EditorResample::Bicubic,
             active_handle: None,
+            perspective_axis: None,
             drag_start_px: [0.0, 0.0],
             drag_start_translate: [0.0, 0.0],
             drag_start_scale: [1.0, 1.0],
@@ -863,6 +863,48 @@ impl TransformSession {
             drag_start_skew_deg: [0.0, 0.0],
             drag_start_quad: quad,
             drag_start_pivot: pivot,
+            drag_start_affine: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+        }
+    }
+
+    /// Switches transform mode while preserving the in-flight transform geometry.
+    pub fn switch_mode(&mut self, next: TransformMode) {
+        self.mode = next;
+        if matches!(next, TransformMode::Distort | TransformMode::Perspective)
+            && !self.use_homography
+        {
+            self.sync_quad_from_affine();
+            self.use_homography = true;
+        }
+    }
+
+    /// Resets the transform back to identity while preserving target/mode/resample.
+    pub fn reset(&mut self) {
+        let r = self.src_rect;
+        self.pivot = [(r[0] + r[2]) * 0.5, (r[1] + r[3]) * 0.5];
+        self.translate = [0.0, 0.0];
+        self.scale = [1.0, 1.0];
+        self.angle_deg = 0.0;
+        self.skew_deg = [0.0, 0.0];
+        self.dst_quad = [[r[0], r[1]], [r[2], r[1]], [r[2], r[3]], [r[0], r[3]]];
+        self.use_homography = matches!(
+            self.mode,
+            TransformMode::Distort | TransformMode::Perspective
+        );
+        self.active_handle = None;
+        self.perspective_axis = None;
+    }
+
+    /// Moves the displayed pivot to `world_pivot` without shifting the transformed quad.
+    pub fn set_world_pivot_preserving_quad(&mut self, world_pivot: [f64; 2]) {
+        let m = self.compute_affine_matrix();
+        if let Ok(inv) = editor_core::invert_affine_2d(m) {
+            let new_src_pivot = editor_core::apply_affine_point(inv, world_pivot);
+            self.pivot = new_src_pivot;
+            self.translate = [
+                world_pivot[0] - new_src_pivot[0],
+                world_pivot[1] - new_src_pivot[1],
+            ];
         }
     }
 
@@ -937,6 +979,421 @@ impl TransformSession {
             }
         }
     }
+}
+
+/// Options for the Paint Bucket / Flood Fill Tool (`G`).
+#[derive(Debug, Clone)]
+pub struct FillToolOptions {
+    pub tolerance: u8,
+    pub opacity: f32,
+    pub contiguous: bool,
+    pub sample_all_layers: bool,
+    pub blend_mode: BlendMode,
+}
+
+impl Default for FillToolOptions {
+    fn default() -> Self {
+        Self {
+            tolerance: 24,
+            opacity: 1.0,
+            contiguous: true,
+            sample_all_layers: false,
+            blend_mode: BlendMode::Normal,
+        }
+    }
+}
+
+/// Built-in gradient presets ported from Photon legacy.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum GradientPresetKind {
+    #[default]
+    FgToBg,
+    FgToTransparent,
+    Rainbow,
+    Sunset,
+    Ocean,
+    Fire,
+    Chrome,
+    Vignette,
+    Custom,
+}
+
+impl GradientPresetKind {
+    pub const PRESETS: [Self; 8] = [
+        Self::FgToBg,
+        Self::FgToTransparent,
+        Self::Rainbow,
+        Self::Sunset,
+        Self::Ocean,
+        Self::Fire,
+        Self::Chrome,
+        Self::Vignette,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::FgToBg => "FG to BG",
+            Self::FgToTransparent => "FG to Transparent",
+            Self::Rainbow => "Rainbow",
+            Self::Sunset => "Sunset",
+            Self::Ocean => "Ocean",
+            Self::Fire => "Fire",
+            Self::Chrome => "Chrome",
+            Self::Vignette => "Vignette",
+            Self::Custom => "Custom",
+        }
+    }
+}
+
+/// Options for the legacy-inspired multi-stop Gradient Tool (`G`).
+#[derive(Debug, Clone)]
+pub struct GradientToolOptions {
+    pub preset: GradientPresetKind,
+    pub stops: Vec<GradientStop>,
+    pub selected_stop: usize,
+    pub kind: GradientKind,
+    pub repeat: GradientRepeat,
+    pub blend_mode: BlendMode,
+    pub opacity: f32,
+    pub reverse: bool,
+    pub dither: bool,
+}
+
+impl Default for GradientToolOptions {
+    fn default() -> Self {
+        Self {
+            preset: GradientPresetKind::FgToBg,
+            stops: vec![
+                GradientStop {
+                    pos: 0.0,
+                    color: [24, 24, 28],
+                    alpha: 1.0,
+                },
+                GradientStop {
+                    pos: 1.0,
+                    color: [255, 255, 255],
+                    alpha: 1.0,
+                },
+            ],
+            selected_stop: 0,
+            kind: GradientKind::Linear,
+            repeat: GradientRepeat::None,
+            blend_mode: BlendMode::Normal,
+            opacity: 1.0,
+            reverse: false,
+            dither: true,
+        }
+    }
+}
+
+impl GradientToolOptions {
+    pub fn effective_stops(&self, fg: [u8; 4], bg: [u8; 4]) -> Vec<GradientStop> {
+        match self.preset {
+            GradientPresetKind::FgToBg => vec![
+                GradientStop {
+                    pos: 0.0,
+                    color: [fg[0], fg[1], fg[2]],
+                    alpha: 1.0,
+                },
+                GradientStop {
+                    pos: 1.0,
+                    color: [bg[0], bg[1], bg[2]],
+                    alpha: 1.0,
+                },
+            ],
+            GradientPresetKind::FgToTransparent => vec![
+                GradientStop {
+                    pos: 0.0,
+                    color: [fg[0], fg[1], fg[2]],
+                    alpha: 1.0,
+                },
+                GradientStop {
+                    pos: 1.0,
+                    color: [fg[0], fg[1], fg[2]],
+                    alpha: 0.0,
+                },
+            ],
+            _ => self.stops.clone(),
+        }
+    }
+
+    pub fn ensure_custom_stops(&mut self, fg: [u8; 4], bg: [u8; 4]) {
+        if matches!(
+            self.preset,
+            GradientPresetKind::FgToBg | GradientPresetKind::FgToTransparent
+        ) {
+            self.stops = self.effective_stops(fg, bg);
+        }
+        self.preset = GradientPresetKind::Custom;
+        self.selected_stop = self.selected_stop.min(self.stops.len().saturating_sub(1));
+    }
+
+    pub fn apply_preset(&mut self, preset: GradientPresetKind, fg: [u8; 4], bg: [u8; 4]) {
+        self.preset = preset;
+        self.stops = match preset {
+            GradientPresetKind::FgToBg => vec![
+                GradientStop {
+                    pos: 0.0,
+                    color: [fg[0], fg[1], fg[2]],
+                    alpha: 1.0,
+                },
+                GradientStop {
+                    pos: 1.0,
+                    color: [bg[0], bg[1], bg[2]],
+                    alpha: 1.0,
+                },
+            ],
+            GradientPresetKind::FgToTransparent => vec![
+                GradientStop {
+                    pos: 0.0,
+                    color: [fg[0], fg[1], fg[2]],
+                    alpha: 1.0,
+                },
+                GradientStop {
+                    pos: 1.0,
+                    color: [fg[0], fg[1], fg[2]],
+                    alpha: 0.0,
+                },
+            ],
+            GradientPresetKind::Rainbow => vec![
+                GradientStop {
+                    pos: 0.0,
+                    color: [235, 52, 52],
+                    alpha: 1.0,
+                },
+                GradientStop {
+                    pos: 0.2,
+                    color: [245, 158, 11],
+                    alpha: 1.0,
+                },
+                GradientStop {
+                    pos: 0.4,
+                    color: [234, 224, 30],
+                    alpha: 1.0,
+                },
+                GradientStop {
+                    pos: 0.6,
+                    color: [34, 197, 94],
+                    alpha: 1.0,
+                },
+                GradientStop {
+                    pos: 0.8,
+                    color: [59, 130, 246],
+                    alpha: 1.0,
+                },
+                GradientStop {
+                    pos: 1.0,
+                    color: [168, 85, 247],
+                    alpha: 1.0,
+                },
+            ],
+            GradientPresetKind::Sunset => vec![
+                GradientStop {
+                    pos: 0.0,
+                    color: [30, 27, 75],
+                    alpha: 1.0,
+                },
+                GradientStop {
+                    pos: 0.4,
+                    color: [190, 24, 93],
+                    alpha: 1.0,
+                },
+                GradientStop {
+                    pos: 0.75,
+                    color: [249, 115, 22],
+                    alpha: 1.0,
+                },
+                GradientStop {
+                    pos: 1.0,
+                    color: [253, 224, 71],
+                    alpha: 1.0,
+                },
+            ],
+            GradientPresetKind::Ocean => vec![
+                GradientStop {
+                    pos: 0.0,
+                    color: [8, 47, 73],
+                    alpha: 1.0,
+                },
+                GradientStop {
+                    pos: 0.5,
+                    color: [2, 132, 199],
+                    alpha: 1.0,
+                },
+                GradientStop {
+                    pos: 1.0,
+                    color: [125, 211, 252],
+                    alpha: 1.0,
+                },
+            ],
+            GradientPresetKind::Fire => vec![
+                GradientStop {
+                    pos: 0.0,
+                    color: [24, 8, 8],
+                    alpha: 1.0,
+                },
+                GradientStop {
+                    pos: 0.35,
+                    color: [185, 28, 28],
+                    alpha: 1.0,
+                },
+                GradientStop {
+                    pos: 0.7,
+                    color: [245, 158, 11],
+                    alpha: 1.0,
+                },
+                GradientStop {
+                    pos: 1.0,
+                    color: [254, 249, 195],
+                    alpha: 1.0,
+                },
+            ],
+            GradientPresetKind::Chrome => vec![
+                GradientStop {
+                    pos: 0.0,
+                    color: [30, 41, 59],
+                    alpha: 1.0,
+                },
+                GradientStop {
+                    pos: 0.45,
+                    color: [226, 232, 240],
+                    alpha: 1.0,
+                },
+                GradientStop {
+                    pos: 0.52,
+                    color: [51, 65, 85],
+                    alpha: 1.0,
+                },
+                GradientStop {
+                    pos: 1.0,
+                    color: [248, 250, 252],
+                    alpha: 1.0,
+                },
+            ],
+            GradientPresetKind::Vignette => vec![
+                GradientStop {
+                    pos: 0.0,
+                    color: [0, 0, 0],
+                    alpha: 0.0,
+                },
+                GradientStop {
+                    pos: 0.65,
+                    color: [0, 0, 0],
+                    alpha: 0.15,
+                },
+                GradientStop {
+                    pos: 1.0,
+                    color: [0, 0, 0],
+                    alpha: 0.9,
+                },
+            ],
+            GradientPresetKind::Custom => self.stops.clone(),
+        };
+        if preset == GradientPresetKind::Vignette {
+            self.kind = GradientKind::Radial;
+        }
+        self.selected_stop = 0;
+    }
+
+    pub fn add_stop_at(&mut self, pos: f64, fg: [u8; 4], bg: [u8; 4]) {
+        self.ensure_custom_stops(fg, bg);
+        let p = pos.clamp(0.0, 1.0);
+        let ramp = editor_core::normalize_gradient_ramp(&self.stops);
+        let (rgb, a) = editor_core::sample_gradient_ramp(&ramp, p as f32, false);
+        self.stops.push(GradientStop {
+            pos: p,
+            color: [
+                rgb[0].round().clamp(0.0, 255.0) as u8,
+                rgb[1].round().clamp(0.0, 255.0) as u8,
+                rgb[2].round().clamp(0.0, 255.0) as u8,
+            ],
+            alpha: f64::from(a.clamp(0.0, 1.0)),
+        });
+        self.selected_stop = self.stops.len() - 1;
+    }
+
+    pub fn remove_selected_stop(&mut self) {
+        if self.stops.len() > 2 && self.selected_stop < self.stops.len() {
+            self.stops.remove(self.selected_stop);
+            self.selected_stop = self.selected_stop.min(self.stops.len() - 1);
+            self.preset = GradientPresetKind::Custom;
+        }
+    }
+
+    pub fn to_params(
+        &self,
+        start: [f64; 2],
+        end: [f64; 2],
+        fg: [u8; 4],
+        bg: [u8; 4],
+    ) -> GradientParams {
+        GradientParams {
+            start,
+            end,
+            stops: self.effective_stops(fg, bg),
+            kind: self.kind,
+            repeat: self.repeat,
+            blend_mode: self.blend_mode,
+            opacity: self.opacity,
+            reverse: self.reverse,
+            dither: self.dither,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GradientDragHandle {
+    Creating,
+    Start,
+    End,
+    Line,
+}
+
+/// Interactive on-canvas live Gradient draft (start/end handles + live preview until Enter/Apply).
+#[derive(Debug, Clone)]
+pub struct GradientDraftState {
+    pub doc_id: DocumentId,
+    pub start: [f64; 2],
+    pub end: [f64; 2],
+    pub drag_handle: Option<GradientDragHandle>,
+    pub drag_start_px: [f64; 2],
+    pub orig_start: [f64; 2],
+    pub orig_end: [f64; 2],
+}
+
+/// Options for the Liquify Tool (`Shift+X`), ported from Photon legacy.
+#[derive(Debug, Clone, Copy)]
+pub struct LiquifyToolOptions {
+    pub mode: LiquifyMode,
+    pub radius_px: f32,
+    pub strength: f32,
+}
+
+impl Default for LiquifyToolOptions {
+    fn default() -> Self {
+        Self {
+            mode: LiquifyMode::Push,
+            radius_px: 40.0,
+            strength: 0.5,
+        }
+    }
+}
+
+impl LiquifyToolOptions {
+    pub fn to_params(self) -> LiquifyStrokeParams {
+        LiquifyStrokeParams {
+            mode: self.mode,
+            radius_px: self.radius_px,
+            strength: self.strength,
+        }
+    }
+}
+
+/// Active on-canvas Liquify drag session (coalesced into 1 Undo step via `gesture_id`).
+#[derive(Debug, Clone)]
+pub struct LiquifyDragState {
+    pub last_px: [f64; 2],
+    pub gesture_id: String,
 }
 
 /// Options for the interactive Text Tool (`T`).
@@ -1067,6 +1524,8 @@ pub enum EditorUiIntent {
     ResetPanelLayout,
     SelectAllObjects,
     DeselectObjects,
+    SelectAllPathNodes,
+    DeselectPathNodes,
     ObjectSelectionAfterCommit(ObjectCommitSelection),
     ToggleFullscreen,
     ZoomIn,
@@ -1115,6 +1574,16 @@ pub enum EditorUiIntent {
     TransformAgainRequested,
     CommitTransformRequested,
     CancelTransformRequested,
+    CommitGradientRequested,
+    CancelGradientRequested,
+    PathBooleanRequested(PathBooleanOp),
+    PathObjectToPathRequested,
+    PathStrokeToPathRequested,
+    PathReverseRequested,
+    PathSimplifyRequested,
+    PathBlendRequested(u32),
+    PathToSelectionRequested,
+    PathStrokeWithBrushRequested,
     PenCommitRequested,
     PenMakeSelectionRequested,
     PenStrokePathRequested,
@@ -1305,5 +1774,45 @@ mod tests {
         is.pad_choice = ResizeBackgroundChoice::Custom;
         is.custom_rgb = [12, 34, 56];
         assert_eq!(is.effective_pad_rgba(), Some([12, 34, 56, 255]));
+    }
+
+    #[test]
+    fn transform_session_pivot_move_preserves_quad_and_mode_switch_preserves_state() {
+        let mut sess = TransformSession::new(
+            DocumentId(1),
+            [100, 50, 300, 150],
+            TransformMode::Scale,
+            TransformTargetKind::ActiveLayerOrSelection,
+        );
+        sess.scale = [1.5, 0.75];
+        sess.angle_deg = 32.0;
+        sess.translate = [20.0, -10.0];
+        let quad_before = sess.current_quad();
+
+        // Repositioning the pivot in world space must not jump the quad by even 1e-6 px.
+        sess.set_world_pivot_preserving_quad([240.0, 120.0]);
+        let quad_after = sess.current_quad();
+        for i in 0..4 {
+            assert!((quad_before[i][0] - quad_after[i][0]).abs() < 1e-6);
+            assert!((quad_before[i][1] - quad_after[i][1]).abs() < 1e-6);
+        }
+
+        // Switching to Distort preserves the transformed quad as homography.
+        sess.switch_mode(TransformMode::Distort);
+        assert!(sess.use_homography);
+        let quad_distort = sess.current_quad();
+        for i in 0..4 {
+            assert!((quad_before[i][0] - quad_distort[i][0]).abs() < 1e-6);
+            assert!((quad_before[i][1] - quad_distort[i][1]).abs() < 1e-6);
+        }
+
+        // Reset restores identity quad while preserving Distort mode.
+        sess.reset();
+        assert_eq!(sess.mode, TransformMode::Distort);
+        assert!(sess.use_homography);
+        assert_eq!(
+            sess.current_quad(),
+            [[100.0, 50.0], [300.0, 50.0], [300.0, 150.0], [100.0, 150.0]]
+        );
     }
 }

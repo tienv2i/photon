@@ -1300,6 +1300,44 @@ pub fn capture_rasterize_shape_delta(
 
 /// Converts any parametric [`VectorGeometry`] (`Rect`, `Ellipse`, `Polygon`/`Star`, `Line`)
 /// into an exact Cubic Bézier [`VectorGeometry::Path`] command list for node-level editing.
+/// The final segment can explicitly return to the first anchor before Close.
+pub fn closing_anchor_alias(commands: &[VectorPathCommand]) -> Option<usize> {
+    let (VectorPathCommand::Close, segments) = commands.split_last()? else {
+        return None;
+    };
+    let [VectorPathCommand::MoveTo { x, y }, rest @ ..] = segments else {
+        return None;
+    };
+    if rest.iter().any(|cmd| {
+        matches!(
+            cmd,
+            VectorPathCommand::MoveTo { .. } | VectorPathCommand::Close
+        )
+    }) {
+        return None;
+    }
+    match rest.last()? {
+        VectorPathCommand::CubicTo {
+            x: end_x, y: end_y, ..
+        }
+        | VectorPathCommand::LineTo { x: end_x, y: end_y }
+            if x == end_x && y == end_y =>
+        {
+            Some(segments.len() - 1)
+        }
+        _ => None,
+    }
+}
+
+pub fn geometry_path_commands(
+    geometry: &VectorGeometry,
+) -> std::borrow::Cow<'_, [VectorPathCommand]> {
+    match geometry {
+        VectorGeometry::Path { commands, .. } => std::borrow::Cow::Borrowed(commands),
+        _ => std::borrow::Cow::Owned(geometry_to_bezier_path(geometry).0),
+    }
+}
+
 pub fn geometry_to_bezier_path(geometry: &VectorGeometry) -> (Vec<VectorPathCommand>, bool) {
     match geometry {
         VectorGeometry::Rect {

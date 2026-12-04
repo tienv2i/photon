@@ -20,15 +20,15 @@ use comp_egui_viewport::{
 };
 use comp_image::{EditResample, resize_rgba8_buffer};
 use editor_core::{
-    DiagnosticsSlot, SharedDocumentStore, append_live_brush_points, begin_live_brush_stroke,
-    build_level_dims, cancel_live_brush_stroke, commit_live_brush_stroke, dirty_tiles_canvas_rect,
-    fetch_layer_mask_preview, render_document_preview_rgba, sample_document_color,
-    snap_magnetic_segment,
+    CompiledTransform, DiagnosticsSlot, SharedDocumentStore, append_live_brush_points,
+    begin_live_brush_stroke, build_level_dims, cancel_live_brush_stroke, commit_live_brush_stroke,
+    dirty_tiles_canvas_rect, fetch_layer_mask_preview, render_document_preview_rgba,
+    sample_document_color, snap_magnetic_segment,
 };
 use editor_protocol::{
     BrushKind, BrushStrokeParams, CanvasBackgroundMode, DocumentId, DocumentSummary, EditorCommand,
     EditorConfig, EditorResample, EditorState, EditorTool, GridStyle, GuideOrientation,
-    LayerEditTarget, LayerId, SelectionMode,
+    LayerEditTarget, LayerId, SelectionMode, TransformTargetKind,
 };
 use egui::{
     Align2, Color32, CursorIcon, FontId, Key, PointerButton, Pos2, Rect, Sense, Stroke, Ui, Vec2,
@@ -39,8 +39,10 @@ use super::vector_transform_overlay::{
 };
 use super::{
     BrushToolOptions, CanvasResizePreview, ColorPickerTarget, CropDragSession, CropHandle,
-    CropToolState, EditorUiIntent, MaskViewMode, PaintToolOptions, PenDraftState,
-    SelectionToolOptions, ShapeToolOptions, TextToolOptions, TransformSession, push_semantic,
+    CropToolState, EditorUiIntent, FillToolOptions, GradientDraftState, GradientDragHandle,
+    GradientToolOptions, LiquifyDragState, LiquifyToolOptions, MaskViewMode, PaintToolOptions,
+    PenDraftState, SelectionToolOptions, ShapeToolOptions, TextToolOptions, TransformSession,
+    push_semantic,
 };
 use crate::compositor_worker::{
     CompletedCanvasWork, CompositorWorker, OverviewJob, OverviewJobKind, TileJob,
@@ -268,12 +270,20 @@ pub struct CanvasInteractionOutput {
 type ResizePreviewKey = (DocumentId, u64, u32, u32, EditorResample, Option<[u8; 4]>);
 
 /// Long-lived per-window canvas rendering & async compositor state owned by `EditorEguiApp`.
+#[derive(Clone)]
+struct TransformPreviewTextures {
+    preview: egui::TextureHandle,
+    cutout: Option<([f32; 4], egui::TextureHandle)>,
+}
+
 type TransformPreviewCache = (
     DocumentId,
     u64,
     Option<LayerId>,
     Option<u64>,
-    egui::TextureHandle,
+    TransformTargetKind,
+    LayerEditTarget,
+    TransformPreviewTextures,
 );
 
 pub struct CanvasPipelineState {
@@ -305,6 +315,7 @@ pub struct CanvasPipelineState {
     resize_preview_key: Option<ResizePreviewKey>,
     resize_preview_tex: Option<egui::TextureHandle>,
     transform_preview: Option<TransformPreviewCache>,
+    gradient_preview: Option<(u64, egui::TextureHandle)>,
 }
 
 impl CanvasPipelineState {
@@ -340,6 +351,7 @@ impl CanvasPipelineState {
             resize_preview_key: None,
             resize_preview_tex: None,
             transform_preview: None,
+            gradient_preview: None,
         }
     }
 
@@ -480,24 +492,39 @@ pub fn editor_viewport_transform(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn ensure_transform_preview_texture(
+fn ensure_transform_preview_textures(
     ctx: &egui::Context,
     pipeline: &mut CanvasPipelineState,
     doc: &DocumentSummary,
     doc_store: &SharedDocumentStore,
     session: &TransformSession,
-) -> Option<egui::TextureHandle> {
+) -> Option<TransformPreviewTextures> {
+    // SelectionOnly transforms the selection outline itself (rendered as live marching ants),
+    // never the layer pixels.
+    if session.target == TransformTargetKind::SelectionOnly {
+        return None;
+    }
     let selection_revision = doc.selection.as_ref().map(|selection| selection.revision);
     let key = (
         session.doc_id,
         doc.doc_revision,
         doc.active_layer_id,
         selection_revision,
+        session.target,
+        doc.active_edit_target,
     );
-    if let Some((_, revision, layer_id, sel_rev, tex)) = &pipeline.transform_preview
-        && (session.doc_id, *revision, *layer_id, *sel_rev) == key
+    if let Some((doc_id, revision, layer_id, sel_rev, target, edit_target, cached)) =
+        &pipeline.transform_preview
+        && (
+            *doc_id,
+            *revision,
+            *layer_id,
+            *sel_rev,
+            *target,
+            *edit_target,
+        ) == key
     {
-        return Some(tex.clone());
+        return Some(cached.clone());
     }
     let target_layer_id = doc.active_layer_id;
     let Ok(guard) = doc_store.read() else {
@@ -507,8 +534,7 @@ fn ensure_transform_preview_texture(
     let layer = document
         .layers
         .iter()
-        .find(|layer| Some(layer.meta.id) == target_layer_id);
-    let surface = layer.and_then(|layer| layer.render_surface());
+        .find(|layer| Some(layer.meta.id) == target_layer_id)?;
     let src = session.src_rect;
     let src_w = (src[2] - src[0]).max(1.0);
     let src_h = (src[3] - src[1]).max(1.0);
@@ -516,23 +542,138 @@ fn ensure_transform_preview_texture(
     let pw = (src_w / scale).round().max(1.0) as usize;
     let ph = (src_h / scale).round().max(1.0) as usize;
     let mut rgba = vec![0u8; pw * ph * 4];
-    for py in 0..ph {
-        for px in 0..pw {
-            let dx = src[0] + (px as f64 + 0.5) * (src_w / pw as f64);
-            let dy = src[1] + (py as f64 + 0.5) * (src_h / ph as f64);
-            let mut sample = [0u8, 0, 0, 0];
-            if let Some(surface) = surface {
-                let lx = (dx - f64::from(layer.unwrap().meta.offset_x)).round() as i64;
-                let ly = (dy - f64::from(layer.unwrap().meta.offset_y)).round() as i64;
-                sample = surface.get_pixel(lx, ly);
+    let mut cutout = None;
+
+    if doc.active_edit_target == LayerEditTarget::Mask {
+        let mask = layer.mask.as_ref()?;
+        let mox = f64::from(layer.meta.mask_offset_x);
+        let moy = f64::from(layer.meta.mask_offset_y);
+        for py in 0..ph {
+            for px in 0..pw {
+                let dx = src[0] + (px as f64 + 0.5) * (src_w / pw as f64);
+                let dy = src[1] + (py as f64 + 0.5) * (src_h / ph as f64);
+                let lx = (dx - mox).floor() as i64;
+                let ly = (dy - moy).floor() as i64;
+                let a = mask.get_alpha(lx, ly);
+                let dst = (py * pw + px) * 4;
+                rgba[dst..dst + 4].copy_from_slice(&[220, 48, 48, (u16::from(255 - a) / 2) as u8]);
             }
-            if let Some(selection) = document.selection() {
-                sample[3] = ((u16::from(sample[3])
-                    * u16::from(selection.alpha_at(dx.round() as i32, dy.round() as i32)))
-                    / 255) as u8;
+        }
+    } else {
+        let surface = layer.render_surface()?;
+        let use_sel_mask = layer.raster_surface().is_some() && document.selection().is_some();
+        let ox = f64::from(layer.meta.offset_x);
+        let oy = f64::from(layer.meta.offset_y);
+        let sel_ref = document.selection();
+        for py in 0..ph {
+            for px in 0..pw {
+                let dx = src[0] + (px as f64 + 0.5) * (src_w / pw as f64);
+                let dy = src[1] + (py as f64 + 0.5) * (src_h / ph as f64);
+                let lx = (dx - ox).floor() as i64;
+                let ly = (dy - oy).floor() as i64;
+                let mut sample = surface.get_pixel(lx, ly);
+                if use_sel_mask && let Some(selection) = sel_ref {
+                    let sa = selection.alpha_at(dx.floor() as i32, dy.floor() as i32);
+                    sample[3] = ((u16::from(sample[3]) * u16::from(sa) + 127) / 255) as u8;
+                }
+                let dst = (py * pw + px) * 4;
+                rgba[dst..dst + 4].copy_from_slice(&sample);
             }
-            let dst = (py * pw + px) * 4;
-            rgba[dst..dst + 4].copy_from_slice(&sample);
+        }
+
+        // Build the cut-out backdrop for `src_rect` (clamped to canvas) so lifted selection
+        // pixels or lifted layer pixels disappear from their original spot during live preview.
+        let cx0 = src[0].floor().max(0.0);
+        let cy0 = src[1].floor().max(0.0);
+        let cx1 = src[2].ceil().min(f64::from(document.canvas_width));
+        let cy1 = src[3].ceil().min(f64::from(document.canvas_height));
+        let cw_doc = cx1 - cx0;
+        let ch_doc = cy1 - cy0;
+        if cw_doc >= 1.0 && ch_doc >= 1.0 {
+            let c_scale = (cw_doc.max(ch_doc) / 1024.0).max(1.0);
+            let cw = (cw_doc / c_scale).round().max(1.0) as usize;
+            let ch = (ch_doc / c_scale).round().max(1.0) as usize;
+            let bg_rgba = if doc.canvas_background_visible {
+                doc.canvas_background
+                    .map(|[r, g, b]| [r, g, b, 255])
+                    .unwrap_or([0, 0, 0, 0])
+            } else {
+                [0, 0, 0, 0]
+            };
+            let lifted_ids: Vec<LayerId> = if use_sel_mask {
+                vec![layer.meta.id]
+            } else if !doc.selected_layer_ids.is_empty() {
+                doc.selected_layer_ids.clone()
+            } else {
+                vec![layer.meta.id]
+            };
+            let mut cut_rgba = vec![0u8; cw * ch * 4];
+            for py in 0..ch {
+                let dy = cy0 + (py as f64 + 0.5) * (ch_doc / ch as f64);
+                let iy = dy.floor() as i32;
+                for px in 0..cw {
+                    let dx = cx0 + (px as f64 + 0.5) * (cw_doc / cw as f64);
+                    let ix = dx.floor() as i32;
+                    let mut acc = bg_rgba;
+                    let sa = if use_sel_mask {
+                        sel_ref.map(|s| s.alpha_at(ix, iy)).unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    for l in &document.layers {
+                        if !l.meta.visible || l.meta.opacity <= 0.0 {
+                            continue;
+                        }
+                        let is_lifted = lifted_ids.contains(&l.meta.id);
+                        if is_lifted && !use_sel_mask {
+                            // Whole-layer transform: hide the lifted layer at its original spot
+                            continue;
+                        }
+                        let Some(surf) = l.render_surface() else {
+                            continue;
+                        };
+                        let lx = (dx - f64::from(l.meta.offset_x)).floor() as i64;
+                        let ly = (dy - f64::from(l.meta.offset_y)).floor() as i64;
+                        let mut p = surf.get_pixel(lx, ly);
+                        if is_lifted && use_sel_mask && sa > 0 {
+                            // Cut out the selected pixels from the active raster layer
+                            p[3] = ((u16::from(p[3]) * u16::from(255 - sa) + 127) / 255) as u8;
+                        }
+                        if p[3] == 0 {
+                            continue;
+                        }
+                        let mask_a = if l.meta.mask_enabled
+                            && let Some(m) = &l.mask
+                        {
+                            let mlx = (dx - f64::from(l.meta.mask_offset_x)).floor() as i64;
+                            let mly = (dy - f64::from(l.meta.mask_offset_y)).floor() as i64;
+                            m.get_alpha(mlx, mly)
+                        } else {
+                            255
+                        };
+                        if mask_a == 0 {
+                            continue;
+                        }
+                        acc = editor_core::composite_pixel_straight(
+                            acc,
+                            p,
+                            l.meta.opacity,
+                            mask_a,
+                            255,
+                            l.meta.blend_mode,
+                        );
+                    }
+                    let dst = (py * cw + px) * 4;
+                    cut_rgba[dst..dst + 4].copy_from_slice(&acc);
+                }
+            }
+            let cut_img = egui::ColorImage::from_rgba_unmultiplied([cw, ch], &cut_rgba);
+            let cut_tex = ctx.load_texture(
+                format!("photon-transform-cutout-{}-{}", session.doc_id.0, key.1),
+                cut_img,
+                egui::TextureOptions::LINEAR,
+            );
+            cutout = Some(([cx0 as f32, cy0 as f32, cx1 as f32, cy1 as f32], cut_tex));
         }
     }
     let image = egui::ColorImage::from_rgba_unmultiplied([pw, ph], &rgba);
@@ -541,7 +682,93 @@ fn ensure_transform_preview_texture(
         image,
         egui::TextureOptions::LINEAR,
     );
-    pipeline.transform_preview = Some((session.doc_id, key.1, key.2, key.3, tex.clone()));
+    let textures = TransformPreviewTextures {
+        preview: tex,
+        cutout,
+    };
+    pipeline.transform_preview = Some((key.0, key.1, key.2, key.3, key.4, key.5, textures.clone()));
+    Some(textures)
+}
+
+fn hash_gradient_preview_key(
+    doc: &DocumentSummary,
+    params: &editor_protocol::GradientParams,
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    doc.id.0.hash(&mut h);
+    doc.doc_revision.hash(&mut h);
+    doc.selection.map(|s| s.revision).hash(&mut h);
+    doc.active_edit_target.hash(&mut h);
+    params.start[0].to_bits().hash(&mut h);
+    params.start[1].to_bits().hash(&mut h);
+    params.end[0].to_bits().hash(&mut h);
+    params.end[1].to_bits().hash(&mut h);
+    params.kind.hash(&mut h);
+    params.repeat.hash(&mut h);
+    (params.blend_mode as u8).hash(&mut h);
+    params.opacity.to_bits().hash(&mut h);
+    params.reverse.hash(&mut h);
+    params.dither.hash(&mut h);
+    for s in &params.stops {
+        s.pos.to_bits().hash(&mut h);
+        s.color.hash(&mut h);
+        s.alpha.to_bits().hash(&mut h);
+    }
+    h.finish()
+}
+
+fn ensure_gradient_preview_texture(
+    ctx: &egui::Context,
+    pipeline: &mut CanvasPipelineState,
+    doc: &DocumentSummary,
+    doc_store: &SharedDocumentStore,
+    params: &editor_protocol::GradientParams,
+) -> Option<egui::TextureHandle> {
+    if (params.end[0] - params.start[0]).hypot(params.end[1] - params.start[1]) < 1e-3 {
+        return None;
+    }
+    let key = hash_gradient_preview_key(doc, params);
+    if let Some((cached_key, tex)) = &pipeline.gradient_preview
+        && *cached_key == key
+    {
+        return Some(tex.clone());
+    }
+    let dw = doc.width.max(1) as f64;
+    let dh = doc.height.max(1) as f64;
+    let scale = (dw.max(dh) / 512.0).max(1.0);
+    let pw = (dw / scale).round().max(1.0) as usize;
+    let ph = (dh / scale).round().max(1.0) as usize;
+    let ramp = editor_core::normalize_gradient_ramp(&params.stops);
+    let guard = doc_store.read().ok();
+    let sel_opt = guard
+        .as_ref()
+        .and_then(|g| g.get(doc.id))
+        .and_then(|d| d.selection().cloned());
+    let mut rgba = vec![0u8; pw * ph * 4];
+    for py in 0..ph {
+        let cy = ((py as f64 + 0.5) * (dh / ph as f64)).floor() as i32;
+        for px in 0..pw {
+            let cx = ((px as f64 + 0.5) * (dw / pw as f64)).floor() as i32;
+            let sa = sel_opt.as_ref().map(|s| s.alpha_at(cx, cy)).unwrap_or(255);
+            if sa == 0 {
+                continue;
+            }
+            let mut g = editor_core::evaluate_gradient_pixel(cx, cy, params, &ramp);
+            if sa < 255 {
+                g[3] = ((u16::from(g[3]) * u16::from(sa) + 127) / 255) as u8;
+            }
+            let dst = (py * pw + px) * 4;
+            rgba[dst..dst + 4].copy_from_slice(&g);
+        }
+    }
+    let image = egui::ColorImage::from_rgba_unmultiplied([pw, ph], &rgba);
+    let tex = ctx.load_texture(
+        format!("photon-gradient-preview-{}", doc.id.0),
+        image,
+        egui::TextureOptions::LINEAR,
+    );
+    pipeline.gradient_preview = Some((key, tex.clone()));
     Some(tex)
 }
 
@@ -562,6 +789,11 @@ pub fn render_canvas_stage(
     selection_opts: SelectionToolOptions,
     paint_opts: &mut PaintToolOptions,
     brush_canvas: &mut BrushCanvasState,
+    fill_opts: &FillToolOptions,
+    gradient_opts: &GradientToolOptions,
+    gradient_draft: &mut Option<GradientDraftState>,
+    liquify_opts: LiquifyToolOptions,
+    liquify_drag: &mut Option<LiquifyDragState>,
     crop_tool: &mut CropToolState,
     shape_opts: &ShapeToolOptions,
     pen_draft: &mut PenDraftState,
@@ -700,6 +932,11 @@ pub fn render_canvas_stage(
         selection_opts,
         paint_opts,
         brush_canvas,
+        fill_opts,
+        gradient_opts,
+        gradient_draft,
+        liquify_opts,
+        liquify_drag,
         crop_tool,
         shape_opts,
         pen_draft,
@@ -749,6 +986,94 @@ pub fn render_canvas_stage(
         );
     }
 
+    // Phase 2.45: Live Transform cutout + warped preview (painted BEFORE Marching Ants so the
+    // transformed selection outline stays crisp on top, and original lifted pixels appear cut out).
+    if let Some(sess) = transform_session.as_ref()
+        && sess.doc_id == doc.id
+        && let Some(textures) =
+            ensure_transform_preview_textures(ui.ctx(), pipeline, doc, doc_store, sess)
+    {
+        if let Some(([cx0, cy0, cx1, cy1], cut_tex)) = &textures.cutout {
+            let cut_min = tf.image_to_screen_pos(Vec2::new(*cx0, *cy0));
+            let cut_max = tf.image_to_screen_pos(Vec2::new(*cx1, *cy1));
+            let cut_rect = Rect::from_min_max(cut_min, cut_max);
+            let vis_cut = cut_rect.intersect(visible_doc);
+            if vis_cut.is_positive() {
+                // Repaint aligned checkerboard in the cut-out rect to erase original lifted pixels
+                let clipped = stage_painter.with_clip_rect(vis_cut);
+                paint_alpha_checkerboard(&clipped, visible_doc, 10.0);
+                clipped.image(
+                    cut_tex.id(),
+                    cut_rect,
+                    Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+            }
+        }
+        if let Ok(compiled) = CompiledTransform::compile(&sess.to_transform_spec()) {
+            let grid_n: usize = if sess.use_homography { 12 } else { 1 };
+            let stride = grid_n + 1;
+            let [x0, y0, x1, y1] = sess.src_rect;
+            let w = x1 - x0;
+            let h = y1 - y0;
+            let mut mesh = egui::Mesh::default();
+            let mut valid = true;
+            for iy in 0..=grid_n {
+                let v = iy as f64 / grid_n as f64;
+                let sy = y0 + v * h;
+                for ix in 0..=grid_n {
+                    let u = ix as f64 / grid_n as f64;
+                    let sx = x0 + u * w;
+                    let Some(dst) = compiled.forward(sx, sy) else {
+                        valid = false;
+                        break;
+                    };
+                    mesh.vertices.push(egui::epaint::Vertex {
+                        pos: tf.image_to_screen_pos(Vec2::new(dst[0] as f32, dst[1] as f32)),
+                        uv: Pos2::new(u as f32, v as f32),
+                        color: Color32::WHITE,
+                    });
+                }
+                if !valid {
+                    break;
+                }
+            }
+            if valid {
+                for iy in 0..grid_n {
+                    for ix in 0..grid_n {
+                        let tl = (iy * stride + ix) as u32;
+                        let tr = tl + 1;
+                        let bl = ((iy + 1) * stride + ix) as u32;
+                        let br = bl + 1;
+                        mesh.add_triangle(tl, tr, br);
+                        mesh.add_triangle(tl, br, bl);
+                    }
+                }
+                mesh.texture_id = textures.preview.id();
+                stage_painter.add(egui::Shape::mesh(mesh));
+            }
+        }
+    }
+
+    // Phase 2.46: Live Gradient preview (painted BEFORE Marching Ants so selection outline stays crisp)
+    if state.active_tool == EditorTool::Gradient
+        && let Some(draft) = gradient_draft.as_ref()
+        && draft.doc_id == doc.id
+    {
+        let gparams =
+            gradient_opts.to_params(draft.start, draft.end, state.fg_color, state.bg_color);
+        if let Some(tex) =
+            ensure_gradient_preview_texture(ui.ctx(), pipeline, doc, doc_store, &gparams)
+        {
+            stage_painter.image(
+                tex.id(),
+                doc_rect,
+                Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        }
+    }
+
     // Phase 2.5: Quick Mask Mode (Q) Rubylith overlay (cached GPU texture, 0 idle repaints)
     if state.quick_mask_mode {
         paint_quick_mask_overlay(ui.ctx(), &stage_painter, doc, doc_store, pipeline, tf);
@@ -796,6 +1121,7 @@ pub fn render_canvas_stage(
         guide_drag.as_ref(),
         selection_drag.as_ref(),
         crop_tool,
+        transform_session.as_ref(),
         active_snaps,
     );
 
@@ -817,9 +1143,6 @@ pub fn render_canvas_stage(
     {
         let shift_down = ui.input(|i| i.modifiers.shift);
         let alt_down = ui.input(|i| i.modifiers.alt);
-        let transform_preview = transform_session.as_ref().and_then(|session| {
-            ensure_transform_preview_texture(ui.ctx(), pipeline, doc, doc_store, session)
-        });
         paint_vector_and_transform_overlays(
             &stage_painter,
             state,
@@ -833,8 +1156,53 @@ pub fn render_canvas_stage(
             pen_draft,
             transform_session.as_ref(),
             vector_canvas,
-            transform_preview.as_ref(),
+            None,
         );
+    }
+
+    // Phase 3.45: Interactive Gradient Start/End handle overlay
+    if state.active_tool == EditorTool::Gradient
+        && let Some(draft) = gradient_draft.as_ref()
+        && draft.doc_id == doc.id
+    {
+        let p0 = tf.image_to_screen_pos(Vec2::new(draft.start[0] as f32, draft.start[1] as f32));
+        let p1 = tf.image_to_screen_pos(Vec2::new(draft.end[0] as f32, draft.end[1] as f32));
+        let stops = gradient_opts.effective_stops(state.fg_color, state.bg_color);
+        let c0 = stops
+            .first()
+            .map(|s| Color32::from_rgb(s.color[0], s.color[1], s.color[2]))
+            .unwrap_or(Color32::BLACK);
+        let c1 = stops
+            .last()
+            .map(|s| Color32::from_rgb(s.color[0], s.color[1], s.color[2]))
+            .unwrap_or(Color32::WHITE);
+        stage_painter.line_segment(
+            [p0, p1],
+            Stroke::new(3.0, Color32::from_rgba_unmultiplied(0, 0, 0, 170)),
+        );
+        stage_painter.line_segment([p0, p1], Stroke::new(1.5, Color32::WHITE));
+        for (pos, fill) in [(p0, c0), (p1, c1)] {
+            stage_painter.circle_filled(pos, 6.0, fill);
+            stage_painter.circle_stroke(pos, 6.0, Stroke::new(2.0, Color32::WHITE));
+            stage_painter.circle_stroke(pos, 7.2, Stroke::new(1.2, pal.accent));
+        }
+    }
+
+    // Phase 3.46: Liquify brush radius cursor ring
+    if !has_modal
+        && transform_session.is_none()
+        && state.active_tool == EditorTool::Liquify
+        && let Some(hpos) = ui.input(|i| i.pointer.hover_pos())
+        && canvas_area.contains(hpos)
+    {
+        let r_pt = (liquify_opts.radius_px * tf.effective_scale).max(4.0);
+        stage_painter.circle_stroke(
+            hpos,
+            r_pt,
+            Stroke::new(2.0, Color32::from_rgba_unmultiplied(0, 0, 0, 180)),
+        );
+        stage_painter.circle_stroke(hpos, r_pt, Stroke::new(1.0, Color32::WHITE));
+        stage_painter.circle_filled(hpos, 1.5, pal.accent);
     }
 
     // Phase 3.5: Paint Tool Overlays (Dual-Ring Brush Cursor, Size/Hardness HUD, 2-Half Eyedropper Loupe)
@@ -1157,6 +1525,11 @@ fn handle_canvas_input(
     selection_opts: SelectionToolOptions,
     paint_opts: &mut PaintToolOptions,
     brush_canvas: &mut BrushCanvasState,
+    fill_opts: &FillToolOptions,
+    gradient_opts: &GradientToolOptions,
+    gradient_draft: &mut Option<GradientDraftState>,
+    liquify_opts: LiquifyToolOptions,
+    liquify_drag: &mut Option<LiquifyDragState>,
     crop_tool: &mut CropToolState,
     shape_opts: &ShapeToolOptions,
     pen_draft: &mut PenDraftState,
@@ -1376,6 +1749,38 @@ fn handle_canvas_input(
                 GuideOrientation::Vertical => CursorIcon::ResizeHorizontal,
             });
         }
+    }
+
+    // Active Transform Session takes exclusive priority over ALL underlying canvas tools
+    // (Selection, Marquee, Lasso, Magic Wand, Move, Brush, Eraser, Eyedropper, Crop, Vector, Text)
+    // so dragging transform handles or clicking outside to rotate can NEVER modify/clear the
+    // selection or paint strokes underneath.
+    if transform_session.is_some() && guide_drag.is_none() {
+        *move_drag = None;
+        *selection_drag = None;
+        crop_tool.drag = None;
+        let _ = handle_vector_and_transform_input(
+            ui,
+            resp,
+            canvas_area,
+            state,
+            doc,
+            doc_store,
+            &tf,
+            space_down,
+            ctrl_down,
+            shift_down,
+            alt_down,
+            has_modal,
+            false,
+            shape_opts,
+            pen_draft,
+            transform_session,
+            vector_canvas,
+            next_gesture_seq,
+            &mut intents,
+        );
+        return (intents, hovered_guide_id, false);
     }
 
     // Select absorbs the legacy Move behavior: dragging a selected layer-object, selected
@@ -2604,6 +3009,221 @@ fn handle_canvas_input(
         &mut intents,
     );
 
+    // Paint Bucket / Flood Fill Tool (`G`)
+    if !has_modal
+        && !space_down
+        && guide_drag.is_none()
+        && state.active_tool == EditorTool::PaintBucket
+    {
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
+        }
+        if resp.clicked_by(PointerButton::Primary)
+            && let Some(pos) = resp.interact_pointer_pos()
+            && canvas_area.contains(pos)
+        {
+            let img_pt = tf.screen_to_image_px(pos);
+            intents.push(EditorUiIntent::Command(EditorCommand::FloodFill {
+                x: img_pt.x.floor() as i32,
+                y: img_pt.y.floor() as i32,
+                rgba: state.fg_color,
+                opacity: fill_opts.opacity,
+                tolerance: fill_opts.tolerance,
+                contiguous: fill_opts.contiguous,
+                sample_all_layers: fill_opts.sample_all_layers,
+                blend_mode: fill_opts.blend_mode,
+            }));
+        }
+    }
+
+    // Interactive Gradient Tool (`G`): drag start -> end, reposition handles, Enter commit / Esc cancel
+    if !has_modal
+        && !space_down
+        && guide_drag.is_none()
+        && state.active_tool == EditorTool::Gradient
+    {
+        let _ = gradient_opts;
+        if let Some(d) = gradient_draft.as_ref()
+            && d.doc_id != doc.id
+        {
+            *gradient_draft = None;
+        }
+        if gradient_draft.is_some() {
+            if ui.input(|i| i.key_pressed(Key::Enter)) {
+                intents.push(EditorUiIntent::CommitGradientRequested);
+            } else if ui.input(|i| i.key_pressed(Key::Escape)) {
+                intents.push(EditorUiIntent::CancelGradientRequested);
+            }
+        }
+        let hover_pos = ui.input(|i| {
+            i.pointer
+                .interact_pos()
+                .or_else(|| i.pointer.hover_pos())
+                .or_else(|| i.pointer.latest_pos())
+        });
+        let primary_pressed = ui.input(|i| i.pointer.primary_pressed());
+        let primary_down = ui.input(|i| i.pointer.primary_down());
+        let primary_released = ui.input(|i| i.pointer.primary_released());
+
+        if let Some(pos) = hover_pos
+            && canvas_area.contains(pos)
+        {
+            let mut cursor = CursorIcon::Crosshair;
+            if let Some(draft) = gradient_draft.as_ref() {
+                let s0 =
+                    tf.image_to_screen_pos(Vec2::new(draft.start[0] as f32, draft.start[1] as f32));
+                let s1 =
+                    tf.image_to_screen_pos(Vec2::new(draft.end[0] as f32, draft.end[1] as f32));
+                if pos.distance(s0) <= 10.0 || pos.distance(s1) <= 10.0 {
+                    cursor = CursorIcon::Grab;
+                }
+            }
+            ui.ctx().set_cursor_icon(cursor);
+
+            if primary_pressed && resp.hovered() {
+                let img = tf.screen_to_image_px(pos);
+                let doc_p = [f64::from(img.x), f64::from(img.y)];
+                let hit = gradient_draft.as_ref().and_then(|draft| {
+                    let s0 = tf.image_to_screen_pos(Vec2::new(
+                        draft.start[0] as f32,
+                        draft.start[1] as f32,
+                    ));
+                    let s1 =
+                        tf.image_to_screen_pos(Vec2::new(draft.end[0] as f32, draft.end[1] as f32));
+                    if pos.distance(s0) <= 10.0 {
+                        Some(GradientDragHandle::Start)
+                    } else if pos.distance(s1) <= 10.0 {
+                        Some(GradientDragHandle::End)
+                    } else {
+                        // Distance to line segment
+                        let seg = s1 - s0;
+                        let len_sq = seg.length_sq().max(1.0);
+                        let t = ((pos - s0).dot(seg) / len_sq).clamp(0.0, 1.0);
+                        let proj = s0 + seg * t;
+                        (pos.distance(proj) <= 7.0).then_some(GradientDragHandle::Line)
+                    }
+                });
+                if let (Some(h), Some(draft)) = (hit, gradient_draft.as_mut()) {
+                    draft.drag_handle = Some(h);
+                    draft.drag_start_px = doc_p;
+                    draft.orig_start = draft.start;
+                    draft.orig_end = draft.end;
+                } else {
+                    *gradient_draft = Some(GradientDraftState {
+                        doc_id: doc.id,
+                        start: doc_p,
+                        end: doc_p,
+                        drag_handle: Some(GradientDragHandle::Creating),
+                        drag_start_px: doc_p,
+                        orig_start: doc_p,
+                        orig_end: doc_p,
+                    });
+                }
+            }
+        }
+        if primary_down
+            && let Some(draft) = gradient_draft.as_mut()
+            && let Some(handle) = draft.drag_handle
+            && let Some(pos) = hover_pos
+        {
+            let img = tf.screen_to_image_px(pos);
+            let mut cur = [f64::from(img.x), f64::from(img.y)];
+            let snap_from = |anchor: [f64; 2], pt: [f64; 2]| -> [f64; 2] {
+                if !shift_down {
+                    return pt;
+                }
+                let dx = pt[0] - anchor[0];
+                let dy = pt[1] - anchor[1];
+                let len = dx.hypot(dy);
+                let step = std::f64::consts::PI / 12.0; // 15°
+                let ang = (dy.atan2(dx) / step).round() * step;
+                [anchor[0] + len * ang.cos(), anchor[1] + len * ang.sin()]
+            };
+            match handle {
+                GradientDragHandle::Creating | GradientDragHandle::End => {
+                    cur = snap_from(draft.start, cur);
+                    draft.end = cur;
+                }
+                GradientDragHandle::Start => {
+                    cur = snap_from(draft.end, cur);
+                    draft.start = cur;
+                }
+                GradientDragHandle::Line => {
+                    let dx = cur[0] - draft.drag_start_px[0];
+                    let dy = cur[1] - draft.drag_start_px[1];
+                    draft.start = [draft.orig_start[0] + dx, draft.orig_start[1] + dy];
+                    draft.end = [draft.orig_end[0] + dx, draft.orig_end[1] + dy];
+                }
+            }
+        }
+        if primary_released && let Some(draft) = gradient_draft.as_mut() {
+            draft.drag_handle = None;
+            if (draft.end[0] - draft.start[0]).hypot(draft.end[1] - draft.start[1]) < 2.0 {
+                *gradient_draft = None;
+            }
+        }
+    }
+
+    // Liquify Tool (`Shift+X`): live warp strokes coalesced into 1 Undo step via gesture_id
+    if !has_modal && !space_down && guide_drag.is_none() && state.active_tool == EditorTool::Liquify
+    {
+        let primary_pressed = ui.input(|i| i.pointer.primary_pressed());
+        let primary_down = ui.input(|i| i.pointer.primary_down());
+        let primary_released = ui.input(|i| i.pointer.primary_released());
+        let pointer = ui.input(|i| {
+            i.pointer
+                .interact_pos()
+                .or_else(|| i.pointer.hover_pos())
+                .or_else(|| i.pointer.latest_pos())
+        });
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
+        }
+        if primary_pressed
+            && resp.hovered()
+            && let Some(pos) = pointer
+            && canvas_area.contains(pos)
+        {
+            let img = tf.screen_to_image_px(pos);
+            let pt = [f64::from(img.x), f64::from(img.y)];
+            *next_gesture_seq += 1;
+            let gid = format!("liquify-{}", *next_gesture_seq);
+            *liquify_drag = Some(LiquifyDragState {
+                last_px: pt,
+                gesture_id: gid.clone(),
+            });
+            if liquify_opts.mode != editor_protocol::LiquifyMode::Push {
+                intents.push(EditorUiIntent::Command(EditorCommand::LiquifyStroke {
+                    points: vec![pt],
+                    params: liquify_opts.to_params(),
+                    gesture_id: Some(gid),
+                }));
+            }
+        }
+        if primary_down
+            && let Some(drag) = liquify_drag.as_mut()
+            && let Some(pos) = pointer
+        {
+            let img = tf.screen_to_image_px(pos);
+            let cur = [f64::from(img.x), f64::from(img.y)];
+            let dist = (cur[0] - drag.last_px[0]).hypot(cur[1] - drag.last_px[1]);
+            if dist >= 1.5 {
+                let prev = drag.last_px;
+                drag.last_px = cur;
+                intents.push(EditorUiIntent::Command(EditorCommand::LiquifyStroke {
+                    points: vec![prev, cur],
+                    params: liquify_opts.to_params(),
+                    gesture_id: Some(drag.gesture_id.clone()),
+                }));
+            }
+        }
+        if primary_released || !primary_down {
+            *liquify_drag = None;
+        }
+    } else {
+        *liquify_drag = None;
+    }
+
     // Text Tool click-to-place on canvas
     if !has_modal
         && !space_down
@@ -3040,6 +3660,7 @@ fn paint_canvas_overlays(
     guide_drag: Option<&GuideDragState>,
     selection_drag: Option<&SelectionDragState>,
     crop_tool: &CropToolState,
+    transform_session: Option<&TransformSession>,
     active_snaps: &[ActiveSnapLine],
 ) {
     let doc_rect = tf.image_rect;
@@ -3078,10 +3699,11 @@ fn paint_canvas_overlays(
         .active_layer_id
         .and_then(|id| doc.layers.iter().find(|l| l.id == id))
         .is_some_and(|layer| layer.kind == editor_protocol::LayerKind::Vector);
+    let transforming_selection = transform_session.is_some_and(|s| s.doc_id == doc.id);
     if !state.quick_mask_mode
         && state.show_selection_edges
         && state.active_tool != EditorTool::Crop
-        && !vector_target_active
+        && (!vector_target_active || transforming_selection)
         && (doc.selection.is_some() || selection_drag.is_some())
     {
         paint_selection_marching_ants(
@@ -3093,6 +3715,7 @@ fn paint_canvas_overlays(
             tf,
             ppp,
             selection_drag,
+            transform_session,
         );
     }
 
@@ -3667,6 +4290,7 @@ fn paint_selection_marching_ants(
     tf: ViewportTransform,
     ppp: f32,
     selection_drag: Option<&SelectionDragState>,
+    transform_session: Option<&TransformSession>,
 ) {
     let (time, focused, shift_down, alt_down) =
         ctx.input(|i| (i.time, i.focused, i.modifiers.shift, i.modifiers.alt));
@@ -3719,6 +4343,10 @@ fn paint_selection_marching_ants(
         _ => Vec2::ZERO,
     };
 
+    let live_xform = transform_session
+        .filter(|s| s.doc_id == doc.id)
+        .and_then(|s| CompiledTransform::compile(&s.to_transform_spec()).ok());
+
     if doc.selection.is_some()
         && let Some(contours) = doc_store
             .read()
@@ -3726,10 +4354,24 @@ fn paint_selection_marching_ants(
             .and_then(|s| s.get(doc.id).map(|d| d.selection_contours()))
     {
         for &(p0, p1) in contours.iter() {
-            paint_ant_segment(
-                Vec2::new(p0[0], p0[1]) + move_offset,
-                Vec2::new(p1[0], p1[1]) + move_offset,
-            );
+            let (q0, q1) = if let Some(compiled) = &live_xform {
+                let Some(t0) = compiled.forward(f64::from(p0[0]), f64::from(p0[1])) else {
+                    continue;
+                };
+                let Some(t1) = compiled.forward(f64::from(p1[0]), f64::from(p1[1])) else {
+                    continue;
+                };
+                (
+                    Vec2::new(t0[0] as f32, t0[1] as f32),
+                    Vec2::new(t1[0] as f32, t1[1] as f32),
+                )
+            } else {
+                (
+                    Vec2::new(p0[0], p0[1]) + move_offset,
+                    Vec2::new(p1[0], p1[1]) + move_offset,
+                )
+            };
+            paint_ant_segment(q0, q1);
         }
         if focused {
             ctx.request_repaint_after(std::time::Duration::from_millis(120));

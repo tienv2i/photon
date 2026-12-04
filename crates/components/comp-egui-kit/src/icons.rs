@@ -94,7 +94,9 @@ pub enum Icon {
     ShapePolygon,
     ShapeStar,
     ShapeLine,
+    PaintBucket,
     Gradient,
+    Liquify,
     EyeOff,
     Lock,
     Unlock,
@@ -383,8 +385,14 @@ impl Icon {
             Self::ShapeLine => {
                 r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M5 19 19 5"/><circle cx="5" cy="19" r="1.6"/><circle cx="19" cy="5" r="1.6"/></svg>"##
             }
+            Self::PaintBucket => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m19 11-8-8-8.6 8.6a2 2 0 0 0 0 2.8l5.2 5.2c.8.8 2 .8 2.8 0L19 11Z"/><path d="m5 2 5 5"/><path d="M2 13h15"/><path d="M22 20a2 2 0 1 1-4 0c0-1.6 1.7-2.4 2-4 .3 1.6 2 2.4 2 4Z"/></svg>"##
+            }
             Self::Gradient => {
                 r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><rect x="3" y="3" width="6" height="18" rx="1" fill="#ffffff" fill-opacity="0.75" stroke="none"/><rect x="9" y="3" width="5" height="18" fill="#ffffff" fill-opacity="0.35" stroke="none"/><path d="M14 5v14M17.5 6.5v11"/></svg>"##
+            }
+            Self::Liquify => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3c-2.5 3.5-6 6.5-6 10a6 6 0 0 0 12 0c0-3.5-3.5-6.5-6-10Z"/><path d="M9.5 14.5c.8 1.2 2 1.8 3.5 1.5"/></svg>"##
             }
             Self::EyeOff => {
                 r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9.88 9.88a3 3 0 1 0 4.24 4.24"/><path d="M10.73 5.08A10.43 10.43 0 0 1 12 5c7 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68"/><path d="M6.61 6.61A13.52 13.52 0 0 0 2 12s3 7 10 7a9.74 9.74 0 0 0 5.39-1.61"/><line x1="2" x2="22" y1="2" y2="22"/></svg>"##
@@ -523,7 +531,9 @@ impl Icon {
             "eraser" => Some(Self::Eraser),
             "text" => Some(Self::Text),
             "shape" => Some(Self::Shape),
+            "paint_bucket" => Some(Self::PaintBucket),
             "gradient" => Some(Self::Gradient),
+            "liquify" => Some(Self::Liquify),
             "export" => Some(Self::Export),
             "external_open" => Some(Self::ExternalOpen),
             "eye" => Some(Self::Eye),
@@ -2044,6 +2054,22 @@ pub fn paint_icon_painter(painter: &Painter, rect: Rect, icon: Icon, color: Colo
             painter.circle_filled(a, side * 0.07, color);
             painter.circle_filled(b, side * 0.07, color);
         }
+        Icon::PaintBucket => {
+            let b = r.shrink(side * 0.2);
+            painter.rect_stroke(b, 1.5, stroke, egui::StrokeKind::Middle);
+            painter.line_segment(
+                [
+                    Pos2::new(b.left(), b.center().y),
+                    Pos2::new(b.right(), b.center().y),
+                ],
+                stroke,
+            );
+            painter.circle_filled(
+                Pos2::new(b.right() + side * 0.08, b.bottom() - side * 0.08),
+                side * 0.1,
+                color,
+            );
+        }
         Icon::Gradient => {
             let b = r.shrink(side * 0.16);
             painter.rect_stroke(b, 1.5, stroke, egui::StrokeKind::Middle);
@@ -2058,6 +2084,24 @@ pub fn paint_icon_painter(painter: &Painter, rect: Rect, icon: Icon, color: Colo
                 [
                     Pos2::new(b.left() + b.width() * 0.66, b.top()),
                     Pos2::new(b.left() + b.width() * 0.66, b.bottom()),
+                ],
+                stroke,
+            );
+        }
+        Icon::Liquify => {
+            let c = r.center();
+            painter.circle_stroke(Pos2::new(c.x, c.y + side * 0.1), side * 0.28, stroke);
+            painter.line_segment(
+                [
+                    Pos2::new(c.x, r.top() + side * 0.14),
+                    Pos2::new(c.x - side * 0.24, c.y + side * 0.04),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(c.x, r.top() + side * 0.14),
+                    Pos2::new(c.x + side * 0.24, c.y + side * 0.04),
                 ],
                 stroke,
             );

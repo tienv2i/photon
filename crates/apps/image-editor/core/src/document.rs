@@ -352,6 +352,7 @@ pub struct EditorDocument {
     pub selection_revision: u64,
     pub(crate) contour_cache: ContourCache,
     pub(crate) floating_move: Option<FloatingMoveSession>,
+    pub(crate) liquify_baselines: HashMap<LayerId, TiledSurface>,
     pub(crate) active_stroke: Option<ActiveStrokeSession>,
     /// Named selection channels saved on this document (persisted in `.ora`).
     pub saved_selections: Vec<SavedSelection>,
@@ -411,6 +412,7 @@ impl EditorDocument {
             selection_revision: 0,
             contour_cache: ContourCache::default(),
             floating_move: None,
+            liquify_baselines: HashMap::new(),
             active_stroke: None,
             saved_selections: Vec::new(),
             next_saved_selection_id: 1,

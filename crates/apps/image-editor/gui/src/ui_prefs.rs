@@ -14,10 +14,14 @@ use fw_storage::{load_json_or_recover, write_json_atomically};
 use serde::{Deserialize, Serialize};
 
 /// Panel ids hosted by the Editor right dock.
-pub const RIGHT_DOCK_PANEL_IDS: [&str; 4] = ["tool_options", "properties", "history", "layers"];
+pub const RIGHT_DOCK_PANEL_IDS: [&str; 5] =
+    ["tool_options", "properties", "align", "history", "layers"];
 
 fn default_right_dock_groups() -> TabbedSidebarDockState {
-    TabbedSidebarDockState::new(&[&["tool_options", "properties", "history"], &["layers"]])
+    TabbedSidebarDockState::new(&[
+        &["tool_options", "properties", "history"],
+        &["layers", "align"],
+    ])
 }
 
 #[derive(Debug, Clone)]

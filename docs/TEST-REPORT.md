@@ -274,3 +274,14 @@ Kiểm chứng căn chỉnh **`AutoFit` Startup Window Sizing trên KDE Plasma W
 | Unit | core object ops + GUI selection helpers | **PASS** — align/fixed-gap/distribute/transform/batch-delete 1 undo mỗi lệnh; `vector_selection_toggle_all_and_clear`, `union_of_item_bounds_tracks_all_selected_items` |
 | Visual E2E | `python3 scripts/verify_editor_object_select.py` | **PASS** — scenario tạo 3 rect, GUI bật Object Select → Select All → Align Top → Deselect; `artifacts/visual_object_select_{01_all,02_aligned,03_deselected}.png`, pixel-diff xác nhận thay đổi, OCR thấy Tool Options |
 | `[manual]` | WM thật | Chưa kéo marquee/resize group bằng chuột thật |
+
+## Editor Path Select và sidebar hai hàng (`0.1.9-dev`)
+
+| Phạm vi | Kiểm chứng | Kết quả |
+|---|---|---|
+| Workspace | `just check` | PASS 4/4, gồm dependency gate, fmt, clippy và tests |
+| Editor dev | `just build editor --with-headless` và `python3 scripts/verify_phase9_editor.py` | PASS, gồm E2E headless và GUI OpenGL. Ghi nhận 0 GPU upload khi idle và 0 recomposite do pan/zoom. |
+| Undo node | `move_vector_path_nodes_cross_layer_is_one_undo_step` | PASS, gồm nhiều layer, nhiều lần cập nhật cùng gesture và Undo khôi phục shape |
+| Tab drag-and-drop | `tab_drag_reports_insert_and_split_drop_zones`, `dropping_single_tab_in_its_own_row_preserves_the_group` | PASS qua sự kiện egui |
+| GUI sandbox | `ui-tree`, Select All Nodes, Deselect Nodes, screenshot Dark/Light | PASS, xác nhận hai hàng và chọn node trên hai Vector Layer |
+| Thao tác chuột thật | Kéo node và chuyển tab giữa hai hàng | `[manual]` Chưa kiểm chứng |

@@ -613,6 +613,31 @@ impl DocumentHistory {
                     *new_a = *new_b;
                     true
                 }
+                (HistoryOp::Batch(previous), HistoryOp::Batch(next))
+                    if last.label == "Move Path Nodes" && record.label == last.label =>
+                {
+                    for update in next {
+                        let HistoryOp::ReplaceLayerContent {
+                            layer_id,
+                            new_content,
+                            ..
+                        } = update
+                        else {
+                            unreachable!("path edits replace vector layer content");
+                        };
+                        if let Some(HistoryOp::ReplaceLayerContent { new_content: content, .. }) =
+                            previous.iter_mut().find(|op| matches!(op,
+                                HistoryOp::ReplaceLayerContent { layer_id: id, .. } if id == layer_id
+                            ))
+                        {
+                            *content = new_content.clone();
+                        } else {
+                            previous.push(update.clone());
+                        }
+                    }
+                    last.approx_bytes = last.op.approx_bytes();
+                    true
+                }
                 (HistoryOp::Batch(_), HistoryOp::Batch(_))
                 | (HistoryOp::SetSelection { .. }, HistoryOp::SetSelection { .. }) => {
                     // Floating selection move builds each update directly from the gesture's

@@ -5,12 +5,12 @@ Người dùng cuối: xem [README.md](README.md).
 
 | | |
 |---|---|
-| Phiên bản | `0.1.9-dev` (`main` @ Object Select milestone, working tree sạch) |
+| Phiên bản | `0.1.9-dev` |
 | Ngôn ngữ | Rust `edition = "2024"`, Toolchain `1.100.0` (MSRV `1.95`) |
 | UI | `egui 0.37` + `eframe 0.37` (Glow / OpenGL 3.3+) |
 | Workspace | 32 package: 9 L1 + 5 L2 + 18 L3, **một** `Cargo.toml`, `resolver = "2"` |
 | Baseline test | `just check` **4/4 PASS** + `verify_phase9_editor.py` **PASS** (`16k_sparse_50` = `17.84 MiB`, `0` idle GPU uploads) |
-| Cổng CI (`HEAD`) | `check_deps.py` ✅ · `fmt --check` ✅ · `clippy -D warnings` ✅ · `test` ✅ |
+| Cổng kiểm chứng gần nhất | `check_deps.py` ✅ · `fmt --check` ✅ · `clippy -D warnings` ✅ · `test` ✅ |
 
 ---
 
@@ -485,7 +485,7 @@ cargo test --workspace
 | `verify_phase7_manager.py` | Grid/List/Details, `.phth` cache, Explorer, filter | GUI |
 | `verify_phase8_containers_and_streaming.py` | `.cbz`/`.zip`/`.pdf`, Tier-3 streaming, popover | GUI |
 | `verify_phase9_editor.py` | Editor core, sparse tile, `.ora`, benchmark 4K/8K/16K | GUI + headless |
-| `verify_editor_object_select.py` | Object Select: multi-select, align/distribute, screenshot + OCR | GUI + headless |
+| `verify_editor_object_select.py` | Select: multi-select, align/distribute, screenshot + OCR | GUI + headless |
 | `verify_viewer_ocr_translate.py` | OCR/Translate, journal checksum, virtual entry | headless + GUI |
 | `verify_viewer_quick_edit_export.py` | Quick Edit stack, export/print, semantic node | headless + GUI |
 | `bench_phase3_storage.py` | Ma trận tmpfs/SSD/HDD/NTFS, đếm `stat` | 4 ổ đĩa thật |

@@ -25,7 +25,7 @@ struct ToolGroup {
     members: &'static [EditorTool],
 }
 
-const TOOL_GROUPS: [ToolGroup; 12] = [
+const TOOL_GROUPS: [ToolGroup; 14] = [
     ToolGroup {
         id: "grp-select",
         primary: EditorTool::ObjectSelect,
@@ -58,7 +58,17 @@ const TOOL_GROUPS: [ToolGroup; 12] = [
     ToolGroup {
         id: "grp-paint",
         primary: EditorTool::Brush,
-        members: &[EditorTool::Brush, EditorTool::Eraser, EditorTool::Gradient],
+        members: &[EditorTool::Brush, EditorTool::Eraser],
+    },
+    ToolGroup {
+        id: "grp-fill",
+        primary: EditorTool::PaintBucket,
+        members: &[EditorTool::PaintBucket, EditorTool::Gradient],
+    },
+    ToolGroup {
+        id: "grp-retouch",
+        primary: EditorTool::Liquify,
+        members: &[EditorTool::Liquify],
     },
     ToolGroup {
         id: "grp-sample",
@@ -107,7 +117,9 @@ pub fn tool_icon(tool: EditorTool) -> Icon {
         EditorTool::Crop => Icon::Crop,
         EditorTool::Brush => Icon::Brush,
         EditorTool::Eraser => Icon::Eraser,
+        EditorTool::PaintBucket => Icon::PaintBucket,
         EditorTool::Gradient => Icon::Gradient,
+        EditorTool::Liquify => Icon::Liquify,
         EditorTool::Eyedropper => Icon::Eyedropper,
         EditorTool::Text => Icon::Text,
         EditorTool::Shape => Icon::Shape,
@@ -137,6 +149,7 @@ fn group_key(id: &str) -> Option<egui::Key> {
         "grp-wand" => Some(egui::Key::W),
         "grp-crop" => Some(egui::Key::C),
         "grp-paint" => Some(egui::Key::B),
+        "grp-fill" => Some(egui::Key::G),
         "grp-sample" => Some(egui::Key::I),
         "grp-path" => Some(egui::Key::P),
         "grp-text" => Some(egui::Key::T),
@@ -158,6 +171,8 @@ pub fn render_tool_rail(
     state: &EditorState,
     two_columns: &mut bool,
     shape_opts: &mut ShapeToolOptions,
+    active_transform_mode: Option<TransformMode>,
+    last_transform_mode: &mut TransformMode,
     last_tool_per_group: &mut HashMap<&'static str, EditorTool>,
     open_flyout_group: &mut Option<&'static str>,
     flyout_anchor: &mut Option<(Pos2, Rect)>,
@@ -272,15 +287,23 @@ pub fn render_tool_rail(
                             .copied()
                             .unwrap_or(grp.primary)
                     };
-                    let is_selected =
-                        grp.id != "grp-transform" && grp.members.contains(&state.active_tool);
+                    let is_selected = if grp.id == "grp-transform" {
+                        active_transform_mode.is_some()
+                    } else {
+                        active_transform_mode.is_none() && grp.members.contains(&state.active_tool)
+                    };
                     let any_implemented = grp.id == "grp-transform"
                         || grp.members.iter().any(|t| t.is_implemented_phase9());
                     let has_flyout =
                         grp.members.len() > 1 || grp.id == "grp-shape" || grp.id == "grp-transform";
 
                     let tooltip = if grp.id == "grp-transform" {
-                        "Transform (right-click or hold for transform modes)".to_owned()
+                        format!(
+                            "{} (Right-click or hold for transform modes)",
+                            active_transform_mode
+                                .unwrap_or(*last_transform_mode)
+                                .label()
+                        )
                     } else if grp.id == "grp-path" {
                         format!(
                             "{} (P; Right-click or hold for path tools)",
@@ -375,7 +398,7 @@ pub fn render_tool_rail(
                             ctx.data_mut(|d| d.remove_temp::<bool>(hold_flag_id));
                         } else if grp.id == "grp-transform" {
                             intents.push(EditorUiIntent::BeginFreeTransform {
-                                mode: TransformMode::Free,
+                                mode: active_transform_mode.unwrap_or(*last_transform_mode),
                                 target: TransformTargetKind::ActiveLayerOrSelection,
                             });
                         } else if any_implemented && active_in_group.is_implemented_phase9() {
@@ -546,29 +569,27 @@ pub fn render_tool_rail(
                     (
                         "transform-free",
                         "Free Transform (Ctrl+T)",
-                        Icon::FreeTransform,
-                        has_doc,
+                        TransformMode::Free,
                     ),
-                    ("transform-scale", "Scale", Icon::FreeTransform, has_doc),
-                    ("transform-rotate", "Rotate", Icon::FreeTransform, has_doc),
-                    ("transform-skew", "Skew", Icon::FreeTransform, has_doc),
-                    ("transform-distort", "Distort", Icon::FreeTransform, has_doc),
+                    ("transform-scale", "Scale", TransformMode::Scale),
+                    ("transform-rotate", "Rotate", TransformMode::Rotate),
+                    ("transform-skew", "Skew", TransformMode::Skew),
+                    ("transform-distort", "Distort", TransformMode::Distort),
                     (
                         "transform-perspective",
                         "Perspective",
-                        Icon::FreeTransform,
-                        has_doc,
+                        TransformMode::Perspective,
                     ),
                 ]
                 .into_iter()
-                .map(|(id, label, icon, enabled)| {
+                .map(|(id, label, mode)| {
                     PopupMenuEntry::Item(PopupMenuItem {
                         id,
                         label,
                         shortcut: "",
-                        icon: Some(icon),
-                        enabled,
-                        active: false,
+                        icon: Some(Icon::FreeTransform),
+                        enabled: has_doc,
+                        active: active_transform_mode.unwrap_or(*last_transform_mode) == mode,
                         danger: false,
                     })
                 }),
@@ -632,6 +653,7 @@ pub fn render_tool_rail(
                 _ => None,
             };
             if let Some(mode) = transform_mode {
+                *last_transform_mode = mode;
                 intents.push(EditorUiIntent::BeginFreeTransform {
                     mode,
                     target: TransformTargetKind::ActiveLayerOrSelection,

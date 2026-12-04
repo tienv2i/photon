@@ -8,9 +8,12 @@ pub mod blend;
 pub mod brush;
 pub mod compositor;
 pub mod document;
+pub mod fill_gradient;
 pub mod filters;
 pub mod history;
 pub mod io;
+pub mod liquify;
+pub mod path_ops;
 pub mod pyramid;
 pub mod selection;
 #[cfg(test)]
@@ -37,8 +40,8 @@ use editor_protocol::{
     DistributeKind, DocumentId, EditorCommand, EditorConfig, EditorDiagnostics, EditorEvent,
     EditorObjectRef, EditorQuery, EditorResample, EditorState, FilterSpec, Guide, LayerEditTarget,
     LayerId, LayerMaskMode, ObjectAlignReference, ObjectTransformTarget, QuickTransformKind,
-    SelectionMode, TextLayerSpec, TransformSpec, TransformTargetKind, VectorItem, VectorItemId,
-    VectorItemTransform, VectorPathCommand, protocol_schemas,
+    SelectionMode, TextLayerSpec, TransformSpec, TransformTargetKind, VectorGeometry, VectorItem,
+    VectorItemId, VectorItemTransform, VectorPathCommand, VectorPathNodeTarget, protocol_schemas,
 };
 use fw_protocol::{CommandResponse, CommandStatus, Envelope, ProtocolError};
 use fw_runtime::{AppCore, RuntimeContext};
@@ -67,6 +70,7 @@ pub use document::{
     SharedDocumentStore, StoreRamMetrics, fetch_layer_mask_preview, fetch_layer_mask_thumbnail,
     fetch_layer_thumbnail, new_shared_document_store,
 };
+pub use fill_gradient::{evaluate_gradient_pixel, normalize_gradient_ramp, sample_gradient_ramp};
 pub use history::{DocumentHistory, HistoryOp, HistoryRecord};
 pub use pyramid::{TileMipCache, composite_layers_range_lod_onto, composite_rect_layers_lod};
 pub use selection::{
@@ -2517,6 +2521,15 @@ impl EditorCore {
                     Err((c, m)) => self.err_response(&env, c, m),
                 }
             }
+            EditorCommand::MoveVectorPathNodes { nodes, gesture_id } => {
+                let res = self.with_active_doc_mut(|doc| {
+                    move_vector_path_nodes_doc(doc, &nodes, gesture_id.as_deref())
+                });
+                match res {
+                    Ok(()) => self.ok_response(&env),
+                    Err((c, m)) => self.err_response(&env, c, m),
+                }
+            }
             EditorCommand::DeleteVectorItem { layer_id, item_id } => {
                 let res =
                     self.with_active_doc_mut(|doc| delete_vector_item_doc(doc, layer_id, item_id));
@@ -2756,6 +2769,113 @@ impl EditorCore {
                 let quick_mask_mode = self.state.quick_mask_mode;
                 let res = self.with_active_doc_mut(|doc| {
                     stroke_path_with_brush_doc(doc, &commands, closed, params, quick_mask_mode)
+                });
+                match res {
+                    Ok(()) => self.ok_response(&env),
+                    Err((c, m)) => self.err_response(&env, c, m),
+                }
+            }
+            EditorCommand::FloodFill {
+                x,
+                y,
+                rgba,
+                opacity,
+                tolerance,
+                contiguous,
+                sample_all_layers,
+                blend_mode,
+            } => {
+                let res = self.with_active_doc_mut(|doc| {
+                    fill_gradient::flood_fill_doc(
+                        doc,
+                        x,
+                        y,
+                        rgba,
+                        opacity,
+                        tolerance,
+                        contiguous,
+                        sample_all_layers,
+                        blend_mode,
+                    )
+                });
+                match res {
+                    Ok(()) => self.ok_response(&env),
+                    Err((c, m)) => self.err_response(&env, c, m),
+                }
+            }
+            EditorCommand::DrawGradient { params } => {
+                let res =
+                    self.with_active_doc_mut(|doc| fill_gradient::draw_gradient_doc(doc, &params));
+                match res {
+                    Ok(()) => self.ok_response(&env),
+                    Err((c, m)) => self.err_response(&env, c, m),
+                }
+            }
+            EditorCommand::LiquifyStroke {
+                points,
+                params,
+                gesture_id,
+            } => {
+                let res = self.with_active_doc_mut(|doc| {
+                    liquify::liquify_stroke_doc(doc, &points, params, gesture_id)
+                });
+                match res {
+                    Ok(()) => self.ok_response(&env),
+                    Err((c, m)) => self.err_response(&env, c, m),
+                }
+            }
+            EditorCommand::BooleanVectorPaths {
+                layer_id,
+                item_ids,
+                boolean_op,
+            } => {
+                let res = self.with_active_doc_mut(|doc| {
+                    path_ops::boolean_vector_paths_doc(doc, layer_id, &item_ids, boolean_op)
+                });
+                match res {
+                    Ok(()) => self.ok_response(&env),
+                    Err((c, m)) => self.err_response(&env, c, m),
+                }
+            }
+            EditorCommand::StrokeVectorItemToPath { layer_id, item_id } => {
+                let res = self.with_active_doc_mut(|doc| {
+                    path_ops::stroke_vector_item_to_path_doc(doc, layer_id, item_id)
+                });
+                match res {
+                    Ok(()) => self.ok_response(&env),
+                    Err((c, m)) => self.err_response(&env, c, m),
+                }
+            }
+            EditorCommand::ReverseVectorPath { layer_id, item_id } => {
+                let res = self.with_active_doc_mut(|doc| {
+                    path_ops::reverse_vector_path_doc(doc, layer_id, item_id)
+                });
+                match res {
+                    Ok(()) => self.ok_response(&env),
+                    Err((c, m)) => self.err_response(&env, c, m),
+                }
+            }
+            EditorCommand::SimplifyVectorPath {
+                layer_id,
+                item_id,
+                tolerance_px,
+            } => {
+                let res = self.with_active_doc_mut(|doc| {
+                    path_ops::simplify_vector_path_doc(doc, layer_id, item_id, tolerance_px)
+                });
+                match res {
+                    Ok(()) => self.ok_response(&env),
+                    Err((c, m)) => self.err_response(&env, c, m),
+                }
+            }
+            EditorCommand::BlendVectorItems {
+                layer_id,
+                item_a,
+                item_b,
+                steps,
+            } => {
+                let res = self.with_active_doc_mut(|doc| {
+                    path_ops::blend_vector_items_doc(doc, layer_id, item_a, item_b, steps)
                 });
                 match res {
                     Ok(()) => self.ok_response(&env),
@@ -4304,6 +4424,211 @@ fn reorder_vector_item_doc(
     Ok(())
 }
 
+fn path_node_local_pos(cmd: &VectorPathCommand, slot: u8) -> Option<[f32; 2]> {
+    match (cmd, slot) {
+        (VectorPathCommand::MoveTo { x, y }, 0)
+        | (VectorPathCommand::LineTo { x, y }, 0)
+        | (VectorPathCommand::CubicTo { x, y, .. }, 0) => Some([*x, *y]),
+        (VectorPathCommand::CubicTo { cx1, cy1, .. }, 1) => Some([*cx1, *cy1]),
+        (VectorPathCommand::CubicTo { cx2, cy2, .. }, 2) => Some([*cx2, *cy2]),
+        _ => None,
+    }
+}
+
+fn set_path_node_local_pos(cmd: &mut VectorPathCommand, slot: u8, p: [f32; 2]) -> bool {
+    match (cmd, slot) {
+        (VectorPathCommand::MoveTo { x, y }, 0)
+        | (VectorPathCommand::LineTo { x, y }, 0)
+        | (VectorPathCommand::CubicTo { x, y, .. }, 0) => {
+            *x = p[0];
+            *y = p[1];
+            true
+        }
+        (VectorPathCommand::CubicTo { cx1, cy1, .. }, 1) => {
+            *cx1 = p[0];
+            *cy1 = p[1];
+            true
+        }
+        (VectorPathCommand::CubicTo { cx2, cy2, .. }, 2) => {
+            *cx2 = p[0];
+            *cy2 = p[1];
+            true
+        }
+        _ => false,
+    }
+}
+
+fn path_commands_mut(item: &mut VectorItem) -> Option<&mut Vec<VectorPathCommand>> {
+    match &mut item.geometry {
+        VectorGeometry::Path { commands, .. } => Some(commands),
+        _ => None,
+    }
+}
+
+/// Moves any number of Bézier nodes across any number of Vector Layers as one Undo step.
+/// All target positions are absolute in their item's local geometry; deltas are measured
+/// against the pre-command state so selecting an anchor together with its tangent handles
+/// never double-applies an offset.
+fn move_vector_path_nodes_doc(
+    doc: &mut EditorDocument,
+    nodes: &[VectorPathNodeTarget],
+    gesture_id: Option<&str>,
+) -> Result<(), (&'static str, String)> {
+    if nodes.is_empty() {
+        return Ok(());
+    }
+    for node in nodes {
+        if !node.x.is_finite() || !node.y.is_finite() {
+            return Err((
+                "invalid_path_position",
+                "path coordinates must be finite".to_owned(),
+            ));
+        }
+        if !doc
+            .layers
+            .iter()
+            .any(|layer| layer.meta.id == node.layer_id)
+        {
+            return Err((
+                "layer_not_found",
+                "path node target layer not found".to_owned(),
+            ));
+        }
+    }
+    let explicit: std::collections::HashSet<_> = nodes.iter().map(|node| node.node_ref()).collect();
+    let mut ops: Vec<HistoryOp> = Vec::new();
+    for layer in doc.layers.iter() {
+        let layer_id = layer.meta.id;
+        let targets: Vec<&VectorPathNodeTarget> =
+            nodes.iter().filter(|n| n.layer_id == layer_id).collect();
+        if targets.is_empty() {
+            continue;
+        }
+        if layer.meta.locked {
+            return Err(("layer_locked", "cannot edit a locked layer".to_owned()));
+        }
+        let Some(vdata) = layer.vector_data() else {
+            return Err((
+                "not_vector_layer",
+                "path node target is not a Vector layer".to_owned(),
+            ));
+        };
+        let mut new_vdata = vdata.clone();
+        let mut changed = false;
+        for target in targets {
+            let Some(item_idx) = new_vdata
+                .items
+                .iter()
+                .position(|it| it.id == target.item_id)
+            else {
+                return Err((
+                    "vector_item_not_found",
+                    "path node target item not found".to_owned(),
+                ));
+            };
+            if new_vdata.items[item_idx].locked {
+                continue;
+            }
+            let orig_item = &vdata.items[item_idx];
+            let orig_cmds = vector::geometry_path_commands(&orig_item.geometry);
+            let Some(old) = orig_cmds
+                .get(target.cmd_idx)
+                .and_then(|cmd| path_node_local_pos(cmd, target.slot))
+            else {
+                return Err((
+                    "path_node_not_found",
+                    "path node target does not exist".to_owned(),
+                ));
+            };
+            let dx = target.x - old[0];
+            let dy = target.y - old[1];
+            if dx.abs() < 1e-5 && dy.abs() < 1e-5 {
+                continue;
+            }
+            if !matches!(
+                new_vdata.items[item_idx].geometry,
+                VectorGeometry::Path { .. }
+            ) {
+                let (commands, closed) = vector::geometry_to_bezier_path(&orig_item.geometry);
+                new_vdata.items[item_idx].geometry = VectorGeometry::Path { commands, closed };
+            }
+            let Some(cmds) = path_commands_mut(&mut new_vdata.items[item_idx]) else {
+                continue;
+            };
+            if !set_path_node_local_pos(
+                cmds.get_mut(target.cmd_idx).expect("position validated"),
+                target.slot,
+                [target.x, target.y],
+            ) {
+                return Err((
+                    "path_node_not_found",
+                    "path node target does not exist".to_owned(),
+                ));
+            }
+            if target.slot == 0 {
+                let incoming_idx = if target.cmd_idx == 0 {
+                    vector::closing_anchor_alias(&orig_cmds).unwrap_or(0)
+                } else {
+                    target.cmd_idx
+                };
+                if incoming_idx != target.cmd_idx {
+                    set_path_node_local_pos(&mut cmds[incoming_idx], 0, [target.x, target.y]);
+                }
+                // Dragging an anchor carries both tangent handles with it. Use the original
+                // handle positions so an explicitly selected handle is not moved twice.
+                let incoming = orig_cmds
+                    .get(incoming_idx)
+                    .and_then(|cmd| path_node_local_pos(cmd, 2));
+                let outgoing = orig_cmds
+                    .get(target.cmd_idx + 1)
+                    .and_then(|cmd| path_node_local_pos(cmd, 1));
+                if !explicit.contains(&editor_protocol::VectorPathNodeRef {
+                    cmd_idx: incoming_idx,
+                    slot: 2,
+                    ..target.node_ref()
+                }) && let (Some(p), Some(cmd)) = (incoming, cmds.get_mut(incoming_idx))
+                {
+                    set_path_node_local_pos(cmd, 2, [p[0] + dx, p[1] + dy]);
+                }
+                if !explicit.contains(&editor_protocol::VectorPathNodeRef {
+                    cmd_idx: target.cmd_idx + 1,
+                    slot: 1,
+                    ..target.node_ref()
+                }) && let (Some(p), Some(cmd)) = (outgoing, cmds.get_mut(target.cmd_idx + 1))
+                {
+                    set_path_node_local_pos(cmd, 1, [p[0] + dx, p[1] + dy]);
+                }
+            }
+            changed = true;
+        }
+        if !changed {
+            continue;
+        }
+        new_vdata.revision = new_vdata.revision.saturating_add(1);
+        new_vdata.rebuild_cache();
+        ops.push(HistoryOp::ReplaceLayerContent {
+            layer_id,
+            old_content: layer.content.clone(),
+            old_offset_x: layer.meta.offset_x,
+            old_offset_y: layer.meta.offset_y,
+            new_content: LayerContent::Vector(new_vdata),
+            new_offset_x: layer.meta.offset_x,
+            new_offset_y: layer.meta.offset_y,
+        });
+    }
+    if ops.is_empty() {
+        return Ok(());
+    }
+    let op = HistoryOp::Batch(ops);
+    doc.apply_history_op(&op, true);
+    doc.push_history(HistoryRecord::new(
+        "Move Path Nodes",
+        op,
+        gesture_id.map(str::to_owned),
+    ));
+    Ok(())
+}
+
 fn transform_objects_doc(
     doc: &mut EditorDocument,
     targets: &[ObjectTransformTarget],
@@ -4939,7 +5264,11 @@ fn quick_transform_layer_doc(
                 let fa = ((u16::from(p[3]) * u16::from(sa) + 127) / 255) as u8;
                 floating.set_pixel(i64::from(px), i64::from(py), [p[0], p[1], p[2], fa]);
                 let rem_a = ((u16::from(p[3]) * u16::from(255 - sa) + 127) / 255) as u8;
-                base.set_pixel(lx, ly, [p[0], p[1], p[2], rem_a]);
+                if rem_a == 0 {
+                    base.set_pixel(lx, ly, [0, 0, 0, 0]);
+                } else {
+                    base.set_pixel(lx, ly, [p[0], p[1], p[2], rem_a]);
+                }
             }
         }
         let new_origin = transform::rigid_new_origin(sel_bounds, kind, true);
@@ -5089,6 +5418,24 @@ fn quick_transform_layer_doc(
                 new_offset_x: 0,
                 new_offset_y: 0,
             });
+        } else if let Some(tdata) = layer.text_data() {
+            let (new_surf, nox, noy) = transform::rigid_transform_surface(
+                &tdata.cached_surface,
+                layer.meta.offset_x,
+                layer.meta.offset_y,
+                bounds,
+                kind,
+                new_origin,
+            );
+            ops.push(HistoryOp::ReplaceLayerContent {
+                layer_id: lid,
+                old_content: layer.content.clone(),
+                old_offset_x: layer.meta.offset_x,
+                old_offset_y: layer.meta.offset_y,
+                new_content: LayerContent::Raster(new_surf),
+                new_offset_x: nox,
+                new_offset_y: noy,
+            });
         }
 
         if layer.meta.mask_linked
@@ -5236,7 +5583,11 @@ fn commit_transform_doc(
                 let fa = ((u16::from(p[3]) * u16::from(sa) + 127) / 255) as u8;
                 floating.set_pixel(i64::from(px), i64::from(py), [p[0], p[1], p[2], fa]);
                 let rem_a = ((u16::from(p[3]) * u16::from(255 - sa) + 127) / 255) as u8;
-                base.set_pixel(lx, ly, [p[0], p[1], p[2], rem_a]);
+                if rem_a == 0 {
+                    base.set_pixel(lx, ly, [0, 0, 0, 0]);
+                } else {
+                    base.set_pixel(lx, ly, [p[0], p[1], p[2], rem_a]);
+                }
             }
         }
         let (xformed, xox, xoy) =
@@ -5380,6 +5731,25 @@ fn commit_transform_doc(
                     });
                 }
             }
+        } else if let Some(tdata) = layer.text_data()
+            && !tdata.cached_surface.is_empty()
+        {
+            let (new_surf, nox, noy) = transform::transform_surface(
+                &tdata.cached_surface,
+                layer.meta.offset_x,
+                layer.meta.offset_y,
+                &compiled,
+                resample,
+            );
+            ops.push(HistoryOp::ReplaceLayerContent {
+                layer_id: lid,
+                old_content: layer.content.clone(),
+                old_offset_x: layer.meta.offset_x,
+                old_offset_y: layer.meta.offset_y,
+                new_content: LayerContent::Raster(new_surf),
+                new_offset_x: nox,
+                new_offset_y: noy,
+            });
         }
 
         if layer.meta.mask_linked
@@ -5491,6 +5861,24 @@ fn rotate_image_document_doc(
                 new_content: LayerContent::Vector(new_vdata),
                 new_offset_x: 0,
                 new_offset_y: 0,
+            });
+        } else if let Some(tdata) = layer.text_data() {
+            let (new_surf, nox, noy) = transform::rigid_transform_surface(
+                &tdata.cached_surface,
+                layer.meta.offset_x,
+                layer.meta.offset_y,
+                doc_bounds,
+                kind,
+                new_origin,
+            );
+            ops.push(HistoryOp::ReplaceLayerContent {
+                layer_id: lid,
+                old_content: layer.content.clone(),
+                old_offset_x: layer.meta.offset_x,
+                old_offset_y: layer.meta.offset_y,
+                new_content: LayerContent::Raster(new_surf),
+                new_offset_x: nox,
+                new_offset_y: noy,
             });
         }
 

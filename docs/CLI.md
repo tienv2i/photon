@@ -1,6 +1,6 @@
 # Đặc tả CLI, Cấu hình & MCP — Photon Image Suite (`CLI.md`)
 
-> Phiên bản **`0.1.8-dev`** · Đối chiếu trực tiếp mã nguồn `main` @ `1d380d4` + working tree (2026-12-04).
+> Phiên bản **`0.1.9-dev`** · Đối chiếu trực tiếp mã nguồn workspace (2026-12-04).
 >
 > Ba app dùng chung cú pháp; thay `viewer` ↔ `manager` ↔ `editor` trong tên binary và lệnh.
 > Bản `-dev` (do `just install-dev` tạo) có hậu tố `-dev`, mặc định `profile = dev` và dùng config riêng.
@@ -384,6 +384,8 @@ photon-image-editorctl toggle-rulers | toggle-guides | toggle-grid
 
 `--gesture-id` gộp nhiều lệnh liên tiếp (kéo opacity, kéo layer, kéo mask) thành **một** bước undo.
 
+> `set-tool object-select` chọn công cụ **Select (V)**, `set-tool path-select` chọn **Path Select (Shift+P)**. Giá trị `move` được giữ để tương thích CLI và journal.
+
 > Công cụ gồm `move`, `object-select`, `path-select`, `hand`, `zoom`, nhóm `select-*`, `crop`, `brush`, `eraser`, `gradient`, `eyedropper`, `pen`, `text`, `shape`; align/distribute có cả bản layer (`align`, `distribute`) và bản object (`object-align`, `object-distribute`).
 
 ### 4.4 Debug, journal, scenario
@@ -487,9 +489,10 @@ photon-image-editorctl debug ui-action --target editor-canvas-stage --action pan
 
 ## Editor object-first commands (0.1.9-dev)
 
-Các lệnh mới dùng chung `editorctl dispatch`/`run-scenario` (journal/replay tự động):
+Các lệnh JSON dưới đây chạy qua `photon-image-editorctl run-scenario` và được ghi vào journal để replay.
 
 - `transform_objects`: move/transform cross-layer object selection trong 1 undo (`targets` gồm `layer` hoặc `vector_item`).
 - `delete_objects`: xóa hỗn hợp layer-object/vector-item trong 1 undo.
 - `rename_vector_item`, `set_vector_item_visible`, `set_vector_item_locked`, `reorder_vector_item`: metadata child row.
 - `rasterize_shape_to_new_layer`: commit shape vào raster layer mới bằng `Batch(AddLayer + tile delta)`, 1 undo.
+- `move_vector_path_nodes` nhận `nodes` với `layer_id`, `item_id`, `cmd_idx`, `slot`, và tọa độ cục bộ tuyệt đối `x`, `y`. Slot `0` là anchor, slot `1` và `2` là tay nắm Bézier. Các lần gọi liên tiếp có cùng `gesture_id` gộp thành một bước Undo. Sửa node trên shape chuyển shape thành path trong cùng bước Undo.

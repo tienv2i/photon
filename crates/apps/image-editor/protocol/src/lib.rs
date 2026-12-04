@@ -140,7 +140,9 @@ pub enum EditorTool {
     Crop,
     Brush,
     Eraser,
+    PaintBucket,
     Gradient,
+    Liquify,
     Eyedropper,
     Text,
     Shape,
@@ -165,6 +167,9 @@ impl EditorTool {
                 | Self::Crop
                 | Self::Brush
                 | Self::Eraser
+                | Self::PaintBucket
+                | Self::Gradient
+                | Self::Liquify
                 | Self::Eyedropper
                 | Self::Text
                 | Self::Shape
@@ -175,7 +180,7 @@ impl EditorTool {
 
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Move => "Move (Shift+V)",
+            Self::Move => "Move (legacy alias)",
             Self::ObjectSelect => "Select (V)",
             Self::Hand => "Hand / Pan (H)",
             Self::Zoom => "Zoom (Z)",
@@ -188,12 +193,14 @@ impl EditorTool {
             Self::Crop => "Crop (C)",
             Self::Brush => "Brush (B)",
             Self::Eraser => "Eraser (E)",
-            Self::Gradient => "Gradient (G) — Post-Phase 9",
+            Self::PaintBucket => "Paint Bucket / Fill (G)",
+            Self::Gradient => "Gradient (G)",
+            Self::Liquify => "Liquify (Shift+X)",
             Self::Eyedropper => "Eyedropper (I)",
             Self::Text => "Text (T)",
             Self::Shape => "Shape (U)",
             Self::Pen => "Pen / Bézier (P)",
-            Self::PathSelect => "Path / Node Select (P)",
+            Self::PathSelect => "Path Select (Shift+P)",
         }
     }
 
@@ -212,7 +219,9 @@ impl EditorTool {
             Self::Crop => "Crop",
             Self::Brush => "Brush",
             Self::Eraser => "Eraser",
+            Self::PaintBucket => "Fill",
             Self::Gradient => "Gradient",
+            Self::Liquify => "Liquify",
             Self::Eyedropper => "Eyedropper",
             Self::Text => "Text",
             Self::Shape => "Shape",
@@ -220,6 +229,195 @@ impl EditorTool {
             Self::PathSelect => "Path Select",
         }
     }
+}
+
+/// Gradient geometry shape (ported from Photon legacy / Krita-style).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum GradientKind {
+    #[default]
+    Linear,
+    Bilinear,
+    Radial,
+    Square,
+    Conical,
+    Spiral,
+}
+
+impl GradientKind {
+    pub const ALL: [Self; 6] = [
+        Self::Linear,
+        Self::Bilinear,
+        Self::Radial,
+        Self::Square,
+        Self::Conical,
+        Self::Spiral,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Linear => "Linear",
+            Self::Bilinear => "Bilinear",
+            Self::Radial => "Radial",
+            Self::Square => "Square",
+            Self::Conical => "Conical",
+            Self::Spiral => "Spiral",
+        }
+    }
+}
+
+/// Gradient repeat policy outside `[0.0, 1.0]`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum GradientRepeat {
+    #[default]
+    None,
+    Forwards,
+    Alternating,
+}
+
+impl GradientRepeat {
+    pub const ALL: [Self; 3] = [Self::None, Self::Forwards, Self::Alternating];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::Forwards => "Forwards",
+            Self::Alternating => "Alternating",
+        }
+    }
+}
+
+/// Single color/alpha stop along a gradient ramp (`pos` in `[0.0, 1.0]`, `alpha` in `[0.0, 1.0]`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct GradientStop {
+    pub pos: f64,
+    pub color: [u8; 3],
+    #[serde(default = "default_one_f64")]
+    pub alpha: f64,
+}
+
+fn default_one_f64() -> f64 {
+    1.0
+}
+
+fn default_true_val() -> bool {
+    true
+}
+
+fn default_one_f32() -> f32 {
+    1.0
+}
+
+fn default_flood_tolerance() -> u8 {
+    24
+}
+
+/// Liquify warp brush mode (ported from Photon legacy).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LiquifyMode {
+    #[default]
+    Push,
+    Bloat,
+    Pucker,
+    TwirlCw,
+    TwirlCcw,
+    Reconstruct,
+}
+
+impl LiquifyMode {
+    pub const ALL: [Self; 6] = [
+        Self::Push,
+        Self::Bloat,
+        Self::Pucker,
+        Self::TwirlCw,
+        Self::TwirlCcw,
+        Self::Reconstruct,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Push => "Push",
+            Self::Bloat => "Bloat",
+            Self::Pucker => "Pucker",
+            Self::TwirlCw => "Twirl CW",
+            Self::TwirlCcw => "Twirl CCW",
+            Self::Reconstruct => "Reconstruct",
+        }
+    }
+}
+
+fn default_liquify_radius() -> f32 {
+    40.0
+}
+
+fn default_liquify_strength() -> f32 {
+    0.5
+}
+
+/// Deterministic parameters for [`EditorCommand::LiquifyStroke`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct LiquifyStrokeParams {
+    #[serde(default)]
+    pub mode: LiquifyMode,
+    #[serde(default = "default_liquify_radius")]
+    pub radius_px: f32,
+    #[serde(default = "default_liquify_strength")]
+    pub strength: f32,
+}
+
+impl Default for LiquifyStrokeParams {
+    fn default() -> Self {
+        Self {
+            mode: LiquifyMode::Push,
+            radius_px: 40.0,
+            strength: 0.5,
+        }
+    }
+}
+
+/// Vector Path Boolean operator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PathBooleanOp {
+    Union,
+    Subtract,
+    Intersect,
+    Exclude,
+    Divide,
+}
+
+impl PathBooleanOp {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Union => "Union",
+            Self::Subtract => "Subtract",
+            Self::Intersect => "Intersect",
+            Self::Exclude => "Exclude",
+            Self::Divide => "Divide",
+        }
+    }
+}
+
+/// Deterministic parameters for [`EditorCommand::DrawGradient`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct GradientParams {
+    pub start: [f64; 2],
+    pub end: [f64; 2],
+    pub stops: Vec<GradientStop>,
+    #[serde(default)]
+    pub kind: GradientKind,
+    #[serde(default)]
+    pub repeat: GradientRepeat,
+    #[serde(default)]
+    pub blend_mode: BlendMode,
+    #[serde(default = "default_one_f32")]
+    pub opacity: f32,
+    #[serde(default)]
+    pub reverse: bool,
+    #[serde(default = "default_true_val")]
+    pub dither: bool,
 }
 
 /// Unique identifier for an item inside a [`LayerKind::Vector`] layer.
@@ -235,6 +433,39 @@ pub struct VectorItemTransform {
     pub id: VectorItemId,
     #[serde(default)]
     pub transform: [f64; 6],
+}
+
+/// Stable identity for one node of a Bézier path, independent of the active layer.
+/// `slot` follows [`VectorPathCommand`]: `0` = command endpoint, `1` = first cubic control,
+/// `2` = second cubic control.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+pub struct VectorPathNodeRef {
+    pub layer_id: LayerId,
+    pub item_id: VectorItemId,
+    pub cmd_idx: usize,
+    pub slot: u8,
+}
+
+/// Absolute node position in the owning item's local geometry coordinates.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct VectorPathNodeTarget {
+    pub layer_id: LayerId,
+    pub item_id: VectorItemId,
+    pub cmd_idx: usize,
+    pub slot: u8,
+    pub x: f32,
+    pub y: f32,
+}
+
+impl VectorPathNodeTarget {
+    pub fn node_ref(self) -> VectorPathNodeRef {
+        VectorPathNodeRef {
+            layer_id: self.layer_id,
+            item_id: self.item_id,
+            cmd_idx: self.cmd_idx,
+            slot: self.slot,
+        }
+    }
 }
 
 /// Stable identity for an editor object. `VectorItemId` is only unique inside one layer,
@@ -1781,6 +2012,14 @@ pub enum EditorCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         gesture_id: Option<String>,
     },
+    /// Moves Bézier anchors/control points on one or more Vector Layers in one Undo step.
+    /// Consecutive calls sharing `gesture_id` coalesce into a single Undo step.
+    MoveVectorPathNodes {
+        #[serde(default)]
+        nodes: Vec<VectorPathNodeTarget>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gesture_id: Option<String>,
+    },
     /// Removes a [`VectorItem`] by ID from a Vector Layer.
     DeleteVectorItem {
         layer_id: LayerId,
@@ -1894,6 +2133,67 @@ pub enum EditorCommand {
         #[serde(default)]
         closed: bool,
         params: BrushStrokeParams,
+    },
+    /// Flood-fills matching pixels from `(x, y)` on the active raster layer or layer mask
+    /// (honors `SelectionMask`, `alpha_lock`, `BlendMode`, contiguous vs global, sample all layers).
+    FloodFill {
+        x: i32,
+        y: i32,
+        rgba: [u8; 4],
+        #[serde(default = "default_one_f32")]
+        opacity: f32,
+        #[serde(default = "default_flood_tolerance")]
+        tolerance: u8,
+        #[serde(default = "default_true_val")]
+        contiguous: bool,
+        #[serde(default)]
+        sample_all_layers: bool,
+        #[serde(default)]
+        blend_mode: BlendMode,
+    },
+    /// Renders a multi-stop gradient onto the active raster layer or layer mask
+    /// (honors `SelectionMask`, `alpha_lock`, `BlendMode`, Bayer 4×4 dithering).
+    DrawGradient {
+        params: GradientParams,
+    },
+    /// Applies a Liquify warp stroke (`Push`, `Bloat`, `Pucker`, `TwirlCw`, `TwirlCcw`, `Reconstruct`)
+    /// onto the active raster layer (honors `SelectionMask`, `alpha_lock`, `locked`).
+    LiquifyStroke {
+        points: Vec<[f64; 2]>,
+        params: LiquifyStrokeParams,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gesture_id: Option<String>,
+    },
+    /// Applies a Boolean path operation (`Union`, `Subtract`, `Intersect`, `Exclude`, `Divide`)
+    /// across `>= 2` selected vector items on `layer_id`.
+    BooleanVectorPaths {
+        layer_id: LayerId,
+        item_ids: Vec<VectorItemId>,
+        boolean_op: PathBooleanOp,
+    },
+    /// Converts a vector item's stroke into a filled outline path.
+    StrokeVectorItemToPath {
+        layer_id: LayerId,
+        item_id: VectorItemId,
+    },
+    /// Reverses the winding / command direction of a vector path item.
+    ReverseVectorPath {
+        layer_id: LayerId,
+        item_id: VectorItemId,
+    },
+    /// Simplifies a vector path item using Ramer-Douglas-Peucker tolerance (`tolerance_px`).
+    SimplifyVectorPath {
+        layer_id: LayerId,
+        item_id: VectorItemId,
+        tolerance_px: f32,
+    },
+    /// Creates `steps` interpolated intermediate vector items blending geometry and fill/stroke
+    /// colors between `item_a` and `item_b`.
+    BlendVectorItems {
+        layer_id: LayerId,
+        item_a: VectorItemId,
+        item_b: VectorItemId,
+        steps: u32,
     },
     /// Applies a lossless rigid transform (`Rotate 90°/180°`, `Flip H/V`) to the target.
     QuickTransformLayer {
@@ -2093,6 +2393,7 @@ impl ProtocolCommand for EditorCommand {
             Self::ApplyBrushStroke { .. } => "apply_brush_stroke",
             Self::AddVectorLayer { .. } => "add_vector_layer",
             Self::AddVectorItem { .. } => "add_vector_item",
+            Self::MoveVectorPathNodes { .. } => "move_vector_path_nodes",
             Self::UpdateVectorItem { .. } => "update_vector_item",
             Self::DeleteVectorItem { .. } => "delete_vector_item",
             Self::TransformVectorItems { .. } => "transform_vector_items",
@@ -2111,6 +2412,14 @@ impl ProtocolCommand for EditorCommand {
             Self::RasterizeShapeToNewLayer { .. } => "rasterize_shape_to_new_layer",
             Self::ConvertPathToSelection { .. } => "convert_path_to_selection",
             Self::StrokePathWithBrush { .. } => "stroke_path_with_brush",
+            Self::FloodFill { .. } => "flood_fill",
+            Self::DrawGradient { .. } => "draw_gradient",
+            Self::LiquifyStroke { .. } => "liquify_stroke",
+            Self::BooleanVectorPaths { .. } => "boolean_vector_paths",
+            Self::StrokeVectorItemToPath { .. } => "stroke_vector_item_to_path",
+            Self::ReverseVectorPath { .. } => "reverse_vector_path",
+            Self::SimplifyVectorPath { .. } => "simplify_vector_path",
+            Self::BlendVectorItems { .. } => "blend_vector_items",
             Self::QuickTransformLayer { .. } => "quick_transform_layer",
             Self::CommitTransform { .. } => "commit_transform",
             Self::RotateImageDocument { .. } => "rotate_image_document",
@@ -2232,7 +2541,8 @@ mod tests {
         assert!(EditorTool::Eraser.is_implemented_phase9());
         assert!(EditorTool::Eyedropper.is_implemented_phase9());
         assert!(EditorTool::Crop.is_implemented_phase9());
-        assert!(!EditorTool::Gradient.is_implemented_phase9());
+        assert!(EditorTool::PaintBucket.is_implemented_phase9());
+        assert!(EditorTool::Gradient.is_implemented_phase9());
         assert!(EditorTool::SelectRect.is_implemented_phase9());
         assert!(EditorTool::SelectEllipse.is_implemented_phase9());
         assert!(EditorTool::SelectLasso.is_implemented_phase9());

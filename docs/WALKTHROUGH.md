@@ -11,10 +11,17 @@ bằng `python3 scripts/archive_walkthrough.py` (ngưỡng mặc định `220` d
 
 - Lịch sử các phase trước đã được lưu trữ tại: [docs/archive/walkthrough-archive.md](archive/walkthrough-archive.md)
 
+## Editor Select xuyên layer, Path Select và sidebar hai hàng (`0.1.9-dev`)
+
+- `Select (V)` là công cụ mặc định cho click, kéo, marquee và nudge object. Free Transform mở trực tiếp khi click nút Transform và cập nhật preview trên canvas.
+- `Path Select (Shift+P)` chọn anchor và tay nắm Bézier xuyên Vector Layer. Kéo nhiều node gộp một bước Undo. Lần đầu chỉnh node trên shape chuyển shape thành path.
+- Sidebar mặc định có hai hàng. Kéo từng tab để đổi chỗ, chuyển hàng hoặc tách nhóm ở mép.
+- `just check`, build dev Editor và E2E Phase 9 đã qua. GUI smoke dùng `ui-tree` và screenshot Dark/Light. Kiểm tra kéo chuột thật vẫn là `[manual]`.
+
 ## Phase 10.10 — Editor Object Select, Multi-object Selection & Align/Distribute (`0.1.9-dev`)
 
 - **Ngày**: 2026-12-04 · **Nhánh**: `main`
-- **Kết quả**: `Move (V)` tách khỏi object select; `Object Select (A)` + `Path/Node Select (Shift+A)` chung flyout; multi-select trong 1 Vector layer (click/Shift/Ctrl/Alt, marquee, bbox nhóm, batch delete/nudge); lệnh core object-level + CLI; Tool Options, Select menu, Properties group summary; icon `Icon::ObjectSelect`.
+- **Hành vi tại mốc này**: `Move (V)` tách khỏi object select; `Object Select (A)` + `Path/Node Select (Shift+A)` chung flyout; multi-select trong 1 Vector layer (click/Shift/Ctrl/Alt, marquee, bbox nhóm, batch delete/nudge); lệnh core object-level + CLI; Tool Options, Select menu, Properties group summary; icon `Icon::ObjectSelect`.
 - **Kiểm chứng**: `just check`, build editor, `verify_phase9_editor.py`, `verify_editor_object_select.py` (3 screenshot + pixel-diff + OCR) PASS. `[manual]` thao tác chuột thật trên WM.
 
 ---

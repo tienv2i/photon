@@ -339,11 +339,13 @@ photon-image-editor-dev                # tài liệu trống mặc định
 - **Canvas lớn** (tới 16 384 × 16 384) dùng tile thưa `256×256` CoW (layer trống tốn **0 byte**), mipmap tile pyramid LOD-native + song song hoá `rayon`, 3-tier projection cache (`Below`/`Active`/`Above`), và giữ GPU tile cũ tới khi tile mới sẵn sàng (chống nháy khi thao tác live).
 - **Vùng chọn (Selection)** — `Marquee` (Chữ nhật / Elip), `Lasso` (Tự do / Đa giác / Nam châm), `Magic Wand`, chế độ tổ hợp (`New` / `Add` / `Subtract` / `Intersect`), Feather / Expand / Contract / Inverse / Quick Mask (`Q`), Save/Load Selection, `Ctrl+Click` Layer Thumbnail hoặc Mask Thumbnail để nạp vùng chọn.
 - **Layer đa loại & Masked Layer chuẩn Photoshop** — 4 loại layer (**Paint**, **Vector**, **Text**, **Adjustment** — tạo từ nút `+` popover trên thanh đáy Layers hoặc `Layer > New ▸`), nhân bản, đổi tên (`F2`), chọn nhiều layer (`Ctrl`/`Shift+Click`), bấm chọn toàn dòng, kéo-thả sắp xếp, `Alt+Click` mắt để Solo Visibility, khoá, alpha-lock, move; **Layer Mask** (`Reveal All` / `Hide All` / `Reveal Selection` / `Hide Selection`, focus độc lập `Pixels` vs `Mask`, `Link/Unlink`, `Enable/Disable`, `Apply`, `Invert`, kéo-thả chuyển/copy mask 0-byte CoW, xem `Solo` / `Rubylith \`), **Clipping Mask** (`Ctrl+Alt+G` hoặc `Alt+Click` giữa 2 layer), và **menu chuột phải 3 ngữ cảnh** (`Layer` + plugin, `Mask`, `Background`).
-- **Công cụ vẽ, Vector, Text & Transform** — **Crop** (`C`), **Brush** (`B`), **Eraser** (`E`), **Gradient** (`G`), **Eyedropper** (`I`), **Free Transform** (`Ctrl+T`: Scale/Rotate/Skew/Distort/Perspective), **Shape Tool** (`U`: flyout `Rectangle / Ellipse / Polygon / Star / Line` bằng giữ chuột / chuột phải / `Shift+U` — icon riêng từng loại, tự đặt tên theo hình, chế độ `Add to Layer` / `New Layer`), **Pen / Bézier Tool** (`P`), **Move** (`V`: chỉ kéo cả layer/selection/mask), **Object Select** (`A`: chọn/sửa VectorItem, multi-select bằng `Shift/Ctrl+Click` hoặc marquee, bbox nhóm 8 handle, align/distribute object; double-click → Node Select), **Node / Direct Select** (`Shift+A`: kéo anchor & Bézier handles, `Shift+Click` thêm điểm, `Alt+Click` Corner↔Smooth, `Convert to Path`, `Esc` về Object Select), **Text Tool** (`T`: font hệ thống qua `ttf-parser` + outline vector sắc nét).
+- **Select** (`V`, công cụ mặc định) chọn, kéo và quét chọn object xuyên layer. Dùng phím mũi tên để dịch chuyển, hoặc dùng Align / Distribute trên vùng chọn hỗn hợp gồm layer và vector item. Adjustment Layer được chọn qua bảng Layers.
+- **Path Select** (`Shift+P`, cùng nhóm với Pen / Bézier) chọn anchor và tay nắm Bézier xuyên các Vector Layer đang hiện và mở khóa. Có thể kéo hoặc dùng phím mũi tên để dịch chuyển nhiều node. Lần đầu sửa node trên shape sẽ chuyển hình học thành path trong cùng một bước Undo.
+- **Công cụ vẽ, Vector, Text & Transform** — Crop (`C`), Brush (`B`), Eraser (`E`), Eyedropper (`I`), Pen (`P`), Text (`T`) và Shape (`U`, `Shift+U` đổi loại). Click nút Transform mở Free Transform (`Ctrl+T`) với xem trước trực tiếp trên canvas. Giữ chuột hoặc click phải để mở nhóm chế độ Scale, Rotate, Skew, Distort và Perspective.
 - **Adjustments, Auto Tone & Spatial Filters** (trong menu **`Filter`**) — **Auto Tone / Auto Contrast / Auto Color**, **12 Adjustments** (`Brightness/Contrast`, `Exposure`, `Hue/Saturation`, `Color Balance`, `Vibrance`, `Levels`, `Curves` với histogram + spline tương tác, `Black & White`, `Invert`, `Desaturate`, `Threshold`, `Posterize`), **10 Filters** (`Gaussian Blur`, `Box Blur`, `Motion Blur`, `Unsharp Mask`, `Sharpen`, `High Pass`, `Add Noise`, `Median`, `Mosaic`, `Vignette`), hỗ trợ **Live Preview không làm mờ canvas**, giữ nguyên đường viền Selection, tương tác chính xác với Selection & Mask, và **Non-destructive Adjustment Layers** (0 byte tile RAM).
 - **Căn lề & Phân bổ (Align / Distribute)** — 6 phép căn lề, 2 phép phân bổ đều, và nhập tọa độ số trực tiếp.
 - **Kích thước ảnh & Canvas** — **Image Size…** (`Ctrl+Alt+I`, resample `Nearest`/`Bilinear`/`Bicubic`/`Gaussian`/`Lanczos`), **Canvas Size…** (`Ctrl+Alt+C`, neo 9 điểm + nền Transparent/White/Black/Custom), **Fit Layer to Canvas**.
-- **Right Dock động & Properties** — dock phải dạng tab động (`Tool Options`, `Properties`, `History`, `Layers`): thêm tab bằng `+` (chỉ hiện khi còn panel đóng), kéo-thả gộp/đổi thứ tự/tách nhóm, context menu chuột phải, panel nổi, `Window → Reset Workspace`; `Properties` là inspector context-sensitive (Shape / Text / Adjustment / thông tin layer).
+- **Sidebar phải hai hàng** — mặc định Tool Options, Properties và History ở hàng trên, Layers ở hàng dưới. Kéo từng tab để đổi chỗ, chuyển hàng hoặc tách nhóm ở mép. Menu chuột phải có Move Up / Move Down và Float Tab. Dùng Window → Reset Workspace để khôi phục bố cục mặc định.
 - **7 chế độ hoà trộn** — Normal, Multiply, Screen, Overlay, Darken, Lighten, Difference.
 - **Undo/Redo** theo từng bước kéo (thao tác liên tục được gộp thành **một** bước).
 - **Persistence** — đọc/ghi `.ora` khép kín layer + mask + clipping + saved selections; nhập layer từ `.psd`.
@@ -355,10 +357,10 @@ photon-image-editor-dev                # tài liệu trống mặc định
 
 | Nhóm | Phím | Tác dụng |
 |---|---|---|
-| Công cụ | `V` / `H` / `Z` | Move · Hand (pan) · Zoom |
+| Công cụ | `V` / `H` / `Z` | Select · Hand (pan) · Zoom |
 | | `M` / `L` / `W` | Marquee · Lasso (Tự do/Đa giác/Nam châm) · Magic Wand |
-| | `C` / `B` / `E` / `G` / `I` | Crop · Brush · Eraser · Gradient · Eyedropper |
-| | `P` / `A` / `Shift+A` / `T` / `U` | Pen (Bézier) · Object Select · Path/Node Select · Text · Shape |
+| | `C` / `B` / `E` / `I` | Crop · Brush · Eraser · Eyedropper |
+| | `P` / `Shift+P` / `T` / `U` | Pen (Bézier) · Path Select · Text · Shape |
 | | `Ctrl+Shift+A` / `Esc` | Chọn tất cả object · Bỏ chọn object |
 | | `Ctrl+T` | Free Transform (Scale / Rotate / Skew / Distort / Perspective) |
 | | `[` `]` / `Shift+[/]` / `0..9` | Đổi cỡ cọ · Độ cứng · Opacity (`Shift+0..9` chỉnh Flow) |
@@ -383,7 +385,7 @@ photon-image-editor-dev                # tài liệu trống mặc định
 
 ### 4.3 Kế hoạch nâng cấp tiếp theo
 
-Toàn bộ bộ công cụ cốt lõi của Photon Editor (`Move`, `Hand`, `Zoom`, `Marquee`, `Lasso`, `Magic Wand`, `Crop`, `Brush`, `Eraser`, `Gradient`, `Eyedropper`, `Pen`, `Path Select`, `Text`, `Shape`, `Free Transform`, `Adjustments`, `Filters`, `Align/Distribute`) đã hoạt động. Giai đoạn UX `Shape flyout` + `Object/Node Select` + `Dynamic Tabbed Sidebar` đã hoàn tất theo [`docs/plans/editor-tools-select-and-dock-plan.md`](docs/plans/editor-tools-select-and-dock-plan.md) (bao gồm audit-fix `+` có điều kiện, `Float Tab`, và `Properties` context-sensitive).
+Các hạng mục tiếp theo của Editor, gồm công cụ Fill, Gradient, transform có lưới và chỉnh node mở rộng, nằm trong [ghi chú phase kế tiếp](docs/plans/editor-next-phase-notes.md).
 
 ---
 
@@ -549,7 +551,7 @@ rm -rf ~/.config/$APP-dev ~/.local/state/$APP-dev ~/.cache/$APP-dev         # re
 | Bản Dev và Prod “lẫn” nhau | Kiểm tra `PHOTON_*_PROFILE`; dùng `photon-image-viewerctl-dev --pretty config path` |
 | Hai bản cùng mở một ảnh nhưng khác cấu hình | Đúng thiết kế: profile tách config/state/cache |
 | Không thấy cửa sổ mới bật lên khi mở tệp từ trình quản lý tệp trên Wayland | Đã hỗ trợ `xdg_activation_v1` (`T4`); kiểm tra `WindowFocusHelper` nếu compositor chặn focus |
-| Tool trong Editor bị xám | Chỉ `Gradient`, `Text`, `Shape` còn bị vô hiệu (`T7`); `Move`, `Hand`, `Zoom`, `Selection`, `Crop`, `Brush`, `Eraser`, `Eyedropper` đã mở khoá |
+| Tool trong Editor bị xám | `Gradient` đang bị vô hiệu. `Text` và `Shape` đã hoạt động. |
 
 Thu thập thông tin khi báo lỗi:
 

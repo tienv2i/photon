@@ -2499,6 +2499,26 @@ impl EditorEguiApp {
                     (self.liquify_opts.radius_px + step).clamp(4.0, 400.0);
             } else if !ctrl
                 && !alt
+                && !shift
+                && matches!(state.active_tool, EditorTool::Pen | EditorTool::Shape)
+                && (i.key_pressed(Key::OpenBracket) || i.key_pressed(Key::CloseBracket))
+            {
+                let is_inc = i.key_pressed(Key::CloseBracket);
+                let cur = self.shape_opts.stroke_width_px;
+                let step = if cur < 10.0 {
+                    1.0
+                } else if cur < 32.0 {
+                    2.0
+                } else {
+                    4.0
+                };
+                self.shape_opts.stroke_width_px =
+                    (cur + if is_inc { step } else { -step }).clamp(0.5, 256.0);
+                if is_inc {
+                    self.shape_opts.stroke_enabled = true;
+                }
+            } else if !ctrl
+                && !alt
                 && matches!(state.active_tool, EditorTool::Brush | EditorTool::Eraser)
                 && let Some(digit) = [
                     (Key::Num0, 0u8),

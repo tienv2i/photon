@@ -1499,7 +1499,7 @@ fn render_tool_options_body(
             render_shape_options(ui, shape_opts, pen_draft, intents, semantics);
         }
         EditorTool::Pen => {
-            render_pen_options(ui, shape_opts, pen_draft, intents, semantics);
+            render_pen_options(ui, state, shape_opts, pen_draft, intents, semantics);
         }
         EditorTool::ObjectSelect => {
             render_object_select_options(
@@ -2482,6 +2482,7 @@ fn render_shape_options(
 
 fn render_pen_options(
     ui: &mut Ui,
+    state: &EditorState,
     opts: &mut ShapeToolOptions,
     pen_draft: &PenDraftState,
     intents: &mut Vec<EditorUiIntent>,
@@ -2523,7 +2524,29 @@ fn render_pen_options(
         opts.output_mode = m;
     }
 
+    // Fill (FG) row with live clickable color swatch + toggle
     ui.horizontal(|ui| {
+        let [r, g, b, a] = state.fg_color;
+        let (sw_rect, sw_resp) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::click());
+        ui.painter().rect_filled(
+            sw_rect,
+            CornerRadius::same(3),
+            Color32::from_rgba_unmultiplied(r, g, b, a),
+        );
+        ui.painter().rect_stroke(
+            sw_rect,
+            CornerRadius::same(3),
+            Stroke::new(1.0, pal.border_strong),
+            egui::StrokeKind::Inside,
+        );
+        if sw_resp
+            .on_hover_text("Choose Fill (Foreground) Color")
+            .clicked()
+        {
+            intents.push(EditorUiIntent::OpenColorPicker(
+                ColorPickerTarget::Foreground,
+            ));
+        }
         ui.label(
             egui::RichText::new("Fill (FG)")
                 .size(DesignTokens::TEXT_CAPTION)
@@ -2533,31 +2556,69 @@ fn render_pen_options(
             let _ = toggle_switch(ui, &mut opts.fill_enabled);
         });
     });
+
+    // Stroke (BG) row with live clickable color swatch + swap + toggle
     ui.horizontal(|ui| {
+        let [r, g, b, a] = state.bg_color;
+        let (sw_rect, sw_resp) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::click());
+        ui.painter().rect_filled(
+            sw_rect,
+            CornerRadius::same(3),
+            Color32::from_rgba_unmultiplied(r, g, b, a),
+        );
+        ui.painter().rect_stroke(
+            sw_rect,
+            CornerRadius::same(3),
+            Stroke::new(1.0, pal.border_strong),
+            egui::StrokeKind::Inside,
+        );
+        if sw_resp
+            .on_hover_text("Choose Border (Background) Color")
+            .clicked()
+        {
+            intents.push(EditorUiIntent::OpenColorPicker(
+                ColorPickerTarget::Background,
+            ));
+        }
         ui.label(
-            egui::RichText::new("Stroke (BG)")
+            egui::RichText::new("Border (BG)")
                 .size(DesignTokens::TEXT_CAPTION)
                 .color(pal.text_secondary),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let _ = toggle_switch(ui, &mut opts.stroke_enabled);
+            if toolbar_icon_button(
+                ui,
+                Icon::SwapColors,
+                false,
+                true,
+                "Swap Fill / Border (X)",
+                22.0,
+            )
+            .clicked()
+            {
+                intents.push(EditorUiIntent::Command(EditorCommand::SwapColors));
+            }
         });
     });
-    if opts.stroke_enabled {
-        let _ = labeled_scrubber(
-            ui,
-            &mut opts.stroke_width_px,
-            &ScrubberSpec {
-                id_salt: "pen_stroke_w",
-                label: "Stroke",
-                min: 0.5,
-                max: 128.0,
-                default_value: 3.0,
-                step: 0.25,
-                decimals: 1,
-                suffix: " px",
-            },
-        );
+
+    // Border Size scrubber (also adjustable live via `[` / `]` while drawing)
+    let resp = labeled_scrubber(
+        ui,
+        &mut opts.stroke_width_px,
+        &ScrubberSpec {
+            id_salt: "pen_stroke_w",
+            label: "Border",
+            min: 0.5,
+            max: 256.0,
+            default_value: 3.0,
+            step: 0.5,
+            decimals: 1,
+            suffix: " px",
+        },
+    );
+    if resp.changed() && !opts.stroke_enabled {
+        opts.stroke_enabled = true;
     }
 
     ui.label(

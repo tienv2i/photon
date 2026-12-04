@@ -1301,19 +1301,62 @@ pub fn handle_vector_and_transform_input(
             && canvas_area.contains(pos)
         {
             ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
-            let doc_p = screen_to_doc(tf, pos);
+            let mut doc_p = screen_to_doc(tf, pos);
+            let start_snap_hit = pen_draft.anchors.len() >= 3
+                && !pen_draft.closed
+                && doc_to_screen(tf, pen_draft.anchors[0].pos[0], pen_draft.anchors[0].pos[1])
+                    .distance(pos)
+                    <= 12.0;
+
+            if start_snap_hit && !pen_draft.dragging_handle {
+                doc_p = pen_draft.anchors[0].pos;
+            } else if !pen_draft.dragging_handle {
+                let extra_x: Vec<f32> = pen_draft.anchors.iter().map(|a| a.pos[0]).collect();
+                let extra_y: Vec<f32> = pen_draft.anchors.iter().map(|a| a.pos[1]).collect();
+                let (sdx, sdy, lines) = super::canvas_stage::compute_point_snap_f32(
+                    state,
+                    doc,
+                    doc_store,
+                    doc_p,
+                    None,
+                    &[],
+                    &extra_x,
+                    &extra_y,
+                    tf.effective_scale,
+                    alt_down,
+                );
+                doc_p[0] += sdx;
+                doc_p[1] += sdy;
+                vector_canvas.active_snaps = lines;
+            }
             pen_draft.cursor_px = Some(doc_p);
+
+            let double_clicked = ui.input(|i| {
+                i.pointer
+                    .button_double_clicked(egui::PointerButton::Primary)
+            });
+            if double_clicked && canvas_pointer_active && pen_draft.anchors.len() >= 2 {
+                // Drop a near-duplicate anchor created by the 2nd press of the double-click.
+                let dup_tol = (5.0 / tf.effective_scale.max(1e-3)).max(2.0);
+                if pen_draft.anchors.len() >= 3 {
+                    let last = pen_draft.anchors[pen_draft.anchors.len() - 1].pos;
+                    let prev = pen_draft.anchors[pen_draft.anchors.len() - 2].pos;
+                    if (last[0] - prev[0]).hypot(last[1] - prev[1]) <= dup_tol {
+                        pen_draft.anchors.pop();
+                    }
+                }
+                pen_draft.closed = true;
+                pen_draft.dragging_handle = false;
+                intents.push(EditorUiIntent::PenCommitRequested);
+                return true;
+            }
 
             if primary_pressed && canvas_pointer_active {
                 if pen_draft.closed {
                     // Start a fresh path if previous one was closed
                     pen_draft.clear();
                 }
-                let close_hit = pen_draft.anchors.len() >= 3
-                    && doc_to_screen(tf, pen_draft.anchors[0].pos[0], pen_draft.anchors[0].pos[1])
-                        .distance(pos)
-                        <= 10.0;
-                if close_hit {
+                if start_snap_hit {
                     pen_draft.closed = true;
                     pen_draft.dragging_handle = true;
                 } else {
@@ -2689,6 +2732,14 @@ pub fn paint_vector_and_transform_overlays(
                 if sp.closed && pts.len() >= 3 {
                     pts.push(pts[0]);
                 }
+                if shape_opts.stroke_enabled && shape_opts.stroke_width_px > 0.0 {
+                    let [sr, sg, sb, sa] = state.bg_color;
+                    let sw = (shape_opts.stroke_width_px * tf.effective_scale).clamp(1.0, 256.0);
+                    stage_painter.add(egui::Shape::line(
+                        pts.clone(),
+                        Stroke::new(sw, Color32::from_rgba_unmultiplied(sr, sg, sb, sa)),
+                    ));
+                }
                 stage_painter.add(egui::Shape::line(
                     pts.clone(),
                     Stroke::new(2.0, Color32::from_rgba_unmultiplied(0, 0, 0, 140)),
@@ -2763,6 +2814,15 @@ pub fn paint_vector_and_transform_overlays(
                 Stroke::new(1.5, accent),
                 egui::StrokeKind::Middle,
             );
+            // Highlight close-path snap ring around start anchor when cursor snaps to it
+            if idx == 0
+                && !pen_draft.closed
+                && pen_draft.anchors.len() >= 3
+                && let Some(cur) = pen_draft.cursor_px
+                && (cur[0] - a.pos[0]).hypot(cur[1] - a.pos[1]) < 1.0
+            {
+                stage_painter.circle_stroke(p, 9.0, Stroke::new(2.0, accent));
+            }
         }
     }
 

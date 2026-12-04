@@ -534,7 +534,7 @@ fn render_appearance_popover(
             shortcut: "",
             icon: Some(Icon::Layers),
             enabled: true,
-            active: prefs.show_layers_panel,
+            active: prefs.is_panel_open("layers"),
             danger: false,
         }),
         PopupMenuEntry::Item(PopupMenuItem {
@@ -543,7 +543,7 @@ fn render_appearance_popover(
             shortcut: "",
             icon: Some(Icon::History),
             enabled: true,
-            active: prefs.show_history_panel,
+            active: prefs.is_panel_open("history"),
             danger: false,
         }),
         PopupMenuEntry::Separator,
@@ -622,8 +622,8 @@ fn render_appearance_popover(
                 "pop-theme-dark" => prefs.theme_mode == ThemeMode::Dark,
                 "pop-theme-light" => prefs.theme_mode == ThemeMode::Light,
                 "pop-theme-system" => prefs.theme_mode == ThemeMode::System,
-                "toggle-layers" => prefs.show_layers_panel,
-                "toggle-history" => prefs.show_history_panel,
+                "toggle-layers" => prefs.is_panel_open("layers"),
+                "toggle-history" => prefs.is_panel_open("history"),
                 "toggle-rulers" => state.show_rulers,
                 "toggle-guides" => state.show_guides,
                 "toggle-grid" => state.show_grid,
@@ -2291,12 +2291,30 @@ fn render_desktop_menu(
         ],
         EditorMenuKind::Window => vec![
             PopupMenuEntry::Item(PopupMenuItem {
+                id: "panel-tool-options",
+                label: "Tool Options",
+                shortcut: "",
+                icon: Some(Icon::Sliders),
+                enabled: true,
+                active: prefs.is_panel_open("tool_options"),
+                danger: false,
+            }),
+            PopupMenuEntry::Item(PopupMenuItem {
+                id: "panel-properties",
+                label: "Properties",
+                shortcut: "",
+                icon: Some(Icon::Info),
+                enabled: true,
+                active: prefs.is_panel_open("properties"),
+                danger: false,
+            }),
+            PopupMenuEntry::Item(PopupMenuItem {
                 id: "panel-layers",
                 label: "Layers",
                 shortcut: "F7",
                 icon: Some(Icon::Layers),
                 enabled: true,
-                active: prefs.show_layers_panel,
+                active: prefs.is_panel_open("layers"),
                 danger: false,
             }),
             PopupMenuEntry::Item(PopupMenuItem {
@@ -2305,7 +2323,7 @@ fn render_desktop_menu(
                 shortcut: "",
                 icon: Some(Icon::History),
                 enabled: true,
-                active: prefs.show_history_panel,
+                active: prefs.is_panel_open("history"),
                 danger: false,
             }),
             PopupMenuEntry::Item(PopupMenuItem {
@@ -2845,8 +2863,14 @@ fn render_desktop_menu(
                 to_layers: !state.snap_to_layers,
                 tolerance_pt: state.snap_tolerance_pt,
             })),
-            "panel-layers" => prefs.show_layers_panel = !prefs.show_layers_panel,
-            "panel-history" => prefs.show_history_panel = !prefs.show_history_panel,
+            "panel-tool-options" => {
+                prefs.set_panel_open("tool_options", !prefs.is_panel_open("tool_options"))
+            }
+            "panel-properties" => {
+                prefs.set_panel_open("properties", !prefs.is_panel_open("properties"))
+            }
+            "panel-layers" => prefs.set_panel_open("layers", !prefs.is_panel_open("layers")),
+            "panel-history" => prefs.set_panel_open("history", !prefs.is_panel_open("history")),
             "tool-rail-columns" => prefs.tool_rail_two_columns = !prefs.tool_rail_two_columns,
             "reset-layout" => intents.push(EditorUiIntent::ResetPanelLayout),
             "about" => intents.push(EditorUiIntent::Notice(format!(

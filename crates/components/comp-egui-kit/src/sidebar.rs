@@ -29,6 +29,293 @@ fn spring_fill_id() -> egui::Id {
     egui::Id::unique(SIDEBAR_SPRING_FILL_KEY)
 }
 
+/// One vertical stack of tabbed panels in a dynamic sidebar dock.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct DockTabGroup {
+    pub id: String,
+    pub tabs: Vec<String>,
+    pub active_tab: usize,
+}
+
+/// Persistent state for a dynamic tabbed sidebar (Editor right dock).
+///
+/// This is additive: existing apps continue to use [`SidebarDockState`] unchanged.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct TabbedSidebarDockState {
+    pub groups: Vec<DockTabGroup>,
+    pub collapsed: BTreeSet<String>,
+    pub pinned: BTreeSet<String>,
+    pub floating_groups: BTreeSet<String>,
+    pub floating_rects: BTreeMap<String, [f32; 4]>,
+    pub split_heights: BTreeMap<String, f32>,
+    next_group_seq: u64,
+}
+
+impl TabbedSidebarDockState {
+    pub fn new(default_groups: &[&[&str]]) -> Self {
+        Self {
+            groups: default_groups
+                .iter()
+                .enumerate()
+                .map(|(i, tabs)| DockTabGroup {
+                    id: format!("grp_{i}"),
+                    tabs: tabs.iter().map(|t| (*t).to_owned()).collect(),
+                    active_tab: 0,
+                })
+                .collect(),
+            next_group_seq: default_groups.len() as u64,
+            ..Self::default()
+        }
+    }
+
+    fn normalize(&mut self) {
+        self.groups.retain(|g| !g.tabs.is_empty());
+        for (gi, g) in self.groups.iter_mut().enumerate() {
+            if g.id.is_empty() {
+                g.id = format!("grp_{gi}");
+            }
+            g.active_tab = g.active_tab.min(g.tabs.len() - 1);
+        }
+        let live: BTreeSet<String> = self.groups.iter().map(|g| g.id.clone()).collect();
+        self.collapsed.retain(|id| live.contains(id));
+        self.pinned.retain(|id| live.contains(id));
+        self.floating_groups.retain(|id| live.contains(id));
+        self.floating_rects.retain(|id, _| live.contains(id));
+        self.split_heights.retain(|id, _| live.contains(id));
+    }
+
+    fn next_group_id(&mut self) -> String {
+        loop {
+            let id = format!("grp_{}", self.next_group_seq);
+            self.next_group_seq += 1;
+            if !self.groups.iter().any(|g| g.id == id) {
+                return id;
+            }
+        }
+    }
+
+    pub fn sanitize(&mut self) {
+        self.normalize();
+    }
+
+    pub fn is_open(&self, tab_id: &str) -> bool {
+        self.groups
+            .iter()
+            .any(|g| g.tabs.iter().any(|t| t == tab_id))
+    }
+
+    pub fn group_of(&self, tab_id: &str) -> Option<usize> {
+        self.groups
+            .iter()
+            .position(|g| g.tabs.iter().any(|t| t == tab_id))
+    }
+
+    pub fn is_collapsed(&self, group_id: &str) -> bool {
+        self.collapsed.contains(group_id)
+    }
+
+    pub fn set_collapsed(&mut self, group_id: &str, collapsed: bool) {
+        if collapsed {
+            self.collapsed.insert(group_id.to_owned());
+        } else {
+            self.collapsed.remove(group_id);
+        }
+    }
+
+    pub fn is_pinned(&self, group_id: &str) -> bool {
+        self.pinned.contains(group_id)
+    }
+
+    pub fn set_pinned(&mut self, group_id: &str, pinned: bool) {
+        if pinned {
+            self.pinned.insert(group_id.to_owned());
+        } else {
+            self.pinned.remove(group_id);
+        }
+    }
+
+    pub fn is_floating(&self, group_id: &str) -> bool {
+        self.floating_groups.contains(group_id)
+    }
+
+    pub fn set_floating(&mut self, group_id: &str, floating: bool) {
+        if floating {
+            self.floating_groups.insert(group_id.to_owned());
+        } else {
+            self.floating_groups.remove(group_id);
+        }
+    }
+
+    pub fn floating_rect(&self, group_id: &str) -> Option<[f32; 4]> {
+        self.floating_rects.get(group_id).copied()
+    }
+
+    pub fn set_floating_rect(&mut self, group_id: &str, rect: [f32; 4]) {
+        if rect.iter().all(|v| v.is_finite()) {
+            self.floating_rects.insert(group_id.to_owned(), rect);
+        }
+    }
+
+    pub fn split_height(&self, group_id: &str) -> Option<f32> {
+        self.split_heights.get(group_id).copied()
+    }
+
+    pub fn set_split_height(&mut self, group_id: &str, height_pt: f32) {
+        if height_pt.is_finite() {
+            self.split_heights
+                .insert(group_id.to_owned(), height_pt.max(MIN_SIDEBAR_PANEL_HEIGHT));
+        }
+    }
+
+    pub fn clear_split_height(&mut self, group_id: &str) {
+        self.split_heights.remove(group_id);
+    }
+
+    pub fn reorder_tab_in_group(&mut self, group_id: &str, from: usize, to: usize) -> bool {
+        let Some(g) = self.groups.iter_mut().find(|g| g.id == group_id) else {
+            return false;
+        };
+        if from == to || from >= g.tabs.len() || to >= g.tabs.len() {
+            return false;
+        }
+        let tab = g.tabs.remove(from);
+        g.tabs.insert(to, tab);
+        g.active_tab = to;
+        true
+    }
+
+    pub fn move_group_step(&mut self, group_id: &str, delta: isize) -> bool {
+        let Some(from) = self.groups.iter().position(|g| g.id == group_id) else {
+            return false;
+        };
+        let to = from as isize + delta;
+        if to < 0 || to >= self.groups.len() as isize {
+            return false;
+        }
+        let g = self.groups.remove(from);
+        self.groups.insert(to as usize, g);
+        true
+    }
+
+    pub fn move_tab_to_group(
+        &mut self,
+        tab_id: &str,
+        target_group_id: &str,
+        insert_idx: Option<usize>,
+    ) -> bool {
+        let Some(from_idx) = self.group_of(tab_id) else {
+            return false;
+        };
+        let Some(to_idx) = self.groups.iter().position(|g| g.id == target_group_id) else {
+            return false;
+        };
+        if from_idx == to_idx && insert_idx.is_none() {
+            return false;
+        }
+        let tab = self.groups[from_idx]
+            .tabs
+            .iter()
+            .position(|t| t == tab_id)
+            .map(|i| self.groups[from_idx].tabs.remove(i));
+        let Some(tab) = tab else { return false };
+        self.normalize();
+        let to_idx = self
+            .groups
+            .iter()
+            .position(|g| g.id == target_group_id)
+            .unwrap_or_else(|| self.groups.len().saturating_sub(1));
+        let g = &mut self.groups[to_idx];
+        let idx = insert_idx.unwrap_or(g.tabs.len()).min(g.tabs.len());
+        g.tabs.insert(idx, tab.clone());
+        g.active_tab = idx;
+        self.normalize();
+        true
+    }
+
+    pub fn split_tab_to_new_group(&mut self, tab_id: &str, insert_group_idx: usize) -> bool {
+        let Some(from_idx) = self.group_of(tab_id) else {
+            return false;
+        };
+        if self.groups[from_idx].tabs.len() < 2 {
+            return false;
+        }
+        let tab = self.groups[from_idx]
+            .tabs
+            .iter()
+            .position(|t| t == tab_id)
+            .map(|i| self.groups[from_idx].tabs.remove(i));
+        let Some(tab) = tab else { return false };
+        let id = self.next_group_id();
+        let idx = insert_group_idx.min(self.groups.len());
+        self.groups.insert(
+            idx,
+            DockTabGroup {
+                id: id.clone(),
+                tabs: vec![tab],
+                active_tab: 0,
+            },
+        );
+        self.normalize();
+        true
+    }
+
+    pub fn open_tab(&mut self, tab_id: &str, preferred_group_id: Option<&str>) -> bool {
+        if let Some(gi) = self.group_of(tab_id) {
+            self.floating_groups.remove(&self.groups[gi].id.clone());
+            self.collapsed.remove(&self.groups[gi].id.clone());
+            self.groups[gi].active_tab = self.groups[gi]
+                .tabs
+                .iter()
+                .position(|t| t == tab_id)
+                .unwrap_or(0);
+            return true;
+        }
+        let gi = preferred_group_id
+            .and_then(|id| self.groups.iter().position(|g| g.id == id))
+            .or_else(|| self.groups.first().map(|_| 0));
+        if let Some(gi) = gi {
+            self.groups[gi].tabs.push(tab_id.to_owned());
+            self.groups[gi].active_tab = self.groups[gi].tabs.len() - 1;
+        } else {
+            let id = self.next_group_id();
+            self.groups.push(DockTabGroup {
+                id,
+                tabs: vec![tab_id.to_owned()],
+                active_tab: 0,
+            });
+        }
+        self.normalize();
+        true
+    }
+
+    pub fn close_tab(&mut self, tab_id: &str) -> bool {
+        let Some(gi) = self.group_of(tab_id) else {
+            return false;
+        };
+        let ti = self.groups[gi]
+            .tabs
+            .iter()
+            .position(|t| t == tab_id)
+            .unwrap();
+        self.groups[gi].tabs.remove(ti);
+        self.groups[gi].active_tab = self.groups[gi]
+            .active_tab
+            .min(self.groups[gi].tabs.len().saturating_sub(1));
+        self.normalize();
+        true
+    }
+
+    pub fn closed_tabs<'a>(&self, all_panel_ids: &[&'a str]) -> Vec<&'a str> {
+        all_panel_ids
+            .iter()
+            .copied()
+            .filter(|id| !self.is_open(id))
+            .collect()
+    }
+}
+
 /// Tracks panel vertical stacking order, collapsed state, pinned panels, detached floating panels,
 /// saved floating panel geometry, live drag-reorder state, and per-panel upper split heights.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -309,6 +596,10 @@ pub struct SidebarPanelOutcome {
     pub active_tab: usize,
     /// Bounds of each rendered tab in the header, in the same order as `spec.tabs`.
     pub tab_rects: Vec<Rect>,
+    /// Tab index under a secondary (right) click, for app-level tab context menus.
+    pub tab_secondary_clicked: Option<usize>,
+    /// Pointer position of the tab secondary click (menu anchor).
+    pub tab_secondary_pos: Option<Pos2>,
 }
 
 /// Tab descriptor rendered in a panel's title strip. A panel whose `spec.tabs` is non-empty
@@ -1299,6 +1590,8 @@ fn render_panel_card(
     let mut natural_body_h = 0.0_f32;
     let mut header_h = MIN_SIDEBAR_PANEL_HEIGHT;
     let mut tab_rects: Vec<Rect> = Vec::new();
+    let mut tab_secondary_clicked: Option<usize> = None;
+    let mut tab_secondary_pos: Option<Pos2> = None;
     if !spec.tabs.is_empty() {
         *active_tab = (*active_tab).min(spec.tabs.len() - 1);
     } else {
@@ -1569,6 +1862,11 @@ fn render_panel_card(
                                 if resp.clicked() {
                                     *active_tab = i;
                                 }
+                                if resp.secondary_clicked() {
+                                    tab_secondary_clicked = Some(i);
+                                    tab_secondary_pos =
+                                        ui.input(|input| input.pointer.latest_pos());
+                                }
                                 drag_union = Some(match drag_union {
                                     Some(prev) => prev.union(resp),
                                     None => resp,
@@ -1714,6 +2012,8 @@ fn render_panel_card(
         natural_height_pt,
         active_tab: *active_tab,
         tab_rects,
+        tab_secondary_clicked,
+        tab_secondary_pos,
     }
 }
 
@@ -1724,6 +2024,58 @@ fn card_outer_left(rect: Rect) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tabbed_dock_state_moves_splits_and_closes_tabs() {
+        let mut dock =
+            TabbedSidebarDockState::new(&[&["tool_options", "properties", "history"], &["layers"]]);
+        assert_eq!(dock.groups.len(), 2);
+        assert!(dock.is_open("layers"));
+        assert!(
+            dock.closed_tabs(&["tool_options", "properties", "history", "layers"])
+                .is_empty()
+        );
+
+        assert!(dock.move_tab_to_group("history", "grp_1", Some(0)));
+        assert_eq!(dock.groups[0].tabs, vec!["tool_options", "properties"]);
+        assert_eq!(dock.groups[1].tabs, vec!["history", "layers"]);
+        assert_eq!(dock.groups[1].active_tab, 0);
+
+        assert!(dock.split_tab_to_new_group("layers", 1));
+        assert_eq!(dock.groups.len(), 3);
+        assert!(dock.groups.iter().any(|g| g.tabs == vec!["layers"]));
+
+        assert!(dock.reorder_tab_in_group("grp_0", 1, 0));
+        assert_eq!(dock.groups[0].tabs, vec!["properties", "tool_options"]);
+
+        assert!(dock.close_tab("history"));
+        assert!(!dock.is_open("history"));
+        assert_eq!(
+            dock.closed_tabs(&["tool_options", "properties", "history", "layers"]),
+            vec!["history"]
+        );
+        assert!(dock.open_tab("history", Some("grp_0")));
+        assert_eq!(
+            dock.groups[0].tabs.last().map(String::as_str),
+            Some("history")
+        );
+    }
+
+    #[test]
+    fn tabbed_dock_state_sanitizes_stale_group_metadata() {
+        let mut dock = TabbedSidebarDockState::new(&[&["a", "b"], &["c"]]);
+        dock.collapsed.insert("grp_0".to_owned());
+        dock.pinned.insert("grp_1".to_owned());
+        dock.split_heights.insert("grp_0".to_owned(), 140.0);
+        dock.groups[0].tabs.clear();
+        dock.groups[1].active_tab = 99;
+        dock.sanitize();
+        assert_eq!(dock.groups.len(), 1);
+        assert_eq!(dock.groups[0].active_tab, 0);
+        assert!(!dock.collapsed.contains("grp_0"));
+        assert!(!dock.split_heights.contains_key("grp_0"));
+        assert!(dock.pinned.contains("grp_1"));
+    }
 
     #[test]
     fn sidebar_dock_pins_reorders_and_tracks_split_heights() {

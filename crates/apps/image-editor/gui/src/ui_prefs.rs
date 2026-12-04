@@ -7,14 +7,18 @@ use std::path::Path;
 
 use comp_egui_kit::{
     AntiAliasingMode, FONT_SCALE_PCT_MAX, FONT_SCALE_PCT_MIN, FontChoice, SidebarDockState,
-    ThemeMode, UI_SCALE_PCT_MAX, UI_SCALE_PCT_MIN,
+    TabbedSidebarDockState, ThemeMode, UI_SCALE_PCT_MAX, UI_SCALE_PCT_MIN,
 };
 use editor_protocol::{ConfigAntiAliasingMode, ConfigFontChoice, ConfigThemeMode, EditorConfig};
 use fw_storage::{load_json_or_recover, write_json_atomically};
 use serde::{Deserialize, Serialize};
 
-/// Panel ids hosted by the Editor right dock (see `components::right_panels::RIGHT_IDS`).
-const RIGHT_DOCK_PANEL_IDS: [&str; 2] = ["layers", "history"];
+/// Panel ids hosted by the Editor right dock.
+pub const RIGHT_DOCK_PANEL_IDS: [&str; 4] = ["tool_options", "properties", "history", "layers"];
+
+fn default_right_dock_groups() -> TabbedSidebarDockState {
+    TabbedSidebarDockState::new(&[&["tool_options", "properties", "history"], &["layers"]])
+}
 
 #[derive(Debug, Clone)]
 pub struct EditorUiPrefs {
@@ -31,6 +35,7 @@ pub struct EditorUiPrefs {
     /// Active tab inside the right utility panel: `0` = Tool Options, `1` = History.
     pub active_utility_tab: usize,
     pub right_dock: SidebarDockState,
+    pub right_dock_groups: TabbedSidebarDockState,
     pub show_settings_dialog: bool,
     pub settings_tab: usize,
     /// Tool rail uses 2 columns (76pt) instead of 1 (48pt).
@@ -52,6 +57,7 @@ impl Default for EditorUiPrefs {
             show_history_panel: true,
             active_utility_tab: 0,
             right_dock: SidebarDockState::new(&["layers", "history"]),
+            right_dock_groups: default_right_dock_groups(),
             show_settings_dialog: false,
             settings_tab: 0,
             tool_rail_two_columns: false,
@@ -71,6 +77,8 @@ pub struct EditorPersistedUiState {
     pub show_history_panel: bool,
     pub active_utility_tab: usize,
     pub right_dock: SidebarDockState,
+    #[serde(default)]
+    pub right_dock_groups: TabbedSidebarDockState,
     pub tool_rail_two_columns: bool,
 }
 
@@ -85,6 +93,7 @@ impl Default for EditorPersistedUiState {
             show_history_panel: true,
             active_utility_tab: 0,
             right_dock: SidebarDockState::new(&["layers", "history"]),
+            right_dock_groups: default_right_dock_groups(),
             tool_rail_two_columns: false,
         }
     }
@@ -113,6 +122,64 @@ impl EditorUiPrefs {
         self.show_history_panel = true;
         self.tool_rail_two_columns = false;
         self.right_dock = SidebarDockState::new(&["layers", "history"]);
+        self.right_dock_groups = default_right_dock_groups();
+        self.show_layers_panel = true;
+        self.show_history_panel = true;
+        self.active_utility_tab = 0;
+    }
+
+    pub fn is_panel_open(&self, id: &str) -> bool {
+        self.right_dock_groups.is_open(id)
+    }
+
+    pub fn set_panel_open(&mut self, id: &str, open: bool) {
+        if open {
+            self.right_dock_groups.open_tab(id, Some("grp_0"));
+        } else {
+            self.right_dock_groups.close_tab(id);
+        }
+        self.sync_legacy_panel_flags();
+    }
+
+    pub fn focus_panel(&mut self, id: &str) {
+        self.right_dock_groups.open_tab(id, Some("grp_0"));
+        self.sync_legacy_panel_flags();
+    }
+
+    pub fn sync_legacy_panel_flags(&mut self) {
+        self.show_layers_panel = self.right_dock_groups.is_open("layers");
+        self.show_history_panel = self.right_dock_groups.is_open("history");
+        if let Some(gi) = self.right_dock_groups.group_of("tool_options") {
+            self.active_utility_tab = self.right_dock_groups.groups[gi]
+                .tabs
+                .iter()
+                .position(|t| t == "tool_options")
+                .unwrap_or(0);
+        }
+    }
+
+    fn migrate_right_dock_groups(saved: &EditorPersistedUiState) -> TabbedSidebarDockState {
+        if !saved.right_dock_groups.groups.is_empty() {
+            return saved.right_dock_groups.clone();
+        }
+        let order = saved.right_dock.order_snapshot();
+        let has_history = order.iter().any(|id| id == "history") || saved.show_history_panel;
+        let has_layers = order.iter().any(|id| id == "layers") || saved.show_layers_panel;
+        let mut utility = vec!["tool_options", "properties"];
+        if has_history {
+            utility.push("history");
+        }
+        let mut state = TabbedSidebarDockState::new(&[&["tool_options", "properties"][..]]);
+        state.groups[0].tabs = utility.into_iter().map(str::to_owned).collect();
+        state.groups[0].active_tab = saved.active_utility_tab.min(state.groups[0].tabs.len() - 1);
+        if has_layers {
+            state.groups.push(comp_egui_kit::sidebar::DockTabGroup {
+                id: "grp_1".to_owned(),
+                tabs: vec!["layers".to_owned()],
+                active_tab: 0,
+            });
+        }
+        state
     }
 
     pub fn from_config(cfg: &EditorConfig) -> Self {
@@ -159,11 +226,23 @@ impl EditorUiPrefs {
         self.active_utility_tab = saved.active_utility_tab;
         self.tool_rail_two_columns = saved.tool_rail_two_columns;
         self.right_dock = saved.right_dock.clone();
+        self.right_dock_groups = Self::migrate_right_dock_groups(saved);
+        self.right_dock_groups.sanitize();
+        self.sync_legacy_panel_flags();
         // The right dock always starts docked and full-height. Floating stays available as an
         // explicit per-panel header action, but a stale floating layout from an earlier session
         // must never resurface as a surprise window.
         for id in RIGHT_DOCK_PANEL_IDS {
             self.right_dock.set_floating(id, false);
+        }
+        let group_ids: Vec<String> = self
+            .right_dock_groups
+            .groups
+            .iter()
+            .map(|g| g.id.clone())
+            .collect();
+        for id in group_ids {
+            self.right_dock_groups.set_floating(&id, false);
         }
     }
 
@@ -183,6 +262,7 @@ impl EditorUiPrefs {
             show_history_panel: self.show_history_panel,
             active_utility_tab: self.active_utility_tab,
             right_dock: self.right_dock.clone(),
+            right_dock_groups: self.right_dock_groups.clone(),
             tool_rail_two_columns: self.tool_rail_two_columns,
         }
     }

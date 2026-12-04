@@ -8,12 +8,12 @@ use comp_egui_kit::size_binding::{SizeBindingNode, width_height_ratio};
 use comp_egui_kit::{
     ButtonVariant, DesignTokens, FloatingPanelPlacement, Icon, PanelChrome, PopupMenuEntry,
     PopupMenuItem, PopupMenuOptions, RATIO_PRESETS, ScrubberSpec, SegmentOption, SidebarDockStyle,
-    SidebarPanelOutcome, SidebarPanelSpec, SidebarPanelTab, SidebarSide, active_palette, button,
-    fit_ratio_to_grid, floating_panel, floating_panel_tabbed, format_ratio, labeled_scrubber,
-    lora_presets_for, paint_alpha_checkerboard, paint_icon, popup_menu_with_options,
-    segmented_control_sized, sidebar_container_side_styled, sidebar_panel, sidebar_panel_tabbed,
-    sidebar_seamless_splitter, sidebar_spring, sidebar_spring_reserving, toggle_switch,
-    toolbar_icon_button, truncated_label,
+    SidebarPanelOutcome, SidebarPanelSpec, SidebarPanelTab, SidebarSide, TabbedSidebarDockState,
+    active_palette, button, fit_ratio_to_grid, floating_panel_tabbed, format_ratio,
+    labeled_scrubber, lora_presets_for, paint_alpha_checkerboard, paint_icon,
+    popup_menu_with_options, segmented_control_sized, sidebar_container_side_styled,
+    sidebar_panel_tabbed, sidebar_seamless_splitter, sidebar_spring, sidebar_spring_reserving,
+    toggle_switch, toolbar_icon_button, truncated_label,
 };
 use comp_egui_viewport::SemanticCollector;
 use editor_core::{SharedDocumentStore, fetch_layer_mask_thumbnail, fetch_layer_thumbnail};
@@ -34,9 +34,7 @@ use super::{
     ShapeOutputMode, ShapeToolOptions, TOOLBAR_BTN_SIZE, TextToolOptions, TransformMode,
     TransformSession, push_semantic,
 };
-use crate::ui_prefs::EditorUiPrefs;
-
-const RIGHT_IDS: [&str; 2] = ["layers", "history"];
+use crate::ui_prefs::{EditorUiPrefs, RIGHT_DOCK_PANEL_IDS};
 
 pub type LayerThumbTextureMap = HashMap<(DocumentId, LayerId), (u64, TextureHandle)>;
 
@@ -48,6 +46,14 @@ pub struct LayersPanelUiState<'a> {
     pub drag_mask_layer: &'a mut Option<LayerId>,
     pub opacity_gesture_id: &'a mut Option<String>,
     pub next_gesture_seq: &'a mut u64,
+}
+
+#[allow(clippy::too_many_arguments)]
+/// Context menu request for a tab in the dynamic right dock.
+#[derive(Debug, Clone)]
+pub struct DockTabMenuState {
+    pub tab_id: String,
+    pub anchor: egui::Pos2,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -65,6 +71,8 @@ pub fn render_right_panels(
     text_opts: &mut TextToolOptions,
     align_opts: &mut AlignToolOptions,
     transform_session: &mut Option<TransformSession>,
+    dock_tab_menu: &mut Option<DockTabMenuState>,
+    dock_add_menu: &mut Option<(String, egui::Pos2)>,
     default_width: f32,
     top_inset_pt: f32,
     bottom_inset_pt: f32,
@@ -72,24 +80,6 @@ pub fn render_right_panels(
     semantics: &mut SemanticCollector,
 ) -> (Option<f32>, Vec<EditorUiIntent>) {
     let mut intents = Vec::new();
-    let active: Vec<&str> = RIGHT_IDS
-        .iter()
-        .copied()
-        .filter(|&id| match id {
-            "layers" => prefs.show_layers_panel,
-            "history" => prefs.show_history_panel,
-            _ => false,
-        })
-        .collect();
-    if active.is_empty() {
-        return (None, intents);
-    }
-
-    let docked = prefs.right_dock.docked_visible_ids(&active);
-    let floating = prefs.right_dock.floating_visible_ids(&active);
-
-    // The utility panel hosts the context-sensitive Tool Options and the undo History as tabs;
-    // its first tab label follows the active tool ("Move Options", "Zoom Options", ...).
     let tool_tab_label = if transform_session.is_some() {
         "Transform".to_owned()
     } else if state.active_tool == EditorTool::Shape {
@@ -97,18 +87,35 @@ pub fn render_right_panels(
     } else {
         format!("{} Options", state.active_tool.short_name())
     };
-    let utility_tabs = [
-        SidebarPanelTab {
-            id: "tool_options",
-            label: tool_tab_label.as_str(),
-        },
-        SidebarPanelTab {
-            id: "history",
-            label: "History",
-        },
-    ];
+    let tab_label = |id: &str| -> String {
+        match id {
+            "tool_options" => tool_tab_label.clone(),
+            "properties" => "Properties".to_owned(),
+            "history" => "History".to_owned(),
+            "layers" => "Layers".to_owned(),
+            other => other.to_owned(),
+        }
+    };
 
-    let docked_w = if !docked.is_empty() {
+    let mut dock = std::mem::take(&mut prefs.right_dock_groups);
+    dock.sanitize();
+    if dock.groups.is_empty() {
+        // Never strand the dock with no `+` affordance: restore the default workspace.
+        dock = TabbedSidebarDockState::new(&[
+            &["tool_options", "properties", "history"][..],
+            &["layers"][..],
+        ]);
+    }
+
+    let docked_indices: Vec<usize> = dock
+        .groups
+        .iter()
+        .enumerate()
+        .filter(|(_, g)| !dock.is_floating(&g.id))
+        .map(|(i, _)| i)
+        .collect();
+
+    let docked_w = if !docked_indices.is_empty() {
         let panel_resp = sidebar_container_side_styled(
             ui,
             "editor_right_sidebar",
@@ -119,42 +126,44 @@ pub fn render_right_panels(
             default_width,
             268.0..=560.0,
             |ui| {
-                // Seamless dock container does not wrap in an outer ScrollArea, so `available_height()`
-                // is the exact viewport budget for the dock.
                 let dock_h = ui.available_height().max(180.0);
-                let mut dock = std::mem::take(&mut prefs.right_dock);
-                let ordered = dock.docked_visible_ids(&active);
-                let total = ordered.len();
-                let collapsed_count = ordered.iter().filter(|&&id| dock.is_collapsed(id)).count();
-                let expanded_count = total.saturating_sub(collapsed_count).max(1);
-                // Seamless dock: zero outer gutter, collapsed flat section header is 30pt.
-                let gap_total = 0.0_f32;
-                let header_total = collapsed_count as f32 * MIN_SIDEBAR_PANEL_HEIGHT;
-                let body_total = (dock_h - gap_total - header_total).max(160.0);
+                let collapsed_count = docked_indices
+                    .iter()
+                    .filter(|&&i| dock.is_collapsed(&dock.groups[i].id))
+                    .count();
+                let expanded_count = docked_indices.len().saturating_sub(collapsed_count).max(1);
+                let body_total =
+                    (dock_h - collapsed_count as f32 * MIN_SIDEBAR_PANEL_HEIGHT).max(160.0);
                 let share = body_total / expanded_count as f32;
                 let mut allocated = 0.0_f32;
                 let mut expanded_left = expanded_count;
-                let mut active_tab = prefs.active_utility_tab;
-                let mut close_id: Option<String> = None;
-                let mut pin_id: Option<(String, bool)> = None;
-                let mut float_id: Option<(String, bool)> = None;
-                let mut move_req: Option<(String, isize)> = None;
-                let mut prev_panel: Option<(&'static str, Rect)> = None;
-                let mut pending_seams: Vec<(&'static str, &'static str, f32, egui::Rangef)> =
-                    Vec::new();
+                let mut prev_seam: Option<(String, f32, egui::Rangef)> = None;
+                let mut pending_moves: Vec<(String, isize)> = Vec::new();
+                let mut pending_pin: Option<(String, bool)> = None;
+                let mut pending_float: Option<String> = None;
+                let mut pending_close: Option<String> = None;
 
-                for (idx, &id) in ordered.iter().enumerate() {
-                    if let Some((prev_id, prev_rect)) = prev_panel {
-                        pending_seams.push((prev_id, id, prev_rect.bottom(), prev_rect.x_range()));
+                for (pos, &gi) in docked_indices.iter().enumerate() {
+                    let gid = dock.groups[gi].id.clone();
+                    if let Some((prev_gid, seam_y, x_range)) = prev_seam.take() {
+                        let (dy, reset) = sidebar_seamless_splitter(
+                            ui,
+                            &format!("right_{prev_gid}__{gid}"),
+                            seam_y,
+                            x_range,
+                        );
+                        if reset {
+                            dock.clear_split_height(&prev_gid);
+                        } else if dy.abs() > 0.25 {
+                            let base_h = dock.split_height(&prev_gid).unwrap_or(share);
+                            let min_h = MIN_SIDEBAR_PANEL_HEIGHT + 24.0;
+                            let max_h = (body_total - min_h).max(min_h);
+                            dock.set_split_height(&prev_gid, (base_h + dy).clamp(min_h, max_h));
+                        }
                     }
 
-                    let mut collapsed = dock.is_collapsed(id);
-                    let pinned = dock.is_pinned(id);
-                    let can_up = idx > 0;
-                    let can_down = idx + 1 < total;
-
-                    // Panels expand to fill the dock; an explicit splitter drag only rebalances
-                    // the share between the panels above/below it.
+                    let collapsed = dock.is_collapsed(&gid);
+                    let pinned = dock.is_pinned(&gid);
                     let panel_h = if collapsed {
                         None
                     } else {
@@ -163,7 +172,7 @@ pub fn render_right_panels(
                         let h = if expanded_left == 0 {
                             (body_total - allocated).max(min_h)
                         } else {
-                            let want = dock.split_height(id).unwrap_or(share);
+                            let want = dock.split_height(&gid).unwrap_or(share);
                             let reserve = expanded_left as f32 * 72.0;
                             want.clamp(min_h, (body_total - allocated - reserve).max(min_h))
                         };
@@ -171,179 +180,49 @@ pub fn render_right_panels(
                         Some(h)
                     };
 
-                    let spec = make_panel_spec(id, pinned, false, panel_h, panel_h, &utility_tabs);
-                    let out: SidebarPanelOutcome = if id == "history" {
-                        sidebar_panel_tabbed(
-                            ui,
-                            spec,
-                            &mut active_tab,
-                            &mut collapsed,
-                            can_up,
-                            can_down,
-                            |ui, tab| {
-                                if tab == 0 {
-                                    render_tool_options_body(
-                                        ui,
-                                        state,
-                                        layers_ui.doc_store,
-                                        zoom,
-                                        paste_opts,
-                                        selection_opts,
-                                        paint_opts,
-                                        crop_tool,
-                                        shape_opts,
-                                        pen_draft,
-                                        text_opts,
-                                        align_opts,
-                                        transform_session,
-                                        &mut intents,
-                                        semantics,
-                                    );
-                                } else {
-                                    render_history_body(ui, state, &mut intents, semantics);
-                                }
-                            },
-                        )
-                    } else {
-                        sidebar_panel(ui, spec, &mut collapsed, can_up, can_down, |ui| {
-                            render_layers_body(ui, state, layers_ui, &mut intents, semantics)
+                    let tab_ids = dock.groups[gi].tabs.clone();
+                    let labels: Vec<String> = tab_ids.iter().map(|id| tab_label(id)).collect();
+                    let tabs: Vec<SidebarPanelTab<'_>> = tab_ids
+                        .iter()
+                        .enumerate()
+                        .map(|(i, id)| SidebarPanelTab {
+                            id,
+                            label: &labels[i],
                         })
+                        .collect();
+                    let mut active_tab = dock.groups[gi].active_tab;
+                    let mut group_collapsed = collapsed;
+                    let spec = SidebarPanelSpec {
+                        id: &gid,
+                        title: &gid,
+                        tabs: &tabs,
+                        has_options: true,
+                        options_text: Some("+"),
+                        options_tooltip: Some("Add tab"),
+                        pinned,
+                        allow_floating: true,
+                        floating: false,
+                        chrome: PanelChrome::Seamless,
+                        min_height_pt: panel_h,
+                        max_height_pt: panel_h,
+                        ..Default::default()
                     };
-                    prev_panel = Some((id, out.response.rect));
-                    prefs.active_utility_tab = active_tab;
-                    push_semantic(
-                        semantics,
-                        format!("panel-{id}"),
-                        "panel",
-                        if id == "history" {
-                            "Tool Options / History"
-                        } else {
-                            "Layers"
-                        },
-                        out.response.rect,
-                        false,
-                    );
-                    dock.set_collapsed(id, collapsed);
-                    if id == "history" {
-                        for (i, rect) in out.tab_rects.iter().enumerate() {
-                            if let Some(tab) = utility_tabs.get(i) {
-                                push_semantic(
-                                    semantics,
-                                    format!("utility-tab-{i}"),
-                                    "tab",
-                                    tab.label,
-                                    *rect,
-                                    prefs.active_utility_tab == i,
-                                );
-                            }
-                        }
-                    }
-                    if out.natural_height_pt > 0.0 {
-                        dock.record_natural_height(id, out.natural_height_pt);
-                    }
-                    if out.close_clicked {
-                        close_id = Some(id.to_owned());
-                    }
-                    if out.pin_clicked {
-                        pin_id = Some((id.to_owned(), !pinned));
-                    }
-                    if out.float_toggle_clicked {
-                        float_id = Some((id.to_owned(), true));
-                    }
-                    if out.move_delta != 0 {
-                        move_req = Some((id.to_owned(), out.move_delta));
-                    }
-                }
-
-                // Render Seamless splitter hairlines + overlay hit strips after panels so `(upper.bottom() - lower.top()) == 0`.
-                for (prev_id, next_id, seam_y, x_range) in pending_seams {
-                    let (dy, reset) = sidebar_seamless_splitter(
+                    let out: SidebarPanelOutcome = sidebar_panel_tabbed(
                         ui,
-                        &format!("right_{prev_id}__{next_id}"),
-                        seam_y,
-                        x_range,
-                    );
-                    if reset {
-                        dock.clear_split_height(prev_id);
-                    } else if dy.abs() > 0.25 {
-                        let base_h = dock.split_height(prev_id).unwrap_or(share);
-                        let min_h = MIN_SIDEBAR_PANEL_HEIGHT + 24.0;
-                        let max_h = (body_total - min_h).max(min_h);
-                        let next_h = (base_h + dy).clamp(min_h, max_h);
-                        if (next_h - max_h).abs() < 1.0 && dy > 0.0 {
-                            dock.clear_split_height(prev_id);
-                        } else {
-                            dock.set_split_height(prev_id, next_h);
-                        }
-                    }
-                }
-
-                if let Some((mid, delta)) = move_req {
-                    dock.move_step(&mid, &ordered, delta);
-                }
-                if let Some((pid, next_pin)) = pin_id {
-                    dock.set_pinned(&pid, next_pin);
-                }
-                if let Some((fid, next_float)) = float_id {
-                    dock.set_floating(&fid, next_float);
-                }
-                if let Some(cid) = close_id {
-                    match cid.as_str() {
-                        "layers" => prefs.show_layers_panel = false,
-                        "history" => prefs.show_history_panel = false,
-                        _ => {}
-                    }
-                }
-                prefs.right_dock = dock;
-            },
-        );
-        Some(panel_resp.rect.width())
-    } else {
-        None
-    };
-
-    // Floating right panels
-    if !floating.is_empty() {
-        let ctx = ui.ctx().clone();
-        let screen = ctx.content_rect();
-        let constrain = Rect::from_min_max(
-            egui::pos2(screen.left() + 8.0, screen.top() + top_inset_pt + 8.0),
-            egui::pos2(
-                screen.right() - 8.0,
-                screen.bottom() - bottom_inset_pt - 8.0,
-            ),
-        );
-        let mut dock = std::mem::take(&mut prefs.right_dock);
-        let mut active_tab = prefs.active_utility_tab;
-        for (idx, &id) in floating.iter().enumerate() {
-            let mut collapsed = dock.is_collapsed(id);
-            let pinned = dock.is_pinned(id);
-            let spec = make_panel_spec(id, pinned, true, None, None, &utility_tabs);
-            let placement = FloatingPanelPlacement {
-                default_pos: egui::pos2(
-                    (constrain.right() - 310.0 - idx as f32 * 18.0).max(constrain.left()),
-                    constrain.top() + 12.0 + idx as f32 * 28.0,
-                ),
-                default_width: 296.0,
-                min_width: 220.0,
-                max_height: (constrain.height() - 24.0).max(200.0),
-                constrain_rect: constrain,
-            };
-            let mut saved = dock.floating_rect(id);
-            let out = if id == "history" {
-                floating_panel_tabbed(
-                    &ctx,
-                    spec,
-                    &mut active_tab,
-                    placement,
-                    saved.as_mut(),
-                    &mut collapsed,
-                    |ui, tab| {
-                        if tab == 0 {
-                            render_tool_options_body(
+                        spec,
+                        &mut active_tab,
+                        &mut group_collapsed,
+                        pos > 0,
+                        pos + 1 < docked_indices.len(),
+                        |ui, tab_idx| {
+                            let Some(tab_id) = tab_ids.get(tab_idx) else {
+                                return;
+                            };
+                            render_dock_tab_body(
                                 ui,
+                                tab_id,
                                 state,
-                                layers_ui.doc_store,
+                                layers_ui,
                                 zoom,
                                 paste_opts,
                                 selection_opts,
@@ -357,96 +236,414 @@ pub fn render_right_panels(
                                 &mut intents,
                                 semantics,
                             );
-                        } else {
-                            render_history_body(ui, state, &mut intents, semantics);
+                        },
+                    );
+                    dock.groups[gi].active_tab = out.active_tab;
+                    dock.set_collapsed(&gid, group_collapsed);
+                    for (i, rect) in out.tab_rects.iter().enumerate() {
+                        if let Some(tab_id) = tab_ids.get(i) {
+                            push_semantic(
+                                semantics,
+                                format!("dock-tab-{tab_id}"),
+                                "tab",
+                                tab_label(tab_id),
+                                *rect,
+                                out.active_tab == i,
+                            );
                         }
-                    },
-                )
-            } else {
-                floating_panel(
-                    &ctx,
-                    spec,
-                    placement,
-                    saved.as_mut(),
-                    &mut collapsed,
-                    |ui| render_layers_body(ui, state, layers_ui, &mut intents, semantics),
-                )
-            };
-            prefs.active_utility_tab = active_tab;
-            if let Some(r) = saved {
-                dock.set_floating_rect(id, r);
-            }
-            dock.set_collapsed(id, collapsed);
-            if id == "history" {
-                for (i, rect) in out.tab_rects.iter().enumerate() {
-                    if let Some(tab) = utility_tabs.get(i) {
-                        push_semantic(
-                            semantics,
-                            format!("utility-tab-{i}"),
-                            "tab",
-                            tab.label,
-                            *rect,
-                            prefs.active_utility_tab == i,
-                        );
                     }
+                    push_semantic(
+                        semantics,
+                        format!("panel-{gid}"),
+                        "panel",
+                        &gid,
+                        out.response.rect,
+                        false,
+                    );
+                    if let (Some(idx), Some(anchor)) =
+                        (out.tab_secondary_clicked, out.tab_secondary_pos)
+                        && let Some(tab_id) = tab_ids.get(idx)
+                    {
+                        *dock_tab_menu = Some(DockTabMenuState {
+                            tab_id: tab_id.clone(),
+                            anchor,
+                        });
+                    }
+                    if out.options_clicked {
+                        *dock_add_menu = Some((
+                            gid.clone(),
+                            out.options_anchor.unwrap_or(out.response.rect.left_top()),
+                        ));
+                    }
+                    if out.close_clicked
+                        && let Some(tab_id) = tab_ids.get(out.active_tab)
+                    {
+                        pending_close = Some(tab_id.clone());
+                    }
+                    if out.pin_clicked {
+                        pending_pin = Some((gid.clone(), !pinned));
+                    }
+                    if out.float_toggle_clicked {
+                        pending_float = Some(gid.clone());
+                    }
+                    if out.move_delta != 0 {
+                        pending_moves.push((gid.clone(), out.move_delta));
+                    }
+                    prev_seam =
+                        Some((gid, out.response.rect.bottom(), out.response.rect.x_range()));
                 }
-            }
-            if out.close_clicked {
-                match id {
-                    "layers" => prefs.show_layers_panel = false,
-                    "history" => prefs.show_history_panel = false,
-                    _ => {}
+
+                if let Some((gid, delta)) = pending_moves.into_iter().next() {
+                    dock.move_group_step(&gid, delta);
                 }
+                if let Some((gid, next_pin)) = pending_pin {
+                    dock.set_pinned(&gid, next_pin);
+                }
+                if let Some(gid) = pending_float {
+                    dock.set_floating(&gid, true);
+                }
+                if let Some(tab_id) = pending_close {
+                    dock.close_tab(&tab_id);
+                }
+            },
+        );
+        Some(panel_resp.rect.width())
+    } else {
+        None
+    };
+
+    let floating_indices: Vec<usize> = dock
+        .groups
+        .iter()
+        .enumerate()
+        .filter(|(i, g)| dock.is_floating(&g.id) && !docked_indices.contains(i))
+        .map(|(i, _)| i)
+        .collect();
+    if !floating_indices.is_empty() {
+        let ctx = ui.ctx().clone();
+        let screen = ctx.content_rect();
+        let constrain = Rect::from_min_max(
+            egui::pos2(screen.left() + 8.0, screen.top() + top_inset_pt + 8.0),
+            egui::pos2(
+                screen.right() - 8.0,
+                screen.bottom() - bottom_inset_pt - 8.0,
+            ),
+        );
+        for (n, gi) in floating_indices.iter().enumerate() {
+            let gid = dock.groups[*gi].id.clone();
+            let tab_ids = dock.groups[*gi].tabs.clone();
+            let labels: Vec<String> = tab_ids.iter().map(|id| tab_label(id)).collect();
+            let tabs: Vec<SidebarPanelTab<'_>> = tab_ids
+                .iter()
+                .enumerate()
+                .map(|(i, id)| SidebarPanelTab {
+                    id,
+                    label: &labels[i],
+                })
+                .collect();
+            let mut active_tab = dock.groups[*gi].active_tab;
+            let mut collapsed = dock.is_collapsed(&gid);
+            let pinned = dock.is_pinned(&gid);
+            let spec = SidebarPanelSpec {
+                id: &gid,
+                title: &gid,
+                tabs: &tabs,
+                has_options: false,
+                pinned,
+                allow_floating: true,
+                floating: true,
+                chrome: PanelChrome::Card,
+                ..Default::default()
+            };
+            let placement = FloatingPanelPlacement {
+                default_pos: egui::pos2(
+                    (constrain.right() - 310.0 - n as f32 * 18.0).max(constrain.left()),
+                    constrain.top() + 12.0 + n as f32 * 28.0,
+                ),
+                default_width: 296.0,
+                min_width: 220.0,
+                max_height: (constrain.height() - 24.0).max(200.0),
+                constrain_rect: constrain,
+            };
+            let mut saved = dock.floating_rect(&gid);
+            let out = floating_panel_tabbed(
+                &ctx,
+                spec,
+                &mut active_tab,
+                placement,
+                saved.as_mut(),
+                &mut collapsed,
+                |ui, tab_idx| {
+                    let Some(tab_id) = tab_ids.get(tab_idx) else {
+                        return;
+                    };
+                    render_dock_tab_body(
+                        ui,
+                        tab_id,
+                        state,
+                        layers_ui,
+                        zoom,
+                        paste_opts,
+                        selection_opts,
+                        paint_opts,
+                        crop_tool,
+                        shape_opts,
+                        pen_draft,
+                        text_opts,
+                        align_opts,
+                        transform_session,
+                        &mut intents,
+                        semantics,
+                    );
+                },
+            );
+            dock.groups[*gi].active_tab = out.active_tab;
+            dock.set_collapsed(&gid, collapsed);
+            if let Some(r) = saved {
+                dock.set_floating_rect(&gid, r);
             }
             if out.float_toggle_clicked {
-                dock.set_floating(id, false);
+                dock.set_floating(&gid, false);
+            }
+            if let (Some(idx), Some(anchor)) = (out.tab_secondary_clicked, out.tab_secondary_pos)
+                && let Some(tab_id) = tab_ids.get(idx)
+            {
+                *dock_tab_menu = Some(DockTabMenuState {
+                    tab_id: tab_id.clone(),
+                    anchor,
+                });
+            }
+            if out.close_clicked
+                && let Some(tab_id) = tab_ids.get(out.active_tab)
+            {
+                dock.close_tab(tab_id);
             }
         }
-        prefs.right_dock = dock;
     }
 
+    // Add-tab popover (`+` in a group header).
+    if let Some((group_id, anchor)) = dock_add_menu.take() {
+        let closed = dock.closed_tabs(&RIGHT_DOCK_PANEL_IDS);
+        if !closed.is_empty() {
+            let labelled: Vec<(String, String)> = closed
+                .iter()
+                .map(|id| ((*id).to_owned(), tab_label(id)))
+                .collect();
+            let entries: Vec<PopupMenuEntry<'_>> = labelled
+                .iter()
+                .map(|(id, label)| {
+                    PopupMenuEntry::Item(PopupMenuItem {
+                        id: id.as_str(),
+                        label: label.as_str(),
+                        shortcut: "",
+                        icon: None,
+                        enabled: true,
+                        danger: false,
+                        active: false,
+                    })
+                })
+                .collect();
+            let mut open = true;
+            let out = popup_menu_with_options(
+                ui.ctx(),
+                "editor_dock_add_tab",
+                anchor,
+                &entries,
+                &mut open,
+                PopupMenuOptions {
+                    trailing_check: false,
+                    stay_open_ids: &[],
+                    ..Default::default()
+                },
+            );
+            if let Some(id) = out.clicked_id {
+                dock.open_tab(&id, Some(&group_id));
+            }
+        }
+    }
+
+    // Tab context menu (precise alternative to drag-and-drop).
+    if let Some(menu) = dock_tab_menu.take()
+        && let Some(gi) = dock.group_of(&menu.tab_id)
+    {
+        let gid = dock.groups[gi].id.clone();
+        let ti = dock.groups[gi]
+            .tabs
+            .iter()
+            .position(|t| t == &menu.tab_id)
+            .unwrap_or(0);
+        let entries = [
+            PopupMenuEntry::Item(PopupMenuItem {
+                id: "tab-left",
+                label: "Move Left",
+                shortcut: "",
+                icon: None,
+                enabled: ti > 0,
+                danger: false,
+                active: false,
+            }),
+            PopupMenuEntry::Item(PopupMenuItem {
+                id: "tab-right",
+                label: "Move Right",
+                shortcut: "",
+                icon: None,
+                enabled: ti + 1 < dock.groups[gi].tabs.len(),
+                danger: false,
+                active: false,
+            }),
+            PopupMenuEntry::Item(PopupMenuItem {
+                id: "tab-group-up",
+                label: "Move to Group Above",
+                shortcut: "",
+                icon: None,
+                enabled: gi > 0,
+                danger: false,
+                active: false,
+            }),
+            PopupMenuEntry::Item(PopupMenuItem {
+                id: "tab-group-down",
+                label: "Move to Group Below",
+                shortcut: "",
+                icon: None,
+                enabled: gi + 1 < dock.groups.len(),
+                danger: false,
+                active: false,
+            }),
+            PopupMenuEntry::Item(PopupMenuItem {
+                id: "tab-split-above",
+                label: "Split to New Group Above",
+                shortcut: "",
+                icon: None,
+                enabled: dock.groups[gi].tabs.len() >= 2,
+                danger: false,
+                active: false,
+            }),
+            PopupMenuEntry::Item(PopupMenuItem {
+                id: "tab-split-below",
+                label: "Split to New Group Below",
+                shortcut: "",
+                icon: None,
+                enabled: dock.groups[gi].tabs.len() >= 2,
+                danger: false,
+                active: false,
+            }),
+            PopupMenuEntry::Item(PopupMenuItem {
+                id: "tab-float",
+                label: "Float Group",
+                shortcut: "",
+                icon: Some(Icon::FloatPanel),
+                enabled: true,
+                danger: false,
+                active: dock.is_floating(&gid),
+            }),
+            PopupMenuEntry::Item(PopupMenuItem {
+                id: "tab-close",
+                label: "Close Tab",
+                shortcut: "",
+                icon: Some(Icon::Close),
+                enabled: true,
+                danger: true,
+                active: false,
+            }),
+        ];
+        let mut open = true;
+        let out = popup_menu_with_options(
+            ui.ctx(),
+            "editor_dock_tab_context",
+            menu.anchor,
+            &entries,
+            &mut open,
+            PopupMenuOptions {
+                trailing_check: true,
+                stay_open_ids: &[],
+                ..Default::default()
+            },
+        );
+        match out.clicked_id.as_deref() {
+            Some("tab-left") => {
+                dock.reorder_tab_in_group(&gid, ti, ti.saturating_sub(1));
+            }
+            Some("tab-right") => {
+                dock.reorder_tab_in_group(&gid, ti, (ti + 1).min(dock.groups[gi].tabs.len() - 1));
+            }
+            Some("tab-group-up") => {
+                let target = dock.groups[gi - 1].id.clone();
+                dock.move_tab_to_group(&menu.tab_id, &target, None);
+            }
+            Some("tab-group-down") => {
+                let target = dock.groups[gi + 1].id.clone();
+                dock.move_tab_to_group(&menu.tab_id, &target, None);
+            }
+            Some("tab-split-above") => {
+                dock.split_tab_to_new_group(&menu.tab_id, gi);
+            }
+            Some("tab-split-below") => {
+                dock.split_tab_to_new_group(&menu.tab_id, gi + 1);
+            }
+            Some("tab-float") => {
+                let next = !dock.is_floating(&gid);
+                dock.set_floating(&gid, next);
+            }
+            Some("tab-close") => {
+                dock.close_tab(&menu.tab_id);
+            }
+            _ => {}
+        }
+    }
+
+    dock.sanitize();
+    prefs.right_dock_groups = dock;
+    prefs.sync_legacy_panel_flags();
     (docked_w, intents)
 }
 
-fn make_panel_spec<'a>(
-    id: &'static str,
-    pinned: bool,
-    floating: bool,
-    min_height_pt: Option<f32>,
-    max_height_pt: Option<f32>,
-    tabs: &'a [SidebarPanelTab<'a>],
-) -> SidebarPanelSpec<'a> {
-    let chrome = if floating {
-        PanelChrome::Card
-    } else {
-        PanelChrome::Seamless
-    };
-    match id {
-        "layers" => SidebarPanelSpec {
-            id,
-            title: "Layers",
-            icon: Some(Icon::Layers),
-            pinned,
-            allow_floating: true,
-            floating,
-            chrome,
-            min_height_pt,
-            max_height_pt,
-            ..Default::default()
-        },
-        _ => SidebarPanelSpec {
-            id,
-            title: "History",
-            icon: Some(Icon::History),
-            tabs,
-            pinned,
-            allow_floating: true,
-            floating,
-            chrome,
-            min_height_pt,
-            max_height_pt,
-            ..Default::default()
-        },
+#[allow(clippy::too_many_arguments)]
+fn render_dock_tab_body(
+    ui: &mut Ui,
+    tab_id: &str,
+    state: &EditorState,
+    layers_ui: &mut LayersPanelUiState<'_>,
+    zoom: f32,
+    paste_opts: &mut Option<PasteOptionsState>,
+    selection_opts: &mut SelectionToolOptions,
+    paint_opts: &mut PaintToolOptions,
+    crop_tool: &mut CropToolState,
+    shape_opts: &mut ShapeToolOptions,
+    pen_draft: &PenDraftState,
+    text_opts: &mut TextToolOptions,
+    align_opts: &mut AlignToolOptions,
+    transform_session: &mut Option<TransformSession>,
+    intents: &mut Vec<EditorUiIntent>,
+    semantics: &mut SemanticCollector,
+) {
+    match tab_id {
+        "tool_options" => render_tool_options_body(
+            ui,
+            state,
+            zoom,
+            paste_opts,
+            selection_opts,
+            paint_opts,
+            crop_tool,
+            shape_opts,
+            pen_draft,
+            text_opts,
+            align_opts,
+            transform_session,
+            intents,
+            semantics,
+        ),
+        "properties" => {
+            render_vector_properties_inspector(ui, state, layers_ui.doc_store, intents);
+            sidebar_spring(ui);
+        }
+        "history" => render_history_body(ui, state, intents, semantics),
+        "layers" => render_layers_body(ui, state, layers_ui, intents, semantics),
+        _ => {
+            ui.label(
+                egui::RichText::new("Unknown panel").color(active_palette(ui.ctx()).text_muted),
+            );
+        }
     }
 }
 
@@ -455,7 +652,6 @@ fn make_panel_spec<'a>(
 fn render_tool_options_body(
     ui: &mut Ui,
     state: &EditorState,
-    doc_store: &SharedDocumentStore,
     zoom: f32,
     paste_opts: &mut Option<PasteOptionsState>,
     selection_opts: &mut SelectionToolOptions,
@@ -501,9 +697,6 @@ fn render_tool_options_body(
         });
         ui.separator();
     }
-
-    // Live Vector Shape Properties Inspector when active layer is a Vector Layer.
-    render_vector_properties_inspector(ui, state, doc_store, intents);
 
     if let Some(po) = paste_opts.as_ref() {
         let valid = state

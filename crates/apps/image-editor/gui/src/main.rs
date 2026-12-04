@@ -79,7 +79,8 @@ use components::filter_dialogs::{
     render_adjustment_modal, render_filter_modal,
 };
 use components::right_panels::{
-    LayerThumbTextureMap, LayersPanelUiState, anchor_3x3_grid, render_right_panels,
+    DockTabMenuState, LayerThumbTextureMap, LayersPanelUiState, anchor_3x3_grid,
+    render_right_panels,
 };
 use components::settings_dialog::{
     EditorCompanionRole, apply_picked_companion_command_to_draft,
@@ -325,6 +326,8 @@ struct EditorEguiApp {
     open_flyout_group: Option<&'static str>,
     last_tool_per_group: std::collections::HashMap<&'static str, EditorTool>,
     flyout_anchor: Option<(Pos2, Rect)>,
+    dock_tab_menu: Option<DockTabMenuState>,
+    dock_add_menu: Option<(String, Pos2)>,
     new_doc_modal_open: bool,
     new_doc_title: String,
     new_doc_width: u32,
@@ -1339,7 +1342,7 @@ impl EditorEguiApp {
                         if let Some(bounds) = bounds_opt {
                             self.transform_session =
                                 Some(TransformSession::new(doc.id, bounds, mode, target));
-                            self.prefs.active_utility_tab = 0;
+                            self.prefs.focus_panel("tool_options");
                         } else {
                             self.status_is_error = true;
                             self.status_notice =
@@ -1985,7 +1988,8 @@ impl EditorEguiApp {
                     }));
                 }
             } else if no_mods && i.key_pressed(Key::F7) {
-                self.prefs.show_layers_panel = !self.prefs.show_layers_panel;
+                self.prefs
+                    .set_panel_open("layers", !self.prefs.is_panel_open("layers"));
             } else if no_mods && i.key_pressed(Key::F11) {
                 intents.push(EditorUiIntent::ToggleFullscreen);
             }
@@ -3798,8 +3802,7 @@ impl eframe::App for EditorEguiApp {
                     paste_cursor_offset: meta.cursor_offset,
                     source_label: meta.source_label,
                 });
-                self.prefs.show_history_panel = true;
-                self.prefs.active_utility_tab = 0;
+                self.prefs.focus_panel("history");
             } else {
                 self.pending_paste_meta = Some(meta);
             }
@@ -3991,6 +3994,8 @@ impl eframe::App for EditorEguiApp {
                 &mut self.text_opts,
                 &mut self.align_opts,
                 &mut self.transform_session,
+                &mut self.dock_tab_menu,
+                &mut self.dock_add_menu,
                 f32::from(self.config.workspace.right_sidebar_width),
                 0.0,
                 0.0,
@@ -7018,6 +7023,8 @@ fn main() -> ExitCode {
                 open_flyout_group: None,
                 last_tool_per_group: std::collections::HashMap::new(),
                 flyout_anchor: None,
+                dock_tab_menu: None,
+                dock_add_menu: None,
                 new_doc_modal_open: false,
                 new_doc_title: String::new(),
                 new_doc_width: 1920,

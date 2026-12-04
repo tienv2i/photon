@@ -34,6 +34,12 @@ Tuân thủ đồng thời `AGENTS.md` gốc và `.agents/skills/image-editor-en
    - **Spring**: `sidebar_spring` cho Tool Options/History (cuối body), `sidebar_spring_reserving` cho Layers (reserve = separator + control row + bottom padding). Spring chỉ hấp thụ dư trong body, không tạo gap giữa panel, không thay inset/margin, không đẩy control row chạm divider dưới.
    - **Bất biến kiểm chứng**: `(upper.bottom() - lower.top()).abs() <= 0.5`, `divider_count == 1`, `content_inset >= 8`, `controls.bottom() <= panel.bottom() - 8`; screenshot Dark/Light `[auto]` ở `1920×988` và kích thước nhỏ nhất hợp lệ `1200×775` (min `960×620 pt`), DPI `1.25×`, trạng thái docked/collapsed/floating/kéo splitter. `1024×620` là `[manual]` (dưới min size, cần người dùng tự resize).
    - **Ngoại lệ liền khối có chủ đích**: tab strip trong header, `segmented_control`, toolbar group — không áp gap.
+5. **Object Select & Multi-object Align**:
+   - `Move (V)` chỉ thao tác layer/selection/mask; không hit-test vector item. `Object Select (A)` và `Path / Node Select (Shift+A)` nằm chung flyout `grp-select` (`Icon::ObjectSelect` / `Icon::DirectSelect`).
+   - Selection object là ephemeral, scope theo `DocumentId` + `LayerId`, clear khi đổi document/layer/tool. Multi-select: `Shift/Ctrl+Click` toggle, `Alt+Click` bớt, marquee bbox, group bbox 8 handle, `Ctrl+Shift+A` select all, `Esc` deselect, `Delete` batch delete, arrow nudge.
+   - Align/distribute object dùng lệnh `AlignVectorItems`, `DistributeVectorItems`, `DistributeVectorItemSpacing`, `TransformVectorItems`, `DeleteVectorItems` — mỗi lệnh 1 undo step, replay `0` divergence; UI dùng chung nút với Move nhưng đổi target theo tool active.
+   - Reference: `Auto` (union bbox ≥2, selection, else canvas), `Canvas`, `Selection`, `KeyObject` (item đầu/được chọn); distribute even ≥3, fixed gap ≥2.
+
 5. **Dynamic Tabbed Right Dock (`TabbedSidebarDockState`)**:
    - **4 panel độc lập**: `tool_options`, `properties`, `history`, `layers`; group mặc định `["tool_options", "properties", "history"]` + `["layers"]`.
    - **`+` add-tab**: chỉ hiện khi còn panel đang đóng (`closed_tabs` khác rỗng); áp dụng cho cả group dock và group floating. Không hiển thị `+` giả khi đủ 4 tab.

@@ -263,3 +263,14 @@ Kiểm chứng căn chỉnh **`AutoFit` Startup Window Sizing trên KDE Plasma W
 | Unit test L2/L3 | `cargo test -p comp-egui-kit -p editor-gui -p editor-core` | **PASS** — `comp-egui-kit 91`, `editor-gui 10` (gồm DnD slot/split semantics, `float_tab_detaches_only_the_requested_tab`), `editor-core 88` |
 | Kiểm chứng thị giác tự động | GUI sandbox `photon-image-editor` (`debug ui-tree`, `debug ui-action`, `debug screenshot`) + OCR (`tesseract`) + pixel-diff (PIL) | **PASS** — 6 ảnh `artifacts/visual_editor_01_default.png`, `02/06_properties_{text}.png`, `03_properties_raster.png`, `04_plus_visible.png`, `05_properties_adjustment.png`; OCR xác nhận tab `Properties`, giá trị `64 px`, `640 × 480`, `Brightness / Contrast`; pixel-diff/ASCII xác nhận glyph `+` xuất hiện ở header group khi đóng tab `History` và vắng mặt khi đủ 4 tab |
 | `[manual]` | WM thật | Chưa thử kéo-thả tab bằng chuột, hold/right-click/`Shift+U` trên rail, kéo handle `V` → `A` → `Esc` |
+
+---
+
+## 15. Editor Object Select & Multi-object Align (`0.1.9-dev`) — 2026-12-04
+
+| Kiểm chứng | Lệnh / phương thức | Kết quả |
+|---|---|---|
+| Workspace + build + regression | `just check` · `just build editor --with-headless` · `verify_phase9_editor.py` | **PASS** — `idle_gpu_uploads=0`, `pan_zoom_recomposite_delta=0`, `replay_divergences=0` |
+| Unit | core object ops + GUI selection helpers | **PASS** — align/fixed-gap/distribute/transform/batch-delete 1 undo mỗi lệnh; `vector_selection_toggle_all_and_clear`, `union_of_item_bounds_tracks_all_selected_items` |
+| Visual E2E | `python3 scripts/verify_editor_object_select.py` | **PASS** — scenario tạo 3 rect, GUI bật Object Select → Select All → Align Top → Deselect; `artifacts/visual_object_select_{01_all,02_aligned,03_deselected}.png`, pixel-diff xác nhận thay đổi, OCR thấy Tool Options |
+| `[manual]` | WM thật | Chưa kéo marquee/resize group bằng chuột thật |

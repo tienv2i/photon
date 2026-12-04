@@ -361,7 +361,7 @@ photon-image-editorctl load-selection-from-layer <ID> [--mode replace|add|subtra
 photon-image-editorctl load-selection-from-mask <ID> [--mode replace|add|subtract|intersect]
 photon-image-editorctl transfer-mask <FROM_ID> <TO_ID> [--copy]
 photon-image-editorctl set-clipped <ID> true|false
-photon-image-editorctl set-tool move|hand|zoom|select-rect|select-ellipse|select-lasso|select-poly-lasso|select-magnetic-lasso|select-magic-wand|crop|brush|eraser|gradient|eyedropper|pen|path-select|text|shape
+photon-image-editorctl set-tool move|object-select|hand|zoom|select-rect|select-ellipse|select-lasso|select-poly-lasso|select-magnetic-lasso|select-magic-wand|crop|brush|eraser|gradient|eyedropper|pen|path-select|text|shape
 photon-image-editorctl crop-canvas <X0> <Y0> <X1> <Y1>
 photon-image-editorctl resize-canvas <W> <H> [--anchor-x 0.5] [--anchor-y 0.5] [--background transparent|#RRGGBB]
 photon-image-editorctl resize-image <W> <H> [--resample nearest|bilinear|bicubic|gaussian|lanczos] [--pad-color #RRGGBBAA]
@@ -371,8 +371,11 @@ photon-image-editorctl add-adjustment-layer <KIND> [--name "Curves 1"]
 photon-image-editorctl auto tone|contrast|color
 photon-image-editorctl adjust <SPEC_JSON>
 photon-image-editorctl filter <SPEC_JSON>
-photon-image-editorctl align left|center-h|right|top|center-v|bottom [--reference canvas|selection|layers]
-photon-image-editorctl distribute horizontal|vertical [--reference canvas|selection|layers]
+photon-image-editorctl align <KIND> [--to auto|canvas|selection] --layer <ID...> [--layer <ID...>]
+photon-image-editorctl distribute <KIND> [--gap N] --layer <ID...>
+photon-image-editorctl add-vector-item --json <FILE> [--layer ID]
+photon-image-editorctl object-align <KIND> --layer ID --items ID... [--to auto|canvas|selection|key-object --key-item ID]
+photon-image-editorctl object-distribute <KIND> --layer ID --items ID... [--gap N]
 photon-image-editorctl undo
 photon-image-editorctl redo
 photon-image-editorctl jump-history <INDEX>
@@ -381,7 +384,7 @@ photon-image-editorctl toggle-rulers | toggle-guides | toggle-grid
 
 `--gesture-id` gộp nhiều lệnh liên tiếp (kéo opacity, kéo layer, kéo mask) thành **một** bước undo.
 
-> Toàn bộ 18 công cụ (`move`, `hand`, `zoom`, nhóm `select-*`, `crop`, `brush`, `eraser`, `gradient`, `eyedropper`, `pen`, `path-select`, `text`, `shape`) và các lệnh `add-text-layer`, `add-adjustment-layer`, `auto`, `adjust`, `filter`, `align`, `distribute` đều đã hoạt động đầy đủ.
+> Công cụ gồm `move`, `object-select`, `path-select`, `hand`, `zoom`, nhóm `select-*`, `crop`, `brush`, `eraser`, `gradient`, `eyedropper`, `pen`, `text`, `shape`; align/distribute có cả bản layer (`align`, `distribute`) và bản object (`object-align`, `object-distribute`).
 
 ### 4.4 Debug, journal, scenario
 

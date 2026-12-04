@@ -523,7 +523,7 @@ dependencies = [
 
 [[package]]
 name = "comp-dir-scan"
-version = "0.1.8-dev"
+version = "0.1.9-dev"
 dependencies = [
  "libc",
  "regex-automata",
@@ -532,7 +532,7 @@ dependencies = [
 
 [[package]]
 name = "comp-egui-kit"
-version = "0.1.8-dev"
+version = "0.1.9-dev"
 dependencies = [
  "arboard",
  "comp-dir-scan",
@@ -552,14 +552,14 @@ dependencies = [
 
 [[package]]
 name = "comp-egui-viewport"
-version = "0.1.8-dev"
+version = "0.1.9-dev"
 dependencies = [
  "egui",
 ]
 
 [[package]]
 name = "comp-image"
-version = "0.1.8-dev"
+version = "0.1.9-dev"
 dependencies = [
  "comp-open",
  "flate2",
@@ -577,7 +577,7 @@ dependencies = [
 
 [[package]]
 name = "comp-open"
-version = "0.1.8-dev"
+version = "0.1.9-dev"
 dependencies = [
  "comp-dir-scan",
  "serde",
@@ -840,7 +840,7 @@ dependencies = [
 
 [[package]]
 name = "editor-cli"
-version = "0.1.8-dev"
+version = "0.1.9-dev"
 dependencies = [
  "clap",
  "comp-open",
@@ -858,7 +858,7 @@ dependencies = [
 
 [[package]]
 name = "editor-core"
-version = "0.1.8-dev"
+version = "0.1.9-dev"
 dependencies = [
  "comp-image",
  "comp-open",
@@ -878,7 +878,7 @@ dependencies = [
 
 [[package]]
 name = "editor-gui"
-version = "0.1.8-dev"
+version = "0.1.9-dev"
 dependencies = [
  "clap",
  "comp-egui-kit",
@@ -903,7 +903,7 @@ dependencies = [
 
 [[package]]
 name = "editor-headless"
-version = "0.1.8-dev"
+version = "0.1.9-dev"
 dependencies = [
  "clap",
  "editor-core",
@@ -919,7 +919,7 @@ dependencies = [
 
 [[package]]
 name = "editor-host"
-version = "0.1.8-dev"
+version = "0.1.9-dev"
 dependencies = [
  "comp-open",
  "editor-core",
@@ -939,7 +939,7 @@ dependencies = [
 
 [[package]]
 name = "editor-protocol"
-version = "0.1.8-dev"
+version = "0.1.9-dev"
 dependencies = [
  "fw-protocol",
  "schemars",
@@ -1338,7 +1338,7 @@ dependencies = [
 
 [[package]]
 name = "fw-automation"
-version = "0.1.8-dev"
+version = "0.1.9-dev"
 dependencies = [
  "fw-ipc",
  "fw-observe",
@@ -1351,7 +1351,7 @@ dependencies = [
 
 [[package]]
 name = "fw-cli"
-version = "0.1.8-dev"
+version = "0.1.9-dev"
 dependencies = [
  "clap",
  "fw-ipc",
@@ -1364,7 +1364,7 @@ dependencies = [
 
 [[package]]
 name = "fw-ipc"
-version = "0.1.8-dev"
+version = "0.1.9-dev"
 dependencies = [
  "fw-observe",
  "fw-protocol",
@@ -1380,7 +1380,7 @@ dependencies = [
 
 [[package]]
 name = "fw-mcp"
-version = "0.1.8-dev"
+version = "0.1.9-dev"
 dependencies = [
  "clap",
  "fw-cli",
@@ -1397,7 +1397,7 @@ dependencies = [
 
 [[package]]
 name = "fw-observe"
-version = "0.1.8-dev"
+version = "0.1.9-dev"
 dependencies = [
  "fw-protocol",
  "fw-storage",
@@ -1412,7 +1412,7 @@ dependencies = [
 
 [[package]]
 name = "fw-protocol"
-version = "0.1.8-dev"
+version = "0.1.9-dev"
 dependencies = [
  "schemars",
  "serde",
@@ -1421,7 +1421,7 @@ dependencies = [
 
 [[package]]
 name = "fw-runtime"
-version = "0.1.8-dev"
+version = "0.1.9-dev"
 dependencies = [
  "fw-protocol",
  "serde",
@@ -1431,7 +1431,7 @@ dependencies = [
 
 [[package]]
 name = "fw-shell"
-version = "0.1.8-dev"
+version = "0.1.9-dev"
 dependencies = [
  "fw-protocol",
  "fw-storage",
@@ -1442,7 +1442,7 @@ dependencies = [
 
 [[package]]
 name = "fw-storage"
-version = "0.1.8-dev"
+version = "0.1.9-dev"
 dependencies = [
  "fw-protocol",
  "serde",
@@ -2113,7 +2113,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "manager-cli"
-version = "0.1.8-dev"
+version = "0.1.9-dev"
 dependencies = [
  "clap",
  "comp-open",
@@ -2131,7 +2131,7 @@ dependencies = [
 
 [[package]]
 name = "manager-core"
-version = "0.1.8-dev"
+version = "0.1.9-dev"
 dependencies = [
  "comp-dir-scan",
  "comp-image",
@@ -2146,7 +2146,7 @@ dependencies = [
 
 [[package]]
 name = "manager-gui"
-version = "0.1.8-dev"
+version = "0.1.9-dev"
 dependencies = [
  "clap",
  "comp-dir-scan",
@@ -2172,7 +2172,7 @@ dependencies = [
 
 [[package]]
 name = "manager-headless"
-version = "0.1.8-dev"
+version = "0.1.9-dev"
 dependencies = [
  "clap",
  "fw-observe",
@@ -2188,7 +2188,7 @@ dependencies = [
 
 [[package]]
 name = "manager-host"
-version = "0.1.8-dev"
+version = "0.1.9-dev"
 dependencies = [
  "comp-open",
  "fw-automation",
@@ -2208,7 +2208,7 @@ dependencies = [
 
 [[package]]
 name = "manager-protocol"
-version = "0.1.8-dev"
+version = "0.1.9-dev"
 dependencies = [
  "fw-protocol",
  "schemars",
@@ -4280,7 +4280,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "viewer-cli"
-version = "0.1.8-dev"
+version = "0.1.9-dev"
 dependencies = [
  "clap",
  "comp-open",
@@ -4298,7 +4298,7 @@ dependencies = [
 
 [[package]]
 name = "viewer-core"
-version = "0.1.8-dev"
+version = "0.1.9-dev"
 dependencies = [
  "comp-dir-scan",
  "comp-image",
@@ -4314,7 +4314,7 @@ dependencies = [
 
 [[package]]
 name = "viewer-gui"
-version = "0.1.8-dev"
+version = "0.1.9-dev"
 dependencies = [
  "clap",
  "comp-egui-kit",
@@ -4339,7 +4339,7 @@ dependencies = [
 
 [[package]]
 name = "viewer-headless"
-version = "0.1.8-dev"
+version = "0.1.9-dev"
 dependencies = [
  "clap",
  "comp-image",
@@ -4356,7 +4356,7 @@ dependencies = [
 
 [[package]]
 name = "viewer-host"
-version = "0.1.8-dev"
+version = "0.1.9-dev"
 dependencies = [
  "comp-image",
  "comp-open",
@@ -4377,7 +4377,7 @@ dependencies = [
 
 [[package]]
 name = "viewer-protocol"
-version = "0.1.8-dev"
+version = "0.1.9-dev"
 dependencies = [
  "fw-protocol",
  "schemars",

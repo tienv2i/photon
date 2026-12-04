@@ -258,3 +258,20 @@ Lưu trữ chi tiết các giai đoạn trước của dự án.
      - Canvas hiển thị cached Mask Solo / Rubylith (`0` idle GPU uploads) và Move Tool di chuyển riêng mask khi Unlinked + focus Mask.
 - **Kiểm chứng**: `[auto]` — `just check` **PASS 4/4** (**54 suites / 361 passed / 0 failed**), `just build editor --with-headless` + `python3 scripts/verify_phase9_editor.py` **PASS 3/3** (`sparse_16k_empty_bytes = 0`, `journal_divergences = 0`, `idle_gpu_uploads = 0`, `pan_zoom_recomposite_delta = 0`, `open_4k_ms = 33.5 ms`).
 
+## Phase 10.7 — Editor Crop / Brush / Eraser / Eyedropper, Image/Canvas Size & Planning (`0.1.7-dev`, working tree)
+
+- **Ngày**: 2026-12-03 · **Nhánh**: `main` (chưa commit, trên nền `2543976`)
+- **Mục tiêu**: Mở khoá nhóm công cụ `Crop`, `Brush`, `Eraser`, `Eyedropper`, đồng bộ `Image Size…` / `Canvas Size…` / `Canvas Background` theo chuẩn `SizeBinding` L2, và lập kế hoạch kiến trúc cho hệ thống **Transform**.
+- **Kết quả chính**:
+  1. **Protocol, Core & CLI (`editor-protocol`, `editor-core`, `editor-cli`)**:
+     - Thêm `EditorResample`, `BrushKind`, `BrushStrokeParams`, `ResizeImage`, mở rộng `ResizeCanvas` (`anchor_x`, `anchor_y`, `background`); kích hoạt `EditorTool::{Crop, Brush, Eraser, Eyedropper}` trong `is_implemented_phase9()`.
+     - Bổ sung [`brush.rs`](../crates/apps/image-editor/core/src/brush.rs): engine vẽ Brush/Eraser dùng LUT falloff 257 phần tử (`0` `sqrt`/`powf` trong inner loop), cắt 3 chiều (`dab_bbox ∩ canvas ∩ selection`), tích luỹ `stroke_alpha` chống đốm ở mọi mức Opacity/Flow, khớp từng bit giữa live GUI (`begin`/`append`/`commit_live_brush_stroke`) và `ApplyBrushStroke` headless (`Layer Pixels` / `Layer Mask` / `Quick Mask`), kèm `sample_document_color` cho Eyedropper.
+     - Bổ sung subcommand `crop-canvas`, `resize-canvas`, `resize-image`, `brush-stroke` vào `photon-image-editorctl`.
+  2. **L2 & GUI (`comp-egui-kit`, `editor-gui`)**:
+     - Nâng cấp `SizeBinding` (`can_toggle`, `set_blank`, `set_pixels_preserving_ratio`) và đồng bộ dialog `Image Size…` (`Ctrl+Alt+I`), `Canvas Size…` (`Ctrl+Alt+C`), `Crop` (`C`, handle + ratio presets), `Brush`/`Eraser` (`[`, `]`, `Shift+[/]`, `0..9`, `Alt+Right-Drag` HUD), `Eyedropper` (`I`), và `Image > Crop Tool / Image Size…` trong `top_bar.rs`.
+  3. **Tài liệu & Kế hoạch (`docs/`)**:
+     - Bổ sung [`docs/plans/editor-transform-plan.md`](plans/editor-transform-plan.md); đồng bộ `README.md`, `README.dev.md`, `docs/{CLI,STATE,HANDOFF,ARCHITECTURE,COMPONENTS,WALKTHROUGH}.md`.
+- **Kiểm chứng**: `[working tree — chưa chạy full check]` (chưa chạy lại `just check` / `verify_phase9_editor.py` sau các thay đổi code ở working tree; mốc đã kiểm chứng gần nhất vẫn là `2543976` ở Phase 10.6).
+
+---
+

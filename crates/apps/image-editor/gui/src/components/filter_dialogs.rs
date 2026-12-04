@@ -2055,8 +2055,20 @@ fn draw_interactive_curve_graph(
     if points.len() < 2 {
         *points = vec![CurvePoint { x: 0.0, y: 0.0 }, CurvePoint { x: 1.0, y: 1.0 }];
     }
-    let side = ui.available_width().min(256.0);
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(side, side), Sense::click_and_drag());
+    let w = ui.available_width().max(180.0);
+    let default_h = (w * 0.80).clamp(220.0, 520.0);
+    let avail_h = ui.available_height();
+    let h = if avail_h.is_finite() && avail_h >= 180.0 && avail_h <= 900.0 {
+        // Stretch to fill user-resized height while keeping initial auto-fit proportional to width.
+        if avail_h > default_h + 16.0 && avail_h < 720.0 {
+            avail_h
+        } else {
+            default_h
+        }
+    } else {
+        default_h
+    };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click_and_drag());
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 4.0, pal.bg_canvas);
 

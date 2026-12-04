@@ -784,7 +784,7 @@ impl SelectionMask {
 
     /// Selection from the layer's alpha channel (canvas coordinates, clipped to the canvas).
     pub fn from_layer_alpha(layer: &Layer, w: u32, h: u32) -> Option<Self> {
-        let surf = layer.raster_surface()?;
+        let surf = layer.render_surface()?;
         let (ox, oy) = (layer.meta.offset_x, layer.meta.offset_y);
         let canvas = canvas_rect(w, h);
         let mut dest: HashSet<TileCoord> = HashSet::new();

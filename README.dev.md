@@ -5,11 +5,11 @@ Người dùng cuối: xem [README.md](README.md).
 
 | | |
 |---|---|
-| Phiên bản | `0.1.7-dev` (`main` @ `2543976` + working tree) |
+| Phiên bản | `0.1.8-dev` (`main` @ `1d380d4` + working tree) |
 | Ngôn ngữ | Rust `edition = "2024"`, Toolchain `1.100.0` (MSRV `1.95`) |
 | UI | `egui 0.37` + `eframe 0.37` (Glow / OpenGL 3.3+) |
-| Workspace | 31 package: 8 L1 + 5 L2 + 18 L3, **một** `Cargo.toml`, `resolver = "2"` |
-| Baseline test (`HEAD`) | `cargo test --workspace` → **54 suites, 361 passed / 0 failed** (`2543976`) |
+| Workspace | 32 package: 9 L1 + 5 L2 + 18 L3, **một** `Cargo.toml`, `resolver = "2"` |
+| Baseline test | `just check` **4/4 PASS** + `verify_phase9_editor.py` **PASS** (`16k_sparse_50` = `17.84 MiB`, `0` idle GPU uploads) |
 | Cổng CI (`HEAD`) | `check_deps.py` ✅ · `fmt --check` ✅ · `clippy -D warnings` ✅ · `test` ✅ |
 
 ---
@@ -113,7 +113,7 @@ journal. Không có đường thực thi thứ hai để lệch hành vi.
 
 ```text
 photon/
-├── Cargo.toml                 workspace (31 package: 8 L1 + 5 L2 + 18 L3; default-members = 6 crate gui+cli)
+├── Cargo.toml                 workspace (32 package: 9 L1 + 5 L2 + 18 L3; default-members = 7 crate mcp+gui+cli)
 ├── justfile                   wrapper recipe (mỏng, gọi scripts/app.py)
 ├── AGENTS.md                  luật phát triển cho AI agent (đọc đầu mỗi phiên)
 ├── README.md                  tài liệu người dùng

@@ -4092,14 +4092,20 @@ mod selection_s1 {
             EditorTool::Brush,
             EditorTool::Eraser,
             EditorTool::Eyedropper,
+            EditorTool::Shape,
+            EditorTool::Pen,
+            EditorTool::PathSelect,
         ] {
             ok(&mut core, EditorCommand::SetActiveTool { tool: t });
             assert_eq!(core.state().active_tool, t);
         }
-        for t in [EditorTool::Gradient, EditorTool::Text, EditorTool::Shape] {
-            let r = run(&mut core, EditorCommand::SetActiveTool { tool: t });
-            assert!(!r.ok, "{t:?} must stay disabled post-Phase 9");
-        }
+        let r = run(
+            &mut core,
+            EditorCommand::SetActiveTool {
+                tool: EditorTool::Gradient,
+            },
+        );
+        assert!(!r.ok, "Gradient must stay disabled post-Phase 9");
         assert!(core.state().show_selection_edges);
         ok(&mut core, EditorCommand::ToggleSelectionEdges);
         assert!(!core.state().show_selection_edges);
@@ -6659,4 +6665,1233 @@ fn render_document_preview_rgba_respects_max_dim_and_revision() {
     assert_eq!((pw2, ph2, rev2), (800, 400, expected_rev));
     assert_eq!(rgba2.len(), 800 * 400 * 4);
     assert_eq!(&rgba2[0..4], &[12, 34, 56, 255]);
+}
+
+#[test]
+fn vector_layer_shapes_bezier_rasterize_resize_and_ora_roundtrip() {
+    use editor_protocol::{
+        IDENTITY_AFFINE_2D, LayerKind, VectorFillRule, VectorGeometry, VectorItem, VectorItemId,
+        VectorPathCommand, VectorStrokeStyle,
+    };
+
+    let mut core = EditorCore::new(EditorConfig::default());
+    assert!(
+        core.dispatch_inner(env(
+            "1",
+            EditorCommand::NewDocument {
+                title: Some("VectorDoc".into()),
+                width: 256,
+                height: 256,
+            },
+        ))
+        .ok
+    );
+    let doc_id = core.state().active_doc_id.unwrap();
+
+    // 1. Add Vector Layer + Polygon/Star + Cubic Bézier Path
+    assert!(
+        core.dispatch_inner(env(
+            "2",
+            EditorCommand::AddVectorLayer {
+                name: Some("Shapes".into()),
+            },
+        ))
+        .ok
+    );
+    let vec_layer_id = core
+        .state()
+        .active_document()
+        .unwrap()
+        .active_layer_id
+        .unwrap();
+    assert_eq!(
+        core.state()
+            .active_document()
+            .unwrap()
+            .layers
+            .iter()
+            .find(|l| l.id == vec_layer_id)
+            .unwrap()
+            .kind,
+        LayerKind::Vector
+    );
+
+    let star_item = VectorItem {
+        id: VectorItemId(0),
+        geometry: VectorGeometry::Polygon {
+            cx: 128.0,
+            cy: 128.0,
+            radius: 60.0,
+            sides: 5,
+            star: true,
+            inner_radius_ratio: 0.45,
+            rotation_deg: 0.0,
+        },
+        fill_rgba: Some([220, 40, 40, 255]),
+        fill_rule: VectorFillRule::NonZero,
+        stroke: Some(VectorStrokeStyle {
+            rgba: [20, 20, 20, 255],
+            width_px: 4.0,
+            ..Default::default()
+        }),
+        transform: IDENTITY_AFFINE_2D,
+    };
+    assert!(
+        core.dispatch_inner(env(
+            "3",
+            EditorCommand::AddVectorItem {
+                layer_id: Some(vec_layer_id),
+                item: star_item,
+                force_new_layer: false,
+            },
+        ))
+        .ok
+    );
+
+    let bezier_item = VectorItem {
+        id: VectorItemId(0),
+        geometry: VectorGeometry::Path {
+            commands: vec![
+                VectorPathCommand::MoveTo { x: 20.0, y: 20.0 },
+                VectorPathCommand::CubicTo {
+                    cx1: 80.0,
+                    cy1: 10.0,
+                    cx2: 100.0,
+                    cy2: 90.0,
+                    x: 40.0,
+                    y: 90.0,
+                },
+                VectorPathCommand::Close,
+            ],
+            closed: true,
+        },
+        fill_rgba: Some([30, 120, 240, 255]),
+        fill_rule: VectorFillRule::NonZero,
+        stroke: None,
+        transform: IDENTITY_AFFINE_2D,
+    };
+    assert!(
+        core.dispatch_inner(env(
+            "4",
+            EditorCommand::AddVectorItem {
+                layer_id: Some(vec_layer_id),
+                item: bezier_item,
+                force_new_layer: false,
+            },
+        ))
+        .ok
+    );
+
+    // Verify center of star is filled red
+    {
+        let store = core.doc_store().read().unwrap();
+        let doc = store.get(doc_id).unwrap();
+        let layer = doc
+            .layers
+            .iter()
+            .find(|l| l.meta.id == vec_layer_id)
+            .unwrap();
+        assert_eq!(layer.vector_data().unwrap().items.len(), 2);
+        let center_px = layer.render_surface().unwrap().get_pixel(128, 128);
+        assert_eq!(center_px, [220, 40, 40, 255]);
+    }
+
+    // 2. Gesture coalescing on UpdateVectorItem
+    let hist_before_update = core.state().active_document().unwrap().history.len();
+    let item1 = {
+        let store = core.doc_store().read().unwrap();
+        let doc = store.get(doc_id).unwrap();
+        doc.layers
+            .iter()
+            .find(|l| l.meta.id == vec_layer_id)
+            .unwrap()
+            .vector_data()
+            .unwrap()
+            .items[0]
+            .clone()
+    };
+    for step in 1..=3 {
+        let mut moved = item1.clone();
+        moved.transform[4] = f64::from(step * 4);
+        assert!(
+            core.dispatch_inner(env(
+                &format!("upd-{step}"),
+                EditorCommand::UpdateVectorItem {
+                    layer_id: vec_layer_id,
+                    item: moved,
+                    gesture_id: Some("drag-star".into()),
+                },
+            ))
+            .ok
+        );
+    }
+    assert_eq!(
+        core.state().active_document().unwrap().history.len(),
+        hist_before_update + 1
+    );
+
+    // 3. ORA save & reload preserves Vector layer + items
+    let tmp_ora = std::env::temp_dir().join("photon_vector_roundtrip_test.ora");
+    assert!(
+        core.dispatch_inner(env(
+            "save",
+            EditorCommand::SaveDocument {
+                path: Some(tmp_ora.to_string_lossy().into_owned()),
+            },
+        ))
+        .ok
+    );
+    assert!(
+        core.dispatch_inner(env(
+            "open",
+            EditorCommand::OpenFile {
+                path: tmp_ora.to_string_lossy().into_owned(),
+            },
+        ))
+        .ok
+    );
+    let reopened_id = core.state().active_doc_id.unwrap();
+    {
+        let store = core.doc_store().read().unwrap();
+        let doc = store.get(reopened_id).unwrap();
+        let vlayer = doc
+            .layers
+            .iter()
+            .find(|l| l.content.kind() == LayerKind::Vector)
+            .expect("reopened vector layer");
+        assert_eq!(vlayer.vector_data().unwrap().items.len(), 2);
+        assert_eq!(
+            vlayer.render_surface().unwrap().get_pixel(140, 128),
+            [220, 40, 40, 255]
+        );
+    }
+    let _ = std::fs::remove_file(&tmp_ora);
+
+    // 4. ResizeImage 2x preserves Vector kind and scales crisp geometry
+    assert!(
+        core.dispatch_inner(env(
+            "resize2x",
+            EditorCommand::ResizeImage {
+                width: 512,
+                height: 512,
+                resample: editor_protocol::EditorResample::Bicubic,
+                pad_rgba: None,
+            },
+        ))
+        .ok
+    );
+    let resized_vlayer_id = {
+        let store = core.doc_store().read().unwrap();
+        let doc = store.get(reopened_id).unwrap();
+        let vlayer = doc
+            .layers
+            .iter()
+            .find(|l| l.content.kind() == LayerKind::Vector)
+            .expect("still vector after resize");
+        assert_eq!(
+            vlayer.render_surface().unwrap().get_pixel(280, 256),
+            [220, 40, 40, 255]
+        );
+        vlayer.meta.id
+    };
+
+    // 5. RasterizeLayer converts Vector -> Raster and Undo restores Vector
+    assert!(
+        core.dispatch_inner(env(
+            "rast",
+            EditorCommand::RasterizeLayer {
+                layer_id: resized_vlayer_id,
+            },
+        ))
+        .ok
+    );
+    assert_eq!(
+        core.state()
+            .active_document()
+            .unwrap()
+            .layers
+            .iter()
+            .find(|l| l.id == resized_vlayer_id)
+            .unwrap()
+            .kind,
+        LayerKind::Raster
+    );
+    assert!(
+        core.dispatch_inner(env("undo-rast", EditorCommand::Undo))
+            .ok
+    );
+    assert_eq!(
+        core.state()
+            .active_document()
+            .unwrap()
+            .layers
+            .iter()
+            .find(|l| l.id == resized_vlayer_id)
+            .unwrap()
+            .kind,
+        LayerKind::Vector
+    );
+}
+
+#[test]
+fn pen_path_to_selection_and_stroke_path_with_brush() {
+    use editor_protocol::{BrushKind, BrushStrokeParams, SelectionMode, VectorPathCommand};
+
+    let mut core = EditorCore::new(EditorConfig::default());
+    assert!(
+        core.dispatch_inner(env(
+            "1",
+            EditorCommand::NewDocument {
+                title: Some("PenDoc".into()),
+                width: 128,
+                height: 128,
+            },
+        ))
+        .ok
+    );
+    let doc_id = core.state().active_doc_id.unwrap();
+    let cmds = vec![
+        VectorPathCommand::MoveTo { x: 20.0, y: 20.0 },
+        VectorPathCommand::LineTo { x: 100.0, y: 20.0 },
+        VectorPathCommand::CubicTo {
+            cx1: 110.0,
+            cy1: 60.0,
+            cx2: 110.0,
+            cy2: 90.0,
+            x: 60.0,
+            y: 100.0,
+        },
+        VectorPathCommand::Close,
+    ];
+
+    assert!(
+        core.dispatch_inner(env(
+            "2",
+            EditorCommand::ConvertPathToSelection {
+                commands: cmds.clone(),
+                closed: true,
+                mode: SelectionMode::Replace,
+                feather_px: 0.0,
+                anti_alias: true,
+            },
+        ))
+        .ok
+    );
+    let sel_summary = core
+        .state()
+        .active_document()
+        .unwrap()
+        .selection
+        .expect("selection created from Bézier path");
+    assert!(sel_summary.bounds_px[2] > 90 && sel_summary.bounds_px[3] > 90);
+
+    assert!(core.dispatch_inner(env("3", EditorCommand::Deselect)).ok);
+    assert!(
+        core.dispatch_inner(env(
+            "4",
+            EditorCommand::StrokePathWithBrush {
+                commands: cmds,
+                closed: true,
+                params: BrushStrokeParams {
+                    kind: BrushKind::Brush,
+                    size_px: 8.0,
+                    hardness: 1.0,
+                    opacity: 1.0,
+                    flow: 1.0,
+                    spacing: 0.15,
+                    rgba: [10, 220, 30, 255],
+                },
+            },
+        ))
+        .ok
+    );
+    let store = core.doc_store().read().unwrap();
+    let doc = store.get(doc_id).unwrap();
+    let px = doc.layers[0].raster_surface().unwrap().get_pixel(60, 20);
+    assert_eq!(px, [10, 220, 30, 255]);
+}
+
+#[test]
+fn rigid_affine_homography_and_document_rotation_transforms() {
+    use editor_protocol::{
+        EditorResample, GuideOrientation, QuickTransformKind, SelectionMode, TransformSpec,
+        TransformTargetKind,
+    };
+
+    let mut core = EditorCore::new(EditorConfig::default());
+    assert!(
+        core.dispatch_inner(env(
+            "1",
+            EditorCommand::NewDocument {
+                title: Some("TransformDoc".into()),
+                width: 120,
+                height: 80,
+            },
+        ))
+        .ok
+    );
+    let doc_id = core.state().active_doc_id.unwrap();
+    // Paint an asymmetric 20x10 pattern at (10, 10)
+    {
+        let mut store = core.doc_store().write().unwrap();
+        let doc = store.get_mut(doc_id).unwrap();
+        let surf = doc.layers[0].raster_surface_mut().unwrap();
+        surf.fill_rect(10, 10, 20, 10, [100, 150, 200, 255]);
+        surf.set_pixel(10, 10, [255, 0, 0, 255]);
+        surf.set_pixel(29, 19, [0, 255, 0, 255]);
+    }
+    let snapshot_before: Vec<[u8; 4]> = {
+        let store = core.doc_store().read().unwrap();
+        let doc = store.get(doc_id).unwrap();
+        let surf = doc.layers[0].raster_surface().unwrap();
+        let ox = doc.layers[0].meta.offset_x;
+        let oy = doc.layers[0].meta.offset_y;
+        (10..20)
+            .flat_map(|y| {
+                (10..30).map(move |x| surf.get_pixel(i64::from(x - ox), i64::from(y - oy)))
+            })
+            .collect()
+    };
+
+    // 1. Rotate90Cw × 4 returns exact original pixels (lossless!)
+    for i in 0..4 {
+        assert!(
+            core.dispatch_inner(env(
+                &format!("rot90-{i}"),
+                EditorCommand::QuickTransformLayer {
+                    kind: QuickTransformKind::Rotate90Cw,
+                    target: TransformTargetKind::ActiveLayerOrSelection,
+                },
+            ))
+            .ok
+        );
+    }
+    let snapshot_after_rot4: Vec<[u8; 4]> = {
+        let store = core.doc_store().read().unwrap();
+        let doc = store.get(doc_id).unwrap();
+        let surf = doc.layers[0].raster_surface().unwrap();
+        let ox = doc.layers[0].meta.offset_x;
+        let oy = doc.layers[0].meta.offset_y;
+        (10..20)
+            .flat_map(|y| {
+                (10..30).map(move |x| surf.get_pixel(i64::from(x - ox), i64::from(y - oy)))
+            })
+            .collect()
+    };
+    assert_eq!(snapshot_before, snapshot_after_rot4);
+
+    // 2. FlipHorizontal × 2 returns exact original pixels
+    for i in 0..2 {
+        assert!(
+            core.dispatch_inner(env(
+                &format!("fliph-{i}"),
+                EditorCommand::QuickTransformLayer {
+                    kind: QuickTransformKind::FlipHorizontal,
+                    target: TransformTargetKind::ActiveLayerOrSelection,
+                },
+            ))
+            .ok
+        );
+    }
+    let snapshot_after_flip2: Vec<[u8; 4]> = {
+        let store = core.doc_store().read().unwrap();
+        let doc = store.get(doc_id).unwrap();
+        let surf = doc.layers[0].raster_surface().unwrap();
+        let ox = doc.layers[0].meta.offset_x;
+        let oy = doc.layers[0].meta.offset_y;
+        (10..20)
+            .flat_map(|y| {
+                (10..30).map(move |x| surf.get_pixel(i64::from(x - ox), i64::from(y - oy)))
+            })
+            .collect()
+    };
+    assert_eq!(snapshot_before, snapshot_after_flip2);
+
+    // 3. Affine translate + scale (2x)
+    assert!(
+        core.dispatch_inner(env(
+            "affine",
+            EditorCommand::CommitTransform {
+                spec: TransformSpec::Affine {
+                    matrix: [2.0, 0.0, 0.0, 2.0, 0.0, 0.0],
+                },
+                resample: EditorResample::Bilinear,
+                target: TransformTargetKind::ActiveLayerOrSelection,
+            },
+        ))
+        .ok
+    );
+    {
+        let store = core.doc_store().read().unwrap();
+        let doc = store.get(doc_id).unwrap();
+        let b = doc.layers[0].canvas_bounds_px().unwrap();
+        assert!(b[2] - b[0] >= 38 && b[3] - b[1] >= 18);
+    }
+
+    // 4. Projective Homography (convex quad succeeds, concave quad rejected)
+    let bad_resp = core.dispatch_inner(env(
+        "bad-homog",
+        EditorCommand::CommitTransform {
+            spec: TransformSpec::Homography {
+                src_rect: [20.0, 20.0, 60.0, 40.0],
+                dst_quad: [[20.0, 20.0], [60.0, 40.0], [60.0, 20.0], [20.0, 40.0]],
+            },
+            resample: EditorResample::Bilinear,
+            target: TransformTargetKind::ActiveLayerOrSelection,
+        },
+    ));
+    assert!(!bad_resp.ok);
+
+    assert!(
+        core.dispatch_inner(env(
+            "good-homog",
+            EditorCommand::CommitTransform {
+                spec: TransformSpec::Homography {
+                    src_rect: [20.0, 20.0, 60.0, 40.0],
+                    dst_quad: [[22.0, 20.0], [58.0, 20.0], [64.0, 44.0], [16.0, 44.0]],
+                },
+                resample: EditorResample::Bicubic,
+                target: TransformTargetKind::ActiveLayerOrSelection,
+            },
+        ))
+        .ok
+    );
+
+    // 5. RotateImageDocument swaps canvas 120x80 -> 80x120 and rotates guides & selection atomically
+    assert!(
+        core.dispatch_inner(env(
+            "add-guide",
+            EditorCommand::AddGuide {
+                orientation: GuideOrientation::Vertical,
+                position_px: 30.0,
+            },
+        ))
+        .ok
+    );
+    assert!(
+        core.dispatch_inner(env(
+            "sel",
+            EditorCommand::SelectRect {
+                rect: [10, 10, 50, 30],
+                mode: SelectionMode::Replace,
+                feather_px: 0.0,
+            },
+        ))
+        .ok
+    );
+    assert!(
+        core.dispatch_inner(env(
+            "rot-doc",
+            EditorCommand::RotateImageDocument {
+                kind: QuickTransformKind::Rotate90Cw,
+            },
+        ))
+        .ok
+    );
+    let doc_sum = core.state().active_document().unwrap();
+    assert_eq!((doc_sum.width, doc_sum.height), (80, 120));
+    assert_eq!(doc_sum.guides[0].orientation, GuideOrientation::Horizontal);
+    assert!(doc_sum.selection.is_some());
+
+    // Undo restores 120x80 and vertical guide
+    assert!(core.dispatch_inner(env("undo-doc", EditorCommand::Undo)).ok);
+    let doc_sum_undo = core.state().active_document().unwrap();
+    assert_eq!((doc_sum_undo.width, doc_sum_undo.height), (120, 80));
+    assert_eq!(
+        doc_sum_undo.guides[0].orientation,
+        GuideOrientation::Vertical
+    );
+}
+
+#[test]
+fn text_layer_create_update_rasterize_resize_and_ora_roundtrip() {
+    let mut core = EditorCore::new(EditorConfig::default());
+    assert!(
+        core.dispatch_inner(env(
+            "new",
+            EditorCommand::NewDocument {
+                title: Some("TextDoc".to_owned()),
+                width: 240,
+                height: 120,
+            },
+        ))
+        .ok
+    );
+    let spec = editor_protocol::TextLayerSpec {
+        text: "Photon".to_owned(),
+        x: 20.0,
+        y: 20.0,
+        font_size: 40.0,
+        color: [255, 128, 0, 255],
+        align: editor_protocol::TextAlign::Left,
+        bold: true,
+        italic: false,
+        line_height: 1.2,
+        letter_spacing: 0.0,
+        max_width: None,
+    };
+    assert!(
+        core.dispatch_inner(env(
+            "add-text",
+            EditorCommand::AddTextLayer {
+                name: Some("Headline".to_owned()),
+                spec: spec.clone(),
+            },
+        ))
+        .ok
+    );
+    let doc_id = core.state().active_doc_id.unwrap();
+    let layer_id = core
+        .state()
+        .active_document()
+        .unwrap()
+        .active_layer_id
+        .unwrap();
+    let layer_sum = core
+        .state()
+        .active_document()
+        .unwrap()
+        .layers
+        .iter()
+        .find(|l| l.id == layer_id)
+        .unwrap()
+        .clone();
+    assert_eq!(layer_sum.kind, editor_protocol::LayerKind::Text);
+    assert_eq!(layer_sum.text_preview.as_deref(), Some("Photon"));
+    assert!(
+        layer_sum.bounds_px.is_some(),
+        "text layer must rasterize visible pixels"
+    );
+
+    // Update text with gesture coalescing
+    let mut spec2 = spec.clone();
+    spec2.text = "Hello!".to_owned();
+    assert!(
+        core.dispatch_inner(env(
+            "upd-text",
+            EditorCommand::UpdateTextLayer {
+                layer_id,
+                spec: spec2,
+                gesture_id: Some("g1".to_owned()),
+            },
+        ))
+        .ok
+    );
+
+    // Save & reload ORA preserves LayerKind::Text
+    let dir = std::env::temp_dir().join("photon_test_text_ora");
+    let _ = std::fs::create_dir_all(&dir);
+    let ora_path = dir.join("text_roundtrip.ora");
+    assert!(
+        core.dispatch_inner(env(
+            "save-ora",
+            EditorCommand::SaveDocument {
+                path: Some(ora_path.to_string_lossy().into_owned()),
+            },
+        ))
+        .ok
+    );
+    assert!(
+        core.dispatch_inner(env(
+            "open-ora",
+            EditorCommand::OpenFile {
+                path: ora_path.to_string_lossy().into_owned(),
+            },
+        ))
+        .ok
+    );
+    let reopened = core.state().active_document().unwrap();
+    let reopened_text = reopened
+        .layers
+        .iter()
+        .find(|l| l.kind == editor_protocol::LayerKind::Text)
+        .expect("reopened ORA must preserve Text layer");
+    assert_eq!(reopened_text.text_preview.as_deref(), Some("Hello!"));
+
+    // Rasterize Text Layer -> Raster in 1 Undo step
+    assert!(
+        core.dispatch_inner(env("sel-orig", EditorCommand::SelectDocument { doc_id },))
+            .ok
+    );
+    assert!(
+        core.dispatch_inner(env(
+            "rasterize-text",
+            EditorCommand::RasterizeLayer { layer_id },
+        ))
+        .ok
+    );
+    let after_rast = core
+        .state()
+        .active_document()
+        .unwrap()
+        .layers
+        .iter()
+        .find(|l| l.id == layer_id)
+        .unwrap();
+    assert_eq!(after_rast.kind, editor_protocol::LayerKind::Raster);
+    assert!(
+        core.dispatch_inner(env("undo-rast", EditorCommand::Undo))
+            .ok
+    );
+    let after_undo = core
+        .state()
+        .active_document()
+        .unwrap()
+        .layers
+        .iter()
+        .find(|l| l.id == layer_id)
+        .unwrap();
+    assert_eq!(after_undo.kind, editor_protocol::LayerKind::Text);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn adjustment_layer_zero_ram_mask_clipping_and_ora_roundtrip() {
+    let mut core = EditorCore::new(EditorConfig::default());
+    assert!(
+        core.dispatch_inner(env(
+            "new",
+            EditorCommand::NewDocument {
+                title: Some("AdjDoc".to_owned()),
+                width: 64,
+                height: 64,
+            },
+        ))
+        .ok
+    );
+    // Fill base paint layer with solid (40, 80, 120, 255)
+    assert!(core.dispatch_inner(env("sa", EditorCommand::SelectAll)).ok);
+    assert!(
+        core.dispatch_inner(env(
+            "fill",
+            EditorCommand::FillSelection {
+                rgba: [40, 80, 120, 255],
+            },
+        ))
+        .ok
+    );
+    assert!(
+        core.dispatch_inner(env("desel", EditorCommand::Deselect))
+            .ok
+    );
+
+    // Add non-destructive Invert Adjustment Layer -> 0 pixel tiles allocated
+    assert!(
+        core.dispatch_inner(env(
+            "add-adj",
+            EditorCommand::AddAdjustmentLayer {
+                name: Some("Invert Adj".to_owned()),
+                spec: editor_protocol::AdjustmentSpec::Invert,
+            },
+        ))
+        .ok
+    );
+    let adj_id = core
+        .state()
+        .active_document()
+        .unwrap()
+        .active_layer_id
+        .unwrap();
+    let adj_sum = core
+        .state()
+        .active_document()
+        .unwrap()
+        .layers
+        .iter()
+        .find(|l| l.id == adj_id)
+        .unwrap();
+    assert_eq!(adj_sum.kind, editor_protocol::LayerKind::Adjustment);
+    assert_eq!(
+        adj_sum.pixel_tile_count, 0,
+        "Adjustment layer must allocate 0 pixel tiles"
+    );
+    assert!(
+        adj_sum.has_mask,
+        "Adjustment layer defaults to RevealAll mask"
+    );
+
+    // Composite must show inverted color (215, 175, 135, 255)
+    let doc_id = core.state().active_doc_id.unwrap();
+    let rgba = {
+        let store = core.doc_store();
+        let guard = store.read().unwrap();
+        let doc = guard.get(doc_id).unwrap();
+        let mut out = vec![0u8; 64 * 64 * 4];
+        composite_rect_layers(&doc.layers, None, 0, 0, 64, 64, &mut out);
+        out
+    };
+    assert_eq!(&rgba[0..4], &[215, 175, 135, 255]);
+
+    // Save & reload ORA preserves Adjustment Layer
+    let dir = std::env::temp_dir().join("photon_test_adj_ora");
+    let _ = std::fs::create_dir_all(&dir);
+    let ora_path = dir.join("adj_roundtrip.ora");
+    assert!(
+        core.dispatch_inner(env(
+            "save-ora",
+            EditorCommand::SaveDocument {
+                path: Some(ora_path.to_string_lossy().into_owned()),
+            },
+        ))
+        .ok
+    );
+    assert!(
+        core.dispatch_inner(env(
+            "open-ora",
+            EditorCommand::OpenFile {
+                path: ora_path.to_string_lossy().into_owned(),
+            },
+        ))
+        .ok
+    );
+    let reopened = core.state().active_document().unwrap();
+    assert!(
+        reopened
+            .layers
+            .iter()
+            .any(|l| l.kind == editor_protocol::LayerKind::Adjustment),
+        "reopened ORA must preserve Adjustment layer"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn auto_adjustments_curves_hsv_and_filters_with_selection_and_mask() {
+    let mut core = EditorCore::new(EditorConfig::default());
+    assert!(
+        core.dispatch_inner(env(
+            "new",
+            EditorCommand::NewDocument {
+                title: Some("FilterDoc".to_owned()),
+                width: 300,
+                height: 64,
+            },
+        ))
+        .ok
+    );
+    // Paint left half (0..150) dark gray (60,60,60) and right half (150..300) mid gray (180,180,180)
+    // crossing the 256px tile seam!
+    assert!(
+        core.dispatch_inner(env(
+            "s1",
+            EditorCommand::SelectRect {
+                rect: [0, 0, 150, 64],
+                mode: editor_protocol::SelectionMode::Replace,
+                feather_px: 0.0,
+            },
+        ))
+        .ok
+    );
+    assert!(
+        core.dispatch_inner(env(
+            "f1",
+            EditorCommand::FillSelection {
+                rgba: [60, 60, 60, 255],
+            },
+        ))
+        .ok
+    );
+    assert!(
+        core.dispatch_inner(env(
+            "s2",
+            EditorCommand::SelectRect {
+                rect: [150, 0, 300, 64],
+                mode: editor_protocol::SelectionMode::Replace,
+                feather_px: 0.0,
+            },
+        ))
+        .ok
+    );
+    assert!(
+        core.dispatch_inner(env(
+            "f2",
+            EditorCommand::FillSelection {
+                rgba: [180, 180, 180, 255],
+            },
+        ))
+        .ok
+    );
+    assert!(
+        core.dispatch_inner(env("desel", EditorCommand::Deselect))
+            .ok
+    );
+
+    // AutoContrast stretches [60, 180] -> [0, 255]
+    assert!(
+        core.dispatch_inner(env(
+            "auto-c",
+            EditorCommand::ApplyAutoAdjustment {
+                kind: editor_protocol::AutoAdjustmentKind::AutoContrast,
+            },
+        ))
+        .ok
+    );
+    let doc_id = core.state().active_doc_id.unwrap();
+    let sample_px = |core: &EditorCore, x: i64, y: i64| -> [u8; 4] {
+        let store = core.doc_store();
+        let guard = store.read().unwrap();
+        let doc = guard.get(doc_id).unwrap();
+        doc.layers[0].raster_surface().unwrap().get_pixel(x, y)
+    };
+    assert_eq!(sample_px(&core, 10, 10)[0], 0);
+    assert_eq!(sample_px(&core, 260, 10)[0], 255);
+
+    // Restrict selection to [10..40, 10..40] and apply Invert -> outside selection MUST stay untouched!
+    assert!(
+        core.dispatch_inner(env(
+            "sel-sub",
+            EditorCommand::SelectRect {
+                rect: [10, 10, 40, 40],
+                mode: editor_protocol::SelectionMode::Replace,
+                feather_px: 0.0,
+            },
+        ))
+        .ok
+    );
+    assert!(
+        core.dispatch_inner(env(
+            "inv-sel",
+            EditorCommand::ApplyColorAdjustment {
+                spec: editor_protocol::AdjustmentSpec::Invert,
+            },
+        ))
+        .ok
+    );
+    assert_eq!(sample_px(&core, 20, 20)[0], 255);
+    assert_eq!(sample_px(&core, 5, 5)[0], 0);
+
+    // Deselect and apply GaussianBlur across the x=256 tile boundary -> zero seam (both sides uniform 255)
+    assert!(
+        core.dispatch_inner(env("desel2", EditorCommand::Deselect))
+            .ok
+    );
+    assert!(
+        core.dispatch_inner(env(
+            "blur",
+            EditorCommand::ApplyFilter {
+                spec: editor_protocol::FilterSpec::GaussianBlur { radius: 3.0 },
+            },
+        ))
+        .ok
+    );
+    assert_eq!(sample_px(&core, 255, 32)[0], 255);
+    assert_eq!(sample_px(&core, 256, 32)[0], 255);
+
+    // Curves LUT monotonic check (no overshoot)
+    let curve_lut = crate::filters::build_curve_lut(&[
+        editor_protocol::CurvePoint { x: 0.0, y: 0.0 },
+        editor_protocol::CurvePoint { x: 0.25, y: 0.15 },
+        editor_protocol::CurvePoint { x: 0.75, y: 0.85 },
+        editor_protocol::CurvePoint { x: 1.0, y: 1.0 },
+    ]);
+    assert!(curve_lut.windows(2).all(|w| w[1] >= w[0]));
+}
+
+#[test]
+fn align_distribute_spacing_and_set_layer_position_with_selection_and_undo() {
+    let mut core = EditorCore::new(EditorConfig::default());
+    assert!(
+        core.dispatch_inner(env(
+            "new",
+            EditorCommand::NewDocument {
+                title: Some("AlignDoc".to_owned()),
+                width: 200,
+                height: 100,
+            },
+        ))
+        .ok
+    );
+    // Create 3 raster layers with 20x20 boxes at x=0, x=30, x=140
+    let mut ids = Vec::new();
+    for (idx, x0) in [(0, 0), (1, 30), (2, 140)] {
+        if idx > 0 {
+            assert!(
+                core.dispatch_inner(env(
+                    &format!("add-{idx}"),
+                    EditorCommand::AddEmptyLayer {
+                        name: Some(format!("Box {idx}")),
+                    },
+                ))
+                .ok
+            );
+        }
+        let lid = core
+            .state()
+            .active_document()
+            .unwrap()
+            .active_layer_id
+            .unwrap();
+        ids.push(lid);
+        assert!(
+            core.dispatch_inner(env(
+                &format!("sel-{idx}"),
+                EditorCommand::SelectRect {
+                    rect: [x0, 10, x0 + 20, 30],
+                    mode: editor_protocol::SelectionMode::Replace,
+                    feather_px: 0.0,
+                },
+            ))
+            .ok
+        );
+        assert!(
+            core.dispatch_inner(env(
+                &format!("fill-{idx}"),
+                EditorCommand::FillSelection {
+                    rgba: [255, 0, 0, 255],
+                },
+            ))
+            .ok
+        );
+    }
+    assert!(
+        core.dispatch_inner(env("desel", EditorCommand::Deselect))
+            .ok
+    );
+
+    // Align single layer (ids[0]) to Canvas CenterX/CenterY (Auto reference)
+    assert!(
+        core.dispatch_inner(env(
+            "align-cx",
+            EditorCommand::AlignLayers {
+                layer_ids: vec![ids[0]],
+                kind: editor_protocol::AlignKind::CenterX,
+                reference: editor_protocol::AlignReference::Auto,
+            },
+        ))
+        .ok
+    );
+    let b0 = core
+        .state()
+        .active_document()
+        .unwrap()
+        .layers
+        .iter()
+        .find(|l| l.id == ids[0])
+        .unwrap()
+        .bounds_px
+        .unwrap();
+    assert_eq!(b0[0], 90);
+    assert_eq!(b0[2], 110);
+    assert!(core.dispatch_inner(env("undo-cx", EditorCommand::Undo)).ok);
+
+    // Distribute spacing horizontally across all 3 layers (x0=0..20, x2=140..160 -> middle box should land at x=70..90)
+    assert!(
+        core.dispatch_inner(env(
+            "dist-h",
+            EditorCommand::DistributeLayerSpacing {
+                layer_ids: ids.clone(),
+                axis: editor_protocol::AlignAxis::Horizontal,
+                gap_px: None,
+                key_layer_id: None,
+            },
+        ))
+        .ok
+    );
+    let b1 = core
+        .state()
+        .active_document()
+        .unwrap()
+        .layers
+        .iter()
+        .find(|l| l.id == ids[1])
+        .unwrap()
+        .bounds_px
+        .unwrap();
+    assert_eq!(b1[0], 70);
+    assert_eq!(b1[2], 90);
+
+    // Single atomic Undo restores middle box back to x=30..50
+    assert!(
+        core.dispatch_inner(env("undo-dist", EditorCommand::Undo))
+            .ok
+    );
+    let b1_undo = core
+        .state()
+        .active_document()
+        .unwrap()
+        .layers
+        .iter()
+        .find(|l| l.id == ids[1])
+        .unwrap()
+        .bounds_px
+        .unwrap();
+    assert_eq!(b1_undo[0], 30);
+
+    // Align to Selection bounds
+    assert!(
+        core.dispatch_inner(env(
+            "sel-align",
+            EditorCommand::SelectRect {
+                rect: [50, 40, 150, 80],
+                mode: editor_protocol::SelectionMode::Replace,
+                feather_px: 0.0,
+            },
+        ))
+        .ok
+    );
+    assert!(
+        core.dispatch_inner(env(
+            "align-right-sel",
+            EditorCommand::AlignLayers {
+                layer_ids: vec![ids[0]],
+                kind: editor_protocol::AlignKind::Right,
+                reference: editor_protocol::AlignReference::Selection,
+            },
+        ))
+        .ok
+    );
+    let b0_sel = core
+        .state()
+        .active_document()
+        .unwrap()
+        .layers
+        .iter()
+        .find(|l| l.id == ids[0])
+        .unwrap()
+        .bounds_px
+        .unwrap();
+    assert_eq!(b0_sel[2], 150);
+}
+
+#[test]
+fn shape_auto_naming_and_force_new_layer_mode() {
+    use editor_protocol::{
+        IDENTITY_AFFINE_2D, VectorFillRule, VectorGeometry, VectorItem, VectorItemId,
+    };
+    let mut core = EditorCore::new(EditorConfig::default());
+    assert!(
+        core.dispatch_inner(env(
+            "new",
+            EditorCommand::NewDocument {
+                title: Some("ShapeNames".to_owned()),
+                width: 256,
+                height: 256,
+            },
+        ))
+        .ok
+    );
+    let rect_item = VectorItem {
+        id: VectorItemId(0),
+        geometry: VectorGeometry::Rect {
+            x: 10.0,
+            y: 10.0,
+            width: 60.0,
+            height: 40.0,
+            corner_radius: 4.0,
+        },
+        fill_rgba: Some([255, 0, 0, 255]),
+        fill_rule: VectorFillRule::NonZero,
+        stroke: None,
+        transform: IDENTITY_AFFINE_2D,
+    };
+    // Drawing on Paint layer auto-creates "Rectangle 1"
+    assert!(
+        core.dispatch_inner(env(
+            "r1",
+            EditorCommand::AddVectorItem {
+                layer_id: None,
+                item: rect_item.clone(),
+                force_new_layer: false,
+            },
+        ))
+        .ok
+    );
+    let doc = core.state().active_document().unwrap();
+    let active = doc
+        .layers
+        .iter()
+        .find(|l| Some(l.id) == doc.active_layer_id)
+        .unwrap();
+    assert_eq!(active.name, "Rectangle 1");
+    assert_eq!(active.vector_item_count, 1);
+
+    // Drawing on Vector layer with force_new_layer=false appends to "Rectangle 1"
+    let ellipse_item = VectorItem {
+        id: VectorItemId(0),
+        geometry: VectorGeometry::Ellipse {
+            cx: 120.0,
+            cy: 120.0,
+            rx: 30.0,
+            ry: 20.0,
+        },
+        fill_rgba: Some([0, 255, 0, 255]),
+        fill_rule: VectorFillRule::NonZero,
+        stroke: None,
+        transform: IDENTITY_AFFINE_2D,
+    };
+    assert!(
+        core.dispatch_inner(env(
+            "e1",
+            EditorCommand::AddVectorItem {
+                layer_id: None,
+                item: ellipse_item,
+                force_new_layer: false,
+            },
+        ))
+        .ok
+    );
+    let doc = core.state().active_document().unwrap();
+    let active = doc
+        .layers
+        .iter()
+        .find(|l| Some(l.id) == doc.active_layer_id)
+        .unwrap();
+    assert_eq!(active.name, "Rectangle 1");
+    assert_eq!(active.vector_item_count, 2);
+
+    // Drawing Star with force_new_layer=true creates new layer "Star 1"
+    let star_item = VectorItem {
+        id: VectorItemId(0),
+        geometry: VectorGeometry::Polygon {
+            cx: 180.0,
+            cy: 180.0,
+            radius: 30.0,
+            sides: 5,
+            star: true,
+            inner_radius_ratio: 0.45,
+            rotation_deg: 0.0,
+        },
+        fill_rgba: Some([0, 0, 255, 255]),
+        fill_rule: VectorFillRule::NonZero,
+        stroke: None,
+        transform: IDENTITY_AFFINE_2D,
+    };
+    assert!(
+        core.dispatch_inner(env(
+            "s1",
+            EditorCommand::AddVectorItem {
+                layer_id: None,
+                item: star_item,
+                force_new_layer: true,
+            },
+        ))
+        .ok
+    );
+    let doc = core.state().active_document().unwrap();
+    let active = doc
+        .layers
+        .iter()
+        .find(|l| Some(l.id) == doc.active_layer_id)
+        .unwrap();
+    assert_eq!(active.name, "Star 1");
+
+    // Drawing another Rect with force_new_layer=true creates "Rectangle 2"
+    assert!(
+        core.dispatch_inner(env(
+            "r2",
+            EditorCommand::AddVectorItem {
+                layer_id: None,
+                item: rect_item,
+                force_new_layer: true,
+            },
+        ))
+        .ok
+    );
+    let doc = core.state().active_document().unwrap();
+    let active = doc
+        .layers
+        .iter()
+        .find(|l| Some(l.id) == doc.active_layer_id)
+        .unwrap();
+    assert_eq!(active.name, "Rectangle 2");
 }

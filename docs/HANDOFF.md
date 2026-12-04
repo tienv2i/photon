@@ -8,21 +8,31 @@
 
 ## 1. Trạng thái & Git
 
-| Mục | Giá trị (2026-12-03) |
+| Mục | Giá trị (2026-12-04) |
 |---|---|
 | Repository | `/mnt/sdd-data/Projects/photon` (symlink `~/Projects/photon`), `origin = git@github.com:tienv2i/photon` |
-| Nhánh làm việc | `main` (`HEAD` = `2543976`, đang có thay đổi Editor Crop/Brush/Eraser/Eyedropper/Image Size + docs/plans ở working tree) |
-| Phiên bản | `0.1.7-dev` · Rust edition 2024 · Toolchain `1.100.0` (MSRV 1.95) · resolver 2 |
+| Nhánh làm việc | `main` (`HEAD` = `1d380d4`, có bộ thay đổi Editor `0.1.8-dev` chưa commit ở working tree) |
+| Phiên bản | `0.1.8-dev` · Rust edition 2024 · Toolchain `1.100.0` (MSRV 1.95) · resolver 2 |
 | Nhánh khác | `origin/feat/viewer-plugin-engine` (`179af1b`, đã gộp vào `main`), `legacy` (`8422969`, mã `iced`/`wgpu` cũ), `wip-legacy` (`db98bf6`, dirty edits cũ) |
 | L1/L2 | **in-repo** `crates/framework/*` + `crates/components/*`, nối bằng `path =`. `Cargo.lock` **không** tham chiếu `photon-framework` |
 | Sibling repo | `~/Projects/photon-framework` tồn tại song song nhưng **không** được `photon` dùng; `.cargo/config.toml` của repo này chỉ cấu hình `clang` + `lld` |
-| Working tree | Có thay đổi chưa commit: (1) Chuyển đổi sạch MCP sang **Unified Code Mode Gateway (`crates/framework/fw-mcp` → `photon-mcp`, sandbox Rhai, 3 tools: `photon_search`/`photon_execute`/`photon_screenshot`)** + gỡ MCP legacy khỏi `viewer-cli`/`manager-cli`/`editor-cli` + cập nhật `fw-shell::discover_live_instances`, `just new-app`, `scripts/app.py`, `scripts/check_deps.py`, `verify_e2e_and_bench.py`, `README*`, `docs/*` (đã PASS `check_deps.py`, `clippy -D warnings` + unit tests các crate chạm, và `verify_e2e_and_bench.py`); (2) Editor `Crop`, `Brush`, `Eraser`, `Eyedropper`, `ResizeImage`/`ResizeCanvas`/`SetCanvasBackground`, `comp-egui-kit::SizeBinding`, bộ plan kiến trúc mới (`editor-*-plan.md`) |
+| Working tree | Hoàn thiện bộ tính năng Editor lớn (`Text Layer`, `Adjustment Layer`, `Vector/Shape/Pen/PathSelect` + on-canvas handles + `Convert to Path`, `Free Transform`, `Auto Tone/Contrast/Color`, 12 `Adjustments` + `Curves` spline/histogram, 10 `Filters` với Live Preview modal Rule #15–#16, `Align/Distribute`, 25 SVG icon mới + `selectable_labels = false` ở `comp-egui-kit`, sửa full-row Layers + popover `+ New Layer` + sửa cursor menu & giữ viền Selection khi preview) + kế hoạch UX tiếp theo [`docs/plans/editor-tools-select-and-dock-plan.md`](plans/editor-tools-select-and-dock-plan.md) |
 
 ---
 
-## 2. Việc đã hoàn thành (mốc gần nhất — 2026-12-03)
+## 2. Việc đã hoàn thành (mốc gần nhất — 2026-12-04, `0.1.8-dev`)
 
-- **Chuyển đổi sạch sang Unified Code Mode MCP (`photon-mcp`, sandbox Rhai, 2026-12-04)**:
+- **Photon Editor — Bộ công cụ Vector/Text/Adjustment/Filters/Transform/Align & UI Polish (working tree, `0.1.8-dev`)**:
+  - **Core & Protocol (`editor-protocol`, `editor-core`, `editor-cli`)**:
+    - Thêm `filters.rs` (histogram, Auto Tone/Contrast/Color, Fritsch-Carlson monotonic spline Curves, Levels, 12 Adjustments, 10 deterministic zero-seam Spatial Filters, Selection feather blend, Mask target), `text.rs` (`TextLayerData` + `ttf-parser` outline rasterizer + `.ora` round-trip), `vector.rs` (`geometry_to_bezier_path`, `vector_item_bounds_local`), `transform.rs` (Free Transform affine/perspective), và `LayerContent::Adjustment` (0 tile RAM, mask + clipping + LOD + 3-Tier Projection Cache).
+    - Nối đủ CLI `add-text-layer`, `add-adjustment-layer`, `auto`, `adjust`, `filter`, `align`, `distribute`; mở khoá `EditorTool::{Text, Shape, Pen, PathSelect, Gradient}` + auto-naming (`Rectangle 1`, `Star 1`…) + `AddVectorItem.force_new_layer`.
+  - **GUI & L2 (`comp-egui-kit`, `editor-gui`)**:
+    - Thêm 25 icon SVG `24×24` trong `comp-egui-kit/src/icons.rs`, bật `style.interaction.selectable_labels = false` ở `theme.rs` & `widgets.rs`.
+    - Thêm `filter_dialogs.rs` (modal Adjustments/Filters theo Rule #15–#16: `transparent_backdrop: true`, `auto_fit_height: true`, `[Live Preview] --- [Apply | Cancel]`, đồ thị Curves 256×256 + Histogram, giữ viền Selection marching ants trên lớp preview).
+    - Chuyển `Adjustments` & `Auto` sang menu `Filter`; sửa Layers panel (chọn full-row, thanh công cụ đáy chia đều, nút `+` popover chọn loại layer); hoàn thiện `vector_transform_overlay.rs` (8 resize handles, smart handles cho Rect/Star/Polygon/Line, Bézier anchor/handle drag, `Shift+Click` add anchor, `Alt+Click` Corner↔Smooth, `Convert to Path`, Live Shape Properties Inspector); sửa lỗi ghi đè cursor trên dropdown menu.
+  - **Planning**: Lập kế hoạch UX đợt tiếp theo tại [`docs/plans/editor-tools-select-and-dock-plan.md`](plans/editor-tools-select-and-dock-plan.md) (Shape Tool Rail flyout + 5 SVG icon, phân vai `Move/Object Select (V)` vs `Node Select (A)`, và Dynamic Tabbed Sidebar `DockTabGroup`).
+  - **Kiểm chứng**: `just check` **4/4 PASS** + `verify_phase9_editor.py` **PASS** (`16k_sparse_50` = `17.84 MiB` RSS, `0` idle GPU uploads, `0` pan/zoom recomposites, `gui_frame_ready_ms = 44.05 ms`); sau đợt chỉnh sửa vector handles/cursor/selection đã PASS `fmt --check`, `check_deps.py`, `clippy -D warnings`, `editor-core` & `editor-gui` tests.
+- **Chuyển đổi sạch sang Unified Code Mode MCP (`photon-mcp`, sandbox Rhai, `HEAD` `1d380d4`)**:
   - **L1 (`fw-storage`, `fw-shell`, `fw-mcp`)**: Mở `fw_storage::{runtime_home, data_home}`; thêm `fw_shell::discover_live_instances` (quét `instance.json` cho `prod`/`dev`/`sandbox`, tự dọn socket chết); tạo crate mới [`crates/framework/fw-mcp`](../crates/framework/fw-mcp/Cargo.toml) (`photon-mcp`, `0%` GUI/decoder/L2/L3) với 3 tools cố định (`photon_search`, `photon_execute` dùng `rhai` sandbox `max_operations=50_000` không I/O file/mạng, `photon_screenshot` trả PNG base64) và tự nhận diện serde tag (`"type"` cho Viewer, `"op"`/`"query"` cho Manager/Editor/app mới).
   - **L3 & Build/Scaffold**: Gỡ sạch ~950 dòng MCP legacy trùng lặp khỏi `viewer-cli`, `manager-cli`, `editor-cli`; nối `photon-mcp` / `photon-mcp-dev` vào `justfile` (`just build-mcp`), `scripts/app.py` (`build`, `install`, `install-dev`, `cmd_new_app` thêm `JsonSchema` + `AppQuery::Schema`) và `scripts/check_deps.py` (cấm `rhai` ở `*-cli`, cấm GUI/decoder/L2/L3 ở `fw-mcp`).
   - **Kiểm chứng & Docs**: `python3 scripts/check_deps.py` PASS, `cargo fmt --all -- --check` PASS, `cargo clippy -D warnings` + `cargo test` các crate chạm (`fw-storage`, `fw-shell`, `fw-cli`, `fw-mcp`, `viewer-cli`, `manager-cli`, `editor-cli`) PASS, `just build viewer --with-headless && python3 scripts/verify_e2e_and_bench.py` PASS (`scenario_a_c_gui_and_mcp` `mcp_responses_verified=5`, `replay_divergences=0`); đồng bộ `README.md`, `README.dev.md`, `docs/{CLI,ARCHITECTURE,STATE,HANDOFF}.md`, `crates/apps/image-editor/AGENTS.md`.
@@ -85,7 +95,7 @@ Chi tiết, ước lượng và tiêu chí nghiệm thu: [`plans/technical-debt-
 | T4 | Wayland `xdg_activation_v1` + gom `window_focus` lên L2 cho cả 3 app | ✅ |
 | T5 | Viewer Toolbar HUD Phase 2 (`Bottom`/`HUD`, `ToolbarConfig`, `hud_*`, 0 idle repaint) | ✅ |
 | T6 | OCR/Translate Phase K (live preview), L (Dual/Vertical), M (định dạng khó), N (model lifecycle) | ⏸ Tạm ngưng |
-| T7 | Editor Post-9E tools (Marquee/Crop/Brush/Eraser/Gradient/Eyedropper/Text/Shape) | ⏸ Tạm ngưng |
+| T7 | Editor Post-9E tools (`Crop`/`Brush`/`Eraser`/`Gradient`/`Eyedropper`/`Text`/`Shape`/`Pen`/`PathSelect`/`Transform`/`Adjustments`/`Filters`/`Align`) | ✅ Hoàn tất (`0.1.8-dev`; kế hoạch UX tiếp theo tại `editor-tools-select-and-dock-plan.md`) |
 | T8 | Manager Batch & Plugins | ⏸ Tạm ngưng |
 | T9 | L1 Child Process Supervisor + Flow Control | ⏸ Tạm ngưng |
 | T10 | Windows IPC (`fw_ipc::server` cho `not(unix)`) | ⏸ Tạm ngưng |
@@ -113,7 +123,7 @@ just build all --with-headless                    # 3 app, 0% crate GUI ở prot
 python3 scripts/verify_<vùng>.py                  # 9/9 PASS với verify_window_guard.py
 ```
 
-- Kết quả mới nhất trên `HEAD` `2543976` (`2026-12-03`): `just check` **4/4 PASS** (**54 suites / 361 passed / 0 failed**), `verify_phase9_editor.py` **PASS** trên KDE Plasma Wayland (`1.25×`). *(Working tree hiện tại cần chạy lại `just check` + `verify_phase9_editor.py` trước khi commit code.)*
+- Kết quả mới nhất (`0.1.8-dev`, `2026-12-04`): `just check` **4/4 PASS**, `verify_phase9_editor.py` **PASS** (`16k_sparse_50` = `17.84 MiB` RSS, `0` idle GPU uploads, `0` pan/zoom recomposites, `gui_frame_ready_ms = 44.05 ms`) trên KDE Plasma Wayland (`1.25×`).
 - Trên VM có cửa sổ bị WM ép nhỏ, `verify_window_guard.py` (`T12`) chạy `debug resize` trước hoặc tự chuyển `[manual]` skip nếu WM từ chối resize theo `AGENTS.md §2.1`.
 
 ---

@@ -5,7 +5,7 @@ use std::collections::HashSet;
 
 use editor_protocol::{BlendMode, HistoryEntrySummary, LayerId};
 
-use crate::document::Layer;
+use crate::document::{Layer, LayerContent};
 use crate::selection::SelectionMask;
 use crate::tile::{
     CPU_TILE_MASK_BYTES, CPU_TILE_RGBA_BYTES, MaskTileEntry, TileCoord, TileEntry, TiledMask,
@@ -136,6 +136,16 @@ pub enum HistoryOp {
         new_offset_x: i32,
         new_offset_y: i32,
     },
+    /// Replaces a layer's full `LayerContent` (e.g. Vector edits, RasterizeLayer, Vector transforms).
+    ReplaceLayerContent {
+        layer_id: LayerId,
+        old_content: LayerContent,
+        old_offset_x: i32,
+        old_offset_y: i32,
+        new_content: LayerContent,
+        new_offset_x: i32,
+        new_offset_y: i32,
+    },
     ReplaceLayerMask {
         layer_id: LayerId,
         old_mask: Option<TiledMask>,
@@ -234,6 +244,19 @@ impl HistoryOp {
                 new_surface,
                 ..
             } => 96 + (old_surface.tile_count() + new_surface.tile_count()) * CPU_TILE_RGBA_BYTES,
+            Self::ReplaceLayerContent {
+                old_content,
+                new_content,
+                ..
+            } => {
+                let a = old_content
+                    .render_surface()
+                    .map_or(0, |s| s.tile_count() * CPU_TILE_RGBA_BYTES);
+                let b = new_content
+                    .render_surface()
+                    .map_or(0, |s| s.tile_count() * CPU_TILE_RGBA_BYTES);
+                128 + a + b
+            }
             Self::ReplaceLayerMask {
                 old_mask, new_mask, ..
             } => {
@@ -281,7 +304,7 @@ impl HistoryOp {
         let mut bytes = 0u64;
         match self {
             Self::AddLayer { layer, .. } | Self::DeleteLayer { layer, .. } => {
-                if let Some(surf) = layer.raster_surface() {
+                if let Some(surf) = layer.render_surface() {
                     for e in surf.tiles().values() {
                         if seen_rgba.insert(e.ptr_id()) {
                             bytes += CPU_TILE_RGBA_BYTES as u64;
@@ -355,6 +378,22 @@ impl HistoryOp {
                 ..
             } => {
                 for surf in [old_surface, new_surface] {
+                    for e in surf.tiles().values() {
+                        if seen_rgba.insert(e.ptr_id()) {
+                            bytes += CPU_TILE_RGBA_BYTES as u64;
+                        }
+                    }
+                }
+            }
+            Self::ReplaceLayerContent {
+                old_content,
+                new_content,
+                ..
+            } => {
+                for surf in [old_content.render_surface(), new_content.render_surface()]
+                    .into_iter()
+                    .flatten()
+                {
                     for e in surf.tiles().values() {
                         if seen_rgba.insert(e.ptr_id()) {
                             bytes += CPU_TILE_RGBA_BYTES as u64;
@@ -516,6 +555,27 @@ impl DocumentHistory {
                         ..
                     },
                 ) if lid_a == lid_b => {
+                    *nx_a = *nx_b;
+                    *ny_a = *ny_b;
+                    true
+                }
+                (
+                    HistoryOp::ReplaceLayerContent {
+                        layer_id: lid_a,
+                        new_content: nc_a,
+                        new_offset_x: nx_a,
+                        new_offset_y: ny_a,
+                        ..
+                    },
+                    HistoryOp::ReplaceLayerContent {
+                        layer_id: lid_b,
+                        new_content: nc_b,
+                        new_offset_x: nx_b,
+                        new_offset_y: ny_b,
+                        ..
+                    },
+                ) if lid_a == lid_b => {
+                    *nc_a = nc_b.clone();
                     *nx_a = *nx_b;
                     *ny_a = *ny_b;
                     true

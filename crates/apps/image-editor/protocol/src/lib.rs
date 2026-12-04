@@ -143,6 +143,8 @@ pub enum EditorTool {
     Eyedropper,
     Text,
     Shape,
+    Pen,
+    PathSelect,
 }
 
 impl EditorTool {
@@ -162,6 +164,10 @@ impl EditorTool {
                 | Self::Brush
                 | Self::Eraser
                 | Self::Eyedropper
+                | Self::Text
+                | Self::Shape
+                | Self::Pen
+                | Self::PathSelect
         )
     }
 
@@ -181,8 +187,10 @@ impl EditorTool {
             Self::Eraser => "Eraser (E)",
             Self::Gradient => "Gradient (G) — Post-Phase 9",
             Self::Eyedropper => "Eyedropper (I)",
-            Self::Text => "Text (T) — Post-Phase 9",
-            Self::Shape => "Shape (U) — Post-Phase 9",
+            Self::Text => "Text (T)",
+            Self::Shape => "Shape (U)",
+            Self::Pen => "Pen / Bézier (P)",
+            Self::PathSelect => "Path / Direct Select (A)",
         }
     }
 
@@ -204,8 +212,233 @@ impl EditorTool {
             Self::Eyedropper => "Eyedropper",
             Self::Text => "Text",
             Self::Shape => "Shape",
+            Self::Pen => "Pen",
+            Self::PathSelect => "Path Select",
         }
     }
+}
+
+/// Unique identifier for an item inside a [`LayerKind::Vector`] layer.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(transparent)]
+pub struct VectorItemId(pub u64);
+
+/// Winding rule used when filling vector paths.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum VectorFillRule {
+    #[default]
+    NonZero,
+    EvenOdd,
+}
+
+/// Stroke endpoint cap style.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum VectorLineCap {
+    Butt,
+    #[default]
+    Round,
+    Square,
+}
+
+/// Stroke corner join style.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum VectorLineJoin {
+    Miter,
+    #[default]
+    Round,
+    Bevel,
+}
+
+/// Stroke alignment relative to the path contour.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum VectorStrokeAlign {
+    #[default]
+    Center,
+    Inside,
+    Outside,
+}
+
+/// Stroke style for a [`VectorItem`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct VectorStrokeStyle {
+    pub rgba: [u8; 4],
+    pub width_px: f32,
+    #[serde(default)]
+    pub cap: VectorLineCap,
+    #[serde(default)]
+    pub join: VectorLineJoin,
+    #[serde(default)]
+    pub align: VectorStrokeAlign,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dash_array: Vec<f32>,
+}
+
+impl Default for VectorStrokeStyle {
+    fn default() -> Self {
+        Self {
+            rgba: [0, 0, 0, 255],
+            width_px: 2.0,
+            cap: VectorLineCap::Round,
+            join: VectorLineJoin::Round,
+            align: VectorStrokeAlign::Center,
+            dash_array: Vec::new(),
+        }
+    }
+}
+
+/// Single command in a Cubic Bézier vector path (in layer-local coordinates).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+pub enum VectorPathCommand {
+    MoveTo {
+        x: f32,
+        y: f32,
+    },
+    LineTo {
+        x: f32,
+        y: f32,
+    },
+    CubicTo {
+        cx1: f32,
+        cy1: f32,
+        cx2: f32,
+        cy2: f32,
+        x: f32,
+        y: f32,
+    },
+    Close,
+}
+
+/// Parametric or Bézier geometry of a [`VectorItem`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "shape", rename_all = "snake_case")]
+pub enum VectorGeometry {
+    Rect {
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+        #[serde(default)]
+        corner_radius: f32,
+    },
+    Ellipse {
+        cx: f32,
+        cy: f32,
+        rx: f32,
+        ry: f32,
+    },
+    Polygon {
+        cx: f32,
+        cy: f32,
+        radius: f32,
+        sides: u32,
+        #[serde(default)]
+        star: bool,
+        #[serde(default = "default_star_inner_ratio")]
+        inner_radius_ratio: f32,
+        #[serde(default)]
+        rotation_deg: f32,
+    },
+    Line {
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        #[serde(default)]
+        arrow_start: bool,
+        #[serde(default)]
+        arrow_end: bool,
+    },
+    Path {
+        commands: Vec<VectorPathCommand>,
+        #[serde(default)]
+        closed: bool,
+    },
+}
+
+fn default_star_inner_ratio() -> f32 {
+    0.5
+}
+
+pub const IDENTITY_AFFINE_2D: [f64; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+
+fn default_identity_affine_2d() -> [f64; 6] {
+    IDENTITY_AFFINE_2D
+}
+
+/// A single parametric shape or Cubic Bézier path inside a Vector Layer.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct VectorItem {
+    #[serde(default = "default_vector_item_id")]
+    pub id: VectorItemId,
+    pub geometry: VectorGeometry,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fill_rgba: Option<[u8; 4]>,
+    #[serde(default)]
+    pub fill_rule: VectorFillRule,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stroke: Option<VectorStrokeStyle>,
+    /// Local 2D affine matrix `[a, b, c, d, tx, ty]` mapping `(x, y) -> (a*x + c*y + tx, b*x + d*y + ty)`.
+    #[serde(default = "default_identity_affine_2d")]
+    pub transform: [f64; 6],
+}
+
+fn default_vector_item_id() -> VectorItemId {
+    VectorItemId(0)
+}
+
+/// Lossless rigid transform operation (exact pixel permutation, zero resampling blur).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum QuickTransformKind {
+    Rotate90Cw,
+    Rotate90Ccw,
+    Rotate180,
+    FlipHorizontal,
+    FlipVertical,
+}
+
+impl QuickTransformKind {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Rotate90Cw => "Rotate 90° CW",
+            Self::Rotate90Ccw => "Rotate 90° CCW",
+            Self::Rotate180 => "Rotate 180°",
+            Self::FlipHorizontal => "Flip Horizontal",
+            Self::FlipVertical => "Flip Vertical",
+        }
+    }
+}
+
+/// Scope targeted by a Transform command.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TransformTargetKind {
+    /// Transforms the active layer (or selected layers / active floating selection pixels).
+    #[default]
+    ActiveLayerOrSelection,
+    /// Transforms only the active `SelectionMask` without modifying layer pixels.
+    SelectionOnly,
+}
+
+/// Geometric transform specification (0 pixel payload, deterministic for headless replay).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TransformSpec {
+    /// 2D Affine matrix `[a, b, c, d, tx, ty]` mapping canvas `(x, y) -> (a*x + c*y + tx, b*x + d*y + ty)`.
+    Affine { matrix: [f64; 6] },
+    /// Projective 2D Homography mapping `src_rect = [x0, y0, x1, y1]` corners (TL, TR, BR, BL)
+    /// onto convex destination quad `dst_quad = [tl, tr, br, bl]`.
+    Homography {
+        src_rect: [f64; 4],
+        dst_quad: [[f64; 2]; 4],
+    },
 }
 
 /// Brush tool kind for [`BrushStrokeParams`].
@@ -288,6 +521,466 @@ pub struct Guide {
     pub position_px: f32,
 }
 
+/// Horizontal text alignment for [`TextLayerSpec`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TextAlign {
+    #[default]
+    Left,
+    Center,
+    Right,
+}
+
+/// Parametric text layer specification (pure data, deterministic rasterization in `editor-core`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct TextLayerSpec {
+    pub text: String,
+    #[serde(default)]
+    pub x: f32,
+    #[serde(default)]
+    pub y: f32,
+    #[serde(default = "default_font_size")]
+    pub font_size: f32,
+    #[serde(default = "default_text_color")]
+    pub color: [u8; 4],
+    #[serde(default)]
+    pub align: TextAlign,
+    #[serde(default)]
+    pub bold: bool,
+    #[serde(default)]
+    pub italic: bool,
+    #[serde(default = "default_line_height")]
+    pub line_height: f32,
+    #[serde(default)]
+    pub letter_spacing: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_width: Option<f32>,
+}
+
+impl Default for TextLayerSpec {
+    fn default() -> Self {
+        Self {
+            text: "Text".to_owned(),
+            x: 32.0,
+            y: 64.0,
+            font_size: 48.0,
+            color: [255, 255, 255, 255],
+            align: TextAlign::Left,
+            bold: false,
+            italic: false,
+            line_height: 1.25,
+            letter_spacing: 0.0,
+            max_width: None,
+        }
+    }
+}
+
+fn default_font_size() -> f32 {
+    48.0
+}
+
+fn default_text_color() -> [u8; 4] {
+    [255, 255, 255, 255]
+}
+
+fn default_line_height() -> f32 {
+    1.25
+}
+
+/// One-click histogram-based automatic adjustments.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AutoAdjustmentKind {
+    AutoTone,
+    AutoContrast,
+    AutoColor,
+}
+
+impl AutoAdjustmentKind {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::AutoTone => "Auto Tone",
+            Self::AutoContrast => "Auto Contrast",
+            Self::AutoColor => "Auto Color",
+        }
+    }
+}
+
+/// Control point for Curves adjustment (`x`, `y` normalized in `0.0..=1.0`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct CurvePoint {
+    pub x: f32,
+    pub y: f32,
+}
+
+/// Per-channel Levels specification.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct LevelsChannelSpec {
+    #[serde(default)]
+    pub input_black: u8,
+    #[serde(default = "default_one")]
+    pub gamma: f32,
+    #[serde(default = "default_255")]
+    pub input_white: u8,
+    #[serde(default)]
+    pub output_black: u8,
+    #[serde(default = "default_255")]
+    pub output_white: u8,
+}
+
+impl Default for LevelsChannelSpec {
+    fn default() -> Self {
+        Self {
+            input_black: 0,
+            gamma: 1.0,
+            input_white: 255,
+            output_black: 0,
+            output_white: 255,
+        }
+    }
+}
+
+fn default_255() -> u8 {
+    255
+}
+
+fn default_identity_curve() -> Vec<CurvePoint> {
+    vec![CurvePoint { x: 0.0, y: 0.0 }, CurvePoint { x: 1.0, y: 1.0 }]
+}
+
+/// Parametric tone & color adjustment specification.
+/// Shared between destructive `ApplyColorAdjustment` and non-destructive `LayerKind::Adjustment`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AdjustmentSpec {
+    BrightnessContrast {
+        #[serde(default)]
+        brightness: f32,
+        #[serde(default)]
+        contrast: f32,
+        #[serde(default)]
+        use_legacy: bool,
+    },
+    Exposure {
+        #[serde(default)]
+        exposure: f32,
+        #[serde(default)]
+        offset: f32,
+        #[serde(default = "default_one")]
+        gamma: f32,
+    },
+    HueSaturation {
+        #[serde(default)]
+        hue: f32,
+        #[serde(default)]
+        saturation: f32,
+        #[serde(default)]
+        lightness: f32,
+        #[serde(default)]
+        colorize: bool,
+    },
+    ColorBalance {
+        #[serde(default)]
+        shadows: [f32; 3],
+        #[serde(default)]
+        midtones: [f32; 3],
+        #[serde(default)]
+        highlights: [f32; 3],
+        #[serde(default = "default_true")]
+        preserve_luminosity: bool,
+    },
+    Vibrance {
+        #[serde(default)]
+        vibrance: f32,
+        #[serde(default)]
+        saturation: f32,
+    },
+    Levels {
+        #[serde(default)]
+        rgb: LevelsChannelSpec,
+        #[serde(default)]
+        red: LevelsChannelSpec,
+        #[serde(default)]
+        green: LevelsChannelSpec,
+        #[serde(default)]
+        blue: LevelsChannelSpec,
+    },
+    Curves {
+        #[serde(default = "default_identity_curve")]
+        rgb: Vec<CurvePoint>,
+        #[serde(default = "default_identity_curve")]
+        red: Vec<CurvePoint>,
+        #[serde(default = "default_identity_curve")]
+        green: Vec<CurvePoint>,
+        #[serde(default = "default_identity_curve")]
+        blue: Vec<CurvePoint>,
+    },
+    BlackAndWhite {
+        #[serde(default = "default_bw_red")]
+        reds: f32,
+        #[serde(default = "default_bw_yellow")]
+        yellows: f32,
+        #[serde(default = "default_bw_green")]
+        greens: f32,
+        #[serde(default = "default_bw_cyan")]
+        cyans: f32,
+        #[serde(default = "default_bw_blue")]
+        blues: f32,
+        #[serde(default = "default_bw_magenta")]
+        magentas: f32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tint: Option<[u8; 3]>,
+    },
+    Invert,
+    Desaturate,
+    Threshold {
+        #[serde(default = "default_128")]
+        level: u8,
+    },
+    Posterize {
+        #[serde(default = "default_posterize_levels")]
+        levels: u8,
+    },
+}
+
+fn default_bw_red() -> f32 {
+    40.0
+}
+fn default_bw_yellow() -> f32 {
+    60.0
+}
+fn default_bw_green() -> f32 {
+    40.0
+}
+fn default_bw_cyan() -> f32 {
+    60.0
+}
+fn default_bw_blue() -> f32 {
+    20.0
+}
+fn default_bw_magenta() -> f32 {
+    80.0
+}
+fn default_128() -> u8 {
+    128
+}
+fn default_posterize_levels() -> u8 {
+    4
+}
+
+impl AdjustmentSpec {
+    pub const fn label(&self) -> &'static str {
+        match self {
+            Self::BrightnessContrast { .. } => "Brightness / Contrast",
+            Self::Exposure { .. } => "Exposure",
+            Self::HueSaturation { .. } => "Hue / Saturation",
+            Self::ColorBalance { .. } => "Color Balance",
+            Self::Vibrance { .. } => "Vibrance",
+            Self::Levels { .. } => "Levels",
+            Self::Curves { .. } => "Curves",
+            Self::BlackAndWhite { .. } => "Black & White",
+            Self::Invert => "Invert",
+            Self::Desaturate => "Desaturate",
+            Self::Threshold { .. } => "Threshold",
+            Self::Posterize { .. } => "Posterize",
+        }
+    }
+
+    pub const fn supports_mask_target(&self) -> bool {
+        matches!(
+            self,
+            Self::BrightnessContrast { .. }
+                | Self::Exposure { .. }
+                | Self::Levels { .. }
+                | Self::Curves { .. }
+                | Self::Invert
+                | Self::Threshold { .. }
+                | Self::Posterize { .. }
+        )
+    }
+
+    pub fn default_curves() -> Self {
+        Self::Curves {
+            rgb: default_identity_curve(),
+            red: default_identity_curve(),
+            green: default_identity_curve(),
+            blue: default_identity_curve(),
+        }
+    }
+
+    pub fn default_levels() -> Self {
+        Self::Levels {
+            rgb: LevelsChannelSpec::default(),
+            red: LevelsChannelSpec::default(),
+            green: LevelsChannelSpec::default(),
+            blue: LevelsChannelSpec::default(),
+        }
+    }
+
+    pub fn default_black_and_white() -> Self {
+        Self::BlackAndWhite {
+            reds: default_bw_red(),
+            yellows: default_bw_yellow(),
+            greens: default_bw_green(),
+            cyans: default_bw_cyan(),
+            blues: default_bw_blue(),
+            magentas: default_bw_magenta(),
+            tint: None,
+        }
+    }
+}
+
+/// Deterministic spatial / stylize filter specification.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum FilterSpec {
+    GaussianBlur {
+        radius: f32,
+    },
+    BoxBlur {
+        radius: u32,
+    },
+    MotionBlur {
+        angle_deg: f32,
+        distance: f32,
+    },
+    UnsharpMask {
+        amount: f32,
+        radius: f32,
+        #[serde(default)]
+        threshold: u8,
+    },
+    Sharpen {
+        #[serde(default = "default_one")]
+        strength: f32,
+    },
+    HighPass {
+        radius: f32,
+    },
+    AddNoise {
+        amount: f32,
+        #[serde(default = "default_true")]
+        gaussian: bool,
+        #[serde(default)]
+        monochromatic: bool,
+        #[serde(default)]
+        seed: u64,
+    },
+    Median {
+        radius: u32,
+    },
+    Mosaic {
+        cell_size: u32,
+    },
+    Vignette {
+        amount: f32,
+        #[serde(default = "default_vignette_midpoint")]
+        midpoint: f32,
+        #[serde(default = "default_vignette_feather")]
+        feather: f32,
+    },
+}
+
+fn default_vignette_midpoint() -> f32 {
+    50.0
+}
+
+fn default_vignette_feather() -> f32 {
+    50.0
+}
+
+impl FilterSpec {
+    pub const fn label(&self) -> &'static str {
+        match self {
+            Self::GaussianBlur { .. } => "Gaussian Blur",
+            Self::BoxBlur { .. } => "Box Blur",
+            Self::MotionBlur { .. } => "Motion Blur",
+            Self::UnsharpMask { .. } => "Unsharp Mask",
+            Self::Sharpen { .. } => "Sharpen",
+            Self::HighPass { .. } => "High Pass",
+            Self::AddNoise { .. } => "Add Noise",
+            Self::Median { .. } => "Median",
+            Self::Mosaic { .. } => "Mosaic",
+            Self::Vignette { .. } => "Vignette",
+        }
+    }
+
+    pub const fn supports_mask_target(&self) -> bool {
+        !matches!(self, Self::Vignette { .. })
+    }
+}
+
+/// Alignment edge/center operation for [`EditorCommand::AlignLayers`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AlignKind {
+    Left,
+    CenterX,
+    Right,
+    Top,
+    CenterY,
+    Bottom,
+}
+
+impl AlignKind {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Left => "Align Left Edges",
+            Self::CenterX => "Align Horizontal Centers",
+            Self::Right => "Align Right Edges",
+            Self::Top => "Align Top Edges",
+            Self::CenterY => "Align Vertical Centers",
+            Self::Bottom => "Align Bottom Edges",
+        }
+    }
+}
+
+/// Reference bounding box used for Align/Distribute operations.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum AlignReference {
+    #[default]
+    Auto,
+    Canvas,
+    Selection,
+    KeyObject {
+        layer_id: LayerId,
+    },
+}
+
+/// Distribution edge/center operation for [`EditorCommand::DistributeLayers`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DistributeKind {
+    Left,
+    CenterX,
+    Right,
+    Top,
+    CenterY,
+    Bottom,
+}
+
+impl DistributeKind {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Left => "Distribute Left Edges",
+            Self::CenterX => "Distribute Horizontal Centers",
+            Self::Right => "Distribute Right Edges",
+            Self::Top => "Distribute Top Edges",
+            Self::CenterY => "Distribute Vertical Centers",
+            Self::Bottom => "Distribute Bottom Edges",
+        }
+    }
+}
+
+/// Axis for equal-gap spacing distribution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AlignAxis {
+    Horizontal,
+    Vertical,
+}
+
 /// Mode used when creating a new layer mask.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -332,6 +1025,12 @@ pub struct LayerSummary {
     pub mask_thumb_revision: u64,
     pub clipped_to_below: bool,
     pub pixel_tile_count: usize,
+    #[serde(default)]
+    pub vector_item_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_preview: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adjustment_label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bounds_px: Option<[i32; 4]>,
     pub thumb_revision: u64,
@@ -954,6 +1653,152 @@ pub enum EditorCommand {
         params: BrushStrokeParams,
         points: Vec<[f32; 2]>,
     },
+    /// Adds a new empty `LayerKind::Vector` layer above the active layer.
+    AddVectorLayer {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+    },
+    /// Adds a [`VectorItem`] to `layer_id` (or to the active vector layer; if the active layer
+    /// is not a vector layer, or `force_new_layer` is `true`, creates a new Vector Layer automatically).
+    AddVectorItem {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        layer_id: Option<LayerId>,
+        item: VectorItem,
+        #[serde(default)]
+        force_new_layer: bool,
+    },
+    /// Replaces an existing [`VectorItem`] (matching `item.id`) on a Vector Layer.
+    /// Consecutive calls sharing `gesture_id` coalesce into a single Undo step.
+    UpdateVectorItem {
+        layer_id: LayerId,
+        item: VectorItem,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gesture_id: Option<String>,
+    },
+    /// Removes a [`VectorItem`] by ID from a Vector Layer.
+    DeleteVectorItem {
+        layer_id: LayerId,
+        item_id: VectorItemId,
+    },
+    /// Converts a `LayerKind::Vector` layer into a `LayerKind::Raster` layer in 1 Undo step.
+    RasterizeLayer {
+        layer_id: LayerId,
+    },
+    /// Rasterizes a [`VectorItem`] directly onto the active raster layer (for Shape/Pen `Pixels` mode).
+    RasterizeShapeToLayer {
+        item: VectorItem,
+    },
+    /// Converts a Cubic Bézier path into a `SelectionMask` (with feather & anti-alias).
+    ConvertPathToSelection {
+        commands: Vec<VectorPathCommand>,
+        #[serde(default)]
+        closed: bool,
+        #[serde(default)]
+        mode: SelectionMode,
+        #[serde(default)]
+        feather_px: f32,
+        #[serde(default = "default_true")]
+        anti_alias: bool,
+    },
+    /// Strokes a Cubic Bézier path onto the active raster layer (or mask) using `BrushStrokeParams`.
+    StrokePathWithBrush {
+        commands: Vec<VectorPathCommand>,
+        #[serde(default)]
+        closed: bool,
+        params: BrushStrokeParams,
+    },
+    /// Applies a lossless rigid transform (`Rotate 90°/180°`, `Flip H/V`) to the target.
+    QuickTransformLayer {
+        kind: QuickTransformKind,
+        #[serde(default)]
+        target: TransformTargetKind,
+    },
+    /// Commits a 2D Affine or Projective Homography transform onto the target.
+    CommitTransform {
+        spec: TransformSpec,
+        #[serde(default)]
+        resample: EditorResample,
+        #[serde(default)]
+        target: TransformTargetKind,
+    },
+    /// Rotates or flips the entire document (canvas dimensions, all layers, masks, guides, selection).
+    RotateImageDocument {
+        kind: QuickTransformKind,
+    },
+    /// Adds a new parametric `LayerKind::Text` layer above the active layer.
+    AddTextLayer {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        spec: TextLayerSpec,
+    },
+    /// Updates an existing `LayerKind::Text` layer's text/style properties.
+    UpdateTextLayer {
+        layer_id: LayerId,
+        spec: TextLayerSpec,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gesture_id: Option<String>,
+    },
+    /// Adds a new non-destructive `LayerKind::Adjustment` layer (0 pixel tiles, default RevealAll mask).
+    AddAdjustmentLayer {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        spec: AdjustmentSpec,
+    },
+    /// Updates an existing `LayerKind::Adjustment` layer's parameters (coalesced via `gesture_id`).
+    UpdateAdjustmentLayer {
+        layer_id: LayerId,
+        spec: AdjustmentSpec,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gesture_id: Option<String>,
+    },
+    /// Applies a 1-click histogram auto adjustment (`AutoTone`, `AutoContrast`, `AutoColor`).
+    ApplyAutoAdjustment {
+        kind: AutoAdjustmentKind,
+    },
+    /// Applies a tone/color adjustment destructively to the active layer (respects Selection & Mask target).
+    ApplyColorAdjustment {
+        spec: AdjustmentSpec,
+    },
+    /// Applies a spatial/stylize filter destructively to the active layer (respects Selection & Mask target).
+    ApplyFilter {
+        spec: FilterSpec,
+    },
+    /// Aligns the given layers (or active/selected layers if empty) to `reference` (atomic Batch Undo).
+    AlignLayers {
+        #[serde(default)]
+        layer_ids: Vec<LayerId>,
+        kind: AlignKind,
+        #[serde(default)]
+        reference: AlignReference,
+    },
+    /// Distributes the given layers evenly along edges/centers (atomic Batch Undo).
+    DistributeLayers {
+        #[serde(default)]
+        layer_ids: Vec<LayerId>,
+        kind: DistributeKind,
+        #[serde(default)]
+        reference: AlignReference,
+    },
+    /// Distributes the given layers with equal gaps (or fixed `gap_px`) along `axis` (atomic Batch Undo).
+    DistributeLayerSpacing {
+        #[serde(default)]
+        layer_ids: Vec<LayerId>,
+        axis: AlignAxis,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gap_px: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key_layer_id: Option<LayerId>,
+    },
+    /// Moves a layer so that its normalized anchor point `(anchor_x, anchor_y)` lands on `(x, y)`.
+    SetLayerPosition {
+        layer_id: LayerId,
+        #[serde(default)]
+        anchor_x: f32,
+        #[serde(default)]
+        anchor_y: f32,
+        x: i32,
+        y: i32,
+    },
     Undo,
     Redo,
     JumpHistory {
@@ -1058,6 +1903,28 @@ impl ProtocolCommand for EditorCommand {
             Self::FillSelection { .. } => "fill_selection",
             Self::AddMaskFromSelection { .. } => "add_mask_from_selection",
             Self::ApplyBrushStroke { .. } => "apply_brush_stroke",
+            Self::AddVectorLayer { .. } => "add_vector_layer",
+            Self::AddVectorItem { .. } => "add_vector_item",
+            Self::UpdateVectorItem { .. } => "update_vector_item",
+            Self::DeleteVectorItem { .. } => "delete_vector_item",
+            Self::RasterizeLayer { .. } => "rasterize_layer",
+            Self::RasterizeShapeToLayer { .. } => "rasterize_shape_to_layer",
+            Self::ConvertPathToSelection { .. } => "convert_path_to_selection",
+            Self::StrokePathWithBrush { .. } => "stroke_path_with_brush",
+            Self::QuickTransformLayer { .. } => "quick_transform_layer",
+            Self::CommitTransform { .. } => "commit_transform",
+            Self::RotateImageDocument { .. } => "rotate_image_document",
+            Self::AddTextLayer { .. } => "add_text_layer",
+            Self::UpdateTextLayer { .. } => "update_text_layer",
+            Self::AddAdjustmentLayer { .. } => "add_adjustment_layer",
+            Self::UpdateAdjustmentLayer { .. } => "update_adjustment_layer",
+            Self::ApplyAutoAdjustment { .. } => "apply_auto_adjustment",
+            Self::ApplyColorAdjustment { .. } => "apply_color_adjustment",
+            Self::ApplyFilter { .. } => "apply_filter",
+            Self::AlignLayers { .. } => "align_layers",
+            Self::DistributeLayers { .. } => "distribute_layers",
+            Self::DistributeLayerSpacing { .. } => "distribute_layer_spacing",
+            Self::SetLayerPosition { .. } => "set_layer_position",
             Self::Undo => "undo",
             Self::Redo => "redo",
             Self::JumpHistory { .. } => "jump_history",

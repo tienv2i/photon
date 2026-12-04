@@ -1831,7 +1831,7 @@ pub fn truncated_label(
             Layout::left_to_right(Align::Center),
             |ui| {
                 ui.set_max_width(max_w);
-                ui.add(egui::Label::new(widget_text).truncate())
+                ui.add(egui::Label::new(widget_text).truncate().selectable(false))
             },
         )
         .inner;

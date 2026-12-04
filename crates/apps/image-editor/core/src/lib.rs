@@ -8,13 +8,17 @@ pub mod blend;
 pub mod brush;
 pub mod compositor;
 pub mod document;
+pub mod filters;
 pub mod history;
 pub mod io;
 pub mod pyramid;
 pub mod selection;
 #[cfg(test)]
 mod tests;
+pub mod text;
 pub mod tile;
+pub mod transform;
+pub mod vector;
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -29,8 +33,11 @@ use comp_open::{
     sniff_format_from_magic,
 };
 use editor_protocol::{
-    DocumentId, EditorCommand, EditorConfig, EditorDiagnostics, EditorEvent, EditorQuery,
-    EditorResample, EditorState, Guide, LayerEditTarget, LayerId, LayerMaskMode, protocol_schemas,
+    AdjustmentSpec, AlignAxis, AlignKind, AlignReference, AutoAdjustmentKind, BrushStrokeParams,
+    DistributeKind, DocumentId, EditorCommand, EditorConfig, EditorDiagnostics, EditorEvent,
+    EditorQuery, EditorResample, EditorState, FilterSpec, Guide, LayerEditTarget, LayerId,
+    LayerMaskMode, QuickTransformKind, SelectionMode, TextLayerSpec, TransformSpec,
+    TransformTargetKind, VectorItem, VectorItemId, VectorPathCommand, protocol_schemas,
 };
 use fw_protocol::{CommandResponse, CommandStatus, Envelope, ProtocolError};
 use fw_runtime::{AppCore, RuntimeContext};
@@ -69,6 +76,14 @@ pub use selection::{
 pub use tile::{
     CPU_TILE_MASK_BYTES, CPU_TILE_PIXELS, CPU_TILE_RGBA_BYTES, CPU_TILE_SIZE, MaskTileEntry,
     TileCoord, TileEntry, TiledMask, TiledSurface, pixel_to_tile,
+};
+pub use transform::{
+    CompiledTransform, build_homography_pair, invert_affine_2d, is_convex_quad,
+    rigid_affine_matrix, rigid_new_origin,
+};
+pub use vector::{
+    FlattenedSubpath, VectorLayerData, apply_affine_point, flatten_path_commands,
+    geometry_to_subpaths, mul_affine_2d, sample_path_points_for_brush, vector_item_bounds,
 };
 
 pub type RepaintHook = Arc<dyn Fn() + Send + Sync>;
@@ -2466,6 +2481,239 @@ impl EditorCore {
                     Err((c, m)) => self.err_response(&env, c, m),
                 }
             }
+            EditorCommand::AddVectorLayer { name } => {
+                let lid = self.alloc_layer_id();
+                let res = self.with_active_doc_mut(|doc| add_vector_layer_doc(doc, lid, name));
+                match res {
+                    Ok(()) => self.ok_response(&env),
+                    Err((c, m)) => self.err_response(&env, c, m),
+                }
+            }
+            EditorCommand::AddVectorItem {
+                layer_id,
+                item,
+                force_new_layer,
+            } => {
+                let fallback_lid = self.alloc_layer_id();
+                let res = self.with_active_doc_mut(|doc| {
+                    add_vector_item_doc(doc, layer_id, fallback_lid, item, force_new_layer)
+                });
+                match res {
+                    Ok(()) => self.ok_response(&env),
+                    Err((c, m)) => self.err_response(&env, c, m),
+                }
+            }
+            EditorCommand::UpdateVectorItem {
+                layer_id,
+                item,
+                gesture_id,
+            } => {
+                let res = self.with_active_doc_mut(|doc| {
+                    update_vector_item_doc(doc, layer_id, item, gesture_id)
+                });
+                match res {
+                    Ok(()) => self.ok_response(&env),
+                    Err((c, m)) => self.err_response(&env, c, m),
+                }
+            }
+            EditorCommand::DeleteVectorItem { layer_id, item_id } => {
+                let res =
+                    self.with_active_doc_mut(|doc| delete_vector_item_doc(doc, layer_id, item_id));
+                match res {
+                    Ok(()) => self.ok_response(&env),
+                    Err((c, m)) => self.err_response(&env, c, m),
+                }
+            }
+            EditorCommand::RasterizeLayer { layer_id } => {
+                let res = self.with_active_doc_mut(|doc| rasterize_layer_doc(doc, layer_id));
+                match res {
+                    Ok(()) => self.ok_response(&env),
+                    Err((c, m)) => self.err_response(&env, c, m),
+                }
+            }
+            EditorCommand::RasterizeShapeToLayer { item } => {
+                let res = self.with_active_doc_mut(|doc| rasterize_shape_to_layer_doc(doc, item));
+                match res {
+                    Ok(()) => self.ok_response(&env),
+                    Err((c, m)) => self.err_response(&env, c, m),
+                }
+            }
+            EditorCommand::ConvertPathToSelection {
+                commands,
+                closed,
+                mode,
+                feather_px,
+                anti_alias,
+            } => {
+                let res = self.with_active_doc_mut(|doc| {
+                    convert_path_to_selection_doc(
+                        doc, &commands, closed, mode, feather_px, anti_alias,
+                    )
+                });
+                match res {
+                    Ok(()) => self.ok_response(&env),
+                    Err((c, m)) => self.err_response(&env, c, m),
+                }
+            }
+            EditorCommand::StrokePathWithBrush {
+                commands,
+                closed,
+                params,
+            } => {
+                let quick_mask_mode = self.state.quick_mask_mode;
+                let res = self.with_active_doc_mut(|doc| {
+                    stroke_path_with_brush_doc(doc, &commands, closed, params, quick_mask_mode)
+                });
+                match res {
+                    Ok(()) => self.ok_response(&env),
+                    Err((c, m)) => self.err_response(&env, c, m),
+                }
+            }
+            EditorCommand::QuickTransformLayer { kind, target } => {
+                let res =
+                    self.with_active_doc_mut(|doc| quick_transform_layer_doc(doc, kind, target));
+                match res {
+                    Ok(()) => self.ok_response(&env),
+                    Err((c, m)) => self.err_response(&env, c, m),
+                }
+            }
+            EditorCommand::CommitTransform {
+                spec,
+                resample,
+                target,
+            } => {
+                let res = self
+                    .with_active_doc_mut(|doc| commit_transform_doc(doc, &spec, resample, target));
+                match res {
+                    Ok(()) => self.ok_response(&env),
+                    Err((c, m)) => self.err_response(&env, c, m),
+                }
+            }
+            EditorCommand::RotateImageDocument { kind } => {
+                let res = self.with_active_doc_mut(|doc| rotate_image_document_doc(doc, kind));
+                match res {
+                    Ok(()) => self.ok_response(&env),
+                    Err((c, m)) => self.err_response(&env, c, m),
+                }
+            }
+            EditorCommand::AddTextLayer { name, spec } => {
+                let lid = self.alloc_layer_id();
+                let res = self.with_active_doc_mut(|doc| add_text_layer_doc(doc, lid, name, spec));
+                match res {
+                    Ok(()) => self.ok_response(&env),
+                    Err((c, m)) => self.err_response(&env, c, m),
+                }
+            }
+            EditorCommand::UpdateTextLayer {
+                layer_id,
+                spec,
+                gesture_id,
+            } => {
+                let res = self.with_active_doc_mut(|doc| {
+                    update_text_layer_doc(doc, layer_id, spec, gesture_id)
+                });
+                match res {
+                    Ok(()) => self.ok_response(&env),
+                    Err((c, m)) => self.err_response(&env, c, m),
+                }
+            }
+            EditorCommand::AddAdjustmentLayer { name, spec } => {
+                let lid = self.alloc_layer_id();
+                let res =
+                    self.with_active_doc_mut(|doc| add_adjustment_layer_doc(doc, lid, name, spec));
+                match res {
+                    Ok(()) => self.ok_response(&env),
+                    Err((c, m)) => self.err_response(&env, c, m),
+                }
+            }
+            EditorCommand::UpdateAdjustmentLayer {
+                layer_id,
+                spec,
+                gesture_id,
+            } => {
+                let res = self.with_active_doc_mut(|doc| {
+                    update_adjustment_layer_doc(doc, layer_id, spec, gesture_id)
+                });
+                match res {
+                    Ok(()) => self.ok_response(&env),
+                    Err((c, m)) => self.err_response(&env, c, m),
+                }
+            }
+            EditorCommand::ApplyAutoAdjustment { kind } => {
+                let res = self.with_active_doc_mut(|doc| apply_auto_adjustment_doc(doc, kind));
+                match res {
+                    Ok(()) => self.ok_response(&env),
+                    Err((c, m)) => self.err_response(&env, c, m),
+                }
+            }
+            EditorCommand::ApplyColorAdjustment { spec } => {
+                let res = self.with_active_doc_mut(|doc| apply_color_adjustment_doc(doc, &spec));
+                match res {
+                    Ok(()) => self.ok_response(&env),
+                    Err((c, m)) => self.err_response(&env, c, m),
+                }
+            }
+            EditorCommand::ApplyFilter { spec } => {
+                let res = self.with_active_doc_mut(|doc| apply_filter_doc(doc, &spec));
+                match res {
+                    Ok(()) => self.ok_response(&env),
+                    Err((c, m)) => self.err_response(&env, c, m),
+                }
+            }
+            EditorCommand::AlignLayers {
+                layer_ids,
+                kind,
+                reference,
+            } => {
+                let res = self
+                    .with_active_doc_mut(|doc| align_layers_doc(doc, &layer_ids, kind, reference));
+                match res {
+                    Ok(()) => self.ok_response(&env),
+                    Err((c, m)) => self.err_response(&env, c, m),
+                }
+            }
+            EditorCommand::DistributeLayers {
+                layer_ids,
+                kind,
+                reference,
+            } => {
+                let res = self.with_active_doc_mut(|doc| {
+                    distribute_layers_doc(doc, &layer_ids, kind, reference)
+                });
+                match res {
+                    Ok(()) => self.ok_response(&env),
+                    Err((c, m)) => self.err_response(&env, c, m),
+                }
+            }
+            EditorCommand::DistributeLayerSpacing {
+                layer_ids,
+                axis,
+                gap_px,
+                key_layer_id,
+            } => {
+                let res = self.with_active_doc_mut(|doc| {
+                    distribute_layer_spacing_doc(doc, &layer_ids, axis, gap_px, key_layer_id)
+                });
+                match res {
+                    Ok(()) => self.ok_response(&env),
+                    Err((c, m)) => self.err_response(&env, c, m),
+                }
+            }
+            EditorCommand::SetLayerPosition {
+                layer_id,
+                anchor_x,
+                anchor_y,
+                x,
+                y,
+            } => {
+                let res = self.with_active_doc_mut(|doc| {
+                    set_layer_position_doc(doc, layer_id, anchor_x, anchor_y, x, y)
+                });
+                match res {
+                    Ok(()) => self.ok_response(&env),
+                    Err((c, m)) => self.err_response(&env, c, m),
+                }
+            }
             EditorCommand::Undo => {
                 let res = self.with_active_doc_mut(|doc| {
                     doc.floating_move = None;
@@ -2927,6 +3175,40 @@ fn resize_image_doc(
                     }
                 }
             }
+        } else if let Some(vdata) = layer.vector_data() {
+            let mut new_vdata = vdata.clone();
+            let m = [
+                f64::from(sx),
+                0.0,
+                0.0,
+                f64::from(sy),
+                f64::from(pad_x) + f64::from(layer.meta.offset_x) * f64::from(sx),
+                f64::from(pad_y) + f64::from(layer.meta.offset_y) * f64::from(sy),
+            ];
+            new_vdata.apply_affine(m);
+            ops.push(HistoryOp::ReplaceLayerContent {
+                layer_id: lid,
+                old_content: layer.content.clone(),
+                old_offset_x: layer.meta.offset_x,
+                old_offset_y: layer.meta.offset_y,
+                new_content: LayerContent::Vector(new_vdata),
+                new_offset_x: 0,
+                new_offset_y: 0,
+            });
+        } else if let Some(tdata) = layer.text_data() {
+            let mut new_tdata = tdata.clone();
+            new_tdata.scale_by(sx, sy);
+            let new_ox = (pad_x + layer.meta.offset_x as f32 * sx).round() as i32;
+            let new_oy = (pad_y + layer.meta.offset_y as f32 * sy).round() as i32;
+            ops.push(HistoryOp::ReplaceLayerContent {
+                layer_id: lid,
+                old_content: layer.content.clone(),
+                old_offset_x: layer.meta.offset_x,
+                old_offset_y: layer.meta.offset_y,
+                new_content: LayerContent::Text(new_tdata),
+                new_offset_x: new_ox,
+                new_offset_y: new_oy,
+            });
         }
 
         if let Some(mask) = &layer.mask {
@@ -3112,4 +3394,1879 @@ fn resize_image_doc(
         None,
     ));
     Ok(())
+}
+
+fn add_vector_layer_doc(
+    doc: &mut EditorDocument,
+    lid: LayerId,
+    name: Option<String>,
+) -> Result<(), (&'static str, String)> {
+    let label = name
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("Vector {}", doc.layers.len() + 1));
+    let insert_idx = doc
+        .active_layer_id
+        .and_then(|aid| doc.layers.iter().position(|l| l.meta.id == aid))
+        .map(|p| p + 1)
+        .unwrap_or(doc.layers.len());
+    let layer = Layer::new_empty_vector(lid, label.clone());
+    let op = HistoryOp::AddLayer {
+        index: insert_idx,
+        layer,
+        prev_active: doc.active_layer_id,
+        prev_selected: doc.selected_layer_ids.clone(),
+    };
+    doc.apply_history_op(&op, true);
+    doc.push_history(HistoryRecord::new(
+        format!("Add Vector Layer '{label}'"),
+        op,
+        None,
+    ));
+    Ok(())
+}
+
+fn vector_geometry_kind_label(geom: &editor_protocol::VectorGeometry) -> &'static str {
+    match geom {
+        editor_protocol::VectorGeometry::Rect { .. } => "Rectangle",
+        editor_protocol::VectorGeometry::Ellipse { .. } => "Ellipse",
+        editor_protocol::VectorGeometry::Polygon { star: true, .. } => "Star",
+        editor_protocol::VectorGeometry::Polygon { star: false, .. } => "Polygon",
+        editor_protocol::VectorGeometry::Line { .. } => "Line",
+        editor_protocol::VectorGeometry::Path { .. } => "Path",
+    }
+}
+
+fn next_auto_shape_layer_name(
+    doc: &EditorDocument,
+    geom: &editor_protocol::VectorGeometry,
+) -> String {
+    let base = vector_geometry_kind_label(geom);
+    let mut n = 1usize;
+    loop {
+        let candidate = format!("{base} {n}");
+        if !doc.layers.iter().any(|l| l.meta.name == candidate) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+fn add_vector_item_doc(
+    doc: &mut EditorDocument,
+    layer_id: Option<LayerId>,
+    fallback_lid: LayerId,
+    mut item: VectorItem,
+    force_new_layer: bool,
+) -> Result<(), (&'static str, String)> {
+    let target_pos = match layer_id {
+        Some(lid) => {
+            let Some(pos) = doc.layers.iter().position(|l| l.meta.id == lid) else {
+                return Err(("layer_not_found", "vector layer not found".to_owned()));
+            };
+            if doc.layers[pos].meta.locked {
+                return Err(("layer_locked", "cannot edit a locked layer".to_owned()));
+            }
+            if doc.layers[pos].vector_data().is_none() {
+                return Err((
+                    "not_vector_layer",
+                    "target layer is not a Vector layer".to_owned(),
+                ));
+            }
+            Some(pos)
+        }
+        None if force_new_layer => None,
+        None => doc
+            .active_layer_id
+            .and_then(|aid| doc.layers.iter().position(|l| l.meta.id == aid))
+            .filter(|&pos| !doc.layers[pos].meta.locked && doc.layers[pos].vector_data().is_some()),
+    };
+
+    if let Some(pos) = target_pos {
+        let layer = &doc.layers[pos];
+        let lid = layer.meta.id;
+        // Convert canvas-space item coordinates into layer-local space if layer has offset
+        if layer.meta.offset_x != 0 || layer.meta.offset_y != 0 {
+            let shift = [
+                1.0,
+                0.0,
+                0.0,
+                1.0,
+                -f64::from(layer.meta.offset_x),
+                -f64::from(layer.meta.offset_y),
+            ];
+            item.transform = vector::mul_affine_2d(shift, item.transform);
+        }
+        let old_content = layer.content.clone();
+        let mut new_vdata = layer.vector_data().unwrap().clone();
+        new_vdata.add_item(item);
+        let op = HistoryOp::ReplaceLayerContent {
+            layer_id: lid,
+            old_content,
+            old_offset_x: layer.meta.offset_x,
+            old_offset_y: layer.meta.offset_y,
+            new_content: LayerContent::Vector(new_vdata),
+            new_offset_x: layer.meta.offset_x,
+            new_offset_y: layer.meta.offset_y,
+        };
+        doc.apply_history_op(&op, true);
+        doc.push_history(HistoryRecord::new("Add Vector Shape", op, None));
+        Ok(())
+    } else {
+        // Automatically create a new Vector layer above the active layer with shape-specific name
+        let lid = fallback_lid;
+        let label = next_auto_shape_layer_name(doc, &item.geometry);
+        let insert_idx = doc
+            .active_layer_id
+            .and_then(|aid| doc.layers.iter().position(|l| l.meta.id == aid))
+            .map(|p| p + 1)
+            .unwrap_or(doc.layers.len());
+        let mut vdata = VectorLayerData::new();
+        vdata.add_item(item);
+        let layer = Layer::new_vector_with_data(lid, label.clone(), vdata);
+        let op = HistoryOp::AddLayer {
+            index: insert_idx,
+            layer,
+            prev_active: doc.active_layer_id,
+            prev_selected: doc.selected_layer_ids.clone(),
+        };
+        doc.apply_history_op(&op, true);
+        doc.active_layer_id = Some(lid);
+        doc.selected_layer_ids = vec![lid];
+        doc.active_edit_target = LayerEditTarget::Pixels;
+        doc.push_history(HistoryRecord::new(format!("Add '{label}'"), op, None));
+        Ok(())
+    }
+}
+
+fn update_vector_item_doc(
+    doc: &mut EditorDocument,
+    layer_id: LayerId,
+    item: VectorItem,
+    gesture_id: Option<String>,
+) -> Result<(), (&'static str, String)> {
+    let Some(pos) = doc.layers.iter().position(|l| l.meta.id == layer_id) else {
+        return Err(("layer_not_found", "layer not found".to_owned()));
+    };
+    let layer = &doc.layers[pos];
+    if layer.meta.locked {
+        return Err(("layer_locked", "cannot edit a locked layer".to_owned()));
+    }
+    let Some(vdata) = layer.vector_data() else {
+        return Err((
+            "not_vector_layer",
+            "target layer is not a Vector layer".to_owned(),
+        ));
+    };
+    let mut new_vdata = vdata.clone();
+    if !new_vdata.update_item(item) {
+        return Err((
+            "vector_item_not_found",
+            "vector item not found on layer".to_owned(),
+        ));
+    }
+    let op = HistoryOp::ReplaceLayerContent {
+        layer_id,
+        old_content: layer.content.clone(),
+        old_offset_x: layer.meta.offset_x,
+        old_offset_y: layer.meta.offset_y,
+        new_content: LayerContent::Vector(new_vdata),
+        new_offset_x: layer.meta.offset_x,
+        new_offset_y: layer.meta.offset_y,
+    };
+    doc.apply_history_op(&op, true);
+    doc.push_history(HistoryRecord::new("Edit Vector Path", op, gesture_id));
+    Ok(())
+}
+
+fn delete_vector_item_doc(
+    doc: &mut EditorDocument,
+    layer_id: LayerId,
+    item_id: VectorItemId,
+) -> Result<(), (&'static str, String)> {
+    let Some(pos) = doc.layers.iter().position(|l| l.meta.id == layer_id) else {
+        return Err(("layer_not_found", "layer not found".to_owned()));
+    };
+    let layer = &doc.layers[pos];
+    if layer.meta.locked {
+        return Err(("layer_locked", "cannot edit a locked layer".to_owned()));
+    }
+    let Some(vdata) = layer.vector_data() else {
+        return Err((
+            "not_vector_layer",
+            "target layer is not a Vector layer".to_owned(),
+        ));
+    };
+    let mut new_vdata = vdata.clone();
+    if new_vdata.remove_item(item_id).is_none() {
+        return Err((
+            "vector_item_not_found",
+            "vector item not found on layer".to_owned(),
+        ));
+    }
+    let op = HistoryOp::ReplaceLayerContent {
+        layer_id,
+        old_content: layer.content.clone(),
+        old_offset_x: layer.meta.offset_x,
+        old_offset_y: layer.meta.offset_y,
+        new_content: LayerContent::Vector(new_vdata),
+        new_offset_x: layer.meta.offset_x,
+        new_offset_y: layer.meta.offset_y,
+    };
+    doc.apply_history_op(&op, true);
+    doc.push_history(HistoryRecord::new("Delete Vector Item", op, None));
+    Ok(())
+}
+
+fn rasterize_layer_doc(
+    doc: &mut EditorDocument,
+    layer_id: LayerId,
+) -> Result<(), (&'static str, String)> {
+    let Some(pos) = doc.layers.iter().position(|l| l.meta.id == layer_id) else {
+        return Err(("layer_not_found", "layer not found".to_owned()));
+    };
+    let layer = &doc.layers[pos];
+    if layer.meta.locked {
+        return Err(("layer_locked", "cannot rasterize a locked layer".to_owned()));
+    }
+    let raster_surface = match &layer.content {
+        LayerContent::Vector(vdata) => vdata.cached_surface.clone(),
+        LayerContent::Text(tdata) => tdata.cached_surface.clone(),
+        _ => {
+            return Err((
+                "not_rasterizable_layer",
+                "only Vector or Text layers can be rasterized".to_owned(),
+            ));
+        }
+    };
+    let label = format!("Rasterize '{}'", layer.meta.name);
+    let op = HistoryOp::ReplaceLayerContent {
+        layer_id,
+        old_content: layer.content.clone(),
+        old_offset_x: layer.meta.offset_x,
+        old_offset_y: layer.meta.offset_y,
+        new_content: LayerContent::Raster(raster_surface),
+        new_offset_x: layer.meta.offset_x,
+        new_offset_y: layer.meta.offset_y,
+    };
+    doc.apply_history_op(&op, true);
+    doc.push_history(HistoryRecord::new(label, op, None));
+    Ok(())
+}
+
+fn rasterize_shape_to_layer_doc(
+    doc: &mut EditorDocument,
+    mut item: VectorItem,
+) -> Result<(), (&'static str, String)> {
+    let Some(aid) = doc.active_layer_id else {
+        return Err(("no_active_layer", "no active layer".to_owned()));
+    };
+    let Some(pos) = doc.layers.iter().position(|l| l.meta.id == aid) else {
+        return Err(("layer_not_found", "active layer not found".to_owned()));
+    };
+    if doc.layers[pos].meta.locked {
+        return Err(("layer_locked", "cannot draw on a locked layer".to_owned()));
+    }
+    if doc.layers[pos].raster_surface().is_none() {
+        return Err((
+            "not_raster_layer",
+            "active layer is not a Paint layer; rasterize it or switch to Shape mode".to_owned(),
+        ));
+    }
+    let off_x = doc.layers[pos].meta.offset_x;
+    let off_y = doc.layers[pos].meta.offset_y;
+    if off_x != 0 || off_y != 0 {
+        let shift = [1.0, 0.0, 0.0, 1.0, -f64::from(off_x), -f64::from(off_y)];
+        item.transform = vector::mul_affine_2d(shift, item.transform);
+    }
+    let sel_clone = doc.selection().cloned();
+    let deltas = {
+        let surf = doc.layers[pos].raster_surface_mut().unwrap();
+        vector::capture_rasterize_shape_delta(surf, &item, sel_clone.as_ref(), off_x, off_y)
+    };
+    if deltas.is_empty() {
+        return Ok(());
+    }
+    let touched_coords: Vec<TileCoord> = deltas.iter().map(|(c, _, _)| *c).collect();
+    doc.layers[pos].thumb_revision += 1;
+    for coord in touched_coords {
+        let rx0 = (i64::from(coord.tx) * i64::from(CPU_TILE_SIZE)) as i32 + off_x;
+        let ry0 = (i64::from(coord.ty) * i64::from(CPU_TILE_SIZE)) as i32 + off_y;
+        doc.dirty_tiles.mark_canvas_rect_dirty(
+            [
+                rx0,
+                ry0,
+                rx0.saturating_add(CPU_TILE_SIZE as i32),
+                ry0.saturating_add(CPU_TILE_SIZE as i32),
+            ],
+            doc.canvas_width,
+            doc.canvas_height,
+        );
+    }
+    let op = HistoryOp::TilePixelDelta {
+        layer_id: aid,
+        tiles: deltas,
+    };
+    doc.doc_revision += 1;
+    doc.push_history(HistoryRecord::new("Draw Shape (Pixels)", op, None));
+    Ok(())
+}
+
+fn convert_path_to_selection_doc(
+    doc: &mut EditorDocument,
+    commands: &[VectorPathCommand],
+    closed: bool,
+    mode: SelectionMode,
+    feather_px: f32,
+    anti_alias: bool,
+) -> Result<(), (&'static str, String)> {
+    let subpaths = vector::flatten_path_commands(commands, closed);
+    let mut combined: Option<SelectionMask> = None;
+    for sp in subpaths {
+        if sp.points.len() < 3 {
+            continue;
+        }
+        let pts: Vec<[f32; 2]> = sp
+            .points
+            .into_iter()
+            .map(|[x, y]| [x as f32, y as f32])
+            .collect();
+        if let Some(m) = SelectionMask::from_polygon(
+            &pts,
+            doc.canvas_width,
+            doc.canvas_height,
+            feather_px,
+            anti_alias,
+        ) {
+            combined = match combined {
+                None => Some(m),
+                Some(prev) => SelectionMask::combine(
+                    Some(&prev),
+                    m,
+                    SelectionMode::Add,
+                    doc.canvas_width,
+                    doc.canvas_height,
+                ),
+            };
+        }
+    }
+    let final_sel = match combined {
+        Some(shape) => SelectionMask::combine(
+            doc.selection(),
+            shape,
+            mode,
+            doc.canvas_width,
+            doc.canvas_height,
+        ),
+        None => match mode {
+            SelectionMode::Replace | SelectionMode::Intersect => None,
+            SelectionMode::Add | SelectionMode::Subtract => doc.selection().cloned(),
+        },
+    };
+    doc.commit_selection(final_sel, "Path to Selection");
+    Ok(())
+}
+
+fn stroke_path_with_brush_doc(
+    doc: &mut EditorDocument,
+    commands: &[VectorPathCommand],
+    closed: bool,
+    params: BrushStrokeParams,
+    quick_mask_mode: bool,
+) -> Result<(), (&'static str, String)> {
+    let step = (params.size_px * params.spacing.max(0.05)).clamp(1.0, 16.0);
+    let polylines = vector::sample_path_points_for_brush(commands, closed, step);
+    if polylines.is_empty() {
+        return Err((
+            "empty_path",
+            "path contains no strokeable points".to_owned(),
+        ));
+    }
+    for pts in polylines {
+        if !pts.is_empty() {
+            doc.apply_brush_stroke_atomic(params, &pts, quick_mask_mode)?;
+        }
+    }
+    Ok(())
+}
+
+fn quick_transform_layer_doc(
+    doc: &mut EditorDocument,
+    kind: QuickTransformKind,
+    target: TransformTargetKind,
+) -> Result<(), (&'static str, String)> {
+    doc.floating_move = None;
+
+    if target == TransformTargetKind::SelectionOnly {
+        let Some(sel) = doc.selection().cloned() else {
+            return Err((
+                "no_selection",
+                "no active selection to transform".to_owned(),
+            ));
+        };
+        let Some(bounds) = sel.bounds_px() else {
+            return Err(("no_selection", "active selection is empty".to_owned()));
+        };
+        let new_origin = transform::rigid_new_origin(bounds, kind, true);
+        let new_sel = transform::rigid_transform_selection(
+            &sel,
+            bounds,
+            kind,
+            new_origin,
+            doc.canvas_width,
+            doc.canvas_height,
+        );
+        doc.commit_selection(new_sel, format!("Transform Selection ({})", kind.label()));
+        return Ok(());
+    }
+
+    // ActiveLayerOrSelection: check if editing Mask target on active layer
+    if doc.active_edit_target == LayerEditTarget::Mask {
+        let Some(aid) = doc.active_layer_id else {
+            return Err(("no_active_layer", "no active layer".to_owned()));
+        };
+        let Some(pos) = doc.layers.iter().position(|l| l.meta.id == aid) else {
+            return Err(("layer_not_found", "layer not found".to_owned()));
+        };
+        let layer = &doc.layers[pos];
+        if layer.meta.locked {
+            return Err(("layer_locked", "cannot transform a locked layer".to_owned()));
+        }
+        let Some(mask) = &layer.mask else {
+            return Err(("no_mask", "active layer has no mask".to_owned()));
+        };
+        let bounds = mask
+            .bounds_px()
+            .map(|[x0, y0, x1, y1]| {
+                [
+                    x0 + layer.meta.mask_offset_x,
+                    y0 + layer.meta.mask_offset_y,
+                    x1 + layer.meta.mask_offset_x,
+                    y1 + layer.meta.mask_offset_y,
+                ]
+            })
+            .unwrap_or([0, 0, doc.canvas_width as i32, doc.canvas_height as i32]);
+        let new_origin = transform::rigid_new_origin(bounds, kind, true);
+        let (new_mask, nox, noy) = transform::rigid_transform_mask(
+            mask,
+            layer.meta.mask_offset_x,
+            layer.meta.mask_offset_y,
+            bounds,
+            kind,
+            new_origin,
+        );
+        let op = HistoryOp::ReplaceLayerMask {
+            layer_id: aid,
+            old_mask: Some(mask.clone()),
+            new_mask: Some(new_mask),
+            old_offset_x: layer.meta.mask_offset_x,
+            old_offset_y: layer.meta.mask_offset_y,
+            new_offset_x: nox,
+            new_offset_y: noy,
+        };
+        doc.apply_history_op(&op, true);
+        doc.push_history(HistoryRecord::new(
+            format!("Mask {}", kind.label()),
+            op,
+            None,
+        ));
+        return Ok(());
+    }
+
+    // Check if there is an active selection on a single active Raster layer -> floating selection transform!
+    if let Some(sel) = doc.selection().cloned()
+        && let Some(sel_bounds) = sel.bounds_px()
+        && let Some(aid) = doc.active_layer_id
+        && let Some(pos) = doc.layers.iter().position(|l| l.meta.id == aid)
+        && doc.layers[pos].raster_surface().is_some()
+    {
+        if doc.layers[pos].meta.locked {
+            return Err(("layer_locked", "cannot transform a locked layer".to_owned()));
+        }
+        let layer = &doc.layers[pos];
+        let src_surf = layer.raster_surface().unwrap();
+        let off_x = layer.meta.offset_x;
+        let off_y = layer.meta.offset_y;
+
+        // Extract selected pixels into a floating surface and clear them from base
+        let mut base = src_surf.clone();
+        let mut floating = TiledSurface::new();
+        let mut sel_reader = SelectionReader::new(&sel);
+        for py in sel_bounds[1]..sel_bounds[3] {
+            for px in sel_bounds[0]..sel_bounds[2] {
+                let sa = sel_reader.get(px, py);
+                if sa == 0 {
+                    continue;
+                }
+                let lx = i64::from(px - off_x);
+                let ly = i64::from(py - off_y);
+                let p = src_surf.get_pixel(lx, ly);
+                if p[3] == 0 {
+                    continue;
+                }
+                let fa = ((u16::from(p[3]) * u16::from(sa) + 127) / 255) as u8;
+                floating.set_pixel(i64::from(px), i64::from(py), [p[0], p[1], p[2], fa]);
+                let rem_a = ((u16::from(p[3]) * u16::from(255 - sa) + 127) / 255) as u8;
+                base.set_pixel(lx, ly, [p[0], p[1], p[2], rem_a]);
+            }
+        }
+        let new_origin = transform::rigid_new_origin(sel_bounds, kind, true);
+        let (xformed, xox, xoy) =
+            transform::rigid_transform_surface(&floating, 0, 0, sel_bounds, kind, new_origin);
+        // Composite transformed floating pixels back onto base
+        for (&coord, entry) in xformed.tiles() {
+            let bx = (i64::from(coord.tx) * i64::from(CPU_TILE_SIZE)) as i32 + xox;
+            let by = (i64::from(coord.ty) * i64::from(CPU_TILE_SIZE)) as i32 + xoy;
+            for ly in 0..(CPU_TILE_SIZE as i32) {
+                for lx in 0..(CPU_TILE_SIZE as i32) {
+                    let off = ((ly as usize) * (CPU_TILE_SIZE as usize) + (lx as usize)) * 4;
+                    let s = [
+                        entry.data[off],
+                        entry.data[off + 1],
+                        entry.data[off + 2],
+                        entry.data[off + 3],
+                    ];
+                    if s[3] == 0 {
+                        continue;
+                    }
+                    let dst_lx = i64::from(bx + lx - off_x);
+                    let dst_ly = i64::from(by + ly - off_y);
+                    let d = base.get_pixel(dst_lx, dst_ly);
+                    let out = blend::composite_pixel_straight(
+                        d,
+                        s,
+                        1.0,
+                        255,
+                        255,
+                        editor_protocol::BlendMode::Normal,
+                    );
+                    base.set_pixel(dst_lx, dst_ly, out);
+                }
+            }
+        }
+        let new_sel = transform::rigid_transform_selection(
+            &sel,
+            sel_bounds,
+            kind,
+            new_origin,
+            doc.canvas_width,
+            doc.canvas_height,
+        );
+        let op = HistoryOp::Batch(vec![
+            HistoryOp::ReplaceLayerSurface {
+                layer_id: aid,
+                old_surface: src_surf.clone(),
+                old_offset_x: off_x,
+                old_offset_y: off_y,
+                new_surface: base,
+                new_offset_x: off_x,
+                new_offset_y: off_y,
+            },
+            HistoryOp::SetSelection {
+                old: Some(sel),
+                new: new_sel,
+            },
+        ]);
+        doc.apply_history_op(&op, true);
+        doc.push_history(HistoryRecord::new(
+            format!("Transform Selection ({})", kind.label()),
+            op,
+            None,
+        ));
+        return Ok(());
+    }
+
+    // Transform selected layers (or active layer) around their combined bounding box
+    let target_ids: Vec<LayerId> = if !doc.selected_layer_ids.is_empty() {
+        doc.selected_layer_ids.clone()
+    } else if let Some(aid) = doc.active_layer_id {
+        vec![aid]
+    } else {
+        return Err(("no_active_layer", "no active layer to transform".to_owned()));
+    };
+
+    let mut union_bounds: Option<[i32; 4]> = None;
+    for &lid in &target_ids {
+        if let Some(layer) = doc.layers.iter().find(|l| l.meta.id == lid) {
+            if layer.meta.locked {
+                return Err(("layer_locked", "cannot transform a locked layer".to_owned()));
+            }
+            if let Some(b) = layer.canvas_bounds_px() {
+                union_bounds = Some(match union_bounds {
+                    None => b,
+                    Some(u) => [
+                        u[0].min(b[0]),
+                        u[1].min(b[1]),
+                        u[2].max(b[2]),
+                        u[3].max(b[3]),
+                    ],
+                });
+            }
+        }
+    }
+    let Some(bounds) = union_bounds else {
+        return Err((
+            "empty_layer",
+            "selected layer has no content to transform".to_owned(),
+        ));
+    };
+    let new_origin = transform::rigid_new_origin(bounds, kind, true);
+    let rigid_mat = transform::rigid_affine_matrix(bounds, kind, new_origin);
+
+    let mut ops = Vec::new();
+    for &lid in &target_ids {
+        let Some(layer) = doc.layers.iter().find(|l| l.meta.id == lid) else {
+            continue;
+        };
+        if let Some(surf) = layer.raster_surface() {
+            let (new_surf, nox, noy) = transform::rigid_transform_surface(
+                surf,
+                layer.meta.offset_x,
+                layer.meta.offset_y,
+                bounds,
+                kind,
+                new_origin,
+            );
+            ops.push(HistoryOp::ReplaceLayerSurface {
+                layer_id: lid,
+                old_surface: surf.clone(),
+                old_offset_x: layer.meta.offset_x,
+                old_offset_y: layer.meta.offset_y,
+                new_surface: new_surf,
+                new_offset_x: nox,
+                new_offset_y: noy,
+            });
+        } else if let Some(vdata) = layer.vector_data() {
+            let mut new_vdata = vdata.clone();
+            let to_canvas = [
+                1.0,
+                0.0,
+                0.0,
+                1.0,
+                f64::from(layer.meta.offset_x),
+                f64::from(layer.meta.offset_y),
+            ];
+            let composed = vector::mul_affine_2d(rigid_mat, to_canvas);
+            new_vdata.apply_affine(composed);
+            ops.push(HistoryOp::ReplaceLayerContent {
+                layer_id: lid,
+                old_content: layer.content.clone(),
+                old_offset_x: layer.meta.offset_x,
+                old_offset_y: layer.meta.offset_y,
+                new_content: LayerContent::Vector(new_vdata),
+                new_offset_x: 0,
+                new_offset_y: 0,
+            });
+        }
+
+        if layer.meta.mask_linked
+            && let Some(mask) = &layer.mask
+        {
+            let (new_mask, mox, moy) = transform::rigid_transform_mask(
+                mask,
+                layer.meta.mask_offset_x,
+                layer.meta.mask_offset_y,
+                bounds,
+                kind,
+                new_origin,
+            );
+            ops.push(HistoryOp::ReplaceLayerMask {
+                layer_id: lid,
+                old_mask: Some(mask.clone()),
+                new_mask: Some(new_mask),
+                old_offset_x: layer.meta.mask_offset_x,
+                old_offset_y: layer.meta.mask_offset_y,
+                new_offset_x: mox,
+                new_offset_y: moy,
+            });
+        }
+    }
+
+    if ops.is_empty() {
+        return Ok(());
+    }
+    let op = if ops.len() == 1 {
+        ops.pop().unwrap()
+    } else {
+        HistoryOp::Batch(ops)
+    };
+    doc.apply_history_op(&op, true);
+    doc.push_history(HistoryRecord::new(kind.label(), op, None));
+    Ok(())
+}
+
+fn commit_transform_doc(
+    doc: &mut EditorDocument,
+    spec: &TransformSpec,
+    resample: EditorResample,
+    target: TransformTargetKind,
+) -> Result<(), (&'static str, String)> {
+    doc.floating_move = None;
+    let compiled = transform::CompiledTransform::compile(spec)
+        .map_err(|msg| ("invalid_transform", msg.to_owned()))?;
+
+    if target == TransformTargetKind::SelectionOnly {
+        let Some(sel) = doc.selection().cloned() else {
+            return Err((
+                "no_selection",
+                "no active selection to transform".to_owned(),
+            ));
+        };
+        let new_sel = transform::transform_selection(
+            &sel,
+            &compiled,
+            resample,
+            doc.canvas_width,
+            doc.canvas_height,
+        );
+        doc.commit_selection(new_sel, "Transform Selection");
+        return Ok(());
+    }
+
+    // Mask edit target
+    if doc.active_edit_target == LayerEditTarget::Mask {
+        let Some(aid) = doc.active_layer_id else {
+            return Err(("no_active_layer", "no active layer".to_owned()));
+        };
+        let Some(pos) = doc.layers.iter().position(|l| l.meta.id == aid) else {
+            return Err(("layer_not_found", "layer not found".to_owned()));
+        };
+        let layer = &doc.layers[pos];
+        if layer.meta.locked {
+            return Err(("layer_locked", "cannot transform a locked layer".to_owned()));
+        }
+        let Some(mask) = &layer.mask else {
+            return Err(("no_mask", "active layer has no mask".to_owned()));
+        };
+        let bounds = mask
+            .bounds_px()
+            .map(|[x0, y0, x1, y1]| {
+                [
+                    x0 + layer.meta.mask_offset_x,
+                    y0 + layer.meta.mask_offset_y,
+                    x1 + layer.meta.mask_offset_x,
+                    y1 + layer.meta.mask_offset_y,
+                ]
+            })
+            .unwrap_or([0, 0, doc.canvas_width as i32, doc.canvas_height as i32]);
+        let (new_mask, nox, noy) = transform::transform_mask(
+            mask,
+            layer.meta.mask_offset_x,
+            layer.meta.mask_offset_y,
+            bounds,
+            &compiled,
+            resample,
+        );
+        let op = HistoryOp::ReplaceLayerMask {
+            layer_id: aid,
+            old_mask: Some(mask.clone()),
+            new_mask: Some(new_mask),
+            old_offset_x: layer.meta.mask_offset_x,
+            old_offset_y: layer.meta.mask_offset_y,
+            new_offset_x: nox,
+            new_offset_y: noy,
+        };
+        doc.apply_history_op(&op, true);
+        doc.push_history(HistoryRecord::new("Transform Layer Mask", op, None));
+        return Ok(());
+    }
+
+    // Active selection on active Raster layer -> floating selection transform
+    if let Some(sel) = doc.selection().cloned()
+        && let Some(sel_bounds) = sel.bounds_px()
+        && let Some(aid) = doc.active_layer_id
+        && let Some(pos) = doc.layers.iter().position(|l| l.meta.id == aid)
+        && doc.layers[pos].raster_surface().is_some()
+    {
+        if doc.layers[pos].meta.locked {
+            return Err(("layer_locked", "cannot transform a locked layer".to_owned()));
+        }
+        let layer = &doc.layers[pos];
+        let src_surf = layer.raster_surface().unwrap();
+        let off_x = layer.meta.offset_x;
+        let off_y = layer.meta.offset_y;
+
+        let mut base = src_surf.clone();
+        let mut floating = TiledSurface::new();
+        let mut sel_reader = SelectionReader::new(&sel);
+        for py in sel_bounds[1]..sel_bounds[3] {
+            for px in sel_bounds[0]..sel_bounds[2] {
+                let sa = sel_reader.get(px, py);
+                if sa == 0 {
+                    continue;
+                }
+                let lx = i64::from(px - off_x);
+                let ly = i64::from(py - off_y);
+                let p = src_surf.get_pixel(lx, ly);
+                if p[3] == 0 {
+                    continue;
+                }
+                let fa = ((u16::from(p[3]) * u16::from(sa) + 127) / 255) as u8;
+                floating.set_pixel(i64::from(px), i64::from(py), [p[0], p[1], p[2], fa]);
+                let rem_a = ((u16::from(p[3]) * u16::from(255 - sa) + 127) / 255) as u8;
+                base.set_pixel(lx, ly, [p[0], p[1], p[2], rem_a]);
+            }
+        }
+        let (xformed, xox, xoy) =
+            transform::transform_surface(&floating, 0, 0, &compiled, resample);
+        for (&coord, entry) in xformed.tiles() {
+            let bx = (i64::from(coord.tx) * i64::from(CPU_TILE_SIZE)) as i32 + xox;
+            let by = (i64::from(coord.ty) * i64::from(CPU_TILE_SIZE)) as i32 + xoy;
+            for ly in 0..(CPU_TILE_SIZE as i32) {
+                for lx in 0..(CPU_TILE_SIZE as i32) {
+                    let off = ((ly as usize) * (CPU_TILE_SIZE as usize) + (lx as usize)) * 4;
+                    let s = [
+                        entry.data[off],
+                        entry.data[off + 1],
+                        entry.data[off + 2],
+                        entry.data[off + 3],
+                    ];
+                    if s[3] == 0 {
+                        continue;
+                    }
+                    let dst_lx = i64::from(bx + lx - off_x);
+                    let dst_ly = i64::from(by + ly - off_y);
+                    let d = base.get_pixel(dst_lx, dst_ly);
+                    let out = blend::composite_pixel_straight(
+                        d,
+                        s,
+                        1.0,
+                        255,
+                        255,
+                        editor_protocol::BlendMode::Normal,
+                    );
+                    base.set_pixel(dst_lx, dst_ly, out);
+                }
+            }
+        }
+        let new_sel = transform::transform_selection(
+            &sel,
+            &compiled,
+            resample,
+            doc.canvas_width,
+            doc.canvas_height,
+        );
+        let op = HistoryOp::Batch(vec![
+            HistoryOp::ReplaceLayerSurface {
+                layer_id: aid,
+                old_surface: src_surf.clone(),
+                old_offset_x: off_x,
+                old_offset_y: off_y,
+                new_surface: base,
+                new_offset_x: off_x,
+                new_offset_y: off_y,
+            },
+            HistoryOp::SetSelection {
+                old: Some(sel),
+                new: new_sel,
+            },
+        ]);
+        doc.apply_history_op(&op, true);
+        doc.push_history(HistoryRecord::new("Free Transform Selection", op, None));
+        return Ok(());
+    }
+
+    // Selected layers (or active layer)
+    let target_ids: Vec<LayerId> = if !doc.selected_layer_ids.is_empty() {
+        doc.selected_layer_ids.clone()
+    } else if let Some(aid) = doc.active_layer_id {
+        vec![aid]
+    } else {
+        return Err(("no_active_layer", "no active layer to transform".to_owned()));
+    };
+
+    let mut ops = Vec::new();
+    for &lid in &target_ids {
+        let Some(layer) = doc.layers.iter().find(|l| l.meta.id == lid) else {
+            continue;
+        };
+        if layer.meta.locked {
+            return Err(("layer_locked", "cannot transform a locked layer".to_owned()));
+        }
+        if let Some(surf) = layer.raster_surface() {
+            if surf.is_empty() {
+                continue;
+            }
+            let (new_surf, nox, noy) = transform::transform_surface(
+                surf,
+                layer.meta.offset_x,
+                layer.meta.offset_y,
+                &compiled,
+                resample,
+            );
+            ops.push(HistoryOp::ReplaceLayerSurface {
+                layer_id: lid,
+                old_surface: surf.clone(),
+                old_offset_x: layer.meta.offset_x,
+                old_offset_y: layer.meta.offset_y,
+                new_surface: new_surf,
+                new_offset_x: nox,
+                new_offset_y: noy,
+            });
+        } else if let Some(vdata) = layer.vector_data() {
+            match *spec {
+                TransformSpec::Affine { matrix } => {
+                    // Lossless vector affine composition!
+                    let mut new_vdata = vdata.clone();
+                    let to_canvas = [
+                        1.0,
+                        0.0,
+                        0.0,
+                        1.0,
+                        f64::from(layer.meta.offset_x),
+                        f64::from(layer.meta.offset_y),
+                    ];
+                    let composed = vector::mul_affine_2d(matrix, to_canvas);
+                    new_vdata.apply_affine(composed);
+                    ops.push(HistoryOp::ReplaceLayerContent {
+                        layer_id: lid,
+                        old_content: layer.content.clone(),
+                        old_offset_x: layer.meta.offset_x,
+                        old_offset_y: layer.meta.offset_y,
+                        new_content: LayerContent::Vector(new_vdata),
+                        new_offset_x: 0,
+                        new_offset_y: 0,
+                    });
+                }
+                TransformSpec::Homography { .. } => {
+                    // Projective homography rasterizes vector layer cleanly
+                    let (new_surf, nox, noy) = transform::transform_surface(
+                        &vdata.cached_surface,
+                        layer.meta.offset_x,
+                        layer.meta.offset_y,
+                        &compiled,
+                        resample,
+                    );
+                    ops.push(HistoryOp::ReplaceLayerContent {
+                        layer_id: lid,
+                        old_content: layer.content.clone(),
+                        old_offset_x: layer.meta.offset_x,
+                        old_offset_y: layer.meta.offset_y,
+                        new_content: LayerContent::Raster(new_surf),
+                        new_offset_x: nox,
+                        new_offset_y: noy,
+                    });
+                }
+            }
+        }
+
+        if layer.meta.mask_linked
+            && let Some(mask) = &layer.mask
+        {
+            let bounds = mask
+                .bounds_px()
+                .map(|[x0, y0, x1, y1]| {
+                    [
+                        x0 + layer.meta.mask_offset_x,
+                        y0 + layer.meta.mask_offset_y,
+                        x1 + layer.meta.mask_offset_x,
+                        y1 + layer.meta.mask_offset_y,
+                    ]
+                })
+                .unwrap_or([0, 0, doc.canvas_width as i32, doc.canvas_height as i32]);
+            let (new_mask, mox, moy) = transform::transform_mask(
+                mask,
+                layer.meta.mask_offset_x,
+                layer.meta.mask_offset_y,
+                bounds,
+                &compiled,
+                resample,
+            );
+            ops.push(HistoryOp::ReplaceLayerMask {
+                layer_id: lid,
+                old_mask: Some(mask.clone()),
+                new_mask: Some(new_mask),
+                old_offset_x: layer.meta.mask_offset_x,
+                old_offset_y: layer.meta.mask_offset_y,
+                new_offset_x: mox,
+                new_offset_y: moy,
+            });
+        }
+    }
+
+    if ops.is_empty() {
+        return Err((
+            "empty_layer",
+            "selected layer has no content to transform".to_owned(),
+        ));
+    }
+    let op = if ops.len() == 1 {
+        ops.pop().unwrap()
+    } else {
+        HistoryOp::Batch(ops)
+    };
+    doc.apply_history_op(&op, true);
+    doc.push_history(HistoryRecord::new("Free Transform", op, None));
+    Ok(())
+}
+
+fn rotate_image_document_doc(
+    doc: &mut EditorDocument,
+    kind: QuickTransformKind,
+) -> Result<(), (&'static str, String)> {
+    doc.floating_move = None;
+    let old_w = doc.canvas_width;
+    let old_h = doc.canvas_height;
+    let (new_w, new_h) = match kind {
+        QuickTransformKind::Rotate90Cw | QuickTransformKind::Rotate90Ccw => (old_h, old_w),
+        QuickTransformKind::Rotate180
+        | QuickTransformKind::FlipHorizontal
+        | QuickTransformKind::FlipVertical => (old_w, old_h),
+    };
+    let doc_bounds = [0, 0, old_w as i32, old_h as i32];
+    let new_origin = [0, 0];
+    let rigid_mat = transform::rigid_affine_matrix(doc_bounds, kind, new_origin);
+
+    let mut ops = Vec::new();
+    for layer in &doc.layers {
+        let lid = layer.meta.id;
+        if let Some(surf) = layer.raster_surface() {
+            if !surf.is_empty() {
+                let (new_surf, nox, noy) = transform::rigid_transform_surface(
+                    surf,
+                    layer.meta.offset_x,
+                    layer.meta.offset_y,
+                    doc_bounds,
+                    kind,
+                    new_origin,
+                );
+                ops.push(HistoryOp::ReplaceLayerSurface {
+                    layer_id: lid,
+                    old_surface: surf.clone(),
+                    old_offset_x: layer.meta.offset_x,
+                    old_offset_y: layer.meta.offset_y,
+                    new_surface: new_surf,
+                    new_offset_x: nox,
+                    new_offset_y: noy,
+                });
+            }
+        } else if let Some(vdata) = layer.vector_data() {
+            let mut new_vdata = vdata.clone();
+            let to_canvas = [
+                1.0,
+                0.0,
+                0.0,
+                1.0,
+                f64::from(layer.meta.offset_x),
+                f64::from(layer.meta.offset_y),
+            ];
+            new_vdata.apply_affine(vector::mul_affine_2d(rigid_mat, to_canvas));
+            ops.push(HistoryOp::ReplaceLayerContent {
+                layer_id: lid,
+                old_content: layer.content.clone(),
+                old_offset_x: layer.meta.offset_x,
+                old_offset_y: layer.meta.offset_y,
+                new_content: LayerContent::Vector(new_vdata),
+                new_offset_x: 0,
+                new_offset_y: 0,
+            });
+        }
+
+        if let Some(mask) = &layer.mask {
+            let (new_mask, mox, moy) = transform::rigid_transform_mask(
+                mask,
+                layer.meta.mask_offset_x,
+                layer.meta.mask_offset_y,
+                doc_bounds,
+                kind,
+                new_origin,
+            );
+            ops.push(HistoryOp::ReplaceLayerMask {
+                layer_id: lid,
+                old_mask: Some(mask.clone()),
+                new_mask: Some(new_mask),
+                old_offset_x: layer.meta.mask_offset_x,
+                old_offset_y: layer.meta.mask_offset_y,
+                new_offset_x: mox,
+                new_offset_y: moy,
+            });
+        }
+    }
+
+    if !doc.guides.is_empty() {
+        use editor_protocol::GuideOrientation;
+        let new_guides: Vec<Guide> = doc
+            .guides
+            .iter()
+            .map(|g| match kind {
+                QuickTransformKind::FlipHorizontal => match g.orientation {
+                    GuideOrientation::Horizontal => g.clone(),
+                    GuideOrientation::Vertical => Guide {
+                        id: g.id,
+                        orientation: GuideOrientation::Vertical,
+                        position_px: (old_w as f32) - g.position_px,
+                    },
+                },
+                QuickTransformKind::FlipVertical => match g.orientation {
+                    GuideOrientation::Horizontal => Guide {
+                        id: g.id,
+                        orientation: GuideOrientation::Horizontal,
+                        position_px: (old_h as f32) - g.position_px,
+                    },
+                    GuideOrientation::Vertical => g.clone(),
+                },
+                QuickTransformKind::Rotate180 => Guide {
+                    id: g.id,
+                    orientation: g.orientation,
+                    position_px: match g.orientation {
+                        GuideOrientation::Horizontal => (old_h as f32) - g.position_px,
+                        GuideOrientation::Vertical => (old_w as f32) - g.position_px,
+                    },
+                },
+                QuickTransformKind::Rotate90Cw => match g.orientation {
+                    GuideOrientation::Horizontal => Guide {
+                        id: g.id,
+                        orientation: GuideOrientation::Vertical,
+                        position_px: (old_h as f32) - g.position_px,
+                    },
+                    GuideOrientation::Vertical => Guide {
+                        id: g.id,
+                        orientation: GuideOrientation::Horizontal,
+                        position_px: g.position_px,
+                    },
+                },
+                QuickTransformKind::Rotate90Ccw => match g.orientation {
+                    GuideOrientation::Horizontal => Guide {
+                        id: g.id,
+                        orientation: GuideOrientation::Vertical,
+                        position_px: g.position_px,
+                    },
+                    GuideOrientation::Vertical => Guide {
+                        id: g.id,
+                        orientation: GuideOrientation::Horizontal,
+                        position_px: (old_w as f32) - g.position_px,
+                    },
+                },
+            })
+            .collect();
+        ops.push(HistoryOp::SetGuides {
+            old_guides: doc.guides.clone(),
+            new_guides,
+        });
+    }
+
+    if let Some(sel) = doc.selection().cloned() {
+        let new_sel =
+            transform::rigid_transform_selection(&sel, doc_bounds, kind, new_origin, new_w, new_h);
+        ops.push(HistoryOp::SetSelection {
+            old: Some(sel),
+            new: new_sel,
+        });
+    }
+
+    if old_w != new_w || old_h != new_h {
+        ops.push(HistoryOp::ResizeCanvas {
+            old_width: old_w,
+            old_height: old_h,
+            new_width: new_w,
+            new_height: new_h,
+        });
+    }
+
+    if ops.is_empty() {
+        return Ok(());
+    }
+    let op = if ops.len() == 1 {
+        ops.pop().unwrap()
+    } else {
+        HistoryOp::Batch(ops)
+    };
+    doc.apply_history_op(&op, true);
+    doc.push_history(HistoryRecord::new(
+        format!("Image {}", kind.label()),
+        op,
+        None,
+    ));
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Text Layers, Adjustment Layers, Auto/Color Adjustments, Filters & Alignment
+// ---------------------------------------------------------------------------
+
+fn add_text_layer_doc(
+    doc: &mut EditorDocument,
+    layer_id: LayerId,
+    name: Option<String>,
+    spec: TextLayerSpec,
+) -> Result<(), (&'static str, String)> {
+    let default_name = {
+        let preview: String = spec.text.chars().take(20).collect();
+        let trimmed = preview.trim();
+        if trimmed.is_empty() {
+            format!("Text {}", doc.layers.len() + 1)
+        } else {
+            trimmed.replace('\n', " ")
+        }
+    };
+    let layer_name = name.unwrap_or(default_name);
+    let layer = Layer::new_text(layer_id, layer_name.clone(), spec);
+    let insert_idx = doc
+        .active_layer_id
+        .and_then(|aid| doc.layers.iter().position(|l| l.meta.id == aid))
+        .map(|pos| pos + 1)
+        .unwrap_or(doc.layers.len());
+    let op = HistoryOp::AddLayer {
+        index: insert_idx,
+        layer,
+        prev_active: doc.active_layer_id,
+        prev_selected: doc.selected_layer_ids.clone(),
+    };
+    doc.apply_history_op(&op, true);
+    doc.active_layer_id = Some(layer_id);
+    doc.selected_layer_ids = vec![layer_id];
+    doc.active_edit_target = LayerEditTarget::Pixels;
+    doc.push_history(HistoryRecord::new(
+        format!("Add Text Layer '{layer_name}'"),
+        op,
+        None,
+    ));
+    Ok(())
+}
+
+fn update_text_layer_doc(
+    doc: &mut EditorDocument,
+    layer_id: LayerId,
+    spec: TextLayerSpec,
+    gesture_id: Option<String>,
+) -> Result<(), (&'static str, String)> {
+    let Some(pos) = doc.layers.iter().position(|l| l.meta.id == layer_id) else {
+        return Err(("layer_not_found", "text layer not found".to_owned()));
+    };
+    if doc.layers[pos].meta.locked {
+        return Err(("layer_locked", "cannot edit a locked text layer".to_owned()));
+    }
+    let Some(old_tdata) = doc.layers[pos].text_data() else {
+        return Err((
+            "not_text_layer",
+            "target layer is not a Text layer".to_owned(),
+        ));
+    };
+    let mut new_tdata = old_tdata.clone();
+    new_tdata.update_spec(spec);
+    let old_content = doc.layers[pos].content.clone();
+    let ox = doc.layers[pos].meta.offset_x;
+    let oy = doc.layers[pos].meta.offset_y;
+    let op = HistoryOp::ReplaceLayerContent {
+        layer_id,
+        old_content,
+        old_offset_x: ox,
+        old_offset_y: oy,
+        new_content: LayerContent::Text(new_tdata),
+        new_offset_x: ox,
+        new_offset_y: oy,
+    };
+    doc.apply_history_op(&op, true);
+    doc.push_history(HistoryRecord::new(
+        "Edit Text Layer".to_owned(),
+        op,
+        gesture_id,
+    ));
+    Ok(())
+}
+
+fn add_adjustment_layer_doc(
+    doc: &mut EditorDocument,
+    layer_id: LayerId,
+    name: Option<String>,
+    spec: AdjustmentSpec,
+) -> Result<(), (&'static str, String)> {
+    let layer_name = name.unwrap_or_else(|| spec.label().to_owned());
+    let mut layer = Layer::new_adjustment(layer_id, layer_name.clone(), spec);
+    // If there is an active selection, initialize the Adjustment Layer's mask from it (Photoshop standard).
+    if let Some(sel) = doc.selection() {
+        let mut mask = TiledMask::hide_all();
+        if let Some(sb) = sel.bounds_px() {
+            let mut sr = crate::selection::SelectionReader::new(sel);
+            for y in sb[1]..sb[3] {
+                for x in sb[0]..sb[2] {
+                    let a = sr.get(x, y);
+                    if a > 0 {
+                        mask.set_alpha(i64::from(x), i64::from(y), a);
+                    }
+                }
+            }
+        }
+        layer.mask = Some(mask);
+    }
+    let insert_idx = doc
+        .active_layer_id
+        .and_then(|aid| doc.layers.iter().position(|l| l.meta.id == aid))
+        .map(|pos| pos + 1)
+        .unwrap_or(doc.layers.len());
+    let op = HistoryOp::AddLayer {
+        index: insert_idx,
+        layer,
+        prev_active: doc.active_layer_id,
+        prev_selected: doc.selected_layer_ids.clone(),
+    };
+    doc.apply_history_op(&op, true);
+    doc.dirty_tiles
+        .mark_all_dirty(doc.canvas_width, doc.canvas_height);
+    doc.active_layer_id = Some(layer_id);
+    doc.selected_layer_ids = vec![layer_id];
+    doc.active_edit_target = LayerEditTarget::Pixels;
+    doc.push_history(HistoryRecord::new(
+        format!("Add Adjustment '{layer_name}'"),
+        op,
+        None,
+    ));
+    Ok(())
+}
+
+fn update_adjustment_layer_doc(
+    doc: &mut EditorDocument,
+    layer_id: LayerId,
+    spec: AdjustmentSpec,
+    gesture_id: Option<String>,
+) -> Result<(), (&'static str, String)> {
+    let Some(pos) = doc.layers.iter().position(|l| l.meta.id == layer_id) else {
+        return Err(("layer_not_found", "adjustment layer not found".to_owned()));
+    };
+    if doc.layers[pos].meta.locked {
+        return Err((
+            "layer_locked",
+            "cannot edit a locked adjustment layer".to_owned(),
+        ));
+    }
+    if doc.layers[pos].adjustment_spec().is_none() {
+        return Err((
+            "not_adjustment_layer",
+            "target layer is not an Adjustment layer".to_owned(),
+        ));
+    }
+    let label = format!("Adjust {}", spec.label());
+    let old_content = doc.layers[pos].content.clone();
+    let ox = doc.layers[pos].meta.offset_x;
+    let oy = doc.layers[pos].meta.offset_y;
+    let op = HistoryOp::ReplaceLayerContent {
+        layer_id,
+        old_content,
+        old_offset_x: ox,
+        old_offset_y: oy,
+        new_content: LayerContent::Adjustment(spec),
+        new_offset_x: ox,
+        new_offset_y: oy,
+    };
+    doc.apply_history_op(&op, true);
+    doc.dirty_tiles
+        .mark_all_dirty(doc.canvas_width, doc.canvas_height);
+    doc.push_history(HistoryRecord::new(label, op, gesture_id));
+    Ok(())
+}
+
+fn apply_auto_adjustment_doc(
+    doc: &mut EditorDocument,
+    kind: AutoAdjustmentKind,
+) -> Result<(), (&'static str, String)> {
+    let Some(aid) = doc.active_layer_id else {
+        return Err(("no_active_layer", "no active layer".to_owned()));
+    };
+    let Some(pos) = doc.layers.iter().position(|l| l.meta.id == aid) else {
+        return Err(("layer_not_found", "active layer not found".to_owned()));
+    };
+    if doc.layers[pos].meta.locked {
+        return Err(("layer_locked", "active layer is locked".to_owned()));
+    }
+    if doc.active_edit_target == LayerEditTarget::Mask {
+        return Err((
+            "mask_not_supported",
+            "Auto adjustments apply to RGB Pixels target".to_owned(),
+        ));
+    }
+    let Some(surf) = doc.layers[pos].raster_surface() else {
+        return Err((
+            "not_raster_layer",
+            "Auto adjustments require a Paint (Raster) layer; rasterize first".to_owned(),
+        ));
+    };
+    let hist = filters::compute_surface_histogram(
+        surf,
+        doc.layers[pos].meta.offset_x,
+        doc.layers[pos].meta.offset_y,
+        doc.selection(),
+    );
+    if hist.total_pixels == 0 {
+        return Ok(());
+    }
+    let spec = filters::compute_auto_adjustment_spec(&hist, kind);
+    apply_color_adjustment_with_label_doc(doc, &spec, kind.label().to_owned())
+}
+
+fn apply_color_adjustment_doc(
+    doc: &mut EditorDocument,
+    spec: &AdjustmentSpec,
+) -> Result<(), (&'static str, String)> {
+    apply_color_adjustment_with_label_doc(doc, spec, spec.label().to_owned())
+}
+
+fn apply_color_adjustment_with_label_doc(
+    doc: &mut EditorDocument,
+    spec: &AdjustmentSpec,
+    label: String,
+) -> Result<(), (&'static str, String)> {
+    let Some(aid) = doc.active_layer_id else {
+        return Err(("no_active_layer", "no active layer".to_owned()));
+    };
+    let Some(pos) = doc.layers.iter().position(|l| l.meta.id == aid) else {
+        return Err(("layer_not_found", "active layer not found".to_owned()));
+    };
+    if doc.layers[pos].meta.locked {
+        return Err(("layer_locked", "active layer is locked".to_owned()));
+    }
+    if doc.active_edit_target == LayerEditTarget::Mask {
+        if !spec.supports_mask_target() {
+            return Err((
+                "mask_not_supported",
+                format!(
+                    "{} only applies to RGB Pixels, not Layer Masks",
+                    spec.label()
+                ),
+            ));
+        }
+        let Some(mask) = doc.layers[pos].mask.as_ref() else {
+            return Err(("no_layer_mask", "active layer has no mask".to_owned()));
+        };
+        let modified = filters::apply_adjustment_to_mask(
+            mask,
+            doc.layers[pos].meta.mask_offset_x,
+            doc.layers[pos].meta.mask_offset_y,
+            doc.canvas_width,
+            doc.canvas_height,
+            doc.selection(),
+            spec,
+        );
+        if modified.is_empty() {
+            return Ok(());
+        }
+        let mut tiles = Vec::with_capacity(modified.len());
+        for (coord, new_tile) in modified {
+            let old_tile = mask.get_tile(coord).cloned();
+            tiles.push((coord, old_tile, Some(new_tile)));
+        }
+        let op = HistoryOp::TileMaskDelta {
+            layer_id: aid,
+            tiles,
+        };
+        doc.apply_history_op(&op, true);
+        doc.push_history(HistoryRecord::new(format!("{label} (Mask)"), op, None));
+        return Ok(());
+    }
+
+    // Pixels target
+    if doc.layers[pos].adjustment_spec().is_some() {
+        return update_adjustment_layer_doc(doc, aid, spec.clone(), None);
+    }
+    let Some(surf) = doc.layers[pos].raster_surface() else {
+        return Err((
+            "not_raster_layer",
+            "Color adjustments require a Paint (Raster) layer; rasterize first or add an Adjustment Layer".to_owned(),
+        ));
+    };
+    let modified = filters::apply_adjustment_to_surface(
+        surf,
+        doc.layers[pos].meta.offset_x,
+        doc.layers[pos].meta.offset_y,
+        doc.selection(),
+        spec,
+    );
+    if modified.is_empty() {
+        return Ok(());
+    }
+    let mut tiles = Vec::with_capacity(modified.len());
+    for (coord, new_tile) in modified {
+        let old_tile = surf.get_tile(coord).cloned();
+        tiles.push((coord, old_tile, Some(new_tile)));
+    }
+    let op = HistoryOp::TilePixelDelta {
+        layer_id: aid,
+        tiles,
+    };
+    doc.apply_history_op(&op, true);
+    doc.push_history(HistoryRecord::new(label, op, None));
+    Ok(())
+}
+
+fn apply_filter_doc(
+    doc: &mut EditorDocument,
+    spec: &FilterSpec,
+) -> Result<(), (&'static str, String)> {
+    let Some(aid) = doc.active_layer_id else {
+        return Err(("no_active_layer", "no active layer".to_owned()));
+    };
+    let Some(pos) = doc.layers.iter().position(|l| l.meta.id == aid) else {
+        return Err(("layer_not_found", "active layer not found".to_owned()));
+    };
+    if doc.layers[pos].meta.locked {
+        return Err(("layer_locked", "active layer is locked".to_owned()));
+    }
+    if doc.active_edit_target == LayerEditTarget::Mask {
+        if !spec.supports_mask_target() {
+            return Err((
+                "mask_not_supported",
+                format!("{} is not supported on Layer Masks", spec.label()),
+            ));
+        }
+        let Some(mask) = doc.layers[pos].mask.as_ref() else {
+            return Err(("no_layer_mask", "active layer has no mask".to_owned()));
+        };
+        let modified = filters::apply_filter_to_mask(
+            mask,
+            doc.layers[pos].meta.mask_offset_x,
+            doc.layers[pos].meta.mask_offset_y,
+            doc.canvas_width,
+            doc.canvas_height,
+            doc.selection(),
+            spec,
+        );
+        if modified.is_empty() {
+            return Ok(());
+        }
+        let mut tiles = Vec::with_capacity(modified.len());
+        for (coord, new_tile) in modified {
+            let old_tile = mask.get_tile(coord).cloned();
+            tiles.push((coord, old_tile, Some(new_tile)));
+        }
+        let op = HistoryOp::TileMaskDelta {
+            layer_id: aid,
+            tiles,
+        };
+        doc.apply_history_op(&op, true);
+        doc.push_history(HistoryRecord::new(
+            format!("{} (Mask)", spec.label()),
+            op,
+            None,
+        ));
+        return Ok(());
+    }
+
+    let Some(surf) = doc.layers[pos].raster_surface() else {
+        return Err((
+            "not_raster_layer",
+            "Filters require a Paint (Raster) layer; rasterize first".to_owned(),
+        ));
+    };
+    let modified = filters::apply_filter_to_surface(
+        surf,
+        doc.layers[pos].meta.offset_x,
+        doc.layers[pos].meta.offset_y,
+        doc.canvas_width,
+        doc.canvas_height,
+        doc.selection(),
+        doc.layers[pos].meta.alpha_lock,
+        spec,
+    );
+    if modified.is_empty() {
+        return Ok(());
+    }
+    let mut tiles = Vec::with_capacity(modified.len());
+    for (coord, new_tile) in modified {
+        let old_tile = surf.get_tile(coord).cloned();
+        tiles.push((coord, old_tile, Some(new_tile)));
+    }
+    let op = HistoryOp::TilePixelDelta {
+        layer_id: aid,
+        tiles,
+    };
+    doc.apply_history_op(&op, true);
+    doc.push_history(HistoryRecord::new(spec.label().to_owned(), op, None));
+    Ok(())
+}
+
+/// Resolves target movable layers (unlocked and having non-empty canvas bounds).
+fn resolve_align_targets(doc: &EditorDocument, requested: &[LayerId]) -> Vec<(LayerId, [i32; 4])> {
+    let ids: Vec<LayerId> = if !requested.is_empty() {
+        requested.to_vec()
+    } else if !doc.selected_layer_ids.is_empty() {
+        doc.selected_layer_ids.clone()
+    } else if let Some(aid) = doc.active_layer_id {
+        vec![aid]
+    } else {
+        Vec::new()
+    };
+    let mut out = Vec::new();
+    for id in ids {
+        if let Some(layer) = doc.layers.iter().find(|l| l.meta.id == id)
+            && !layer.meta.locked
+            && let Some(b) = layer.canvas_bounds_px()
+        {
+            out.push((id, b));
+        }
+    }
+    out
+}
+
+fn union_bounds(items: &[(LayerId, [i32; 4])]) -> Option<[i32; 4]> {
+    let first = items.first()?.1;
+    let mut u = first;
+    for (_, b) in &items[1..] {
+        u[0] = u[0].min(b[0]);
+        u[1] = u[1].min(b[1]);
+        u[2] = u[2].max(b[2]);
+        u[3] = u[3].max(b[3]);
+    }
+    Some(u)
+}
+
+fn push_layer_move_batch(
+    doc: &mut EditorDocument,
+    deltas: Vec<(LayerId, i32, i32)>,
+    label: String,
+) -> Result<(), (&'static str, String)> {
+    let mut ops = Vec::new();
+    for (lid, dx, dy) in deltas {
+        if dx == 0 && dy == 0 {
+            continue;
+        }
+        let Some(layer) = doc.layers.iter().find(|l| l.meta.id == lid) else {
+            continue;
+        };
+        let old_x = layer.meta.offset_x;
+        let old_y = layer.meta.offset_y;
+        let new_x = old_x + dx;
+        let new_y = old_y + dy;
+        ops.push(HistoryOp::MoveLayer {
+            layer_id: lid,
+            old_x,
+            old_y,
+            new_x,
+            new_y,
+        });
+        if layer.mask.is_some() && layer.meta.mask_linked {
+            ops.push(HistoryOp::MoveLayerMask {
+                layer_id: lid,
+                old_x: layer.meta.mask_offset_x,
+                old_y: layer.meta.mask_offset_y,
+                new_x: layer.meta.mask_offset_x + dx,
+                new_y: layer.meta.mask_offset_y + dy,
+            });
+        }
+    }
+    if ops.is_empty() {
+        return Ok(());
+    }
+    let op = if ops.len() == 1 {
+        ops.pop().unwrap()
+    } else {
+        HistoryOp::Batch(ops)
+    };
+    doc.apply_history_op(&op, true);
+    doc.push_history(HistoryRecord::new(label, op, None));
+    Ok(())
+}
+
+fn align_layers_doc(
+    doc: &mut EditorDocument,
+    layer_ids: &[LayerId],
+    kind: AlignKind,
+    reference: AlignReference,
+) -> Result<(), (&'static str, String)> {
+    let targets = resolve_align_targets(doc, layer_ids);
+    if targets.is_empty() {
+        return Err((
+            "no_alignable_layers",
+            "no unlocked non-empty layers selected to align".to_owned(),
+        ));
+    }
+    let canvas_rect = [0, 0, doc.canvas_width as i32, doc.canvas_height as i32];
+    let (target_rect, key_id) = match reference {
+        AlignReference::Canvas => (canvas_rect, None),
+        AlignReference::Selection => {
+            let Some(sb) = doc.selection().and_then(|s| s.bounds_px()) else {
+                return Err((
+                    "no_selection",
+                    "Selection reference requires an active selection".to_owned(),
+                ));
+            };
+            (sb, None)
+        }
+        AlignReference::KeyObject { layer_id } => {
+            let Some((_, kb)) = targets.iter().find(|(id, _)| *id == layer_id) else {
+                return Err((
+                    "key_object_not_found",
+                    "Key Object must be one of the alignable layers".to_owned(),
+                ));
+            };
+            (*kb, Some(layer_id))
+        }
+        AlignReference::Auto => {
+            if let Some(sb) = doc.selection().and_then(|s| s.bounds_px()) {
+                (sb, None)
+            } else if targets.len() >= 2 {
+                (union_bounds(&targets).unwrap_or(canvas_rect), None)
+            } else {
+                (canvas_rect, None)
+            }
+        }
+    };
+
+    let mut deltas = Vec::with_capacity(targets.len());
+    for (lid, b) in targets {
+        if key_id == Some(lid) {
+            continue;
+        }
+        let (dx, dy) = match kind {
+            AlignKind::Left => (target_rect[0] - b[0], 0),
+            AlignKind::CenterX => (((target_rect[0] + target_rect[2]) - (b[0] + b[2])) / 2, 0),
+            AlignKind::Right => (target_rect[2] - b[2], 0),
+            AlignKind::Top => (0, target_rect[1] - b[1]),
+            AlignKind::CenterY => (0, ((target_rect[1] + target_rect[3]) - (b[1] + b[3])) / 2),
+            AlignKind::Bottom => (0, target_rect[3] - b[3]),
+        };
+        deltas.push((lid, dx, dy));
+    }
+    push_layer_move_batch(doc, deltas, kind.label().to_owned())
+}
+
+fn distribute_layers_doc(
+    doc: &mut EditorDocument,
+    layer_ids: &[LayerId],
+    kind: DistributeKind,
+    _reference: AlignReference,
+) -> Result<(), (&'static str, String)> {
+    let mut targets = resolve_align_targets(doc, layer_ids);
+    if targets.len() < 3 {
+        return Err((
+            "need_three_layers",
+            "Distribute requires at least 3 unlocked non-empty layers".to_owned(),
+        ));
+    }
+    let key_val = |b: [i32; 4]| -> f64 {
+        match kind {
+            DistributeKind::Left => f64::from(b[0]),
+            DistributeKind::CenterX => f64::from(b[0] + b[2]) * 0.5,
+            DistributeKind::Right => f64::from(b[2]),
+            DistributeKind::Top => f64::from(b[1]),
+            DistributeKind::CenterY => f64::from(b[1] + b[3]) * 0.5,
+            DistributeKind::Bottom => f64::from(b[3]),
+        }
+    };
+    targets.sort_by(|a, b| key_val(a.1).total_cmp(&key_val(b.1)));
+    let first = key_val(targets.first().unwrap().1);
+    let last = key_val(targets.last().unwrap().1);
+    let step = (last - first) / (targets.len() - 1) as f64;
+    let is_horiz = matches!(
+        kind,
+        DistributeKind::Left | DistributeKind::CenterX | DistributeKind::Right
+    );
+
+    let mut deltas = Vec::with_capacity(targets.len());
+    for (i, (lid, b)) in targets.iter().enumerate() {
+        if i == 0 || i + 1 == targets.len() {
+            continue;
+        }
+        let target_v = first + step * (i as f64);
+        let delta = (target_v - key_val(*b)).round() as i32;
+        if is_horiz {
+            deltas.push((*lid, delta, 0));
+        } else {
+            deltas.push((*lid, 0, delta));
+        }
+    }
+    push_layer_move_batch(doc, deltas, kind.label().to_owned())
+}
+
+fn distribute_layer_spacing_doc(
+    doc: &mut EditorDocument,
+    layer_ids: &[LayerId],
+    axis: AlignAxis,
+    gap_px: Option<i32>,
+    key_layer_id: Option<LayerId>,
+) -> Result<(), (&'static str, String)> {
+    let mut targets = resolve_align_targets(doc, layer_ids);
+    let min_count = if gap_px.is_some() { 2 } else { 3 };
+    if targets.len() < min_count {
+        return Err((
+            "insufficient_layers",
+            format!("Distribute Spacing requires at least {min_count} unlocked non-empty layers"),
+        ));
+    }
+    let is_horiz = axis == AlignAxis::Horizontal;
+    targets.sort_by_key(|(_, b)| if is_horiz { b[0] } else { b[1] });
+
+    let mut deltas = Vec::with_capacity(targets.len());
+    if let Some(gap) = gap_px {
+        // Keep the first layer (or key_layer_id if it's first) fixed and space outward by `gap`.
+        let _ = key_layer_id;
+        let mut cursor = if is_horiz {
+            targets[0].1[2]
+        } else {
+            targets[0].1[3]
+        };
+        for (lid, b) in &targets[1..] {
+            let desired_start = cursor + gap;
+            if is_horiz {
+                let dx = desired_start - b[0];
+                deltas.push((*lid, dx, 0));
+                cursor = desired_start + (b[2] - b[0]);
+            } else {
+                let dy = desired_start - b[1];
+                deltas.push((*lid, 0, dy));
+                cursor = desired_start + (b[3] - b[1]);
+            }
+        }
+    } else {
+        let total_span = if is_horiz {
+            targets.last().unwrap().1[2] - targets.first().unwrap().1[0]
+        } else {
+            targets.last().unwrap().1[3] - targets.first().unwrap().1[1]
+        };
+        let sum_sizes: i32 = targets
+            .iter()
+            .map(|(_, b)| if is_horiz { b[2] - b[0] } else { b[3] - b[1] })
+            .sum();
+        let gap_f = f64::from(total_span - sum_sizes) / (targets.len() - 1) as f64;
+        let mut cursor = f64::from(if is_horiz {
+            targets[0].1[2]
+        } else {
+            targets[0].1[3]
+        });
+        for &(lid, b) in targets.iter().take(targets.len() - 1).skip(1) {
+            let desired_start = (cursor + gap_f).round() as i32;
+            if is_horiz {
+                let dx = desired_start - b[0];
+                deltas.push((lid, dx, 0));
+                cursor += gap_f + f64::from(b[2] - b[0]);
+            } else {
+                let dy = desired_start - b[1];
+                deltas.push((lid, 0, dy));
+                cursor += gap_f + f64::from(b[3] - b[1]);
+            }
+        }
+    }
+    let label = match (axis, gap_px) {
+        (AlignAxis::Horizontal, Some(g)) => format!("Distribute Horizontal Spacing ({g} px)"),
+        (AlignAxis::Vertical, Some(g)) => format!("Distribute Vertical Spacing ({g} px)"),
+        (AlignAxis::Horizontal, None) => "Distribute Horizontal Spacing".to_owned(),
+        (AlignAxis::Vertical, None) => "Distribute Vertical Spacing".to_owned(),
+    };
+    push_layer_move_batch(doc, deltas, label)
+}
+
+fn set_layer_position_doc(
+    doc: &mut EditorDocument,
+    layer_id: LayerId,
+    anchor_x: f32,
+    anchor_y: f32,
+    x: i32,
+    y: i32,
+) -> Result<(), (&'static str, String)> {
+    let Some(layer) = doc.layers.iter().find(|l| l.meta.id == layer_id) else {
+        return Err(("layer_not_found", "layer not found".to_owned()));
+    };
+    if layer.meta.locked {
+        return Err(("layer_locked", "cannot move a locked layer".to_owned()));
+    }
+    let Some(b) = layer.canvas_bounds_px() else {
+        return Err(("empty_layer", "cannot position an empty layer".to_owned()));
+    };
+    let cur_ax = b[0] as f32 + (b[2] - b[0]) as f32 * anchor_x.clamp(0.0, 1.0);
+    let cur_ay = b[1] as f32 + (b[3] - b[1]) as f32 * anchor_y.clamp(0.0, 1.0);
+    let dx = (x as f32 - cur_ax).round() as i32;
+    let dy = (y as f32 - cur_ay).round() as i32;
+    push_layer_move_batch(
+        doc,
+        vec![(layer_id, dx, dy)],
+        "Set Layer Position".to_owned(),
+    )
 }

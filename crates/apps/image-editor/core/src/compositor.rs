@@ -136,6 +136,24 @@ fn hash_layer_range(layers: &[Layer], range: Range<usize>, canvas_bg: Option<[u8
                 s.content_revision().hash(&mut h);
                 s.tile_count().hash(&mut h);
             }
+            LayerContent::Vector(v) => {
+                2u8.hash(&mut h);
+                v.revision.hash(&mut h);
+                v.cached_surface.content_revision().hash(&mut h);
+                v.cached_surface.tile_count().hash(&mut h);
+            }
+            LayerContent::Text(t) => {
+                3u8.hash(&mut h);
+                t.revision.hash(&mut h);
+                t.cached_surface.content_revision().hash(&mut h);
+                t.cached_surface.tile_count().hash(&mut h);
+            }
+            LayerContent::Adjustment(spec) => {
+                4u8.hash(&mut h);
+                if let Ok(bytes) = serde_json::to_vec(spec) {
+                    bytes.hash(&mut h);
+                }
+            }
             _ => 0u8.hash(&mut h),
         }
         match &layer.mask {
@@ -178,9 +196,10 @@ fn compute_projection_partition(snap: &DocumentRenderSnapshot) -> Option<Project
 
     let below_fingerprint = hash_layer_range(&snap.layers, below_range.clone(), snap.background);
     let above_all_normal = above_range.len() >= 2
-        && snap.layers[above_range.clone()]
-            .iter()
-            .all(|l| l.meta.blend_mode == BlendMode::Normal);
+        && snap.layers[above_range.clone()].iter().all(|l| {
+            l.meta.blend_mode == BlendMode::Normal
+                && !matches!(l.content, LayerContent::Adjustment(_))
+        });
     let above_normal_fingerprint = if above_all_normal {
         Some(hash_layer_range(&snap.layers, above_range.clone(), None))
     } else {

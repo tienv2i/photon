@@ -6,27 +6,33 @@ use std::collections::HashMap;
 use comp_egui_kit::sidebar::MIN_SIDEBAR_PANEL_HEIGHT;
 use comp_egui_kit::size_binding::{SizeBindingNode, width_height_ratio};
 use comp_egui_kit::{
-    ButtonVariant, DesignTokens, FloatingPanelPlacement, Icon, PanelChrome, RATIO_PRESETS,
-    ScrubberSpec, SidebarDockStyle, SidebarPanelOutcome, SidebarPanelSpec, SidebarPanelTab,
-    SidebarSide, active_palette, button, fit_ratio_to_grid, floating_panel, floating_panel_tabbed,
-    format_ratio, labeled_scrubber, lora_presets_for, paint_alpha_checkerboard, paint_icon,
-    sidebar_container_side_styled, sidebar_panel, sidebar_panel_tabbed, sidebar_seamless_splitter,
-    sidebar_spring, sidebar_spring_reserving, toggle_switch, toolbar_icon_button, truncated_label,
+    ButtonVariant, DesignTokens, FloatingPanelPlacement, Icon, PanelChrome, PopupMenuEntry,
+    PopupMenuItem, PopupMenuOptions, RATIO_PRESETS, ScrubberSpec, SegmentOption, SidebarDockStyle,
+    SidebarPanelOutcome, SidebarPanelSpec, SidebarPanelTab, SidebarSide, active_palette, button,
+    fit_ratio_to_grid, floating_panel, floating_panel_tabbed, format_ratio, labeled_scrubber,
+    lora_presets_for, paint_alpha_checkerboard, paint_icon, popup_menu_with_options,
+    segmented_control_sized, sidebar_container_side_styled, sidebar_panel, sidebar_panel_tabbed,
+    sidebar_seamless_splitter, sidebar_spring, sidebar_spring_reserving, toggle_switch,
+    toolbar_icon_button, truncated_label,
 };
 use comp_egui_viewport::SemanticCollector;
 use editor_core::{SharedDocumentStore, fetch_layer_mask_thumbnail, fetch_layer_thumbnail};
 use editor_protocol::{
-    BlendMode, DocumentId, DocumentSummary, EditorCommand, EditorState, EditorTool,
-    LayerEditTarget, LayerId, LayerMaskMode, SelectionMode,
+    AdjustmentSpec, AlignAxis, AlignKind, AlignReference, BlendMode, DocumentId, DocumentSummary,
+    EditorCommand, EditorResample, EditorState, EditorTool, LayerEditTarget, LayerId, LayerKind,
+    LayerMaskMode, SelectionMode, TextAlign, TextLayerSpec, VectorGeometry, VectorItem,
+    VectorItemId, VectorStrokeAlign, VectorStrokeStyle,
 };
 use egui::{
-    ColorImage, ComboBox, CornerRadius, Frame, Margin, Pos2, Rect, Sense, Stroke, TextureHandle,
-    TextureOptions, Ui, Vec2,
+    Color32, ColorImage, ComboBox, CornerRadius, Frame, Margin, Pos2, Rect, Sense, Stroke,
+    TextureHandle, TextureOptions, Ui, Vec2,
 };
 
 use super::{
-    CropAnchor, CropToolState, EditorUiIntent, LayerContextTarget, MaskViewMode, PaintToolOptions,
-    PasteOptionsState, SelectionToolOptions, TOOLBAR_BTN_SIZE, push_semantic,
+    AlignToolOptions, CropAnchor, CropToolState, EditorUiIntent, LayerContextTarget, MaskViewMode,
+    PaintToolOptions, PasteOptionsState, PenDraftState, SelectionToolOptions, ShapeKind,
+    ShapeOutputMode, ShapeToolOptions, TOOLBAR_BTN_SIZE, TextToolOptions, TransformMode,
+    TransformSession, push_semantic,
 };
 use crate::ui_prefs::EditorUiPrefs;
 
@@ -54,6 +60,11 @@ pub fn render_right_panels(
     selection_opts: &mut SelectionToolOptions,
     paint_opts: &mut PaintToolOptions,
     crop_tool: &mut CropToolState,
+    shape_opts: &mut ShapeToolOptions,
+    pen_draft: &PenDraftState,
+    text_opts: &mut TextToolOptions,
+    align_opts: &mut AlignToolOptions,
+    transform_session: &mut Option<TransformSession>,
     default_width: f32,
     top_inset_pt: f32,
     bottom_inset_pt: f32,
@@ -79,7 +90,11 @@ pub fn render_right_panels(
 
     // The utility panel hosts the context-sensitive Tool Options and the undo History as tabs;
     // its first tab label follows the active tool ("Move Options", "Zoom Options", ...).
-    let tool_tab_label = format!("{} Options", state.active_tool.short_name());
+    let tool_tab_label = if transform_session.is_some() {
+        "Transform".to_owned()
+    } else {
+        format!("{} Options", state.active_tool.short_name())
+    };
     let utility_tabs = [
         SidebarPanelTab {
             id: "tool_options",
@@ -168,11 +183,17 @@ pub fn render_right_panels(
                                     render_tool_options_body(
                                         ui,
                                         state,
+                                        layers_ui.doc_store,
                                         zoom,
                                         paste_opts,
                                         selection_opts,
                                         paint_opts,
                                         crop_tool,
+                                        shape_opts,
+                                        pen_draft,
+                                        text_opts,
+                                        align_opts,
+                                        transform_session,
                                         &mut intents,
                                         semantics,
                                     );
@@ -320,11 +341,17 @@ pub fn render_right_panels(
                             render_tool_options_body(
                                 ui,
                                 state,
+                                layers_ui.doc_store,
                                 zoom,
                                 paste_opts,
                                 selection_opts,
                                 paint_opts,
                                 crop_tool,
+                                shape_opts,
+                                pen_draft,
+                                text_opts,
+                                align_opts,
+                                transform_session,
                                 &mut intents,
                                 semantics,
                             );
@@ -426,16 +453,55 @@ fn make_panel_spec<'a>(
 fn render_tool_options_body(
     ui: &mut Ui,
     state: &EditorState,
+    doc_store: &SharedDocumentStore,
     zoom: f32,
     paste_opts: &mut Option<PasteOptionsState>,
     selection_opts: &mut SelectionToolOptions,
     paint_opts: &mut PaintToolOptions,
     crop_tool: &mut CropToolState,
+    shape_opts: &mut ShapeToolOptions,
+    pen_draft: &PenDraftState,
+    text_opts: &mut TextToolOptions,
+    align_opts: &mut AlignToolOptions,
+    transform_session: &mut Option<TransformSession>,
     intents: &mut Vec<EditorUiIntent>,
     semantics: &mut SemanticCollector,
 ) {
     let pal = active_palette(ui.ctx());
     ui.spacing_mut().item_spacing.y = 6.0;
+
+    if let Some(sess) = transform_session.as_mut() {
+        render_transform_options(ui, sess, intents, semantics);
+        sidebar_spring(ui);
+        return;
+    }
+
+    // Quick edit button when active layer is a non-destructive Adjustment Layer.
+    if let Some(doc) = state.active_document()
+        && let Some(aid) = doc.active_layer_id
+        && let Some(layer) = doc.layers.iter().find(|l| l.id == aid)
+        && layer.kind == LayerKind::Adjustment
+    {
+        let adj_label = layer.adjustment_label.as_deref().unwrap_or("Adjustment");
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new(format!("Adjustment: {adj_label}"))
+                    .size(DesignTokens::TEXT_CAPTION)
+                    .strong()
+                    .color(pal.text_primary),
+            );
+            if ui
+                .add_enabled(!layer.locked, egui::Button::new("Edit…"))
+                .clicked()
+            {
+                intents.push(EditorUiIntent::OpenEditAdjustmentLayerDialog(layer.id));
+            }
+        });
+        ui.separator();
+    }
+
+    // Live Vector Shape Properties Inspector when active layer is a Vector Layer.
+    render_vector_properties_inspector(ui, state, doc_store, intents);
 
     if let Some(po) = paste_opts.as_ref() {
         let valid = state
@@ -613,41 +679,7 @@ fn render_tool_options_body(
 
     match state.active_tool {
         EditorTool::Move => {
-            if let Some(doc) = state.active_document()
-                && let Some(active_id) = doc.active_layer_id
-                && let Some(layer) = doc.layers.iter().find(|l| l.id == active_id)
-            {
-                ui.label(
-                    egui::RichText::new(format!("Layer: {}", layer.name))
-                        .size(DesignTokens::TEXT_CAPTION)
-                        .color(pal.text_secondary),
-                );
-                ui.label(
-                    egui::RichText::new(format!(
-                        "Offset: ({}, {}) px",
-                        layer.offset_x, layer.offset_y
-                    ))
-                    .size(DesignTokens::TEXT_CAPTION)
-                    .color(pal.text_secondary),
-                );
-                if ui
-                    .add_enabled(!layer.locked, egui::Button::new("Reset Offset"))
-                    .clicked()
-                {
-                    intents.push(EditorUiIntent::Command(EditorCommand::MoveLayer {
-                        layer_id: layer.id,
-                        offset_x: 0,
-                        offset_y: 0,
-                        gesture_id: None,
-                    }));
-                }
-            } else {
-                ui.label(
-                    egui::RichText::new("No active layer")
-                        .size(DesignTokens::TEXT_CAPTION)
-                        .color(pal.text_muted),
-                );
-            }
+            render_move_align_options(ui, state, align_opts, intents);
         }
         EditorTool::Hand => {
             ui.label(
@@ -1085,6 +1117,18 @@ fn render_tool_options_body(
         EditorTool::Crop => {
             render_crop_options(ui, state, crop_tool, intents, semantics);
         }
+        EditorTool::Shape => {
+            render_shape_options(ui, shape_opts, pen_draft, intents, semantics);
+        }
+        EditorTool::Pen => {
+            render_pen_options(ui, shape_opts, pen_draft, intents, semantics);
+        }
+        EditorTool::PathSelect => {
+            render_path_select_options(ui, state, intents, semantics);
+        }
+        EditorTool::Text => {
+            render_text_options(ui, state, text_opts, intents);
+        }
         other => {
             ui.label(
                 egui::RichText::new(format!(
@@ -1419,6 +1463,753 @@ fn render_crop_options(
     });
 }
 
+fn render_transform_options(
+    ui: &mut Ui,
+    sess: &mut TransformSession,
+    intents: &mut Vec<EditorUiIntent>,
+    semantics: &mut SemanticCollector,
+) {
+    let pal = active_palette(ui.ctx());
+    let row_w = ui.available_width().max(170.0);
+    let label_w = 56.0_f32;
+    let gap = 6.0_f32;
+    let ctrl_w = (row_w - label_w - gap).max(100.0);
+
+    // Mode selector
+    ui.horizontal(|ui| {
+        ui.set_min_width(row_w);
+        ui.set_max_width(row_w);
+        ui.spacing_mut().item_spacing.x = gap;
+        ui.add_sized(
+            Vec2::new(label_w, DesignTokens::CONTROL_HEIGHT),
+            egui::Label::new(
+                egui::RichText::new("Mode")
+                    .small()
+                    .color(pal.text_secondary),
+            ),
+        );
+        ComboBox::from_id_salt("xform_mode_combo")
+            .width(ctrl_w)
+            .selected_text(sess.mode.label())
+            .show_ui(ui, |ui| {
+                for m in TransformMode::ALL {
+                    if ui.selectable_label(sess.mode == m, m.label()).clicked() {
+                        sess.mode = m;
+                        if matches!(m, TransformMode::Distort | TransformMode::Perspective)
+                            && !sess.use_homography
+                        {
+                            sess.sync_quad_from_affine();
+                            sess.use_homography = true;
+                        }
+                    }
+                }
+            });
+    });
+
+    if !sess.use_homography {
+        let mut dx = sess.translate[0] as f32;
+        if labeled_scrubber(
+            ui,
+            &mut dx,
+            &ScrubberSpec {
+                id_salt: "xform_dx",
+                label: "Move X",
+                min: -4096.0,
+                max: 4096.0,
+                default_value: 0.0,
+                step: 1.0,
+                decimals: 1,
+                suffix: " px",
+            },
+        )
+        .changed()
+        {
+            sess.translate[0] = f64::from(dx);
+            sess.sync_quad_from_affine();
+        }
+        let mut dy = sess.translate[1] as f32;
+        if labeled_scrubber(
+            ui,
+            &mut dy,
+            &ScrubberSpec {
+                id_salt: "xform_dy",
+                label: "Move Y",
+                min: -4096.0,
+                max: 4096.0,
+                default_value: 0.0,
+                step: 1.0,
+                decimals: 1,
+                suffix: " px",
+            },
+        )
+        .changed()
+        {
+            sess.translate[1] = f64::from(dy);
+            sess.sync_quad_from_affine();
+        }
+        let mut sx_pct = (sess.scale[0] * 100.0) as f32;
+        if labeled_scrubber(
+            ui,
+            &mut sx_pct,
+            &ScrubberSpec {
+                id_salt: "xform_sx",
+                label: "Scale W",
+                min: 1.0,
+                max: 1000.0,
+                default_value: 100.0,
+                step: 0.5,
+                decimals: 1,
+                suffix: "%",
+            },
+        )
+        .changed()
+        {
+            sess.scale[0] = f64::from(sx_pct.max(1.0)) / 100.0;
+            sess.sync_quad_from_affine();
+        }
+        let mut sy_pct = (sess.scale[1] * 100.0) as f32;
+        if labeled_scrubber(
+            ui,
+            &mut sy_pct,
+            &ScrubberSpec {
+                id_salt: "xform_sy",
+                label: "Scale H",
+                min: 1.0,
+                max: 1000.0,
+                default_value: 100.0,
+                step: 0.5,
+                decimals: 1,
+                suffix: "%",
+            },
+        )
+        .changed()
+        {
+            sess.scale[1] = f64::from(sy_pct.max(1.0)) / 100.0;
+            sess.sync_quad_from_affine();
+        }
+        let mut ang = sess.angle_deg as f32;
+        if labeled_scrubber(
+            ui,
+            &mut ang,
+            &ScrubberSpec {
+                id_salt: "xform_angle",
+                label: "Angle",
+                min: -180.0,
+                max: 180.0,
+                default_value: 0.0,
+                step: 0.5,
+                decimals: 1,
+                suffix: "°",
+            },
+        )
+        .changed()
+        {
+            sess.angle_deg = f64::from(ang);
+            sess.sync_quad_from_affine();
+        }
+        let mut sk_x = sess.skew_deg[0] as f32;
+        if labeled_scrubber(
+            ui,
+            &mut sk_x,
+            &ScrubberSpec {
+                id_salt: "xform_skew_h",
+                label: "Skew H",
+                min: -75.0,
+                max: 75.0,
+                default_value: 0.0,
+                step: 0.25,
+                decimals: 1,
+                suffix: "°",
+            },
+        )
+        .changed()
+        {
+            sess.skew_deg[0] = f64::from(sk_x);
+            sess.sync_quad_from_affine();
+        }
+        let mut sk_y = sess.skew_deg[1] as f32;
+        if labeled_scrubber(
+            ui,
+            &mut sk_y,
+            &ScrubberSpec {
+                id_salt: "xform_skew_v",
+                label: "Skew V",
+                min: -75.0,
+                max: 75.0,
+                default_value: 0.0,
+                step: 0.25,
+                decimals: 1,
+                suffix: "°",
+            },
+        )
+        .changed()
+        {
+            sess.skew_deg[1] = f64::from(sk_y);
+            sess.sync_quad_from_affine();
+        }
+    }
+
+    // Interpolation selector
+    ui.horizontal(|ui| {
+        ui.set_min_width(row_w);
+        ui.set_max_width(row_w);
+        ui.spacing_mut().item_spacing.x = gap;
+        ui.add_sized(
+            Vec2::new(label_w, DesignTokens::CONTROL_HEIGHT),
+            egui::Label::new(
+                egui::RichText::new("Resample")
+                    .small()
+                    .color(pal.text_secondary),
+            ),
+        );
+        ComboBox::from_id_salt("xform_resample_combo")
+            .width(ctrl_w)
+            .selected_text(sess.resample.label())
+            .show_ui(ui, |ui| {
+                for r in EditorResample::ALL {
+                    if ui.selectable_label(sess.resample == r, r.label()).clicked() {
+                        sess.resample = r;
+                    }
+                }
+            });
+    });
+
+    ui.separator();
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        let btn_w = ((row_w - gap) * 0.5).max(64.0);
+        let apply_resp = ui
+            .allocate_ui(Vec2::new(btn_w, DesignTokens::CONTROL_HEIGHT), |ui| {
+                ui.set_min_width(btn_w);
+                button(
+                    ui,
+                    "Commit",
+                    Some(Icon::Check),
+                    ButtonVariant::Primary,
+                    true,
+                )
+            })
+            .inner;
+        push_semantic(
+            semantics,
+            "btn-xform-commit",
+            "button",
+            "Commit Transform",
+            apply_resp.rect,
+            false,
+        );
+        if apply_resp.clicked() {
+            intents.push(EditorUiIntent::CommitTransformRequested);
+        }
+        let cancel_resp = ui
+            .allocate_ui(Vec2::new(btn_w, DesignTokens::CONTROL_HEIGHT), |ui| {
+                ui.set_min_width(btn_w);
+                button(
+                    ui,
+                    "Cancel",
+                    Some(Icon::Close),
+                    ButtonVariant::Secondary,
+                    true,
+                )
+            })
+            .inner;
+        push_semantic(
+            semantics,
+            "btn-xform-cancel",
+            "button",
+            "Cancel Transform",
+            cancel_resp.rect,
+            false,
+        );
+        if cancel_resp.clicked() {
+            intents.push(EditorUiIntent::CancelTransformRequested);
+        }
+    });
+}
+
+fn render_shape_options(
+    ui: &mut Ui,
+    opts: &mut ShapeToolOptions,
+    pen_draft: &PenDraftState,
+    intents: &mut Vec<EditorUiIntent>,
+    semantics: &mut SemanticCollector,
+) {
+    let pal = active_palette(ui.ctx());
+    let row_w = ui.available_width().max(170.0);
+    let label_w = 56.0_f32;
+    let gap = 6.0_f32;
+    let ctrl_w = (row_w - label_w - gap).max(100.0);
+
+    // Output mode segmented control (Shape | Path | Pixels)
+    let mode_opts = [
+        SegmentOption {
+            id: "shape-mode-shape",
+            label: "Shape",
+            icon: None,
+            tooltip: "Create/append non-destructive Vector Layer",
+        },
+        SegmentOption {
+            id: "shape-mode-path",
+            label: "Path",
+            icon: None,
+            tooltip: "Build work path for Selection or Brush Stroke",
+        },
+        SegmentOption {
+            id: "shape-mode-pixels",
+            label: "Pixels",
+            icon: None,
+            tooltip: "Rasterize directly onto active Paint Layer",
+        },
+    ];
+    let cur_idx = ShapeOutputMode::ALL
+        .iter()
+        .position(|&m| m == opts.output_mode)
+        .unwrap_or(0);
+    let seg_out =
+        segmented_control_sized(ui, &mode_opts, cur_idx, row_w, DesignTokens::CONTROL_HEIGHT);
+    if let Some(idx) = seg_out.clicked_index
+        && let Some(&m) = ShapeOutputMode::ALL.get(idx)
+    {
+        opts.output_mode = m;
+    }
+
+    // Layer creation behavior when in Shape mode (Append to active Vector Layer vs New Layer per Shape)
+    if opts.output_mode == ShapeOutputMode::Shape {
+        let target_opts = [
+            SegmentOption {
+                id: "shape-target-append",
+                label: "Add to Layer",
+                icon: None,
+                tooltip: "Append shape to active Vector Layer (auto-creates if on Paint/Text/Adjustment)",
+            },
+            SegmentOption {
+                id: "shape-target-new",
+                label: "New Layer",
+                icon: None,
+                tooltip: "Always create a new Vector Layer for each drawn shape",
+            },
+        ];
+        let target_idx = usize::from(opts.new_layer_per_shape);
+        let t_out = segmented_control_sized(
+            ui,
+            &target_opts,
+            target_idx,
+            row_w,
+            DesignTokens::CONTROL_HEIGHT,
+        );
+        if let Some(idx) = t_out.clicked_index {
+            opts.new_layer_per_shape = idx == 1;
+        }
+    }
+
+    // Shape kind ComboBox (>= 4 options -> UI Rule #2)
+    ui.horizontal(|ui| {
+        ui.set_min_width(row_w);
+        ui.set_max_width(row_w);
+        ui.spacing_mut().item_spacing.x = gap;
+        ui.add_sized(
+            Vec2::new(label_w, DesignTokens::CONTROL_HEIGHT),
+            egui::Label::new(
+                egui::RichText::new("Shape")
+                    .small()
+                    .color(pal.text_secondary),
+            ),
+        );
+        ComboBox::from_id_salt("shape_kind_combo")
+            .width(ctrl_w)
+            .selected_text(opts.kind.label())
+            .show_ui(ui, |ui| {
+                for k in ShapeKind::ALL {
+                    if ui.selectable_label(opts.kind == k, k.label()).clicked() {
+                        opts.kind = k;
+                    }
+                }
+            });
+    });
+
+    // Fill & Stroke toggles
+    ui.horizontal(|ui| {
+        ui.label(
+            egui::RichText::new("Fill (FG)")
+                .size(DesignTokens::TEXT_CAPTION)
+                .color(pal.text_secondary),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let _ = toggle_switch(ui, &mut opts.fill_enabled);
+        });
+    });
+    ui.horizontal(|ui| {
+        ui.label(
+            egui::RichText::new("Stroke (BG)")
+                .size(DesignTokens::TEXT_CAPTION)
+                .color(pal.text_secondary),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let _ = toggle_switch(ui, &mut opts.stroke_enabled);
+        });
+    });
+
+    if opts.stroke_enabled || opts.kind == ShapeKind::Line {
+        let _ = labeled_scrubber(
+            ui,
+            &mut opts.stroke_width_px,
+            &ScrubberSpec {
+                id_salt: "shape_stroke_w",
+                label: "Stroke",
+                min: 0.5,
+                max: 128.0,
+                default_value: 3.0,
+                step: 0.25,
+                decimals: 1,
+                suffix: " px",
+            },
+        );
+    }
+
+    match opts.kind {
+        ShapeKind::Rect => {
+            let _ = labeled_scrubber(
+                ui,
+                &mut opts.corner_radius,
+                &ScrubberSpec {
+                    id_salt: "shape_corner_r",
+                    label: "Radius",
+                    min: 0.0,
+                    max: 256.0,
+                    default_value: 0.0,
+                    step: 0.5,
+                    decimals: 0,
+                    suffix: " px",
+                },
+            );
+        }
+        ShapeKind::Polygon | ShapeKind::Star => {
+            let mut sides = opts.polygon_sides as f32;
+            if labeled_scrubber(
+                ui,
+                &mut sides,
+                &ScrubberSpec {
+                    id_salt: "shape_poly_sides",
+                    label: "Sides",
+                    min: 3.0,
+                    max: 64.0,
+                    default_value: 6.0,
+                    step: 1.0,
+                    decimals: 0,
+                    suffix: "",
+                },
+            )
+            .changed()
+            {
+                opts.polygon_sides = (sides.round() as u32).clamp(3, 64);
+            }
+            if opts.kind == ShapeKind::Star {
+                let mut ratio_pct = opts.star_inner_ratio * 100.0;
+                if labeled_scrubber(
+                    ui,
+                    &mut ratio_pct,
+                    &ScrubberSpec {
+                        id_salt: "shape_star_inner",
+                        label: "Inner",
+                        min: 10.0,
+                        max: 95.0,
+                        default_value: 45.0,
+                        step: 1.0,
+                        decimals: 0,
+                        suffix: "%",
+                    },
+                )
+                .changed()
+                {
+                    opts.star_inner_ratio = (ratio_pct / 100.0).clamp(0.1, 0.95);
+                }
+            }
+        }
+        ShapeKind::Line => {
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new("Arrow Start")
+                        .size(DesignTokens::TEXT_CAPTION)
+                        .color(pal.text_secondary),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let _ = toggle_switch(ui, &mut opts.arrow_start);
+                });
+            });
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new("Arrow End")
+                        .size(DesignTokens::TEXT_CAPTION)
+                        .color(pal.text_secondary),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let _ = toggle_switch(ui, &mut opts.arrow_end);
+                });
+            });
+        }
+        ShapeKind::Ellipse => {}
+    }
+
+    if opts.output_mode == ShapeOutputMode::Path && pen_draft.anchors.len() >= 2 {
+        render_path_action_buttons(ui, row_w, gap, intents, semantics);
+    }
+}
+
+fn render_pen_options(
+    ui: &mut Ui,
+    opts: &mut ShapeToolOptions,
+    pen_draft: &PenDraftState,
+    intents: &mut Vec<EditorUiIntent>,
+    semantics: &mut SemanticCollector,
+) {
+    let pal = active_palette(ui.ctx());
+    let row_w = ui.available_width().max(170.0);
+    let gap = 6.0_f32;
+
+    let mode_opts = [
+        SegmentOption {
+            id: "pen-mode-shape",
+            label: "Shape",
+            icon: None,
+            tooltip: "Commit Bézier path as Vector Layer",
+        },
+        SegmentOption {
+            id: "pen-mode-path",
+            label: "Path",
+            icon: None,
+            tooltip: "Use path for Selection or Brush Stroke",
+        },
+        SegmentOption {
+            id: "pen-mode-pixels",
+            label: "Pixels",
+            icon: None,
+            tooltip: "Rasterize path onto active Paint Layer",
+        },
+    ];
+    let cur_idx = ShapeOutputMode::ALL
+        .iter()
+        .position(|&m| m == opts.output_mode)
+        .unwrap_or(0);
+    let seg_out =
+        segmented_control_sized(ui, &mode_opts, cur_idx, row_w, DesignTokens::CONTROL_HEIGHT);
+    if let Some(idx) = seg_out.clicked_index
+        && let Some(&m) = ShapeOutputMode::ALL.get(idx)
+    {
+        opts.output_mode = m;
+    }
+
+    ui.horizontal(|ui| {
+        ui.label(
+            egui::RichText::new("Fill (FG)")
+                .size(DesignTokens::TEXT_CAPTION)
+                .color(pal.text_secondary),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let _ = toggle_switch(ui, &mut opts.fill_enabled);
+        });
+    });
+    ui.horizontal(|ui| {
+        ui.label(
+            egui::RichText::new("Stroke (BG)")
+                .size(DesignTokens::TEXT_CAPTION)
+                .color(pal.text_secondary),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let _ = toggle_switch(ui, &mut opts.stroke_enabled);
+        });
+    });
+    if opts.stroke_enabled {
+        let _ = labeled_scrubber(
+            ui,
+            &mut opts.stroke_width_px,
+            &ScrubberSpec {
+                id_salt: "pen_stroke_w",
+                label: "Stroke",
+                min: 0.5,
+                max: 128.0,
+                default_value: 3.0,
+                step: 0.25,
+                decimals: 1,
+                suffix: " px",
+            },
+        );
+    }
+
+    ui.label(
+        egui::RichText::new(format!(
+            "Anchors: {}{}",
+            pen_draft.anchors.len(),
+            if pen_draft.closed { " (closed)" } else { "" }
+        ))
+        .size(DesignTokens::TEXT_CAPTION)
+        .color(pal.text_muted),
+    );
+
+    if pen_draft.anchors.len() >= 2 {
+        render_path_action_buttons(ui, row_w, gap, intents, semantics);
+    }
+}
+
+fn render_path_action_buttons(
+    ui: &mut Ui,
+    row_w: f32,
+    gap: f32,
+    intents: &mut Vec<EditorUiIntent>,
+    semantics: &mut SemanticCollector,
+) {
+    ui.separator();
+    let btn_w = ((row_w - gap) * 0.5).max(64.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        let commit_resp = ui
+            .allocate_ui(Vec2::new(btn_w, DesignTokens::CONTROL_HEIGHT), |ui| {
+                ui.set_min_width(btn_w);
+                button(
+                    ui,
+                    "Commit",
+                    Some(Icon::Check),
+                    ButtonVariant::Primary,
+                    true,
+                )
+            })
+            .inner;
+        push_semantic(
+            semantics,
+            "btn-pen-commit",
+            "button",
+            "Commit Path",
+            commit_resp.rect,
+            false,
+        );
+        if commit_resp.clicked() {
+            intents.push(EditorUiIntent::PenCommitRequested);
+        }
+
+        let clear_resp = ui
+            .allocate_ui(Vec2::new(btn_w, DesignTokens::CONTROL_HEIGHT), |ui| {
+                ui.set_min_width(btn_w);
+                button(
+                    ui,
+                    "Clear",
+                    Some(Icon::Close),
+                    ButtonVariant::Secondary,
+                    true,
+                )
+            })
+            .inner;
+        push_semantic(
+            semantics,
+            "btn-pen-clear",
+            "button",
+            "Clear Path",
+            clear_resp.rect,
+            false,
+        );
+        if clear_resp.clicked() {
+            intents.push(EditorUiIntent::PenClearRequested);
+        }
+    });
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        let sel_resp = ui
+            .allocate_ui(Vec2::new(btn_w, DesignTokens::CONTROL_HEIGHT), |ui| {
+                ui.set_min_width(btn_w);
+                button(
+                    ui,
+                    "Selection",
+                    Some(Icon::SelectRect),
+                    ButtonVariant::Secondary,
+                    true,
+                )
+            })
+            .inner;
+        push_semantic(
+            semantics,
+            "btn-pen-make-sel",
+            "button",
+            "Make Selection",
+            sel_resp.rect,
+            false,
+        );
+        if sel_resp.clicked() {
+            intents.push(EditorUiIntent::PenMakeSelectionRequested);
+        }
+
+        let stroke_resp = ui
+            .allocate_ui(Vec2::new(btn_w, DesignTokens::CONTROL_HEIGHT), |ui| {
+                ui.set_min_width(btn_w);
+                button(
+                    ui,
+                    "Stroke",
+                    Some(Icon::Brush),
+                    ButtonVariant::Secondary,
+                    true,
+                )
+            })
+            .inner;
+        push_semantic(
+            semantics,
+            "btn-pen-stroke",
+            "button",
+            "Stroke Path",
+            stroke_resp.rect,
+            false,
+        );
+        if stroke_resp.clicked() {
+            intents.push(EditorUiIntent::PenStrokePathRequested);
+        }
+    });
+}
+
+fn render_path_select_options(
+    ui: &mut Ui,
+    state: &EditorState,
+    intents: &mut Vec<EditorUiIntent>,
+    semantics: &mut SemanticCollector,
+) {
+    let pal = active_palette(ui.ctx());
+    let active_layer = state.active_document().and_then(|d| {
+        d.active_layer_id
+            .and_then(|id| d.layers.iter().find(|l| l.id == id))
+    });
+    if let Some(layer) = active_layer
+        && layer.kind == LayerKind::Vector
+    {
+        ui.label(
+            egui::RichText::new(format!("Vector items: {}", layer.vector_item_count))
+                .size(DesignTokens::TEXT_CAPTION)
+                .color(pal.text_secondary),
+        );
+        let can_rast = !layer.locked;
+        let resp = button(
+            ui,
+            "Rasterize Layer",
+            Some(Icon::Layers),
+            ButtonVariant::Secondary,
+            can_rast,
+        );
+        push_semantic(
+            semantics,
+            "btn-path-rasterize",
+            "button",
+            "Rasterize Layer",
+            resp.rect,
+            false,
+        );
+        if resp.clicked() && can_rast {
+            intents.push(EditorUiIntent::Command(EditorCommand::RasterizeLayer {
+                layer_id: layer.id,
+            }));
+        }
+    } else {
+        ui.label(
+            egui::RichText::new("Select a Vector layer to edit paths")
+                .size(DesignTokens::TEXT_CAPTION)
+                .color(pal.text_muted),
+        );
+    }
+}
+
 /// Shared pure-vector 3×3 anchor selector (`egui::Painter` rects/dots, zero font glyphs).
 /// Used by both `Crop` Tool Options and `Canvas Size…` modal.
 pub fn anchor_3x3_grid(
@@ -1621,6 +2412,7 @@ fn render_layers_body(
                 };
 
                 let mut ctx_handled = false;
+                let mut child_primary_handled = false;
                 let row_resp = Frame::new()
                     .fill(bg)
                     .stroke(stroke)
@@ -1652,6 +2444,7 @@ fn render_layers_body(
                                 .on_hover_text("Toggle visibility (Alt+Click: Solo)")
                                 .clicked()
                             {
+                                child_primary_handled = true;
                                 let alt = ui.input(|i| i.modifiers.alt);
                                 if alt {
                                     intents.push(EditorUiIntent::Command(
@@ -1723,6 +2516,7 @@ fn render_layers_body(
                                 .on_hover_text("Ctrl+Click: Load selection from layer")
                                 .clicked();
                             if thumb_clicked {
+                                child_primary_handled = true;
                                 let (ctrl, shift, alt) = ui.input(|i| {
                                     (
                                         i.modifiers.ctrl || i.modifiers.command,
@@ -1783,6 +2577,7 @@ fn render_layers_body(
                                     })
                                     .clicked()
                                 {
+                                    child_primary_handled = true;
                                     intents.push(EditorUiIntent::Command(
                                         EditorCommand::SetLayerMaskLinked {
                                             layer_id: layer.id,
@@ -1858,6 +2653,7 @@ fn render_layers_body(
                                     )
                                     .clicked();
                                 if mask_clicked {
+                                    child_primary_handled = true;
                                     let (ctrl, shift, alt) = ui.input(|i| {
                                         (
                                             i.modifiers.ctrl || i.modifiers.command,
@@ -1934,6 +2730,7 @@ fn render_layers_body(
                                         },
                                     );
                                     if lresp.on_hover_text("Toggle layer lock").clicked() {
+                                        child_primary_handled = true;
                                         intents.push(EditorUiIntent::Command(
                                             EditorCommand::SetLayerLocked {
                                                 layer_id: layer.id,
@@ -1958,17 +2755,58 @@ fn render_layers_body(
                                         name_rt = name_rt.underline();
                                     }
                                     let name_w = ui.available_width().max(40.0);
-                                    let lbl_resp = ui
-                                        .allocate_ui_with_layout(
-                                            Vec2::new(name_w, 20.0),
-                                            egui::Layout::left_to_right(egui::Align::Center),
-                                            |ui| {
-                                                truncated_label(ui, name_rt, name_w);
-                                            },
-                                        )
-                                        .response
-                                        .interact(Sense::click_and_drag());
+                                    let kind_badge: Option<(&str, Color32)> = match layer.kind {
+                                        LayerKind::Vector => Some(("V", pal.accent)),
+                                        LayerKind::Text => {
+                                            Some(("T", Color32::from_rgb(100, 200, 140)))
+                                        }
+                                        LayerKind::Adjustment => {
+                                            Some(("Adj", Color32::from_rgb(230, 170, 75)))
+                                        }
+                                        _ => None,
+                                    };
+                                    let (name_rect, lbl_resp) = ui.allocate_exact_size(
+                                        Vec2::new(name_w, 24.0),
+                                        Sense::click_and_drag(),
+                                    );
+                                    ui.scope_builder(
+                                        egui::UiBuilder::new()
+                                            .max_rect(name_rect)
+                                            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                                        |ui| {
+                                            let badge_w = match kind_badge {
+                                                Some(("Adj", _)) => 26.0,
+                                                Some(_) => 18.0,
+                                                None => 0.0,
+                                            };
+                                            let avail_text = if badge_w > 0.0 {
+                                                (name_w - badge_w - 4.0).max(24.0)
+                                            } else {
+                                                name_w
+                                            };
+                                            truncated_label(ui, name_rt, avail_text);
+                                            if let Some((badge_txt, badge_col)) = kind_badge {
+                                                let (badge_rect, _) = ui.allocate_exact_size(
+                                                    Vec2::new(badge_w, 14.0),
+                                                    Sense::empty(),
+                                                );
+                                                ui.painter().rect_filled(
+                                                    badge_rect,
+                                                    CornerRadius::same(3),
+                                                    badge_col.gamma_multiply(0.22),
+                                                );
+                                                ui.painter().text(
+                                                    badge_rect.center(),
+                                                    egui::Align2::CENTER_CENTER,
+                                                    badge_txt,
+                                                    egui::FontId::proportional(9.0),
+                                                    badge_col,
+                                                );
+                                            }
+                                        },
+                                    );
                                     if lbl_resp.drag_started() {
+                                        child_primary_handled = true;
                                         *layers_ui.drag_reorder_layer = Some(layer.id);
                                     } else if lbl_resp.secondary_clicked() {
                                         let pos = lbl_resp
@@ -1981,11 +2819,13 @@ fn render_layers_body(
                                         });
                                         ctx_handled = true;
                                     } else if lbl_resp.double_clicked() {
+                                        child_primary_handled = true;
                                         intents.push(EditorUiIntent::StartRenameLayer(
                                             layer.id,
                                             layer.name.clone(),
                                         ));
                                     } else if lbl_resp.clicked() {
+                                        child_primary_handled = true;
                                         select_layer_click(ui, doc, layer.id, intents);
                                         if layer.has_mask
                                             && doc.active_edit_target != LayerEditTarget::Pixels
@@ -2004,10 +2844,24 @@ fn render_layers_body(
                     })
                     .response;
 
-                // Row background right-click & Alt+Click seam clipping toggle.
+                // Row background click, right-click & Alt+Click seam clipping toggle.
                 // NOTE: Do NOT call `row_resp.interact(Sense::click())` after rendering children —
                 // in egui that registers a clickable widget on top of all child widgets and blocks
                 // clicks on Eye, Thumbnails, Link, Name, and Lock.
+                if !child_primary_handled
+                    && ui.rect_contains_pointer(row_resp.rect)
+                    && ui.input(|i| !i.modifiers.alt && i.pointer.primary_clicked())
+                {
+                    select_layer_click(ui, doc, layer.id, intents);
+                    if layer.has_mask && doc.active_edit_target != LayerEditTarget::Pixels {
+                        intents.push(EditorUiIntent::Command(
+                            EditorCommand::SetLayerEditTarget {
+                                layer_id: layer.id,
+                                target: LayerEditTarget::Pixels,
+                            },
+                        ));
+                    }
+                }
                 if !ctx_handled
                     && ui.rect_contains_pointer(row_resp.rect)
                     && ui.input(|i| i.pointer.secondary_clicked())
@@ -2232,28 +3086,39 @@ fn render_layers_body(
     ui.separator();
     ui.add_space(4.0);
 
+    let new_layer_menu_id = egui::Id::unique("editor_layers_new_layer_popover");
+    let mut new_layer_menu_open: bool = ui
+        .ctx()
+        .data(|d| d.get_temp::<bool>(new_layer_menu_id).unwrap_or(false));
+    let mut add_btn_rect = Rect::NOTHING;
+
+    let toolbar_avail_w = ui.available_width();
+    let toolbar_btn_count = 6usize;
+    let even_gap = ((toolbar_avail_w - toolbar_btn_count as f32 * TOOLBAR_BTN_SIZE)
+        / (toolbar_btn_count - 1) as f32)
+        .max(2.0);
+
     ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 3.0;
+        ui.spacing_mut().item_spacing.x = even_gap;
         let add_r = toolbar_icon_button(
             ui,
             Icon::Plus,
-            false,
+            new_layer_menu_open,
             true,
-            "New Empty Layer",
+            "New Layer… (Paint, Vector, Text, Adjustment)",
             TOOLBAR_BTN_SIZE,
         );
+        add_btn_rect = add_r.rect;
         push_semantic(
             semantics,
             "btn-layer-add",
             "button",
             "New Layer",
             add_r.rect,
-            false,
+            new_layer_menu_open,
         );
         if add_r.clicked() {
-            intents.push(EditorUiIntent::Command(EditorCommand::AddEmptyLayer {
-                name: None,
-            }));
+            new_layer_menu_open = !new_layer_menu_open;
         }
 
         let dup_enabled = active_layer.is_some();
@@ -2376,6 +3241,194 @@ fn render_layers_body(
             }));
         }
     });
+
+    if new_layer_menu_open {
+        let adj_sub = [
+            PopupMenuEntry::Item(PopupMenuItem {
+                id: "nl-adj-bc",
+                label: "Brightness / Contrast…",
+                shortcut: "",
+                icon: Some(Icon::SunContrast),
+                enabled: true,
+                active: false,
+                danger: false,
+            }),
+            PopupMenuEntry::Item(PopupMenuItem {
+                id: "nl-adj-curves",
+                label: "Curves…",
+                shortcut: "",
+                icon: Some(Icon::Curves),
+                enabled: true,
+                active: false,
+                danger: false,
+            }),
+            PopupMenuEntry::Item(PopupMenuItem {
+                id: "nl-adj-levels",
+                label: "Levels…",
+                shortcut: "",
+                icon: Some(Icon::Histogram),
+                enabled: true,
+                active: false,
+                danger: false,
+            }),
+            PopupMenuEntry::Item(PopupMenuItem {
+                id: "nl-adj-hsl",
+                label: "Hue / Saturation…",
+                shortcut: "",
+                icon: Some(Icon::ColorTune),
+                enabled: true,
+                active: false,
+                danger: false,
+            }),
+            PopupMenuEntry::Item(PopupMenuItem {
+                id: "nl-adj-cb",
+                label: "Color Balance…",
+                shortcut: "",
+                icon: Some(Icon::Sliders),
+                enabled: true,
+                active: false,
+                danger: false,
+            }),
+            PopupMenuEntry::Item(PopupMenuItem {
+                id: "nl-adj-bw",
+                label: "Black & White…",
+                shortcut: "",
+                icon: Some(Icon::SunContrast),
+                enabled: true,
+                active: false,
+                danger: false,
+            }),
+            PopupMenuEntry::Item(PopupMenuItem {
+                id: "nl-adj-invert",
+                label: "Invert",
+                shortcut: "",
+                icon: Some(Icon::SunContrast),
+                enabled: true,
+                active: false,
+                danger: false,
+            }),
+        ];
+        let entries = [
+            PopupMenuEntry::Item(PopupMenuItem {
+                id: "nl-paint",
+                label: "Paint Layer",
+                shortcut: "",
+                icon: Some(Icon::Brush),
+                enabled: true,
+                active: false,
+                danger: false,
+            }),
+            PopupMenuEntry::Item(PopupMenuItem {
+                id: "nl-paint-opts",
+                label: "Paint Layer…",
+                shortcut: "Ctrl+Shift+N",
+                icon: Some(Icon::Layers),
+                enabled: true,
+                active: false,
+                danger: false,
+            }),
+            PopupMenuEntry::Item(PopupMenuItem {
+                id: "nl-vector",
+                label: "Vector Layer",
+                shortcut: "",
+                icon: Some(Icon::Shape),
+                enabled: true,
+                active: false,
+                danger: false,
+            }),
+            PopupMenuEntry::Item(PopupMenuItem {
+                id: "nl-text",
+                label: "Text Layer",
+                shortcut: "T",
+                icon: Some(Icon::Text),
+                enabled: true,
+                active: false,
+                danger: false,
+            }),
+            PopupMenuEntry::Separator,
+            PopupMenuEntry::Submenu {
+                id: "nl-adj-sub",
+                label: "Adjustment Layer",
+                icon: Some(Icon::SunContrast),
+                enabled: true,
+                items: &adj_sub,
+            },
+        ];
+        let popup_pos = Pos2::new(add_btn_rect.left(), add_btn_rect.bottom() + 2.0);
+        let out = popup_menu_with_options(
+            ui.ctx(),
+            "editor_new_layer_menu",
+            popup_pos,
+            &entries,
+            &mut new_layer_menu_open,
+            PopupMenuOptions {
+                trigger_rect: Some(add_btn_rect),
+                trailing_check: false,
+                stay_open_ids: &[],
+            },
+        );
+        if let Some(id) = out.clicked_id.as_deref() {
+            match id {
+                "nl-paint" => {
+                    intents.push(EditorUiIntent::Command(EditorCommand::AddEmptyLayer {
+                        name: None,
+                    }));
+                }
+                "nl-paint-opts" => intents.push(EditorUiIntent::OpenNewLayerModal),
+                "nl-vector" => {
+                    intents.push(EditorUiIntent::Command(EditorCommand::AddVectorLayer {
+                        name: None,
+                    }));
+                }
+                "nl-text" => {
+                    let spec = TextLayerSpec {
+                        color: state.fg_color,
+                        ..Default::default()
+                    };
+                    intents.push(EditorUiIntent::AddTextLayer { name: None, spec });
+                }
+                "nl-adj-bc" => intents.push(EditorUiIntent::OpenNewAdjustmentLayerDialog(
+                    AdjustmentSpec::BrightnessContrast {
+                        brightness: 0.0,
+                        contrast: 0.0,
+                        use_legacy: false,
+                    },
+                )),
+                "nl-adj-curves" => intents.push(EditorUiIntent::OpenNewAdjustmentLayerDialog(
+                    AdjustmentSpec::default_curves(),
+                )),
+                "nl-adj-levels" => intents.push(EditorUiIntent::OpenNewAdjustmentLayerDialog(
+                    AdjustmentSpec::default_levels(),
+                )),
+                "nl-adj-hsl" => intents.push(EditorUiIntent::OpenNewAdjustmentLayerDialog(
+                    AdjustmentSpec::HueSaturation {
+                        hue: 0.0,
+                        saturation: 0.0,
+                        lightness: 0.0,
+                        colorize: false,
+                    },
+                )),
+                "nl-adj-cb" => intents.push(EditorUiIntent::OpenNewAdjustmentLayerDialog(
+                    AdjustmentSpec::ColorBalance {
+                        shadows: [0.0; 3],
+                        midtones: [0.0; 3],
+                        highlights: [0.0; 3],
+                        preserve_luminosity: true,
+                    },
+                )),
+                "nl-adj-bw" => intents.push(EditorUiIntent::OpenNewAdjustmentLayerDialog(
+                    AdjustmentSpec::default_black_and_white(),
+                )),
+                "nl-adj-invert" => intents.push(EditorUiIntent::AddAdjustmentLayer {
+                    name: None,
+                    spec: AdjustmentSpec::Invert,
+                }),
+                _ => {}
+            }
+        }
+    }
+    ui.ctx()
+        .data_mut(|d| d.insert_temp(new_layer_menu_id, new_layer_menu_open));
 }
 
 fn ensure_layer_thumb_texture<'a>(
@@ -2620,4 +3673,732 @@ fn render_history_body(
     // Few entries -> the list shrinks to content and this spring takes the remainder; many
     // entries -> the list scrolls and the spring collapses to zero.
     sidebar_spring(ui);
+}
+
+fn render_move_align_options(
+    ui: &mut Ui,
+    state: &EditorState,
+    align_opts: &mut AlignToolOptions,
+    intents: &mut Vec<EditorUiIntent>,
+) {
+    let pal = active_palette(ui.ctx());
+    let Some(doc) = state.active_document() else {
+        ui.label(
+            egui::RichText::new("No active document")
+                .size(DesignTokens::TEXT_CAPTION)
+                .color(pal.text_muted),
+        );
+        return;
+    };
+    let active_layer = doc
+        .active_layer_id
+        .and_then(|aid| doc.layers.iter().find(|l| l.id == aid));
+    let can_align = active_layer.is_some_and(|l| !l.locked && l.bounds_px.is_some())
+        || doc.selected_layer_ids.len() >= 2;
+    let can_dist = doc.selected_layer_ids.len() >= 3
+        || (align_opts.use_fixed_gap && doc.selected_layer_ids.len() >= 2);
+
+    // Align To reference dropdown
+    let ref_label = match align_opts.reference {
+        AlignReference::Auto => "Auto",
+        AlignReference::Canvas => "Canvas",
+        AlignReference::Selection => "Selection",
+        AlignReference::KeyObject { .. } => "Key Object",
+    };
+    ui.horizontal(|ui| {
+        ui.label(
+            egui::RichText::new("Align To")
+                .size(DesignTokens::TEXT_CAPTION)
+                .color(pal.text_secondary),
+        );
+        ComboBox::from_id_salt("move_align_ref")
+            .width((ui.available_width()).max(90.0))
+            .selected_text(ref_label)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut align_opts.reference, AlignReference::Auto, "Auto");
+                ui.selectable_value(&mut align_opts.reference, AlignReference::Canvas, "Canvas");
+                ui.add_enabled_ui(doc.selection.is_some(), |ui| {
+                    ui.selectable_value(
+                        &mut align_opts.reference,
+                        AlignReference::Selection,
+                        "Selection",
+                    );
+                });
+            });
+    });
+
+    // 6 Align icon buttons (single crisp row) + 2 Distribute Spacing icon buttons
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 3.0;
+        for (icon, tip, kind) in [
+            (Icon::AlignLeft, "Align Left Edges", AlignKind::Left),
+            (
+                Icon::AlignCenterH,
+                "Align Horizontal Centers",
+                AlignKind::CenterX,
+            ),
+            (Icon::AlignRight, "Align Right Edges", AlignKind::Right),
+            (Icon::AlignTop, "Align Top Edges", AlignKind::Top),
+            (
+                Icon::AlignCenterV,
+                "Align Vertical Centers",
+                AlignKind::CenterY,
+            ),
+            (Icon::AlignBottom, "Align Bottom Edges", AlignKind::Bottom),
+        ] {
+            if toolbar_icon_button(ui, icon, false, can_align, tip, TOOLBAR_BTN_SIZE).clicked() {
+                intents.push(EditorUiIntent::AlignLayers {
+                    kind,
+                    reference: align_opts.reference,
+                });
+            }
+        }
+    });
+
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        if toolbar_icon_button(
+            ui,
+            Icon::DistributeH,
+            false,
+            can_dist,
+            "Distribute Horizontal Spacing",
+            TOOLBAR_BTN_SIZE,
+        )
+        .clicked()
+        {
+            intents.push(EditorUiIntent::DistributeLayerSpacing {
+                axis: AlignAxis::Horizontal,
+                gap_px: align_opts.use_fixed_gap.then_some(align_opts.gap_px),
+            });
+        }
+        if toolbar_icon_button(
+            ui,
+            Icon::DistributeV,
+            false,
+            can_dist,
+            "Distribute Vertical Spacing",
+            TOOLBAR_BTN_SIZE,
+        )
+        .clicked()
+        {
+            intents.push(EditorUiIntent::DistributeLayerSpacing {
+                axis: AlignAxis::Vertical,
+                gap_px: align_opts.use_fixed_gap.then_some(align_opts.gap_px),
+            });
+        }
+        ui.checkbox(&mut align_opts.use_fixed_gap, "Gap");
+        ui.add_enabled(
+            align_opts.use_fixed_gap,
+            egui::DragValue::new(&mut align_opts.gap_px)
+                .range(-500..=2000)
+                .suffix(" px"),
+        );
+    });
+
+    ui.separator();
+
+    // Numeric Position X / Y / W / H
+    if let Some(layer) = active_layer {
+        if let Some([x0, y0, x1, y1]) = layer.bounds_px {
+            let mut nx = x0;
+            let mut ny = y0;
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("X").small().color(pal.text_secondary));
+                let rx = ui.add_enabled(
+                    !layer.locked,
+                    egui::DragValue::new(&mut nx).speed(1.0).suffix(" px"),
+                );
+                ui.label(egui::RichText::new("Y").small().color(pal.text_secondary));
+                let ry = ui.add_enabled(
+                    !layer.locked,
+                    egui::DragValue::new(&mut ny).speed(1.0).suffix(" px"),
+                );
+                if (rx.changed() || ry.changed()) && (nx != x0 || ny != y0) {
+                    intents.push(EditorUiIntent::SetLayerPosition {
+                        layer_id: layer.id,
+                        anchor_x: 0.0,
+                        anchor_y: 0.0,
+                        x: nx,
+                        y: ny,
+                    });
+                }
+            });
+            ui.label(
+                egui::RichText::new(format!("Size: {} × {} px", x1 - x0, y1 - y0))
+                    .size(DesignTokens::TEXT_CAPTION)
+                    .color(pal.text_muted),
+            );
+        }
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(can_align, egui::Button::new("Center Canvas"))
+                .clicked()
+            {
+                intents.push(EditorUiIntent::AlignLayers {
+                    kind: AlignKind::CenterX,
+                    reference: AlignReference::Canvas,
+                });
+                intents.push(EditorUiIntent::AlignLayers {
+                    kind: AlignKind::CenterY,
+                    reference: AlignReference::Canvas,
+                });
+            }
+            if ui
+                .add_enabled(!layer.locked, egui::Button::new("Reset Offset"))
+                .clicked()
+            {
+                intents.push(EditorUiIntent::Command(EditorCommand::MoveLayer {
+                    layer_id: layer.id,
+                    offset_x: 0,
+                    offset_y: 0,
+                    gesture_id: None,
+                }));
+            }
+        });
+    }
+}
+
+fn render_text_options(
+    ui: &mut Ui,
+    state: &EditorState,
+    text_opts: &mut TextToolOptions,
+    intents: &mut Vec<EditorUiIntent>,
+) {
+    let pal = active_palette(ui.ctx());
+    let active_text_layer = state.active_document().and_then(|d| {
+        d.active_layer_id.and_then(|aid| {
+            d.layers
+                .iter()
+                .find(|l| l.id == aid && l.kind == LayerKind::Text)
+        })
+    });
+
+    ui.label(
+        egui::RichText::new("Text Content")
+            .size(DesignTokens::TEXT_CAPTION)
+            .color(pal.text_secondary),
+    );
+    let edit_resp = ui.add(
+        egui::TextEdit::multiline(&mut text_opts.text)
+            .desired_rows(3)
+            .desired_width(ui.available_width()),
+    );
+
+    let mut changed = edit_resp.changed();
+
+    ui.horizontal(|ui| {
+        ui.label(
+            egui::RichText::new("Size")
+                .small()
+                .color(pal.text_secondary),
+        );
+        if ui
+            .add(
+                egui::DragValue::new(&mut text_opts.font_size)
+                    .range(6.0..=600.0)
+                    .speed(1.0)
+                    .suffix(" px"),
+            )
+            .changed()
+        {
+            changed = true;
+        }
+        if ui.toggle_value(&mut text_opts.bold, "B").changed() {
+            changed = true;
+        }
+        if ui.toggle_value(&mut text_opts.italic, "I").changed() {
+            changed = true;
+        }
+    });
+
+    let align_idx = match text_opts.align {
+        TextAlign::Left => 0,
+        TextAlign::Center => 1,
+        TextAlign::Right => 2,
+    };
+    let seg_w = ui.available_width().max(120.0);
+    let align_seg = segmented_control_sized(
+        ui,
+        &[
+            SegmentOption {
+                id: "text-align-left",
+                label: "Left",
+                icon: None,
+                tooltip: "Align Left",
+            },
+            SegmentOption {
+                id: "text-align-center",
+                label: "Center",
+                icon: None,
+                tooltip: "Align Center",
+            },
+            SegmentOption {
+                id: "text-align-right",
+                label: "Right",
+                icon: None,
+                tooltip: "Align Right",
+            },
+        ],
+        align_idx,
+        seg_w,
+        DesignTokens::CONTROL_HEIGHT,
+    );
+    if let Some(new_idx) = align_seg.clicked_index {
+        text_opts.align = match new_idx {
+            1 => TextAlign::Center,
+            2 => TextAlign::Right,
+            _ => TextAlign::Left,
+        };
+        changed = true;
+    }
+
+    ui.horizontal(|ui| {
+        ui.label(
+            egui::RichText::new("Leading")
+                .small()
+                .color(pal.text_secondary),
+        );
+        if ui
+            .add(
+                egui::DragValue::new(&mut text_opts.line_height)
+                    .range(0.6..=3.0)
+                    .speed(0.05),
+            )
+            .changed()
+        {
+            changed = true;
+        }
+        ui.label(
+            egui::RichText::new("Track")
+                .small()
+                .color(pal.text_secondary),
+        );
+        if ui
+            .add(
+                egui::DragValue::new(&mut text_opts.letter_spacing)
+                    .range(-20.0..=100.0)
+                    .speed(0.5),
+            )
+            .changed()
+        {
+            changed = true;
+        }
+    });
+
+    if let Some(layer) = active_text_layer {
+        if changed && !layer.locked {
+            let [bx, by, _, _] = layer.bounds_px.unwrap_or([32, 64, 32, 64]);
+            intents.push(EditorUiIntent::UpdateTextLayer {
+                layer_id: layer.id,
+                spec: TextLayerSpec {
+                    text: text_opts.text.clone(),
+                    x: bx as f32 - layer.offset_x as f32,
+                    y: by as f32 - layer.offset_y as f32,
+                    font_size: text_opts.font_size,
+                    color: state.fg_color,
+                    align: text_opts.align,
+                    bold: text_opts.bold,
+                    italic: text_opts.italic,
+                    line_height: text_opts.line_height,
+                    letter_spacing: text_opts.letter_spacing,
+                    max_width: None,
+                },
+                gesture_id: Some(format!("text-edit-{}", layer.id.0)),
+            });
+        }
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(!layer.locked, egui::Button::new("Rasterize Text"))
+                .clicked()
+            {
+                intents.push(EditorUiIntent::Command(EditorCommand::RasterizeLayer {
+                    layer_id: layer.id,
+                }));
+            }
+        });
+    } else if state.active_document().is_some() && ui.button("Add Text Layer").clicked() {
+        intents.push(EditorUiIntent::AddTextLayer {
+            name: None,
+            spec: TextLayerSpec {
+                text: text_opts.text.clone(),
+                x: 48.0,
+                y: 48.0,
+                font_size: text_opts.font_size,
+                color: state.fg_color,
+                align: text_opts.align,
+                bold: text_opts.bold,
+                italic: text_opts.italic,
+                line_height: text_opts.line_height,
+                letter_spacing: text_opts.letter_spacing,
+                max_width: None,
+            },
+        });
+    }
+}
+
+fn vector_item_short_label(item: &VectorItem) -> &'static str {
+    match item.geometry {
+        VectorGeometry::Rect { .. } => "Rectangle",
+        VectorGeometry::Ellipse { .. } => "Ellipse",
+        VectorGeometry::Polygon { star: true, .. } => "Star",
+        VectorGeometry::Polygon { star: false, .. } => "Polygon",
+        VectorGeometry::Line { .. } => "Line",
+        VectorGeometry::Path { .. } => "Path",
+    }
+}
+
+/// Live Vector Shape Properties Inspector (Photoshop-style realtime Fill, Stroke, Width,
+/// Corner Radius, Sides, Star ratio, Arrows via coalesced `UpdateVectorItem`).
+fn render_vector_properties_inspector(
+    ui: &mut Ui,
+    state: &EditorState,
+    doc_store: &SharedDocumentStore,
+    intents: &mut Vec<EditorUiIntent>,
+) {
+    let Some(doc) = state.active_document() else {
+        return;
+    };
+    let Some(aid) = doc.active_layer_id else {
+        return;
+    };
+    let Some(layer_sum) = doc.layers.iter().find(|l| l.id == aid) else {
+        return;
+    };
+    if layer_sum.kind != LayerKind::Vector {
+        return;
+    }
+
+    let items: Vec<VectorItem> = doc_store
+        .read()
+        .ok()
+        .and_then(|guard| {
+            guard
+                .get(doc.id)
+                .and_then(|d| d.layers.iter().find(|l| l.meta.id == aid))
+                .and_then(|l| l.vector_data())
+                .map(|v| v.items.clone())
+        })
+        .unwrap_or_default();
+    if items.is_empty() {
+        return;
+    }
+
+    let pal = active_palette(ui.ctx());
+    let sel_id_key = egui::Id::unique("editor_vector_inspector_item_id");
+    let stored_id: Option<VectorItemId> = ui.ctx().data(|d| d.get_temp(sel_id_key));
+    let mut selected_idx = stored_id
+        .and_then(|id| items.iter().position(|it| it.id == id))
+        .unwrap_or_else(|| items.len() - 1);
+
+    ui.horizontal(|ui| {
+        ui.label(
+            egui::RichText::new("Shape Properties")
+                .size(DesignTokens::TEXT_CAPTION)
+                .strong()
+                .color(pal.text_primary),
+        );
+        if items.len() > 1 {
+            ComboBox::from_id_salt("vec_prop_item_combo")
+                .width(ui.available_width().max(90.0))
+                .selected_text(format!(
+                    "#{} {}",
+                    selected_idx + 1,
+                    vector_item_short_label(&items[selected_idx])
+                ))
+                .show_ui(ui, |ui| {
+                    for (idx, it) in items.iter().enumerate() {
+                        let lbl = format!("#{} {}", idx + 1, vector_item_short_label(it));
+                        if ui.selectable_label(idx == selected_idx, lbl).clicked() {
+                            selected_idx = idx;
+                        }
+                    }
+                });
+        }
+    });
+    ui.ctx()
+        .data_mut(|d| d.insert_temp(sel_id_key, items[selected_idx].id));
+
+    let locked = layer_sum.locked;
+    let mut item = items[selected_idx].clone();
+    let mut changed = false;
+
+    ui.add_enabled_ui(!locked, |ui| {
+        // Fill row
+        ui.horizontal(|ui| {
+            let mut has_fill = item.fill_rgba.is_some();
+            if ui.checkbox(&mut has_fill, "Fill").changed() {
+                item.fill_rgba = if has_fill { Some(state.fg_color) } else { None };
+                changed = true;
+            }
+            if let Some(rgba) = item.fill_rgba.as_mut() {
+                let mut c = Color32::from_rgba_unmultiplied(rgba[0], rgba[1], rgba[2], rgba[3]);
+                if egui::color_picker::color_edit_button_srgba(
+                    ui,
+                    &mut c,
+                    egui::color_picker::Alpha::OnlyBlend,
+                )
+                .changed()
+                {
+                    *rgba = c.to_srgba_unmultiplied();
+                    changed = true;
+                }
+            }
+        });
+
+        // Stroke row
+        ui.horizontal(|ui| {
+            let mut has_stroke = item.stroke.is_some();
+            if ui.checkbox(&mut has_stroke, "Stroke").changed() {
+                item.stroke = if has_stroke {
+                    Some(VectorStrokeStyle {
+                        rgba: state.bg_color,
+                        width_px: 3.0,
+                        ..Default::default()
+                    })
+                } else {
+                    None
+                };
+                changed = true;
+            }
+            if let Some(st) = item.stroke.as_mut() {
+                let mut c =
+                    Color32::from_rgba_unmultiplied(st.rgba[0], st.rgba[1], st.rgba[2], st.rgba[3]);
+                if egui::color_picker::color_edit_button_srgba(
+                    ui,
+                    &mut c,
+                    egui::color_picker::Alpha::OnlyBlend,
+                )
+                .changed()
+                {
+                    st.rgba = c.to_srgba_unmultiplied();
+                    changed = true;
+                }
+                if ui
+                    .add(
+                        egui::DragValue::new(&mut st.width_px)
+                            .range(0.5..=64.0)
+                            .speed(0.2)
+                            .suffix(" px"),
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+            }
+        });
+
+        if let Some(st) = item.stroke.as_mut() {
+            let align_idx = match st.align {
+                VectorStrokeAlign::Center => 0,
+                VectorStrokeAlign::Inside => 1,
+                VectorStrokeAlign::Outside => 2,
+            };
+            let align_opts = [
+                SegmentOption {
+                    id: "vec-stroke-center",
+                    label: "Center",
+                    icon: None,
+                    tooltip: "Center stroke on path",
+                },
+                SegmentOption {
+                    id: "vec-stroke-inside",
+                    label: "Inside",
+                    icon: None,
+                    tooltip: "Align stroke inside shape",
+                },
+                SegmentOption {
+                    id: "vec-stroke-outside",
+                    label: "Outside",
+                    icon: None,
+                    tooltip: "Align stroke outside shape",
+                },
+            ];
+            let seg = segmented_control_sized(
+                ui,
+                &align_opts,
+                align_idx,
+                ui.available_width().max(120.0),
+                DesignTokens::CONTROL_HEIGHT,
+            );
+            if let Some(idx) = seg.clicked_index {
+                st.align = match idx {
+                    1 => VectorStrokeAlign::Inside,
+                    2 => VectorStrokeAlign::Outside,
+                    _ => VectorStrokeAlign::Center,
+                };
+                changed = true;
+            }
+        }
+
+        // Geometry-specific live controls
+        match &mut item.geometry {
+            VectorGeometry::Rect {
+                width,
+                height,
+                corner_radius,
+                ..
+            } => {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("Radius")
+                            .small()
+                            .color(pal.text_secondary),
+                    );
+                    if ui
+                        .add(
+                            egui::DragValue::new(corner_radius)
+                                .range(0.0..=200.0)
+                                .speed(0.5)
+                                .suffix(" px"),
+                        )
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("W").small().color(pal.text_secondary));
+                    if ui
+                        .add(egui::DragValue::new(width).range(1.0..=16384.0).speed(1.0))
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    ui.label(egui::RichText::new("H").small().color(pal.text_secondary));
+                    if ui
+                        .add(egui::DragValue::new(height).range(1.0..=16384.0).speed(1.0))
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                });
+            }
+            VectorGeometry::Ellipse { rx, ry, .. } => {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("RX").small().color(pal.text_secondary));
+                    if ui
+                        .add(egui::DragValue::new(rx).range(1.0..=8192.0).speed(1.0))
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    ui.label(egui::RichText::new("RY").small().color(pal.text_secondary));
+                    if ui
+                        .add(egui::DragValue::new(ry).range(1.0..=8192.0).speed(1.0))
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                });
+            }
+            VectorGeometry::Polygon {
+                sides,
+                star,
+                inner_radius_ratio,
+                rotation_deg,
+                ..
+            } => {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("Sides")
+                            .small()
+                            .color(pal.text_secondary),
+                    );
+                    if ui.add(egui::DragValue::new(sides).range(3..=24)).changed() {
+                        changed = true;
+                    }
+                    if ui.checkbox(star, "Star").changed() {
+                        changed = true;
+                    }
+                });
+                ui.horizontal(|ui| {
+                    if *star {
+                        ui.label(
+                            egui::RichText::new("Inner")
+                                .small()
+                                .color(pal.text_secondary),
+                        );
+                        if ui
+                            .add(
+                                egui::DragValue::new(inner_radius_ratio)
+                                    .range(0.10..=0.95)
+                                    .speed(0.01),
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                    }
+                    ui.label(egui::RichText::new("Rot").small().color(pal.text_secondary));
+                    if ui
+                        .add(
+                            egui::DragValue::new(rotation_deg)
+                                .range(-180.0..=180.0)
+                                .speed(1.0)
+                                .suffix("°"),
+                        )
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                });
+            }
+            VectorGeometry::Line {
+                arrow_start,
+                arrow_end,
+                ..
+            } => {
+                ui.horizontal(|ui| {
+                    if ui.checkbox(arrow_start, "Start Arrow").changed() {
+                        changed = true;
+                    }
+                    if ui.checkbox(arrow_end, "End Arrow").changed() {
+                        changed = true;
+                    }
+                });
+            }
+            VectorGeometry::Path { .. } => {}
+        }
+
+        ui.horizontal(|ui| {
+            if !matches!(item.geometry, VectorGeometry::Path { .. })
+                && ui.button("Convert to Path").clicked()
+            {
+                let (commands, closed) =
+                    editor_core::vector::geometry_to_bezier_path(&item.geometry);
+                let mut converted = item.clone();
+                converted.geometry = VectorGeometry::Path { commands, closed };
+                intents.push(EditorUiIntent::Command(EditorCommand::UpdateVectorItem {
+                    layer_id: aid,
+                    item: converted,
+                    gesture_id: None,
+                }));
+                intents.push(EditorUiIntent::Command(EditorCommand::SetActiveTool {
+                    tool: EditorTool::PathSelect,
+                }));
+            }
+            if ui.button("Delete Shape").clicked() {
+                intents.push(EditorUiIntent::Command(EditorCommand::DeleteVectorItem {
+                    layer_id: aid,
+                    item_id: item.id,
+                }));
+            }
+            if ui.button("Rasterize").clicked() {
+                intents.push(EditorUiIntent::Command(EditorCommand::RasterizeLayer {
+                    layer_id: aid,
+                }));
+            }
+        });
+    });
+
+    if changed {
+        intents.push(EditorUiIntent::Command(EditorCommand::UpdateVectorItem {
+            layer_id: aid,
+            item,
+            gesture_id: Some(format!("vec-prop-{}-{}", aid.0, items[selected_idx].id.0)),
+        }));
+    }
+
+    ui.separator();
 }

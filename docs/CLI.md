@@ -1,6 +1,6 @@
 # Đặc tả CLI, Cấu hình & MCP — Photon Image Suite (`CLI.md`)
 
-> Phiên bản **`0.1.7-dev`** · Đối chiếu trực tiếp mã nguồn `main` @ `2543976` + working tree (2026-12-03).
+> Phiên bản **`0.1.8-dev`** · Đối chiếu trực tiếp mã nguồn `main` @ `1d380d4` + working tree (2026-12-04).
 >
 > Ba app dùng chung cú pháp; thay `viewer` ↔ `manager` ↔ `editor` trong tên binary và lệnh.
 > Bản `-dev` (do `just install-dev` tạo) có hậu tố `-dev`, mặc định `profile = dev` và dùng config riêng.
@@ -361,11 +361,18 @@ photon-image-editorctl load-selection-from-layer <ID> [--mode replace|add|subtra
 photon-image-editorctl load-selection-from-mask <ID> [--mode replace|add|subtract|intersect]
 photon-image-editorctl transfer-mask <FROM_ID> <TO_ID> [--copy]
 photon-image-editorctl set-clipped <ID> true|false
-photon-image-editorctl set-tool move|hand|zoom|select-rect|select-ellipse|select-lasso|select-poly-lasso|select-magnetic-lasso|select-magic-wand|crop|brush|eraser|gradient|eyedropper|text|shape
+photon-image-editorctl set-tool move|hand|zoom|select-rect|select-ellipse|select-lasso|select-poly-lasso|select-magnetic-lasso|select-magic-wand|crop|brush|eraser|gradient|eyedropper|pen|path-select|text|shape
 photon-image-editorctl crop-canvas <X0> <Y0> <X1> <Y1>
 photon-image-editorctl resize-canvas <W> <H> [--anchor-x 0.5] [--anchor-y 0.5] [--background transparent|#RRGGBB]
 photon-image-editorctl resize-image <W> <H> [--resample nearest|bilinear|bicubic|gaussian|lanczos] [--pad-color #RRGGBBAA]
 photon-image-editorctl brush-stroke --points 10,10 120,80 [--kind brush|eraser] [--size 24] [--hardness 0.8] [--opacity 1.0] [--flow 1.0] [--spacing 0.15] [--color #FFFFFF]
+photon-image-editorctl add-text-layer --text "Hello" [--x 100] [--y 100] [--font-size 48] [--color #FFFFFFFF]
+photon-image-editorctl add-adjustment-layer <KIND> [--name "Curves 1"]
+photon-image-editorctl auto tone|contrast|color
+photon-image-editorctl adjust <SPEC_JSON>
+photon-image-editorctl filter <SPEC_JSON>
+photon-image-editorctl align left|center-h|right|top|center-v|bottom [--reference canvas|selection|layers]
+photon-image-editorctl distribute horizontal|vertical [--reference canvas|selection|layers]
 photon-image-editorctl undo
 photon-image-editorctl redo
 photon-image-editorctl jump-history <INDEX>
@@ -374,7 +381,7 @@ photon-image-editorctl toggle-rulers | toggle-guides | toggle-grid
 
 `--gesture-id` gộp nhiều lệnh liên tiếp (kéo opacity, kéo layer, kéo mask) thành **một** bước undo.
 
-> `move`, `hand`, `zoom`, nhóm `select-*` và (trên working tree) `crop`, `brush`, `eraser`, `eyedropper` đã hoạt động; chỉ `gradient`, `text`, `shape` được protocol chấp nhận nhưng GUI đang vô hiệu (`T7`).
+> Toàn bộ 18 công cụ (`move`, `hand`, `zoom`, nhóm `select-*`, `crop`, `brush`, `eraser`, `gradient`, `eyedropper`, `pen`, `path-select`, `text`, `shape`) và các lệnh `add-text-layer`, `add-adjustment-layer`, `auto`, `adjust`, `filter`, `align`, `distribute` đều đã hoạt động đầy đủ.
 
 ### 4.4 Debug, journal, scenario
 

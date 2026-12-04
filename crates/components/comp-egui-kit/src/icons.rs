@@ -103,6 +103,31 @@ pub enum Icon {
     Print,
     Resize,
     Magnet,
+    SelectEllipse,
+    Lasso,
+    PolyLasso,
+    MagneticLasso,
+    MagicWand,
+    PenTool,
+    DirectSelect,
+    FreeTransform,
+    SunContrast,
+    Exposure,
+    Curves,
+    Histogram,
+    Sparkles,
+    Blur,
+    Sharpen,
+    Noise,
+    Mosaic,
+    AlignLeft,
+    AlignCenterH,
+    AlignRight,
+    AlignTop,
+    AlignCenterV,
+    AlignBottom,
+    DistributeH,
+    DistributeV,
 }
 
 impl Icon {
@@ -338,7 +363,7 @@ impl Icon {
                 r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="10" height="10" rx="1.5"/><circle cx="15" cy="15" r="6"/></svg>"##
             }
             Self::Gradient => {
-                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M8 3v18M13 3v18M17 3v18"/></svg>"##
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><rect x="3" y="3" width="6" height="18" rx="1" fill="#ffffff" fill-opacity="0.75" stroke="none"/><rect x="9" y="3" width="5" height="18" fill="#ffffff" fill-opacity="0.35" stroke="none"/><path d="M14 5v14M17.5 6.5v11"/></svg>"##
             }
             Self::EyeOff => {
                 r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9.88 9.88a3 3 0 1 0 4.24 4.24"/><path d="M10.73 5.08A10.43 10.43 0 0 1 12 5c7 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68"/><path d="M6.61 6.61A13.52 13.52 0 0 0 2 12s3 7 10 7a9.74 9.74 0 0 0 5.39-1.61"/><line x1="2" x2="22" y1="2" y2="22"/></svg>"##
@@ -378,6 +403,81 @@ impl Icon {
             }
             Self::Magnet => {
                 r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 15V5a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1v10a2 2 0 0 0 4 0V5a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1v10a6 6 0 0 1-12 0Z"/><path d="M6 9h4"/><path d="M14 9h4"/></svg>"##
+            }
+            Self::SelectEllipse => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="3.2 2.8"><ellipse cx="12" cy="12" rx="9" ry="7.5"/></svg>"##
+            }
+            Self::Lasso => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M7 22a5 5 0 0 1-2-4"/><path d="M3.3 14A6.8 6.8 0 0 1 2 10c0-4.4 4.5-8 10-8s10 3.6 10 8-4.5 8-10 8a12 12 0 0 1-5-1"/><circle cx="5" cy="16" r="2"/></svg>"##
+            }
+            Self::PolyLasso => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polygon points="5 4 19 6 21 15 11 19 3 13"/><circle cx="5" cy="4" r="1.2" fill="#ffffff"/><circle cx="19" cy="6" r="1.2" fill="#ffffff"/><circle cx="21" cy="15" r="1.2" fill="#ffffff"/><circle cx="11" cy="19" r="1.2" fill="#ffffff"/><circle cx="3" cy="13" r="1.2" fill="#ffffff"/></svg>"##
+            }
+            Self::MagneticLasso => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 13a7.5 6 0 1 1 15-1"/><circle cx="5.5" cy="15.5" r="1.8"/><path d="M13 15v4a3 3 0 0 0 6 0v-4"/><path d="M13 16.5h2M17 16.5h2"/></svg>"##
+            }
+            Self::MagicWand => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m3 21 11-11"/><path d="m14 10 2 2"/><path d="M15 4V2M15 16v-2M8 9h2M20 9h2M17.8 11.8 19 13M17.8 6.2 19 5M12.2 6.2 11 5"/></svg>"##
+            }
+            Self::PenTool => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m12 19 7-7 3 3-7 7-3-3Z"/><path d="m18 13-1.5-7.5L2 2l3.5 14.5L13 18l5-5Z"/><path d="m2 2 7.586 7.586"/><circle cx="11" cy="11" r="2"/></svg>"##
+            }
+            Self::DirectSelect => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 3l14 9-6.5 1.8L9.5 20 5 3Z"/></svg>"##
+            }
+            Self::FreeTransform => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="6" width="12" height="12" stroke-dasharray="2.5 2"/><rect x="3" y="3" width="4" height="4" rx="0.6" fill="#ffffff"/><rect x="17" y="3" width="4" height="4" rx="0.6" fill="#ffffff"/><rect x="3" y="17" width="4" height="4" rx="0.6" fill="#ffffff"/><rect x="17" y="17" width="4" height="4" rx="0.6" fill="#ffffff"/></svg>"##
+            }
+            Self::SunContrast => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 3a9 9 0 0 1 0 18Z" fill="#ffffff"/></svg>"##
+            }
+            Self::Exposure => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M20 4 4 20"/><path d="M7.5 6.5v4M5.5 8.5h4"/><path d="M14.5 16.5h4"/></svg>"##
+            }
+            Self::Curves => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M4 20C9 20 8 12 12 12s3-8 8-8"/><circle cx="9" cy="15" r="1.4" fill="#ffffff"/><circle cx="15" cy="9" r="1.4" fill="#ffffff"/></svg>"##
+            }
+            Self::Histogram => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 20h18"/><path d="M5 20v-4M8 20v-9M11 20V6M14 20v-11M17 20v-7M20 20v-3"/></svg>"##
+            }
+            Self::Sparkles => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m12 3-1.9 5.8a2 2 0 0 1-1.3 1.3L3 12l5.8 1.9a2 2 0 0 1 1.3 1.3L12 21l1.9-5.8a2 2 0 0 1 1.3-1.3L21 12l-5.8-1.9a2 2 0 0 1-1.3-1.3Z"/><path d="M5 3v4M3 5h4"/></svg>"##
+            }
+            Self::Blur => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2.69 6.34 8.34a8 8 0 1 0 11.32 0Z"/><path d="M8.5 14.5a3.5 3.5 0 0 0 3.5 3.5" opacity="0.7"/></svg>"##
+            }
+            Self::Sharpen => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 3 21 20 3 20"/><path d="M12 3v17" opacity="0.65"/></svg>"##
+            }
+            Self::Noise => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="#ffffff" stroke="none"><circle cx="5" cy="5" r="1.4"/><circle cx="11" cy="4" r="1.1"/><circle cx="18" cy="6" r="1.5"/><circle cx="8" cy="10" r="1.6"/><circle cx="15" cy="11" r="1.2"/><circle cx="20" cy="13" r="1.4"/><circle cx="4" cy="14" r="1.3"/><circle cx="11" cy="16" r="1.5"/><circle cx="17" cy="18" r="1.2"/><circle cx="6" cy="20" r="1.4"/><circle cx="13" cy="20" r="1.1"/></svg>"##
+            }
+            Self::Mosaic => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="6" height="6" fill="#ffffff" fill-opacity="0.8"/><rect x="9" y="3" width="6" height="6" fill="#ffffff" fill-opacity="0.3"/><rect x="15" y="3" width="6" height="6"/><rect x="3" y="9" width="6" height="6" fill="#ffffff" fill-opacity="0.35"/><rect x="9" y="9" width="6" height="6" fill="#ffffff" fill-opacity="0.85"/><rect x="15" y="9" width="6" height="6" fill="#ffffff" fill-opacity="0.45"/><rect x="3" y="15" width="6" height="6"/><rect x="9" y="15" width="6" height="6" fill="#ffffff" fill-opacity="0.3"/><rect x="15" y="15" width="6" height="6" fill="#ffffff" fill-opacity="0.75"/></svg>"##
+            }
+            Self::AlignLeft => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 3v18"/><rect x="8" y="6" width="12" height="4" rx="1"/><rect x="8" y="14" width="8" height="4" rx="1"/></svg>"##
+            }
+            Self::AlignCenterH => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v18"/><rect x="5" y="6" width="14" height="4" rx="1"/><rect x="7" y="14" width="10" height="4" rx="1"/></svg>"##
+            }
+            Self::AlignRight => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 3v18"/><rect x="4" y="6" width="12" height="4" rx="1"/><rect x="8" y="14" width="8" height="4" rx="1"/></svg>"##
+            }
+            Self::AlignTop => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 4h18"/><rect x="6" y="8" width="4" height="12" rx="1"/><rect x="14" y="8" width="4" height="8" rx="1"/></svg>"##
+            }
+            Self::AlignCenterV => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12h18"/><rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="7" width="4" height="10" rx="1"/></svg>"##
+            }
+            Self::AlignBottom => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 20h18"/><rect x="6" y="4" width="4" height="12" rx="1"/><rect x="14" y="8" width="4" height="8" rx="1"/></svg>"##
+            }
+            Self::DistributeH => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 3v18M20 3v18"/><rect x="9" y="6" width="6" height="12" rx="1"/></svg>"##
+            }
+            Self::DistributeV => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 4h18M3 20h18"/><rect x="6" y="9" width="12" height="6" rx="1"/></svg>"##
             }
         }
     }
@@ -2057,6 +2157,224 @@ pub fn paint_icon_painter(painter: &Painter, rect: Rect, icon: Icon, color: Colo
             painter.line_segment([Pos2::new(rx, top), Pos2::new(rx, bot)], stroke);
             painter.line_segment([Pos2::new(lx, bot), Pos2::new(rx, bot)], stroke);
         }
+        Icon::SelectEllipse => {
+            painter.circle_stroke(c, side * 0.36, stroke);
+        }
+        Icon::Lasso | Icon::PolyLasso | Icon::MagneticLasso => {
+            painter.circle_stroke(Pos2::new(c.x, c.y - side * 0.08), side * 0.30, stroke);
+            painter.circle_filled(
+                Pos2::new(c.x - side * 0.22, c.y + side * 0.26),
+                side * 0.08,
+                color,
+            );
+        }
+        Icon::MagicWand | Icon::Sparkles => {
+            painter.line_segment(
+                [
+                    Pos2::new(r.left() + side * 0.16, r.bottom() - side * 0.16),
+                    Pos2::new(r.right() - side * 0.26, r.top() + side * 0.26),
+                ],
+                stroke,
+            );
+            painter.circle_filled(
+                Pos2::new(r.right() - side * 0.20, r.top() + side * 0.20),
+                side * 0.09,
+                color,
+            );
+        }
+        Icon::PenTool => {
+            let pts = vec![
+                Pos2::new(r.left() + side * 0.16, r.top() + side * 0.16),
+                Pos2::new(r.right() - side * 0.22, c.y - side * 0.06),
+                Pos2::new(c.x - side * 0.06, r.bottom() - side * 0.22),
+            ];
+            painter.add(egui::Shape::closed_line(pts, stroke));
+            painter.circle_filled(c, side * 0.08, color);
+        }
+        Icon::DirectSelect => {
+            let pts = vec![
+                Pos2::new(r.left() + side * 0.22, r.top() + side * 0.16),
+                Pos2::new(r.right() - side * 0.18, c.y + side * 0.02),
+                Pos2::new(c.x - side * 0.02, r.bottom() - side * 0.16),
+            ];
+            painter.add(egui::Shape::closed_line(pts, stroke));
+        }
+        Icon::FreeTransform => {
+            painter.rect_stroke(r.shrink(side * 0.22), 1.0, stroke, egui::StrokeKind::Middle);
+            for pt in [
+                r.shrink(side * 0.18).left_top(),
+                r.shrink(side * 0.18).right_top(),
+                r.shrink(side * 0.18).left_bottom(),
+                r.shrink(side * 0.18).right_bottom(),
+            ] {
+                painter.rect_filled(
+                    Rect::from_center_size(pt, Vec2::splat(side * 0.16)),
+                    0.5,
+                    color,
+                );
+            }
+        }
+        Icon::SunContrast | Icon::Exposure => {
+            painter.circle_stroke(c, side * 0.36, stroke);
+            painter.line_segment(
+                [
+                    Pos2::new(c.x, r.top() + side * 0.14),
+                    Pos2::new(c.x, r.bottom() - side * 0.14),
+                ],
+                stroke,
+            );
+        }
+        Icon::Curves => {
+            painter.rect_stroke(r.shrink(side * 0.14), 1.5, stroke, egui::StrokeKind::Middle);
+            painter.line_segment(
+                [
+                    Pos2::new(r.left() + side * 0.18, r.bottom() - side * 0.18),
+                    Pos2::new(r.right() - side * 0.18, r.top() + side * 0.18),
+                ],
+                stroke,
+            );
+        }
+        Icon::Histogram => {
+            let bot = r.bottom() - side * 0.16;
+            for (i, h) in [(0.24, 0.25), (0.42, 0.55), (0.60, 0.68), (0.78, 0.38)] {
+                let x = r.left() + side * i;
+                painter.line_segment([Pos2::new(x, bot), Pos2::new(x, bot - side * h)], stroke);
+            }
+        }
+        Icon::Blur => {
+            painter.circle_stroke(Pos2::new(c.x, c.y + side * 0.08), side * 0.28, stroke);
+        }
+        Icon::Sharpen => {
+            let pts = vec![
+                Pos2::new(c.x, r.top() + side * 0.16),
+                Pos2::new(r.right() - side * 0.16, r.bottom() - side * 0.16),
+                Pos2::new(r.left() + side * 0.16, r.bottom() - side * 0.16),
+            ];
+            painter.add(egui::Shape::closed_line(pts, stroke));
+        }
+        Icon::Noise | Icon::Mosaic => {
+            for (dx, dy) in [
+                (-0.22, -0.22),
+                (0.20, -0.18),
+                (0.0, 0.02),
+                (-0.18, 0.22),
+                (0.22, 0.20),
+            ] {
+                painter.circle_filled(
+                    Pos2::new(c.x + side * dx, c.y + side * dy),
+                    side * 0.07,
+                    color,
+                );
+            }
+        }
+        Icon::AlignLeft | Icon::AlignCenterH | Icon::AlignRight => {
+            let x = match icon {
+                Icon::AlignLeft => r.left() + side * 0.18,
+                Icon::AlignRight => r.right() - side * 0.18,
+                _ => c.x,
+            };
+            painter.line_segment(
+                [
+                    Pos2::new(x, r.top() + side * 0.14),
+                    Pos2::new(x, r.bottom() - side * 0.14),
+                ],
+                stroke,
+            );
+            painter.rect_stroke(
+                Rect::from_center_size(
+                    Pos2::new(c.x, c.y - side * 0.16),
+                    Vec2::new(side * 0.44, side * 0.16),
+                ),
+                1.0,
+                stroke,
+                egui::StrokeKind::Middle,
+            );
+            painter.rect_stroke(
+                Rect::from_center_size(
+                    Pos2::new(c.x, c.y + side * 0.16),
+                    Vec2::new(side * 0.30, side * 0.16),
+                ),
+                1.0,
+                stroke,
+                egui::StrokeKind::Middle,
+            );
+        }
+        Icon::AlignTop | Icon::AlignCenterV | Icon::AlignBottom => {
+            let y = match icon {
+                Icon::AlignTop => r.top() + side * 0.18,
+                Icon::AlignBottom => r.bottom() - side * 0.18,
+                _ => c.y,
+            };
+            painter.line_segment(
+                [
+                    Pos2::new(r.left() + side * 0.14, y),
+                    Pos2::new(r.right() - side * 0.14, y),
+                ],
+                stroke,
+            );
+            painter.rect_stroke(
+                Rect::from_center_size(
+                    Pos2::new(c.x - side * 0.16, c.y),
+                    Vec2::new(side * 0.16, side * 0.44),
+                ),
+                1.0,
+                stroke,
+                egui::StrokeKind::Middle,
+            );
+            painter.rect_stroke(
+                Rect::from_center_size(
+                    Pos2::new(c.x + side * 0.16, c.y),
+                    Vec2::new(side * 0.16, side * 0.30),
+                ),
+                1.0,
+                stroke,
+                egui::StrokeKind::Middle,
+            );
+        }
+        Icon::DistributeH => {
+            painter.line_segment(
+                [
+                    Pos2::new(r.left() + side * 0.18, r.top() + side * 0.14),
+                    Pos2::new(r.left() + side * 0.18, r.bottom() - side * 0.14),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(r.right() - side * 0.18, r.top() + side * 0.14),
+                    Pos2::new(r.right() - side * 0.18, r.bottom() - side * 0.14),
+                ],
+                stroke,
+            );
+            painter.rect_stroke(
+                Rect::from_center_size(c, Vec2::new(side * 0.24, side * 0.48)),
+                1.0,
+                stroke,
+                egui::StrokeKind::Middle,
+            );
+        }
+        Icon::DistributeV => {
+            painter.line_segment(
+                [
+                    Pos2::new(r.left() + side * 0.14, r.top() + side * 0.18),
+                    Pos2::new(r.right() - side * 0.14, r.top() + side * 0.18),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(r.left() + side * 0.14, r.bottom() - side * 0.18),
+                    Pos2::new(r.right() - side * 0.14, r.bottom() - side * 0.18),
+                ],
+                stroke,
+            );
+            painter.rect_stroke(
+                Rect::from_center_size(c, Vec2::new(side * 0.48, side * 0.24)),
+                1.0,
+                stroke,
+                egui::StrokeKind::Middle,
+            );
+        }
     }
 }
 
@@ -2162,10 +2480,40 @@ mod tests {
             Icon::Print,
             Icon::Resize,
             Icon::Magnet,
+            Icon::SelectEllipse,
+            Icon::Lasso,
+            Icon::PolyLasso,
+            Icon::MagneticLasso,
+            Icon::MagicWand,
+            Icon::PenTool,
+            Icon::DirectSelect,
+            Icon::FreeTransform,
+            Icon::SunContrast,
+            Icon::Exposure,
+            Icon::Curves,
+            Icon::Histogram,
+            Icon::Sparkles,
+            Icon::Blur,
+            Icon::Sharpen,
+            Icon::Noise,
+            Icon::Mosaic,
+            Icon::AlignLeft,
+            Icon::AlignCenterH,
+            Icon::AlignRight,
+            Icon::AlignTop,
+            Icon::AlignCenterV,
+            Icon::AlignBottom,
+            Icon::DistributeH,
+            Icon::DistributeV,
         ];
+        let opts = usvg::Options::default();
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui: &mut Ui| {
             for &ic in &all {
                 assert!(ic.svg_source().starts_with("<svg "));
+                assert!(
+                    usvg::Tree::from_str(ic.svg_source(), &opts).is_ok(),
+                    "SVG failed to parse for {ic:?}"
+                );
                 let (rect, _) = ui.allocate_exact_size(Vec2::splat(20.0), egui::Sense::hover());
                 paint_icon(ui.painter(), rect, ic, Color32::WHITE);
             }

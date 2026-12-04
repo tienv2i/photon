@@ -1,6 +1,6 @@
 # L2 Shared Components — API Reference (`crates/components/comp-*`)
 
-> Phiên bản `0.1.7-dev` · đối chiếu trực tiếp mã nguồn ngày 2026-12-03.
+> Phiên bản `0.1.8-dev` · đối chiếu trực tiếp mã nguồn ngày 2026-12-04.
 >
 > **Nguyên tắc**: mọi widget nhận `&egui::Context` / `&mut egui::Ui` và trả về `egui::Response`
 > / `InnerResponse<R>` gốc — **không bọc lại `egui`**. L2 không phụ thuộc `fw-*` hay `crates/apps/*`.
@@ -26,7 +26,7 @@ hoặc test layout). `check_deps.py` xếp crate này vào nhóm cấm với `*-
 | Item | Vai trò |
 |---|---|
 | `ThemeMode` | `Dark` · `Light` · `System` |
-| `ThemeController::sync(ctx, mode, font_scale, family)` | áp palette + text style mỗi frame, **không tích luỹ** `Style.text_styles` |
+| `ThemeController::sync(ctx, mode, font_scale, family)` | áp palette + text style mỗi frame, **không tích luỹ** `Style.text_styles`, đặt `style.interaction.selectable_labels = false` để nhãn tĩnh không cướp click/kéo hoặc đổi con trỏ I-beam |
 | `PaletteTokens` | `bg_app` · `bg_surface` · `bg_elevated` · `bg_canvas` · `border` · `border_strong` · `text_*` · `accent` |
 | `DesignTokens` | `SPACE_XS/SM/MD` · `RADIUS_*` · `CONTROL_HEIGHT` · `STATUSBAR_HEIGHT` |
 | `AntiAliasingMode` / `apply_anti_aliasing` | `Off` · `Smooth` · `HighQuality` → cấu hình tessellation |
@@ -61,8 +61,11 @@ giữa **vector painter** thuần `egui` và **SVG (Lucide 24×24 qua `resvg`/`u
 Nhóm icon: điều hướng (`ArrowLeft/Right/Up/Down`, `ChevronDown`), tệp (`OpenFile`, `FolderOpen`,
 `Folder`, `Save`, `Rename`, `Copy`, `Paste`, `Trash`), xem (`ViewGrid`, `ViewList`, `ViewTable`,
 `ZoomIn`, `ZoomOut`, `Fit`, `ActualSize`, `RotateCcw/Cw`, `FlipH/V`), panel (`FloatPanel`,
-`DockPanel`, `Info`, `Inspector`, `Filmstrip`, `ColorPalette`), hành động (`Edit`, `Print`,
-`Resize`, `Export`, `Search`, `Eye`, `Star`, `Pin`, `Check`, `Settings`, `Fullscreen`).
+`DockPanel`, `Info`, `Inspector`, `Filmstrip`, `ColorPalette`), công cụ Editor (`SelectRect`,
+`SelectEllipse`, `Lasso`, `PolyLasso`, `MagneticLasso`, `MagicWand`, `PenTool`, `DirectSelect`,
+`FreeTransform`, `Gradient`, `SunContrast`, `Exposure`, `Curves`, `Histogram`, `Sparkles`, `Blur`,
+`Sharpen`, `Noise`, `Mosaic`, `AlignLeft/CenterH/Right/Top/CenterV/Bottom`, `DistributeH/V`), và
+hành động (`Edit`, `Print`, `Resize`, `Export`, `Search`, `Eye`, `Star`, `Pin`, `Check`, `Settings`, `Fullscreen`).
 
 ### 1.5 `widgets`
 

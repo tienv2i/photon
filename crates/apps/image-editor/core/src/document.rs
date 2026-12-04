@@ -6,18 +6,20 @@ use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
 use editor_protocol::{
-    BlendMode, DocumentId, DocumentSummary, Guide, LayerEditTarget, LayerId, LayerKind,
-    LayerSummary, SavedSelectionSummary,
+    AdjustmentSpec, BlendMode, DocumentId, DocumentSummary, Guide, LayerEditTarget, LayerId,
+    LayerKind, LayerSummary, SavedSelectionSummary, TextLayerSpec,
 };
 
 use crate::blend::composite_rect_layers;
 use crate::brush::ActiveStrokeSession;
 use crate::history::{DocumentHistory, HistoryOp, HistoryRecord};
 use crate::selection::{ContourCache, FloatingMoveSession, SavedSelection, SelectionMask};
+use crate::text::TextLayerData;
 use crate::tile::{
     CPU_TILE_MASK_BYTES, CPU_TILE_RGBA_BYTES, CPU_TILE_SIZE, CPU_TILE_SIZE_I64, TileCoord,
     TiledMask, TiledSurface,
 };
+use crate::vector::VectorLayerData;
 
 pub const LAYER_THUMB_SIZE_PX: u32 = 48;
 
@@ -42,20 +44,29 @@ pub struct LayerMetadata {
 #[derive(Debug, Clone)]
 pub enum LayerContent {
     Raster(TiledSurface),
-    VectorPlaceholder,
-    TextPlaceholder,
+    Vector(VectorLayerData),
+    Text(TextLayerData),
     GroupPlaceholder,
-    AdjustmentPlaceholder,
+    Adjustment(AdjustmentSpec),
 }
 
 impl LayerContent {
     pub const fn kind(&self) -> LayerKind {
         match self {
             Self::Raster(_) => LayerKind::Raster,
-            Self::VectorPlaceholder => LayerKind::Vector,
-            Self::TextPlaceholder => LayerKind::Text,
+            Self::Vector(_) => LayerKind::Vector,
+            Self::Text(_) => LayerKind::Text,
             Self::GroupPlaceholder => LayerKind::Group,
-            Self::AdjustmentPlaceholder => LayerKind::Adjustment,
+            Self::Adjustment(_) => LayerKind::Adjustment,
+        }
+    }
+
+    pub fn render_surface(&self) -> Option<&TiledSurface> {
+        match self {
+            Self::Raster(s) => Some(s),
+            Self::Vector(v) => Some(&v.cached_surface),
+            Self::Text(t) => Some(&t.cached_surface),
+            _ => None,
         }
     }
 }
@@ -102,6 +113,76 @@ impl Layer {
         layer
     }
 
+    pub fn new_empty_vector(id: LayerId, name: String) -> Self {
+        let mut layer = Self::new_empty_raster(id, name);
+        layer.content = LayerContent::Vector(VectorLayerData::new());
+        layer
+    }
+
+    pub fn new_vector_with_data(id: LayerId, name: String, data: VectorLayerData) -> Self {
+        let mut layer = Self::new_empty_raster(id, name);
+        layer.content = LayerContent::Vector(data);
+        layer.thumb_revision = 2;
+        layer
+    }
+
+    pub fn new_text(id: LayerId, name: String, spec: TextLayerSpec) -> Self {
+        let mut layer = Self::new_empty_raster(id, name);
+        layer.content = LayerContent::Text(TextLayerData::new(spec));
+        layer.thumb_revision = 2;
+        layer
+    }
+
+    pub fn new_text_with_data(id: LayerId, name: String, data: TextLayerData) -> Self {
+        let mut layer = Self::new_empty_raster(id, name);
+        layer.content = LayerContent::Text(data);
+        layer.thumb_revision = 2;
+        layer
+    }
+
+    /// Creates a non-destructive Adjustment Layer (`0` pixel tile RAM, default `RevealAll` mask).
+    pub fn new_adjustment(id: LayerId, name: String, spec: AdjustmentSpec) -> Self {
+        let mut layer = Self::new_empty_raster(id, name);
+        layer.content = LayerContent::Adjustment(spec);
+        layer.mask = Some(TiledMask::reveal_all());
+        layer.thumb_revision = 2;
+        layer
+    }
+
+    pub fn text_data(&self) -> Option<&TextLayerData> {
+        match &self.content {
+            LayerContent::Text(t) => Some(t),
+            _ => None,
+        }
+    }
+
+    pub fn text_data_mut(&mut self) -> Option<&mut TextLayerData> {
+        match &mut self.content {
+            LayerContent::Text(t) => Some(t),
+            _ => None,
+        }
+    }
+
+    pub fn adjustment_spec(&self) -> Option<&AdjustmentSpec> {
+        match &self.content {
+            LayerContent::Adjustment(spec) => Some(spec),
+            _ => None,
+        }
+    }
+
+    pub fn adjustment_spec_mut(&mut self) -> Option<&mut AdjustmentSpec> {
+        match &mut self.content {
+            LayerContent::Adjustment(spec) => Some(spec),
+            _ => None,
+        }
+    }
+
+    /// Returns the read-only render surface for compositing, thumbnails, bounds, and selection
+    /// alpha loading (`Raster` directly, or `Vector`'s lazy/rebuilt raster cache).
+    pub fn render_surface(&self) -> Option<&TiledSurface> {
+        self.content.render_surface()
+    }
+
     pub fn raster_surface(&self) -> Option<&TiledSurface> {
         match &self.content {
             LayerContent::Raster(s) => Some(s),
@@ -116,12 +197,26 @@ impl Layer {
         }
     }
 
+    pub fn vector_data(&self) -> Option<&VectorLayerData> {
+        match &self.content {
+            LayerContent::Vector(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    pub fn vector_data_mut(&mut self) -> Option<&mut VectorLayerData> {
+        match &mut self.content {
+            LayerContent::Vector(v) => Some(v),
+            _ => None,
+        }
+    }
+
     pub fn tile_count(&self) -> usize {
-        self.raster_surface().map(|s| s.tile_count()).unwrap_or(0)
+        self.render_surface().map(|s| s.tile_count()).unwrap_or(0)
     }
 
     pub fn canvas_bounds_px(&self) -> Option<[i32; 4]> {
-        self.raster_surface()
+        self.render_surface()
             .and_then(|s| s.canvas_bounds_px(self.meta.offset_x, self.meta.offset_y))
     }
 
@@ -145,6 +240,12 @@ impl Layer {
             mask_thumb_revision: self.mask_thumb_revision,
             clipped_to_below: self.meta.clipped_to_below,
             pixel_tile_count: self.tile_count(),
+            vector_item_count: self.vector_data().map(|v| v.items.len()).unwrap_or(0),
+            text_preview: self.text_data().map(|t| {
+                let single: String = t.spec.text.chars().take(32).collect();
+                single.replace('\n', " ")
+            }),
+            adjustment_label: self.adjustment_spec().map(|a| a.label().to_owned()),
             bounds_px: self.canvas_bounds_px(),
             thumb_revision: self.thumb_revision,
         }
@@ -386,7 +487,7 @@ impl EditorDocument {
         mask_ptrs: &mut HashSet<usize>,
     ) {
         for layer in &self.layers {
-            if let Some(surf) = layer.raster_surface() {
+            if let Some(surf) = layer.render_surface() {
                 surf.collect_unique_ptrs(rgba_ptrs);
             }
             if let Some(mask) = &layer.mask {
@@ -894,6 +995,30 @@ impl EditorDocument {
                     self.invalidate_layer_region(pos, prev_bounds);
                 }
             }
+            HistoryOp::ReplaceLayerContent {
+                layer_id,
+                old_content,
+                old_offset_x,
+                old_offset_y,
+                new_content,
+                new_offset_x,
+                new_offset_y,
+            } => {
+                if let Some(pos) = self.layers.iter().position(|l| l.meta.id == *layer_id) {
+                    let prev_bounds = self.layers[pos].canvas_bounds_px();
+                    if forward {
+                        self.layers[pos].content = new_content.clone();
+                        self.layers[pos].meta.offset_x = *new_offset_x;
+                        self.layers[pos].meta.offset_y = *new_offset_y;
+                    } else {
+                        self.layers[pos].content = old_content.clone();
+                        self.layers[pos].meta.offset_x = *old_offset_x;
+                        self.layers[pos].meta.offset_y = *old_offset_y;
+                    }
+                    self.layers[pos].thumb_revision += 1;
+                    self.invalidate_layer_region(pos, prev_bounds);
+                }
+            }
             HistoryOp::ReplaceLayerMask {
                 layer_id,
                 old_mask,
@@ -946,15 +1071,15 @@ impl EditorDocument {
         {
             return Some(cached.clone());
         }
-        let rgba8 = match &layer.content {
-            LayerContent::Raster(surf) => surf.render_thumbnail(
+        let rgba8 = match layer.render_surface() {
+            Some(surf) => surf.render_thumbnail(
                 LAYER_THUMB_SIZE_PX,
                 self.canvas_width,
                 self.canvas_height,
                 layer.meta.offset_x,
                 layer.meta.offset_y,
             ),
-            _ => vec![0u8; (LAYER_THUMB_SIZE_PX * LAYER_THUMB_SIZE_PX * 4) as usize],
+            None => vec![0u8; (LAYER_THUMB_SIZE_PX * LAYER_THUMB_SIZE_PX * 4) as usize],
         };
         let entry = CachedLayerThumb {
             revision: rev,

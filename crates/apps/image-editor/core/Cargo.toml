@@ -17,5 +17,6 @@ roxmltree = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }
+ttf-parser = { workspace = true }
 xmlwriter = { workspace = true }
 zip = { workspace = true }

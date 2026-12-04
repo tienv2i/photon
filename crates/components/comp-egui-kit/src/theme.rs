@@ -283,6 +283,10 @@ fn build_style(theme: Theme, effective_font_scale: f32, primary_family: &FontFam
         ..Style::default()
     };
 
+    // Static UI labels must NOT behave like selectable text (prevents spurious I-beam cursors
+    // on non-editable UI labels and prevents labels from stealing clicks/drags from parent rows).
+    style.interaction.selectable_labels = false;
+
     style.spacing.item_spacing = Vec2::new(DesignTokens::SPACE_SM, 6.0);
     style.spacing.button_padding = Vec2::new(10.0, 5.0);
     style.spacing.window_margin = Margin::same(12);

@@ -22,7 +22,7 @@ use rayon::prelude::*;
 
 use crate::blend::{blend_mode_straight_fast, blend_normal_straight_fast, find_clip_base_index};
 use crate::compositor::average_4_straight_rgba;
-use crate::document::{Layer, LayerContent};
+use crate::document::Layer;
 use crate::tile::{
     CPU_TILE_MASK_BYTES, CPU_TILE_RGBA_BYTES, CPU_TILE_SIZE, CPU_TILE_SIZE_I64, TileCoord,
     TiledMask, TiledSurface,
@@ -271,7 +271,7 @@ impl TileMipCache {
             if !layer.meta.visible || layer.meta.opacity <= 1e-5 {
                 continue;
             }
-            if let LayerContent::Raster(surf) = &layer.content {
+            if let Some(surf) = layer.render_surface() {
                 self.prepare_surface_for_canvas_rect(
                     surf,
                     layer.meta.offset_x,
@@ -302,7 +302,7 @@ impl TileMipCache {
                 && let Some(base_idx) = find_clip_base_index(layers, idx)
             {
                 let base = &layers[base_idx];
-                if let LayerContent::Raster(surf) = &base.content {
+                if let Some(surf) = base.render_surface() {
                     self.prepare_surface_for_canvas_rect(
                         surf,
                         base.meta.offset_x,
@@ -830,9 +830,7 @@ struct CachedLodClipBaseReader<'a> {
 
 impl<'a> CachedLodClipBaseReader<'a> {
     fn new(base: &'a Layer, mip_cache: &'a TileMipCache, lod: u8) -> Option<Self> {
-        let LayerContent::Raster(surf) = &base.content else {
-            return None;
-        };
+        let surf = base.render_surface()?;
         let mask = if base.meta.mask_enabled {
             base.mask.as_ref().map(|m| {
                 (
@@ -934,7 +932,21 @@ pub fn composite_layers_range_lod_onto(
         if !layer.meta.visible || layer.meta.opacity <= 1e-5 {
             continue;
         }
-        let LayerContent::Raster(surf) = &layer.content else {
+        if let crate::document::LayerContent::Adjustment(spec) = &layer.content {
+            let clip_base = if layer.meta.clipped_to_below {
+                match find_clip_base_index(layers, idx) {
+                    Some(base_idx) => Some(&layers[base_idx]),
+                    None => continue,
+                }
+            } else {
+                None
+            };
+            crate::blend::composite_adjustment_layer_onto(
+                layer, spec, clip_base, rect_x0, rect_y0, w_lod, h_lod, lod, out_rgba,
+            );
+            continue;
+        }
+        let Some(surf) = layer.render_surface() else {
             continue;
         };
         let Some([bx0, by0, bx1, by1]) =

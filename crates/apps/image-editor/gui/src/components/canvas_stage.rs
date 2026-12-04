@@ -34,10 +34,13 @@ use egui::{
     Align2, Color32, CursorIcon, FontId, Key, PointerButton, Pos2, Rect, Sense, Stroke, Ui, Vec2,
 };
 
+use super::vector_transform_overlay::{
+    VectorCanvasState, handle_vector_and_transform_input, paint_vector_and_transform_overlays,
+};
 use super::{
     BrushToolOptions, CanvasResizePreview, ColorPickerTarget, CropDragSession, CropHandle,
-    CropToolState, EditorUiIntent, MaskViewMode, PaintToolOptions, SelectionToolOptions,
-    push_semantic,
+    CropToolState, EditorUiIntent, MaskViewMode, PaintToolOptions, PenDraftState,
+    SelectionToolOptions, ShapeToolOptions, TextToolOptions, TransformSession, push_semantic,
 };
 use crate::compositor_worker::{
     CompletedCanvasWork, CompositorWorker, OverviewJob, OverviewJobKind, TileJob,
@@ -484,8 +487,14 @@ pub fn render_canvas_stage(
     paint_opts: &mut PaintToolOptions,
     brush_canvas: &mut BrushCanvasState,
     crop_tool: &mut CropToolState,
+    shape_opts: &ShapeToolOptions,
+    pen_draft: &mut PenDraftState,
+    text_opts: &TextToolOptions,
+    transform_session: &mut Option<TransformSession>,
+    vector_canvas: &mut VectorCanvasState,
     mask_view: Option<(LayerId, MaskViewMode)>,
     resize_preview: Option<&CanvasResizePreview>,
+    filter_preview_tex: Option<&egui::TextureHandle>,
     has_modal: bool,
     next_gesture_seq: &mut u64,
     semantics: &mut SemanticCollector,
@@ -616,6 +625,11 @@ pub fn render_canvas_stage(
         paint_opts,
         brush_canvas,
         crop_tool,
+        shape_opts,
+        pen_draft,
+        text_opts,
+        transform_session,
+        vector_canvas,
         mask_view.is_some(),
         has_modal,
         next_gesture_seq,
@@ -646,6 +660,18 @@ pub fn render_canvas_stage(
         *zoom,
         is_interacting,
     );
+
+    // Phase 2.4: Live Preview overlay for Adjustment/Filter modals (painted BEFORE Quick Mask &
+    // Selection Marching Ants so the selection outline remains crisp and visible on top).
+    if let Some(tex) = filter_preview_tex {
+        let img_rect = tf.image_rect;
+        stage_painter.image(
+            tex.id(),
+            img_rect,
+            Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)),
+            Color32::WHITE,
+        );
+    }
 
     // Phase 2.5: Quick Mask Mode (Q) Rubylith overlay (cached GPU texture, 0 idle repaints)
     if state.quick_mask_mode {
@@ -708,6 +734,26 @@ pub fn render_canvas_stage(
             tf,
             preview,
             pal.accent,
+        );
+    }
+
+    // Phase 3.4: Vector / Shape / Pen / PathSelect / Free Transform overlays
+    {
+        let shift_down = ui.input(|i| i.modifiers.shift);
+        let alt_down = ui.input(|i| i.modifiers.alt);
+        paint_vector_and_transform_overlays(
+            &stage_painter,
+            state,
+            doc,
+            doc_store,
+            &tf,
+            pal.accent,
+            shift_down,
+            alt_down,
+            shape_opts,
+            pen_draft,
+            transform_session.as_ref(),
+            vector_canvas,
         );
     }
 
@@ -1032,6 +1078,11 @@ fn handle_canvas_input(
     paint_opts: &mut PaintToolOptions,
     brush_canvas: &mut BrushCanvasState,
     crop_tool: &mut CropToolState,
+    shape_opts: &ShapeToolOptions,
+    pen_draft: &mut PenDraftState,
+    text_opts: &TextToolOptions,
+    transform_session: &mut Option<TransformSession>,
+    vector_canvas: &mut VectorCanvasState,
     has_mask_view: bool,
     has_modal: bool,
     next_gesture_seq: &mut u64,
@@ -1050,6 +1101,12 @@ fn handle_canvas_input(
         *zoom = compute_editor_fit_zoom(canvas_area, doc.width, doc.height, ppp);
         *pan = Vec2::ZERO;
         *fit_requested = false;
+    }
+
+    // Never override cursor icons or process canvas interactions while any modal, dropdown menu,
+    // context menu, or popover is open above the canvas.
+    if has_modal {
+        return (intents, None, false);
     }
 
     // FPS-independent scroll wheel & pinch cursor-centered zoom
@@ -1218,7 +1275,8 @@ fn handle_canvas_input(
 
     // Hover feedback for rulers and existing guides when not actively dragging
     let mut hovered_guide_id = None;
-    if guide_drag.is_none()
+    if resp.hovered()
+        && guide_drag.is_none()
         && move_drag.is_none()
         && !space_down
         && let Some(hpos) = ui.input(|i| i.pointer.hover_pos())
@@ -2400,7 +2458,7 @@ fn handle_canvas_input(
     }
 
     // Crop Tool (C): Init scrim, single-click full canvas, draw new, move, 8-handle resize
-    if state.active_tool == EditorTool::Crop {
+    if transform_session.is_none() && state.active_tool == EditorTool::Crop {
         handle_crop_input(
             ui,
             resp,
@@ -2417,6 +2475,63 @@ fn handle_canvas_input(
         );
     } else {
         crop_tool.drag = None;
+    }
+
+    // Vector / Shape / Pen / PathSelect / Free Transform (`Ctrl+T`) input
+    let _consumed_vt = handle_vector_and_transform_input(
+        ui,
+        resp,
+        canvas_area,
+        state,
+        doc,
+        doc_store,
+        &tf,
+        space_down,
+        ctrl_down,
+        shift_down,
+        alt_down,
+        has_modal,
+        guide_drag.is_some(),
+        shape_opts,
+        pen_draft,
+        transform_session,
+        vector_canvas,
+        next_gesture_seq,
+        &mut intents,
+    );
+
+    // Text Tool click-to-place on canvas
+    if !has_modal
+        && !space_down
+        && transform_session.is_none()
+        && state.active_tool == EditorTool::Text
+        && resp.clicked_by(PointerButton::Primary)
+        && let Some(pos) = resp.interact_pointer_pos()
+        && canvas_area.contains(pos)
+    {
+        let scale = tf.effective_scale.max(1e-5);
+        let cx = (pos.x - tf.image_rect.left()) / scale;
+        let cy = (pos.y - tf.image_rect.top()) / scale;
+        intents.push(EditorUiIntent::AddTextLayer {
+            name: None,
+            spec: editor_protocol::TextLayerSpec {
+                text: if text_opts.text.trim().is_empty() {
+                    "Text".to_owned()
+                } else {
+                    text_opts.text.clone()
+                },
+                x: cx,
+                y: cy,
+                font_size: text_opts.font_size,
+                color: state.fg_color,
+                align: text_opts.align,
+                bold: text_opts.bold,
+                italic: text_opts.italic,
+                line_height: text_opts.line_height,
+                letter_spacing: text_opts.letter_spacing,
+                max_width: None,
+            },
+        });
     }
 
     (intents, hovered_guide_id, suppress_context_menu)
@@ -5063,6 +5178,9 @@ mod tests {
             mask_thumb_revision: 0,
             clipped_to_below: false,
             pixel_tile_count: 1,
+            vector_item_count: 0,
+            text_preview: None,
+            adjustment_label: None,
             bounds_px: Some(bounds),
             thumb_revision: 1,
         };

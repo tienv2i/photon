@@ -2,18 +2,22 @@
 
 pub mod canvas_stage;
 pub mod doc_tabs;
+pub mod filter_dialogs;
 pub mod quick_color;
 pub mod right_panels;
 pub mod settings_dialog;
 pub mod status_bar;
 pub mod tool_rail;
 pub mod top_bar;
+pub mod vector_transform_overlay;
 
 use comp_egui_kit::size_binding::SizeField;
 use comp_egui_kit::{SizeBinding, SizeLocks};
 use comp_egui_viewport::SemanticCollector;
 use editor_protocol::{
-    DocumentId, DocumentSummary, EditorCommand, EditorResample, EditorTool, LayerId, SelectionMode,
+    AdjustmentSpec, AlignAxis, AlignKind, AlignReference, AutoAdjustmentKind, DistributeKind,
+    DocumentId, DocumentSummary, EditorCommand, EditorResample, EditorTool, FilterSpec, LayerId,
+    SelectionMode, TextAlign, TextLayerSpec, TransformSpec, TransformTargetKind, VectorPathCommand,
 };
 use egui::{Pos2, Rect};
 
@@ -37,6 +41,7 @@ pub enum EditorMenuKind {
     Image,
     Layer,
     Select,
+    Filter,
     View,
     Window,
     Help,
@@ -596,6 +601,387 @@ impl CropToolState {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ShapeKind {
+    #[default]
+    Rect,
+    Ellipse,
+    Polygon,
+    Star,
+    Line,
+}
+
+impl ShapeKind {
+    pub const ALL: [Self; 5] = [
+        Self::Rect,
+        Self::Ellipse,
+        Self::Polygon,
+        Self::Star,
+        Self::Line,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Rect => "Rectangle",
+            Self::Ellipse => "Ellipse",
+            Self::Polygon => "Polygon",
+            Self::Star => "Star",
+            Self::Line => "Line",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ShapeOutputMode {
+    #[default]
+    Shape,
+    Path,
+    Pixels,
+}
+
+impl ShapeOutputMode {
+    pub const ALL: [Self; 3] = [Self::Shape, Self::Path, Self::Pixels];
+}
+
+#[derive(Debug, Clone)]
+pub struct ShapeToolOptions {
+    pub kind: ShapeKind,
+    pub output_mode: ShapeOutputMode,
+    pub new_layer_per_shape: bool,
+    pub fill_enabled: bool,
+    pub stroke_enabled: bool,
+    pub stroke_width_px: f32,
+    pub corner_radius: f32,
+    pub polygon_sides: u32,
+    pub star_inner_ratio: f32,
+    pub arrow_start: bool,
+    pub arrow_end: bool,
+}
+
+impl Default for ShapeToolOptions {
+    fn default() -> Self {
+        Self {
+            kind: ShapeKind::Rect,
+            output_mode: ShapeOutputMode::Shape,
+            new_layer_per_shape: false,
+            fill_enabled: true,
+            stroke_enabled: true,
+            stroke_width_px: 3.0,
+            corner_radius: 0.0,
+            polygon_sides: 6,
+            star_inner_ratio: 0.45,
+            arrow_start: false,
+            arrow_end: false,
+        }
+    }
+}
+
+/// Interactive Bézier anchor point for the Pen Tool (`P`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PenAnchor {
+    pub pos: [f32; 2],
+    pub handle_in: Option<[f32; 2]>,
+    pub handle_out: Option<[f32; 2]>,
+}
+
+/// Active interactive Pen / Bézier draft path state (zero core mutations until commit).
+#[derive(Debug, Clone, Default)]
+pub struct PenDraftState {
+    pub anchors: Vec<PenAnchor>,
+    pub closed: bool,
+    pub dragging_handle: bool,
+    pub cursor_px: Option<[f32; 2]>,
+}
+
+impl PenDraftState {
+    pub fn is_active(&self) -> bool {
+        !self.anchors.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.anchors.clear();
+        self.closed = false;
+        self.dragging_handle = false;
+        self.cursor_px = None;
+    }
+
+    pub fn to_path_commands(&self) -> Vec<VectorPathCommand> {
+        if self.anchors.is_empty() {
+            return Vec::new();
+        }
+        let mut cmds = Vec::with_capacity(self.anchors.len() + 2);
+        let first = self.anchors[0];
+        cmds.push(VectorPathCommand::MoveTo {
+            x: first.pos[0],
+            y: first.pos[1],
+        });
+        for i in 1..self.anchors.len() {
+            let prev = self.anchors[i - 1];
+            let curr = self.anchors[i];
+            if prev.handle_out.is_some() || curr.handle_in.is_some() {
+                let c1 = prev.handle_out.unwrap_or(prev.pos);
+                let c2 = curr.handle_in.unwrap_or(curr.pos);
+                cmds.push(VectorPathCommand::CubicTo {
+                    cx1: c1[0],
+                    cy1: c1[1],
+                    cx2: c2[0],
+                    cy2: c2[1],
+                    x: curr.pos[0],
+                    y: curr.pos[1],
+                });
+            } else {
+                cmds.push(VectorPathCommand::LineTo {
+                    x: curr.pos[0],
+                    y: curr.pos[1],
+                });
+            }
+        }
+        if self.closed && self.anchors.len() >= 2 {
+            let last = *self.anchors.last().unwrap();
+            if last.handle_out.is_some() || first.handle_in.is_some() {
+                let c1 = last.handle_out.unwrap_or(last.pos);
+                let c2 = first.handle_in.unwrap_or(first.pos);
+                cmds.push(VectorPathCommand::CubicTo {
+                    cx1: c1[0],
+                    cy1: c1[1],
+                    cx2: c2[0],
+                    cy2: c2[1],
+                    x: first.pos[0],
+                    y: first.pos[1],
+                });
+            }
+            cmds.push(VectorPathCommand::Close);
+        }
+        cmds
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TransformMode {
+    #[default]
+    Free,
+    Scale,
+    Rotate,
+    Skew,
+    Distort,
+    Perspective,
+}
+
+impl TransformMode {
+    pub const ALL: [Self; 6] = [
+        Self::Free,
+        Self::Scale,
+        Self::Rotate,
+        Self::Skew,
+        Self::Distort,
+        Self::Perspective,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Free => "Free Transform",
+            Self::Scale => "Scale",
+            Self::Rotate => "Rotate",
+            Self::Skew => "Skew",
+            Self::Distort => "Distort",
+            Self::Perspective => "Perspective",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransformHandle {
+    Move,
+    Rotate,
+    Pivot,
+    Corner(usize), // 0=TL, 1=TR, 2=BR, 3=BL
+    Edge(usize),   // 0=Top, 1=Right, 2=Bottom, 3=Left
+}
+
+/// Interactive Free Transform (`Ctrl+T`) session state (zero core mutations until `Enter`).
+#[derive(Debug, Clone)]
+pub struct TransformSession {
+    pub doc_id: DocumentId,
+    pub target: TransformTargetKind,
+    pub mode: TransformMode,
+    /// Original source bounding box `[x0, y0, x1, y1]` in canvas pixel coordinates.
+    pub src_rect: [f64; 4],
+    /// Reference point (pivot) in original source canvas coordinates.
+    pub pivot: [f64; 2],
+    pub translate: [f64; 2],
+    pub scale: [f64; 2],
+    pub angle_deg: f64,
+    pub skew_deg: [f64; 2],
+    /// Destination quad `[TL, TR, BR, BL]` used when `use_homography == true` (Distort/Perspective).
+    pub dst_quad: [[f64; 2]; 4],
+    pub use_homography: bool,
+    pub resample: EditorResample,
+    pub active_handle: Option<TransformHandle>,
+    pub drag_start_px: [f64; 2],
+    pub drag_start_translate: [f64; 2],
+    pub drag_start_scale: [f64; 2],
+    pub drag_start_angle_deg: f64,
+    pub drag_start_skew_deg: [f64; 2],
+    pub drag_start_quad: [[f64; 2]; 4],
+    pub drag_start_pivot: [f64; 2],
+}
+
+impl TransformSession {
+    pub fn new(
+        doc_id: DocumentId,
+        src_rect: [i32; 4],
+        mode: TransformMode,
+        target: TransformTargetKind,
+    ) -> Self {
+        let r = [
+            f64::from(src_rect[0]),
+            f64::from(src_rect[1]),
+            f64::from(src_rect[2]),
+            f64::from(src_rect[3]),
+        ];
+        let pivot = [(r[0] + r[2]) * 0.5, (r[1] + r[3]) * 0.5];
+        let quad = [[r[0], r[1]], [r[2], r[1]], [r[2], r[3]], [r[0], r[3]]];
+        Self {
+            doc_id,
+            target,
+            mode,
+            src_rect: r,
+            pivot,
+            translate: [0.0, 0.0],
+            scale: [1.0, 1.0],
+            angle_deg: 0.0,
+            skew_deg: [0.0, 0.0],
+            dst_quad: quad,
+            use_homography: matches!(mode, TransformMode::Distort | TransformMode::Perspective),
+            resample: EditorResample::Bicubic,
+            active_handle: None,
+            drag_start_px: [0.0, 0.0],
+            drag_start_translate: [0.0, 0.0],
+            drag_start_scale: [1.0, 1.0],
+            drag_start_angle_deg: 0.0,
+            drag_start_skew_deg: [0.0, 0.0],
+            drag_start_quad: quad,
+            drag_start_pivot: pivot,
+        }
+    }
+
+    /// Computes the 2D affine matrix `[a, b, c, d, tx, ty]` in canvas coordinates:
+    /// `T(pivot + translate) * R(angle) * Skew(skew_x, skew_y) * S(scale_x, scale_y) * T(-pivot)`.
+    pub fn compute_affine_matrix(&self) -> [f64; 6] {
+        let rad = self.angle_deg.to_radians();
+        let cos = rad.cos();
+        let sin = rad.sin();
+        let kx = self.skew_deg[0].clamp(-80.0, 80.0).to_radians().tan();
+        let ky = self.skew_deg[1].clamp(-80.0, 80.0).to_radians().tan();
+        let sx = self.scale[0];
+        let sy = self.scale[1];
+
+        // M_linear = R * Skew * S
+        // Skew * S = [[sx, kx*sy], [ky*sx, sy]]
+        let s00 = sx;
+        let s01 = kx * sy;
+        let s10 = ky * sx;
+        let s11 = sy;
+
+        let a = cos * s00 - sin * s10;
+        let b = sin * s00 + cos * s10;
+        let c = cos * s01 - sin * s11;
+        let d = sin * s01 + cos * s11;
+
+        let px = self.pivot[0];
+        let py = self.pivot[1];
+        let tx = px + self.translate[0] - (a * px + c * py);
+        let ty = py + self.translate[1] - (b * px + d * py);
+        [a, b, c, d, tx, ty]
+    }
+
+    /// Returns the current 4-corner quad `[TL, TR, BR, BL]` in canvas coordinates.
+    pub fn current_quad(&self) -> [[f64; 2]; 4] {
+        if self.use_homography {
+            self.dst_quad
+        } else {
+            let m = self.compute_affine_matrix();
+            let [x0, y0, x1, y1] = self.src_rect;
+            let corners = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+            [
+                editor_core::apply_affine_point(m, corners[0]),
+                editor_core::apply_affine_point(m, corners[1]),
+                editor_core::apply_affine_point(m, corners[2]),
+                editor_core::apply_affine_point(m, corners[3]),
+            ]
+        }
+    }
+
+    pub fn sync_quad_from_affine(&mut self) {
+        let m = self.compute_affine_matrix();
+        let [x0, y0, x1, y1] = self.src_rect;
+        let corners = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+        self.dst_quad = [
+            editor_core::apply_affine_point(m, corners[0]),
+            editor_core::apply_affine_point(m, corners[1]),
+            editor_core::apply_affine_point(m, corners[2]),
+            editor_core::apply_affine_point(m, corners[3]),
+        ];
+    }
+
+    pub fn to_transform_spec(&self) -> TransformSpec {
+        if self.use_homography {
+            TransformSpec::Homography {
+                src_rect: self.src_rect,
+                dst_quad: self.dst_quad,
+            }
+        } else {
+            TransformSpec::Affine {
+                matrix: self.compute_affine_matrix(),
+            }
+        }
+    }
+}
+
+/// Options for the interactive Text Tool (`T`).
+#[derive(Debug, Clone)]
+pub struct TextToolOptions {
+    pub text: String,
+    pub font_size: f32,
+    pub align: TextAlign,
+    pub bold: bool,
+    pub italic: bool,
+    pub line_height: f32,
+    pub letter_spacing: f32,
+}
+
+impl Default for TextToolOptions {
+    fn default() -> Self {
+        Self {
+            text: "Text".to_owned(),
+            font_size: 48.0,
+            align: TextAlign::Left,
+            bold: false,
+            italic: false,
+            line_height: 1.25,
+            letter_spacing: 0.0,
+        }
+    }
+}
+
+/// Options for Align & Distribute in Move Tool Options.
+#[derive(Debug, Clone)]
+pub struct AlignToolOptions {
+    pub reference: AlignReference,
+    pub use_fixed_gap: bool,
+    pub gap_px: i32,
+}
+
+impl Default for AlignToolOptions {
+    fn default() -> Self {
+        Self {
+            reference: AlignReference::Auto,
+            use_fixed_gap: false,
+            gap_px: 16,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum EditorUiIntent {
     Command(EditorCommand),
@@ -682,6 +1068,62 @@ pub enum EditorUiIntent {
     LiveStrokeCommitted,
     ApplyCropRequested,
     ResetCropRequested,
+    BeginFreeTransform {
+        mode: TransformMode,
+        target: TransformTargetKind,
+    },
+    TransformAgainRequested,
+    CommitTransformRequested,
+    CancelTransformRequested,
+    PenCommitRequested,
+    PenMakeSelectionRequested,
+    PenStrokePathRequested,
+    PenClearRequested,
+    OpenAdjustmentDialog(AdjustmentSpec),
+    OpenNewAdjustmentLayerDialog(AdjustmentSpec),
+    OpenEditAdjustmentLayerDialog(LayerId),
+    OpenFilterDialog(FilterSpec),
+    RepeatLastFilter,
+    ApplyAutoAdjustment(AutoAdjustmentKind),
+    ApplyColorAdjustment(AdjustmentSpec),
+    ApplyFilter(FilterSpec),
+    AddTextLayer {
+        name: Option<String>,
+        spec: TextLayerSpec,
+    },
+    UpdateTextLayer {
+        layer_id: LayerId,
+        spec: TextLayerSpec,
+        gesture_id: Option<String>,
+    },
+    AddAdjustmentLayer {
+        name: Option<String>,
+        spec: AdjustmentSpec,
+    },
+    UpdateAdjustmentLayer {
+        layer_id: LayerId,
+        spec: AdjustmentSpec,
+        gesture_id: Option<String>,
+    },
+    AlignLayers {
+        kind: AlignKind,
+        reference: AlignReference,
+    },
+    DistributeLayers {
+        kind: DistributeKind,
+        reference: AlignReference,
+    },
+    DistributeLayerSpacing {
+        axis: AlignAxis,
+        gap_px: Option<i32>,
+    },
+    SetLayerPosition {
+        layer_id: LayerId,
+        anchor_x: f32,
+        anchor_y: f32,
+        x: i32,
+        y: i32,
+    },
     QuitApp,
     Notice(String),
 }

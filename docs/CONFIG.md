@@ -1,6 +1,6 @@
 # Cấu hình, Trạng thái & Dữ liệu người dùng (`CONFIG.md`)
 
-> Áp dụng cho **Photon Viewer / Manager / Editor** phiên bản **`0.1.7-dev`**.
+> Áp dụng cho **Photon Viewer / Manager / Editor** phiên bản **`0.1.8-dev`**.
 > Mọi giá trị mặc định, khóa JSON và khoảng hợp lệ dưới đây được đọc **trực tiếp từ mã nguồn**
 > (`crates/apps/*/protocol/src/config.rs`) và đối chiếu với `*ctl config show` chạy trên bản `dev`
 > build từ `main` @ `eefe01e` (2026-12-01).

@@ -1,4 +1,4 @@
-# AI Agent Instructions — Photon Image Suite (`0.1.7-dev`, L1 + L2 + L3 Monorepo)
+# AI Agent Instructions — Photon Image Suite (`0.1.8-dev`, L1 + L2 + L3 Monorepo)
 
 > **Entry point chung cho mọi coding agent** (Antigravity, OpenCode, Codex, v.v.).
 > **Phạm vi kho mã nguồn**: Repository **`photon`** (`tienv2i/photon`) chứa đầy đủ cả 3 tầng kiến trúc trong cùng một workspace và một nhánh `main`: **L1** (`crates/framework/fw-*`), **L2** (`crates/components/comp-*`), và **L3** (`crates/apps/{image-viewer,image-manager,image-editor}`). Ranh giới phụ thuộc giữa 3 tầng vẫn được giữ nghiêm ngặt để có thể tách `photon-framework` ra repo riêng sau này khi hoàn chỉnh. Nhánh mã nguồn cũ (`iced`/`wgpu`) được bảo toàn tại nhánh `legacy` (`wip-legacy` cho bản local trước tách).

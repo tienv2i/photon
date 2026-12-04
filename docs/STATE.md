@@ -1,10 +1,10 @@
 # Trạng thái Dự án — Photon Image Suite (`STATE.md`)
 
-- **Phiên bản**: `0.1.7-dev` (`main` @ `2543976` + working tree, 2026-12-03)
+- **Phiên bản**: `0.1.8-dev` (`main` @ `1d380d4` + working tree, 2026-12-04)
 - **Mô hình repo**: monorepo 3 tầng trong **một** workspace — L1 `crates/framework/fw-*` (9 crate, gồm `fw-mcp`),
   L2 `crates/components/comp-*` (5 crate), L3 `crates/apps/image-{viewer,manager,editor}` (18 crate).
   L1/L2 nối bằng `path` dependency; việc tách sang repo `photon-framework` **chưa thực hiện**.
-- **Nguồn sự thật cho số liệu (`HEAD` `2543976`)**: `just check` **PASS (4/4 cổng)** — `check_deps.py` PASS, `cargo fmt --all -- --check` PASS (`rust-toolchain.toml` `1.100.0` + `rustfmt.toml`), `cargo clippy --workspace --all-targets -- -D warnings` 0 cảnh báo, `cargo test --workspace` → **54 suites, 361 passed / 0 failed**; `verify_phase9_editor.py` PASS 3/3 trên bản `dev` (`2026-12-03`, `0` idle GPU uploads, `0` pan/zoom recomposites, `0` journal divergences). *(Lưu ý: thay đổi mở khoá `Crop`/`Brush`/`Eraser`/`Eyedropper`/`ResizeImage` trong working tree chưa chạy lại full `just check`.)*
+- **Nguồn sự thật cho số liệu (2026-12-04)**: `just check` **PASS (4/4 cổng)** (`check_deps.py`, `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`) + `verify_phase9_editor.py` **PASS** trên bản `dev` (`16k_sparse_50` = `17.84 MiB` RSS, `0` idle GPU uploads, `0` pan/zoom recomposites, `0` journal divergences, `gui_frame_ready_ms = 44.05 ms`). Các chỉnh sửa tiếp nối trên vector handles / cursor / selection preview đã PASS `fmt --check`, `check_deps.py`, `clippy -D warnings`, và unit tests `editor-core` + `editor-gui`.
 
 ---
 
@@ -59,9 +59,12 @@
 | Save / Save As / Export an toàn (`.tmp` + `.bak`, chặn silent flatten & ghi đè nguồn) | ✅ Verified |
 | Clipboard: Copy Layer / Copy Merged / Cut / Paste / Paste in Place / Paste Into + context menu + `Paste Options` | ✅ Verified |
 | Panel nhiều tab (`Layers` / `History` / `<Tool> Options`), Seamless IDE Dock | ✅ Verified |
-| Tool hoạt động (`HEAD` `2543976`) | **`Move` · `Hand` · `Zoom` · `SelectRect/Ellipse/Lasso/Poly/Magnetic/MagicWand`** | ✅ Verified |
-| Tool mở khoá mới (working tree) | **`Crop` · `Brush` · `Eraser` · `Eyedropper`** + **`Image Size` (`ResizeImage`)** + **`Canvas Size` (9-anchor + bg)** | 🟡 Implemented (chưa chạy full check) |
-| Tool còn vô hiệu | **`Gradient` · `Text` · `Shape`** (disabled kèm tooltip "Post-Phase 9"; Transform `Ctrl+T` đang ở plan `editor-transform-plan.md`) | ⏸ Tạm ngưng / Planned |
+| Layer đa loại (`Paint` / `Vector` / `Text` / `Adjustment`) + `.ora` round-trip (`photon:text`, `photon:adjustment`, `photon:vector`) + popover `+ New Layer` ở thanh đáy Layers + full-row selection | ✅ Implemented & Verified (2026-12-04) |
+| Công cụ hoạt động đầy đủ | **`Move` · `Hand` · `Zoom` · `SelectRect/Ellipse/Lasso/Poly/Magnetic/MagicWand` · `Crop` · `Brush` · `Eraser` · `Gradient` · `Eyedropper` · `Pen` · `PathSelect` · `Text` · `Shape`** + **`Free Transform (Ctrl+T)`** | ✅ Verified (2026-12-04) |
+| Vector Shape & Path Editing | Auto-naming (`Rectangle 1`, `Star 1`…), `Add to Layer` / `New Layer`, 8 handle resize, smart handles (`Corner Radius`, `Star Inner`, `Polygon Radius+Rotate`, `Line Endpoints`), Bézier anchor/handle drag, `Shift+Click` add anchor, `Alt+Click` Corner↔Smooth, `Convert to Path`, Live Shape Properties Inspector | ✅ Verified (2026-12-04) |
+| Adjustments, Auto Tone & Filters (menu `Filter`) | `Auto Tone/Contrast/Color`, 12 Adjustments (gồm `Curves` spline+histogram, `Levels`), 10 Spatial Filters (`Gaussian/Box/Motion Blur`, `Unsharp Mask`, `Sharpen`, `High Pass`, `Add Noise`, `Median`, `Mosaic`, `Vignette`), modal Rule #15–#16 (`transparent_backdrop` + `Live Preview` + giữ viền Selection) | ✅ Verified (2026-12-04) |
+| Align / Distribute / Numeric Position | 6 phép Align, 2 phép Distribute, nhập tọa độ X/Y | ✅ Verified (2026-12-04) |
+| Kế hoạch UX tiếp theo | Flyout nhóm `Shape (U)`, tách vai trò `Object Select` vs `Node Select`, Dynamic Tabbed Sidebar (`DockTabGroup`) — [`docs/plans/editor-tools-select-and-dock-plan.md`](plans/editor-tools-select-and-dock-plan.md) | 📋 Planned |
 
 ---
 

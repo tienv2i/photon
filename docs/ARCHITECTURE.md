@@ -1,6 +1,6 @@
 # Kiến trúc Photon Image Suite (`ARCHITECTURE.md`)
 
-> Phiên bản `0.1.7-dev` · Cập nhật 2026-12-03, đối chiếu trực tiếp `Cargo.toml` và mã nguồn.
+> Phiên bản `0.1.8-dev` · Cập nhật 2026-12-04, đối chiếu trực tiếp `Cargo.toml` và mã nguồn.
 >
 > **Đính chính so với bản tài liệu cũ**: L1 (`fw-*`) và L2 (`comp-*`) **nằm ngay trong repo này**
 > (`crates/framework/`, `crates/components/`) dưới dạng `path` dependency. Repository

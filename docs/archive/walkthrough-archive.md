@@ -225,3 +225,22 @@ Lưu trữ chi tiết các giai đoạn trước của dự án.
   3. **Tài liệu viết lại / mới**: `README.md`, `README.dev.md`, `docs/{CONFIG,ARCHITECTURE,CLI,COMPONENTS,STATE,HANDOFF,TEST-REPORT}.md`, `docs/plans/technical-debt-and-remaining-work.md`.
 - **Kiểm chứng**: `[auto]` — `check_deps.py` + `clippy -D warnings` + `cargo test --workspace` PASS; phát hiện nợ `cargo fmt` (`T14`, đã xử lý ở đợt sau).
 
+## Phase 10.8 — Editor Text / Vector / Adjustment Layers, Filters, Free Transform, Align & UI Polish (`0.1.8-dev`)
+
+- **Ngày**: 2026-12-04 · **Nhánh**: `main` (trên nền `1d380d4`)
+- **Mục tiêu**: Hoàn thiện bộ công cụ cốt lõi của Photon Editor (`Text`, `Vector/Shape/Pen/PathSelect`, `Adjustment Layers`, `Auto Tone/Contrast/Color`, `12 Adjustments`, `10 Spatial Filters`, `Free Transform`, `Align/Distribute`), nâng cấp 25 icon SVG `comp-egui-kit`, sửa lỗi tương tác Layers/Menu/Selection preview, và lập kế hoạch UX tiếp theo.
+- **Kết quả chính**:
+  1. **Protocol, Core & CLI (`editor-protocol`, `editor-core`, `editor-cli`)**:
+     - Thêm `filters.rs` (histogram, Auto Tone/Contrast/Color, Fritsch-Carlson monotonic spline Curves, Levels, 12 Adjustments, 10 deterministic zero-seam Spatial Filters, Selection feather blend, Mask target), `text.rs` (`ttf-parser` outline rasterizer + `.ora`), `vector.rs` (`geometry_to_bezier_path`, `vector_item_bounds_local`), `transform.rs`, và `LayerContent::Adjustment` (0 tile RAM, mask + clipping + LOD + 3-Tier Projection Cache).
+     - Nối CLI `add-text-layer`, `add-adjustment-layer`, `auto`, `adjust`, `filter`, `align`, `distribute`; thêm auto-naming theo hình (`Rectangle 1`, `Star 1`…) và `AddVectorItem.force_new_layer`.
+  2. **L2 & GUI (`comp-egui-kit`, `editor-gui`)**:
+     - Thêm 25 SVG icon `24×24` trong `comp-egui-kit/src/icons.rs`, đặt `selectable_labels = false` trong `theme.rs` & `widgets.rs`.
+     - Thêm `filter_dialogs.rs` (modal Rule #15–#16: `transparent_backdrop: true`, `auto_fit_height: true`, `[Live Preview] --- [Apply | Cancel]`, Curves 256×256 + Histogram, giữ viền Selection marching ants trên lớp preview); chuyển `Adjustments` & `Auto` sang menu `Filter`.
+     - Sửa Layers panel (full-row selection, thanh đáy chia đều, nút `+` popover chọn loại layer), sửa lỗi cursor trên menu dropdown, và hoàn thiện `vector_transform_overlay.rs` (8 resize handles, smart handles, Bézier anchor/handle drag, `Shift+Click` add anchor, `Alt+Click` Corner↔Smooth, `Convert to Path`, Live Shape Properties Inspector).
+  3. **Planning & Versioning**:
+     - Bump workspace version `0.1.7-dev` → `0.1.8-dev` (`Cargo.toml` + `Cargo.lock`).
+     - Thêm [`docs/plans/editor-tools-select-and-dock-plan.md`](plans/editor-tools-select-and-dock-plan.md) và đồng bộ `AGENTS.md`, `README.md`, `README.dev.md`, `docs/{STATE,HANDOFF,CLI,COMPONENTS,ARCHITECTURE,CONFIG,WALKTHROUGH}.md`.
+- **Kiểm chứng**: `just check` **4/4 PASS** + `verify_phase9_editor.py` **PASS** (`16k_sparse_50` = `17.84 MiB` RSS, `0` idle GPU uploads, `0` pan/zoom recomposites, `gui_frame_ready_ms = 44.05 ms`); sau cập nhật vector handles & docs: `python3 scripts/check_deps.py` **PASS**, `fmt --check`, `clippy -D warnings`, và unit tests `editor-core`/`editor-gui` **PASS**.
+
+---
+

@@ -15,9 +15,12 @@ use comp_open::{
     editor_open_extensions,
 };
 use editor_protocol::{
-    BlendMode, BrushKind, BrushStrokeParams, DocumentId, EDITOR_APP_ID_BASE, EDITOR_APP_SLUG,
+    AdjustmentSpec, AlignAxis, AlignKind, AlignReference, AutoAdjustmentKind, BlendMode, BrushKind,
+    BrushStrokeParams, DistributeKind, DocumentId, EDITOR_APP_ID_BASE, EDITOR_APP_SLUG,
     EDITOR_DISPLAY_NAME, EDITOR_ENV_PREFIX, EditorCommand, EditorConfig, EditorEvent, EditorQuery,
-    EditorResample, EditorTool, LayerEditTarget, LayerId, LayerMaskMode, SelectionMode,
+    EditorResample, EditorTool, FilterSpec, LayerEditTarget, LayerId, LayerMaskMode,
+    QuickTransformKind, SelectionMode, TextAlign, TextLayerSpec, TransformSpec,
+    TransformTargetKind,
 };
 use fw_automation::{parse_scenario, run_scenario_over_ipc};
 use fw_cli::{CommonCliArgs, next_req_id, print_ipc_response, print_json};
@@ -82,6 +85,8 @@ enum CliTool {
     Eyedropper,
     Text,
     Shape,
+    Pen,
+    PathSelect,
 }
 
 impl From<CliTool> for EditorTool {
@@ -103,7 +108,26 @@ impl From<CliTool> for EditorTool {
             CliTool::Eyedropper => Self::Eyedropper,
             CliTool::Text => Self::Text,
             CliTool::Shape => Self::Shape,
+            CliTool::Pen => Self::Pen,
+            CliTool::PathSelect => Self::PathSelect,
         }
+    }
+}
+
+fn parse_quick_transform(raw: &str) -> Result<QuickTransformKind, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "rotate_90_cw" | "rotate-90-cw" | "90cw" | "cw" => Ok(QuickTransformKind::Rotate90Cw),
+        "rotate_90_ccw" | "rotate-90-ccw" | "90ccw" | "ccw" => Ok(QuickTransformKind::Rotate90Ccw),
+        "rotate_180" | "rotate-180" | "180" => Ok(QuickTransformKind::Rotate180),
+        "flip_horizontal" | "flip-horizontal" | "flip-h" | "fliph" => {
+            Ok(QuickTransformKind::FlipHorizontal)
+        }
+        "flip_vertical" | "flip-vertical" | "flip-v" | "flipv" => {
+            Ok(QuickTransformKind::FlipVertical)
+        }
+        _ => Err(format!(
+            "invalid transform kind '{raw}': expected rotate-90-cw, rotate-90-ccw, rotate-180, flip-h, or flip-v"
+        )),
     }
 }
 
@@ -603,6 +627,111 @@ enum SubCmd {
         spacing: f32,
         #[arg(long, default_value = "#FFFFFF")]
         color: String,
+    },
+    AddVectorLayer {
+        #[arg(long)]
+        name: Option<String>,
+    },
+    RasterizeLayer {
+        layer_id: u64,
+    },
+    QuickTransform {
+        /// Kind: rotate-90-cw | rotate-90-ccw | rotate-180 | flip-h | flip-v
+        kind: String,
+        #[arg(long)]
+        selection_only: bool,
+    },
+    RotateImage {
+        /// Kind: rotate-90-cw | rotate-90-ccw | rotate-180 | flip-h | flip-v
+        kind: String,
+    },
+    AffineTransform {
+        /// 6 comma-separated affine entries a,b,c,d,tx,ty
+        #[arg(long, allow_hyphen_values = true)]
+        matrix: String,
+        #[arg(long, default_value = "bicubic")]
+        resample: String,
+        #[arg(long)]
+        selection_only: bool,
+    },
+    AddTextLayer {
+        text: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long, default_value_t = 32.0)]
+        x: f32,
+        #[arg(long, default_value_t = 64.0)]
+        y: f32,
+        #[arg(long, default_value_t = 48.0)]
+        size: f32,
+        #[arg(long, default_value = "#FFFFFF")]
+        color: String,
+        #[arg(long)]
+        bold: bool,
+        #[arg(long)]
+        italic: bool,
+    },
+    AddAdjustmentLayer {
+        /// Kind: invert | desaturate | brightness-contrast | hue-saturation | levels | curves | threshold | posterize
+        kind: String,
+        #[arg(long)]
+        name: Option<String>,
+    },
+    Auto {
+        /// Kind: tone | contrast | color
+        kind: String,
+    },
+    Adjust {
+        /// Kind: invert | desaturate | brightness-contrast | hue-saturation | exposure | threshold | posterize
+        kind: String,
+        #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
+        brightness: f32,
+        #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
+        contrast: f32,
+        #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
+        hue: f32,
+        #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
+        saturation: f32,
+        #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
+        lightness: f32,
+        #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
+        exposure: f32,
+        #[arg(long, default_value_t = 128)]
+        level: u8,
+        #[arg(long, default_value_t = 4)]
+        levels: u8,
+    },
+    Filter {
+        /// Kind: gaussian-blur | box-blur | motion-blur | unsharp-mask | sharpen | high-pass | add-noise | median | mosaic | vignette
+        kind: String,
+        #[arg(long, default_value_t = 3.0)]
+        radius: f32,
+        #[arg(long, default_value_t = 50.0, allow_hyphen_values = true)]
+        amount: f32,
+        #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
+        angle: f32,
+        #[arg(long, default_value_t = 12.0)]
+        distance: f32,
+        #[arg(long, default_value_t = 8)]
+        cell_size: u32,
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+    },
+    Align {
+        /// Kind: left | center-x | right | top | center-y | bottom
+        kind: String,
+        #[arg(long, default_value = "auto")]
+        to: String,
+        #[arg(long)]
+        layers: Vec<u64>,
+    },
+    Distribute {
+        /// Kind: left | center-x | right | top | center-y | bottom | spacing-h | spacing-v
+        kind: String,
+        #[arg(long, allow_hyphen_values = true)]
+        gap: Option<i32>,
+        #[arg(long)]
+        layers: Vec<u64>,
     },
     Undo,
     Redo,
@@ -1306,6 +1435,327 @@ fn main() -> ExitCode {
             })();
             match parsed {
                 Ok(cmd) => dispatch(cmd),
+                Err(err) => {
+                    print_json(&json!({ "ok": false, "error": err }), pretty);
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        SubCmd::AddVectorLayer { name } => dispatch(EditorCommand::AddVectorLayer { name }),
+        SubCmd::RasterizeLayer { layer_id } => dispatch(EditorCommand::RasterizeLayer {
+            layer_id: LayerId(layer_id),
+        }),
+        SubCmd::QuickTransform {
+            kind,
+            selection_only,
+        } => match parse_quick_transform(&kind) {
+            Ok(k) => dispatch(EditorCommand::QuickTransformLayer {
+                kind: k,
+                target: if selection_only {
+                    TransformTargetKind::SelectionOnly
+                } else {
+                    TransformTargetKind::ActiveLayerOrSelection
+                },
+            }),
+            Err(err) => {
+                print_json(&json!({ "ok": false, "error": err }), pretty);
+                ExitCode::FAILURE
+            }
+        },
+        SubCmd::RotateImage { kind } => match parse_quick_transform(&kind) {
+            Ok(k) => dispatch(EditorCommand::RotateImageDocument { kind: k }),
+            Err(err) => {
+                print_json(&json!({ "ok": false, "error": err }), pretty);
+                ExitCode::FAILURE
+            }
+        },
+        SubCmd::AffineTransform {
+            matrix,
+            resample,
+            selection_only,
+        } => {
+            let parsed = (|| -> Result<EditorCommand, String> {
+                let parts: Vec<f64> = matrix
+                    .split(',')
+                    .map(|s| {
+                        s.trim()
+                            .parse::<f64>()
+                            .map_err(|_| format!("invalid matrix float '{s}'"))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                if parts.len() != 6 {
+                    return Err(format!(
+                        "expected 6 comma-separated floats for --matrix, got {}",
+                        parts.len()
+                    ));
+                }
+                let r = parse_resample(&resample)?;
+                Ok(EditorCommand::CommitTransform {
+                    spec: TransformSpec::Affine {
+                        matrix: [parts[0], parts[1], parts[2], parts[3], parts[4], parts[5]],
+                    },
+                    resample: r,
+                    target: if selection_only {
+                        TransformTargetKind::SelectionOnly
+                    } else {
+                        TransformTargetKind::ActiveLayerOrSelection
+                    },
+                })
+            })();
+            match parsed {
+                Ok(cmd) => dispatch(cmd),
+                Err(err) => {
+                    print_json(&json!({ "ok": false, "error": err }), pretty);
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        SubCmd::AddTextLayer {
+            text,
+            name,
+            x,
+            y,
+            size,
+            color,
+            bold,
+            italic,
+        } => match parse_hex_rgba(&color) {
+            Ok(rgba) => dispatch(EditorCommand::AddTextLayer {
+                name,
+                spec: TextLayerSpec {
+                    text,
+                    x,
+                    y,
+                    font_size: size,
+                    color: rgba,
+                    align: TextAlign::Left,
+                    bold,
+                    italic,
+                    line_height: 1.25,
+                    letter_spacing: 0.0,
+                    max_width: None,
+                },
+            }),
+            Err(err) => {
+                print_json(&json!({ "ok": false, "error": err }), pretty);
+                ExitCode::FAILURE
+            }
+        },
+        SubCmd::AddAdjustmentLayer { kind, name } => {
+            let spec = match kind.to_ascii_lowercase().as_str() {
+                "invert" => Ok(AdjustmentSpec::Invert),
+                "desaturate" => Ok(AdjustmentSpec::Desaturate),
+                "brightness-contrast" | "bc" => Ok(AdjustmentSpec::BrightnessContrast {
+                    brightness: 0.0,
+                    contrast: 0.0,
+                    use_legacy: false,
+                }),
+                "hue-saturation" | "hsv" | "hsl" => Ok(AdjustmentSpec::HueSaturation {
+                    hue: 0.0,
+                    saturation: 0.0,
+                    lightness: 0.0,
+                    colorize: false,
+                }),
+                "levels" => Ok(AdjustmentSpec::default_levels()),
+                "curves" => Ok(AdjustmentSpec::default_curves()),
+                "threshold" => Ok(AdjustmentSpec::Threshold { level: 128 }),
+                "posterize" => Ok(AdjustmentSpec::Posterize { levels: 4 }),
+                other => Err(format!("unknown adjustment layer kind '{other}'")),
+            };
+            match spec {
+                Ok(s) => dispatch(EditorCommand::AddAdjustmentLayer { name, spec: s }),
+                Err(err) => {
+                    print_json(&json!({ "ok": false, "error": err }), pretty);
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        SubCmd::Auto { kind } => {
+            let parsed = match kind.to_ascii_lowercase().as_str() {
+                "tone" | "auto-tone" => Ok(AutoAdjustmentKind::AutoTone),
+                "contrast" | "auto-contrast" => Ok(AutoAdjustmentKind::AutoContrast),
+                "color" | "auto-color" => Ok(AutoAdjustmentKind::AutoColor),
+                other => Err(format!("unknown auto adjustment '{other}'")),
+            };
+            match parsed {
+                Ok(k) => dispatch(EditorCommand::ApplyAutoAdjustment { kind: k }),
+                Err(err) => {
+                    print_json(&json!({ "ok": false, "error": err }), pretty);
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        SubCmd::Adjust {
+            kind,
+            brightness,
+            contrast,
+            hue,
+            saturation,
+            lightness,
+            exposure,
+            level,
+            levels,
+        } => {
+            let spec = match kind.to_ascii_lowercase().as_str() {
+                "invert" => Ok(AdjustmentSpec::Invert),
+                "desaturate" => Ok(AdjustmentSpec::Desaturate),
+                "brightness-contrast" | "bc" => Ok(AdjustmentSpec::BrightnessContrast {
+                    brightness,
+                    contrast,
+                    use_legacy: false,
+                }),
+                "hue-saturation" | "hsv" | "hsl" => Ok(AdjustmentSpec::HueSaturation {
+                    hue,
+                    saturation,
+                    lightness,
+                    colorize: false,
+                }),
+                "exposure" => Ok(AdjustmentSpec::Exposure {
+                    exposure,
+                    offset: 0.0,
+                    gamma: 1.0,
+                }),
+                "threshold" => Ok(AdjustmentSpec::Threshold { level }),
+                "posterize" => Ok(AdjustmentSpec::Posterize { levels }),
+                other => Err(format!("unknown adjustment kind '{other}'")),
+            };
+            match spec {
+                Ok(s) => dispatch(EditorCommand::ApplyColorAdjustment { spec: s }),
+                Err(err) => {
+                    print_json(&json!({ "ok": false, "error": err }), pretty);
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        SubCmd::Filter {
+            kind,
+            radius,
+            amount,
+            angle,
+            distance,
+            cell_size,
+            seed,
+        } => {
+            let spec = match kind.to_ascii_lowercase().as_str() {
+                "gaussian-blur" | "blur" => Ok(FilterSpec::GaussianBlur { radius }),
+                "box-blur" => Ok(FilterSpec::BoxBlur {
+                    radius: radius.round().max(1.0) as u32,
+                }),
+                "motion-blur" => Ok(FilterSpec::MotionBlur {
+                    angle_deg: angle,
+                    distance,
+                }),
+                "unsharp-mask" => Ok(FilterSpec::UnsharpMask {
+                    amount,
+                    radius,
+                    threshold: 0,
+                }),
+                "sharpen" => Ok(FilterSpec::Sharpen {
+                    strength: (amount / 100.0).max(0.1),
+                }),
+                "high-pass" => Ok(FilterSpec::HighPass { radius }),
+                "add-noise" | "noise" => Ok(FilterSpec::AddNoise {
+                    amount,
+                    gaussian: true,
+                    monochromatic: false,
+                    seed,
+                }),
+                "median" => Ok(FilterSpec::Median {
+                    radius: radius.round().max(1.0) as u32,
+                }),
+                "mosaic" => Ok(FilterSpec::Mosaic { cell_size }),
+                "vignette" => Ok(FilterSpec::Vignette {
+                    amount,
+                    midpoint: 50.0,
+                    feather: 50.0,
+                }),
+                other => Err(format!("unknown filter kind '{other}'")),
+            };
+            match spec {
+                Ok(s) => dispatch(EditorCommand::ApplyFilter { spec: s }),
+                Err(err) => {
+                    print_json(&json!({ "ok": false, "error": err }), pretty);
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        SubCmd::Align { kind, to, layers } => {
+            let parsed_kind = match kind.to_ascii_lowercase().as_str() {
+                "left" => Ok(AlignKind::Left),
+                "center-x" | "center-h" => Ok(AlignKind::CenterX),
+                "right" => Ok(AlignKind::Right),
+                "top" => Ok(AlignKind::Top),
+                "center-y" | "center-v" => Ok(AlignKind::CenterY),
+                "bottom" => Ok(AlignKind::Bottom),
+                other => Err(format!("unknown align kind '{other}'")),
+            };
+            let parsed_ref = match to.to_ascii_lowercase().as_str() {
+                "auto" => Ok(AlignReference::Auto),
+                "canvas" => Ok(AlignReference::Canvas),
+                "selection" => Ok(AlignReference::Selection),
+                other => Err(format!("unknown align reference '{other}'")),
+            };
+            match (parsed_kind, parsed_ref) {
+                (Ok(k), Ok(r)) => dispatch(EditorCommand::AlignLayers {
+                    layer_ids: layers.into_iter().map(LayerId).collect(),
+                    kind: k,
+                    reference: r,
+                }),
+                (Err(err), _) | (_, Err(err)) => {
+                    print_json(&json!({ "ok": false, "error": err }), pretty);
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        SubCmd::Distribute { kind, gap, layers } => {
+            let layer_ids: Vec<LayerId> = layers.into_iter().map(LayerId).collect();
+            let cmd = match kind.to_ascii_lowercase().as_str() {
+                "spacing-h" => Ok(EditorCommand::DistributeLayerSpacing {
+                    layer_ids,
+                    axis: AlignAxis::Horizontal,
+                    gap_px: gap,
+                    key_layer_id: None,
+                }),
+                "spacing-v" => Ok(EditorCommand::DistributeLayerSpacing {
+                    layer_ids,
+                    axis: AlignAxis::Vertical,
+                    gap_px: gap,
+                    key_layer_id: None,
+                }),
+                "left" => Ok(EditorCommand::DistributeLayers {
+                    layer_ids,
+                    kind: DistributeKind::Left,
+                    reference: AlignReference::Auto,
+                }),
+                "center-x" | "center-h" => Ok(EditorCommand::DistributeLayers {
+                    layer_ids,
+                    kind: DistributeKind::CenterX,
+                    reference: AlignReference::Auto,
+                }),
+                "right" => Ok(EditorCommand::DistributeLayers {
+                    layer_ids,
+                    kind: DistributeKind::Right,
+                    reference: AlignReference::Auto,
+                }),
+                "top" => Ok(EditorCommand::DistributeLayers {
+                    layer_ids,
+                    kind: DistributeKind::Top,
+                    reference: AlignReference::Auto,
+                }),
+                "center-y" | "center-v" => Ok(EditorCommand::DistributeLayers {
+                    layer_ids,
+                    kind: DistributeKind::CenterY,
+                    reference: AlignReference::Auto,
+                }),
+                "bottom" => Ok(EditorCommand::DistributeLayers {
+                    layer_ids,
+                    kind: DistributeKind::Bottom,
+                    reference: AlignReference::Auto,
+                }),
+                other => Err(format!("unknown distribute kind '{other}'")),
+            };
+            match cmd {
+                Ok(c) => dispatch(c),
                 Err(err) => {
                     print_json(&json!({ "ok": false, "error": err }), pretty);
                     ExitCode::FAILURE

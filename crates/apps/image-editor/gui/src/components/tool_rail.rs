@@ -22,7 +22,7 @@ struct ToolGroup {
     members: &'static [EditorTool],
 }
 
-const TOOL_GROUPS: [ToolGroup; 10] = [
+const TOOL_GROUPS: [ToolGroup; 12] = [
     ToolGroup {
         id: "grp-move",
         primary: EditorTool::Move,
@@ -63,6 +63,16 @@ const TOOL_GROUPS: [ToolGroup; 10] = [
         members: &[EditorTool::Eyedropper],
     },
     ToolGroup {
+        id: "grp-pen",
+        primary: EditorTool::Pen,
+        members: &[EditorTool::Pen],
+    },
+    ToolGroup {
+        id: "grp-path-select",
+        primary: EditorTool::PathSelect,
+        members: &[EditorTool::PathSelect],
+    },
+    ToolGroup {
         id: "grp-text",
         primary: EditorTool::Text,
         members: &[EditorTool::Text],
@@ -84,11 +94,12 @@ pub fn tool_icon(tool: EditorTool) -> Icon {
         EditorTool::Move => Icon::Move,
         EditorTool::Hand => Icon::Hand,
         EditorTool::Zoom => Icon::ZoomIn,
-        EditorTool::SelectRect | EditorTool::SelectEllipse => Icon::SelectRect,
-        EditorTool::SelectLasso | EditorTool::SelectPolyLasso | EditorTool::SelectMagneticLasso => {
-            Icon::Edit
-        }
-        EditorTool::SelectMagicWand => Icon::Star,
+        EditorTool::SelectRect => Icon::SelectRect,
+        EditorTool::SelectEllipse => Icon::SelectEllipse,
+        EditorTool::SelectLasso => Icon::Lasso,
+        EditorTool::SelectPolyLasso => Icon::PolyLasso,
+        EditorTool::SelectMagneticLasso => Icon::MagneticLasso,
+        EditorTool::SelectMagicWand => Icon::MagicWand,
         EditorTool::Crop => Icon::Crop,
         EditorTool::Brush => Icon::Brush,
         EditorTool::Eraser => Icon::Eraser,
@@ -96,6 +107,8 @@ pub fn tool_icon(tool: EditorTool) -> Icon {
         EditorTool::Eyedropper => Icon::Eyedropper,
         EditorTool::Text => Icon::Text,
         EditorTool::Shape => Icon::Shape,
+        EditorTool::Pen => Icon::PenTool,
+        EditorTool::PathSelect => Icon::DirectSelect,
     }
 }
 
@@ -111,6 +124,8 @@ fn group_key(id: &str) -> Option<egui::Key> {
         "grp-crop" => Some(egui::Key::C),
         "grp-paint" => Some(egui::Key::B),
         "grp-sample" => Some(egui::Key::I),
+        "grp-pen" => Some(egui::Key::P),
+        "grp-path-select" => Some(egui::Key::A),
         "grp-text" => Some(egui::Key::T),
         "grp-shape" => Some(egui::Key::U),
         "grp-nav" => Some(egui::Key::H),

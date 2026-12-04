@@ -1,0 +1,1633 @@
+//! Adjustment & Filter modals for Photon Editor, strictly complying with UI Rules #15–#16:
+//! - `transparent_backdrop: true` (canvas keeps true brightness/colors)
+//! - `auto_fit_height: true` (`fixed_height: None`, no scrollbars when viewport fits)
+//! - Footer: `Live Preview` toggle on the left, `Apply | Cancel` on the right
+//! - Interactive `Curves` graph (with background histogram + Fritsch-Carlson monotonic spline)
+//!   and `Levels` histogram preview
+//! - Cached viewport Live Preview texture (`0` idle GPU uploads, respects Selection & Layer Mask)
+
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+
+use comp_egui_kit::{
+    ButtonVariant, DesignTokens, DialogAction, DialogFooterButton, DialogFooterSpec, Icon,
+    ModalDialogOptions, ScrubberSpec, SegmentOption, active_palette, labeled_scrubber,
+    modal_dialog_with_footer_opts, segmented_control_sized, setting_row, setting_toggle_row,
+};
+use editor_core::SharedDocumentStore;
+use editor_core::filters::{
+    ImageHistogram, apply_adjustment_to_mask, apply_adjustment_to_surface, apply_filter_to_mask,
+    apply_filter_to_surface, build_curve_lut, compute_surface_histogram,
+};
+use editor_core::{LayerContent, composite_rect_layers};
+use editor_protocol::{
+    AdjustmentSpec, CurvePoint, DocumentId, DocumentSummary, FilterSpec, LayerEditTarget, LayerId,
+    LayerKind, LevelsChannelSpec,
+};
+use egui::{Color32, ColorImage, Pos2, Rect, Sense, Stroke, TextureHandle, TextureOptions, Vec2};
+
+use super::EditorUiIntent;
+
+#[derive(Debug, Clone)]
+pub struct AdjustmentModalState {
+    pub spec: AdjustmentSpec,
+    pub live_preview: bool,
+    pub channel_idx: usize,
+    pub balance_tone_idx: usize,
+    pub as_adjustment_layer: bool,
+    pub target_layer_id: Option<LayerId>,
+    pub histogram: Option<ImageHistogram>,
+}
+
+impl AdjustmentModalState {
+    pub fn new_destructive(spec: AdjustmentSpec, histogram: Option<ImageHistogram>) -> Self {
+        Self {
+            spec,
+            live_preview: true,
+            channel_idx: 0,
+            balance_tone_idx: 1, // Midtones
+            as_adjustment_layer: false,
+            target_layer_id: None,
+            histogram,
+        }
+    }
+
+    pub fn new_layer(
+        spec: AdjustmentSpec,
+        target_layer_id: Option<LayerId>,
+        histogram: Option<ImageHistogram>,
+    ) -> Self {
+        Self {
+            spec,
+            live_preview: true,
+            channel_idx: 0,
+            balance_tone_idx: 1,
+            as_adjustment_layer: true,
+            target_layer_id,
+            histogram,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FilterModalState {
+    pub spec: FilterSpec,
+    pub live_preview: bool,
+}
+
+impl FilterModalState {
+    pub fn new(spec: FilterSpec) -> Self {
+        Self {
+            spec,
+            live_preview: true,
+        }
+    }
+}
+
+/// Cached Live Preview texture for Adjustment/Filter modals (`0` idle GPU uploads).
+#[derive(Default)]
+pub struct FilterPreviewCache {
+    key: Option<(DocumentId, u64, u64)>,
+    texture: Option<TextureHandle>,
+    canvas_dims: (u32, u32),
+}
+
+impl FilterPreviewCache {
+    pub fn clear(&mut self) {
+        self.key = None;
+        self.texture = None;
+    }
+
+    pub fn texture(&self) -> Option<&TextureHandle> {
+        self.texture.as_ref()
+    }
+
+    /// Recomputes the preview texture only when `(doc_id, doc_rev, spec_hash)` changes.
+    pub fn ensure_preview(
+        &mut self,
+        ctx: &egui::Context,
+        doc_store: &SharedDocumentStore,
+        doc_id: DocumentId,
+        doc_rev: u64,
+        adj_modal: Option<&AdjustmentModalState>,
+        filter_modal: Option<&FilterModalState>,
+    ) {
+        enum ActivePreview<'a> {
+            Adj(&'a AdjustmentModalState),
+            Filter(&'a FilterModalState),
+        }
+        let active = if let Some(a) = adj_modal.filter(|m| m.live_preview) {
+            ActivePreview::Adj(a)
+        } else if let Some(f) = filter_modal.filter(|m| m.live_preview) {
+            ActivePreview::Filter(f)
+        } else {
+            self.clear();
+            return;
+        };
+
+        let mut hasher = DefaultHasher::new();
+        match active {
+            ActivePreview::Adj(a) => {
+                1u8.hash(&mut hasher);
+                a.as_adjustment_layer.hash(&mut hasher);
+                a.target_layer_id.map(|id| id.0).hash(&mut hasher);
+                if let Ok(b) = serde_json::to_vec(&a.spec) {
+                    b.hash(&mut hasher);
+                }
+            }
+            ActivePreview::Filter(f) => {
+                2u8.hash(&mut hasher);
+                if let Ok(b) = serde_json::to_vec(&f.spec) {
+                    b.hash(&mut hasher);
+                }
+            }
+        }
+        let spec_hash = hasher.finish();
+        let next_key = (doc_id, doc_rev, spec_hash);
+        if self.key == Some(next_key) && self.texture.is_some() {
+            return;
+        }
+
+        let rendered = {
+            let Ok(guard) = doc_store.read() else {
+                return;
+            };
+            let Some(doc) = guard.get(doc_id) else {
+                return;
+            };
+            let cw = doc.canvas_width;
+            let ch = doc.canvas_height;
+            if cw == 0 || ch == 0 {
+                return;
+            }
+            // Clone layer stack cheaply (CoW tiles share Arc buffers, 0 pixel copy for untouched tiles).
+            let mut layers = doc.layers.clone();
+            let active_id = doc.active_layer_id;
+            let edit_target = doc.active_edit_target;
+            let selection = doc.selection().cloned();
+
+            match active {
+                ActivePreview::Adj(a) => {
+                    if a.as_adjustment_layer {
+                        if let Some(tid) = a.target_layer_id {
+                            if let Some(layer) = layers.iter_mut().find(|l| l.meta.id == tid) {
+                                layer.content = LayerContent::Adjustment(a.spec.clone());
+                            }
+                        } else {
+                            let insert_idx = active_id
+                                .and_then(|aid| layers.iter().position(|l| l.meta.id == aid))
+                                .map(|p| p + 1)
+                                .unwrap_or(layers.len());
+                            let preview_layer = editor_core::Layer::new_adjustment(
+                                LayerId(u64::MAX),
+                                "Preview".to_owned(),
+                                a.spec.clone(),
+                            );
+                            layers.insert(insert_idx, preview_layer);
+                        }
+                    } else if let Some(aid) = active_id
+                        && let Some(layer) = layers.iter_mut().find(|l| l.meta.id == aid)
+                        && !layer.meta.locked
+                    {
+                        if edit_target == LayerEditTarget::Mask && a.spec.supports_mask_target() {
+                            if let Some(mask) = layer.mask.as_mut() {
+                                let modified = apply_adjustment_to_mask(
+                                    mask,
+                                    layer.meta.mask_offset_x,
+                                    layer.meta.mask_offset_y,
+                                    cw,
+                                    ch,
+                                    selection.as_ref(),
+                                    &a.spec,
+                                );
+                                for (coord, entry) in modified {
+                                    mask.set_tile(coord, Some(entry));
+                                }
+                            }
+                        } else {
+                            let ox = layer.meta.offset_x;
+                            let oy = layer.meta.offset_y;
+                            if let Some(surf) = layer.raster_surface_mut() {
+                                let modified = apply_adjustment_to_surface(
+                                    surf,
+                                    ox,
+                                    oy,
+                                    selection.as_ref(),
+                                    &a.spec,
+                                );
+                                for (coord, entry) in modified {
+                                    surf.set_tile(coord, Some(entry));
+                                }
+                            }
+                        }
+                    }
+                }
+                ActivePreview::Filter(f) => {
+                    if let Some(aid) = active_id
+                        && let Some(layer) = layers.iter_mut().find(|l| l.meta.id == aid)
+                        && !layer.meta.locked
+                    {
+                        if edit_target == LayerEditTarget::Mask && f.spec.supports_mask_target() {
+                            if let Some(mask) = layer.mask.as_mut() {
+                                let modified = apply_filter_to_mask(
+                                    mask,
+                                    layer.meta.mask_offset_x,
+                                    layer.meta.mask_offset_y,
+                                    cw,
+                                    ch,
+                                    selection.as_ref(),
+                                    &f.spec,
+                                );
+                                for (coord, entry) in modified {
+                                    mask.set_tile(coord, Some(entry));
+                                }
+                            }
+                        } else {
+                            let ox = layer.meta.offset_x;
+                            let oy = layer.meta.offset_y;
+                            let alpha_lock = layer.meta.alpha_lock;
+                            if let Some(surf) = layer.raster_surface_mut() {
+                                let modified = apply_filter_to_surface(
+                                    surf,
+                                    ox,
+                                    oy,
+                                    cw,
+                                    ch,
+                                    selection.as_ref(),
+                                    alpha_lock,
+                                    &f.spec,
+                                );
+                                for (coord, entry) in modified {
+                                    surf.set_tile(coord, Some(entry));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Composite preview image (cap max side to 1024px for responsive slider scrubbing).
+            let bg = doc.effective_background();
+            let max_side = cw.max(ch);
+            let (pw, ph, rgba) = if max_side <= 1024 {
+                let mut out = vec![0u8; (cw as usize) * (ch as usize) * 4];
+                composite_rect_layers(&layers, bg, 0, 0, cw, ch, &mut out);
+                (cw, ch, out)
+            } else {
+                let scale = 1024.0 / max_side as f32;
+                let pw = ((cw as f32 * scale).round() as u32).max(1);
+                let ph = ((ch as f32 * scale).round() as u32).max(1);
+                let mut full = vec![0u8; (cw as usize) * (ch as usize) * 4];
+                composite_rect_layers(&layers, bg, 0, 0, cw, ch, &mut full);
+                let mut small = vec![0u8; (pw as usize) * (ph as usize) * 4];
+                for y in 0..ph {
+                    let sy = ((y as u64 * ch as u64) / ph as u64).min(ch as u64 - 1) as usize;
+                    for x in 0..pw {
+                        let sx = ((x as u64 * cw as u64) / pw as u64).min(cw as u64 - 1) as usize;
+                        let sidx = (sy * cw as usize + sx) * 4;
+                        let didx = (y as usize * pw as usize + x as usize) * 4;
+                        small[didx..didx + 4].copy_from_slice(&full[sidx..sidx + 4]);
+                    }
+                }
+                (pw, ph, small)
+            };
+            (cw, ch, pw, ph, rgba)
+        };
+
+        let (cw, ch, pw, ph, rgba) = rendered;
+        let img = ColorImage::from_rgba_unmultiplied([pw as usize, ph as usize], &rgba);
+        let tex = ctx.load_texture("editor_filter_live_preview", img, TextureOptions::LINEAR);
+        self.key = Some(next_key);
+        self.texture = Some(tex);
+        self.canvas_dims = (cw, ch);
+    }
+}
+
+pub fn compute_active_layer_histogram(
+    doc_store: &SharedDocumentStore,
+    doc_id: DocumentId,
+) -> Option<ImageHistogram> {
+    let guard = doc_store.read().ok()?;
+    let doc = guard.get(doc_id)?;
+    let aid = doc.active_layer_id?;
+    let layer = doc.layers.iter().find(|l| l.meta.id == aid)?;
+    let surf = layer.render_surface()?;
+    Some(compute_surface_histogram(
+        surf,
+        layer.meta.offset_x,
+        layer.meta.offset_y,
+        doc.selection(),
+    ))
+}
+
+/// Renders the active Adjustment modal (Rules #15–#16). Returns `true` if modal should remain open.
+pub fn render_adjustment_modal(
+    ctx: &egui::Context,
+    doc: &DocumentSummary,
+    modal: &mut AdjustmentModalState,
+    intents: &mut Vec<EditorUiIntent>,
+) -> bool {
+    let active_layer = doc
+        .active_layer_id
+        .and_then(|aid| doc.layers.iter().find(|l| l.id == aid));
+    let can_confirm = if modal.as_adjustment_layer {
+        true
+    } else if let Some(layer) = active_layer {
+        if layer.locked {
+            false
+        } else if doc.active_edit_target == LayerEditTarget::Mask {
+            layer.has_mask && modal.spec.supports_mask_target()
+        } else {
+            layer.kind == LayerKind::Raster || layer.kind == LayerKind::Adjustment
+        }
+    } else {
+        false
+    };
+
+    let live_preview = modal.live_preview;
+    let live_preview_btn = DialogFooterButton::new(
+        DialogAction::Extra(1),
+        "Live Preview",
+        ButtonVariant::Secondary,
+    )
+    .with_icon(Some(if live_preview {
+        Icon::Eye
+    } else {
+        Icon::EyeOff
+    }))
+    .with_selected(live_preview);
+    let apply_btn = DialogFooterButton::new(DialogAction::Ok, "Apply", ButtonVariant::Primary)
+        .with_enabled(can_confirm);
+    let cancel_btn =
+        DialogFooterButton::new(DialogAction::Cancel, "Cancel", ButtonVariant::Secondary);
+    let footer = DialogFooterSpec::custom(vec![live_preview_btn], vec![apply_btn, cancel_btn]);
+
+    let title = if modal.as_adjustment_layer {
+        format!("Adjustment Layer — {}", modal.spec.label())
+    } else {
+        modal.spec.label().to_owned()
+    };
+    let width = match modal.spec {
+        AdjustmentSpec::Curves { .. } | AdjustmentSpec::Levels { .. } => 380.0,
+        _ => 360.0,
+    };
+
+    let mut open = true;
+    let out = modal_dialog_with_footer_opts(
+        ctx,
+        &title,
+        width,
+        &mut open,
+        &footer,
+        ModalDialogOptions {
+            id_salt: Some("editor_adjustment_modal"),
+            fixed_height: None,
+            auto_fit_height: true,
+            transparent_backdrop: true,
+        },
+        |ui| {
+            render_adjustment_body(ui, modal);
+        },
+    );
+
+    match out.and_then(|o| o.action) {
+        Some(DialogAction::Extra(1)) => {
+            modal.live_preview = !modal.live_preview;
+            true
+        }
+        Some(DialogAction::Ok) if can_confirm => {
+            if modal.as_adjustment_layer {
+                if let Some(tid) = modal.target_layer_id {
+                    intents.push(EditorUiIntent::UpdateAdjustmentLayer {
+                        layer_id: tid,
+                        spec: modal.spec.clone(),
+                        gesture_id: None,
+                    });
+                } else {
+                    intents.push(EditorUiIntent::AddAdjustmentLayer {
+                        name: None,
+                        spec: modal.spec.clone(),
+                    });
+                }
+            } else {
+                intents.push(EditorUiIntent::ApplyColorAdjustment(modal.spec.clone()));
+            }
+            false
+        }
+        Some(DialogAction::Cancel) => false,
+        _ => open,
+    }
+}
+
+fn render_adjustment_body(ui: &mut egui::Ui, modal: &mut AdjustmentModalState) {
+    let pal = active_palette(ui.ctx());
+    let channel_idx = &mut modal.channel_idx;
+    let balance_tone_idx = &mut modal.balance_tone_idx;
+    let hist = modal.histogram.as_ref();
+
+    match &mut modal.spec {
+        AdjustmentSpec::BrightnessContrast {
+            brightness,
+            contrast,
+            use_legacy,
+        } => {
+            setting_row(ui, "Brightness", |ui, w| {
+                ui.set_width(w);
+                labeled_scrubber(
+                    ui,
+                    brightness,
+                    &ScrubberSpec {
+                        id_salt: "adj_bc_brightness",
+                        label: "",
+                        min: -100.0,
+                        max: 100.0,
+                        default_value: 0.0,
+                        step: 1.0,
+                        decimals: 0,
+                        suffix: "",
+                    },
+                );
+            });
+            setting_row(ui, "Contrast", |ui, w| {
+                ui.set_width(w);
+                labeled_scrubber(
+                    ui,
+                    contrast,
+                    &ScrubberSpec {
+                        id_salt: "adj_bc_contrast",
+                        label: "",
+                        min: -100.0,
+                        max: 100.0,
+                        default_value: 0.0,
+                        step: 1.0,
+                        decimals: 0,
+                        suffix: "",
+                    },
+                );
+            });
+            setting_toggle_row(ui, "Use Legacy", use_legacy, "adj_bc_legacy");
+        }
+        AdjustmentSpec::Exposure {
+            exposure,
+            offset,
+            gamma,
+        } => {
+            setting_row(ui, "Exposure", |ui, w| {
+                ui.set_width(w);
+                labeled_scrubber(
+                    ui,
+                    exposure,
+                    &ScrubberSpec {
+                        id_salt: "adj_exp_ev",
+                        label: "",
+                        min: -5.0,
+                        max: 5.0,
+                        default_value: 0.0,
+                        step: 0.05,
+                        decimals: 2,
+                        suffix: " EV",
+                    },
+                );
+            });
+            setting_row(ui, "Offset", |ui, w| {
+                ui.set_width(w);
+                labeled_scrubber(
+                    ui,
+                    offset,
+                    &ScrubberSpec {
+                        id_salt: "adj_exp_off",
+                        label: "",
+                        min: -0.5,
+                        max: 0.5,
+                        default_value: 0.0,
+                        step: 0.01,
+                        decimals: 2,
+                        suffix: "",
+                    },
+                );
+            });
+            setting_row(ui, "Gamma", |ui, w| {
+                ui.set_width(w);
+                labeled_scrubber(
+                    ui,
+                    gamma,
+                    &ScrubberSpec {
+                        id_salt: "adj_exp_gamma",
+                        label: "",
+                        min: 0.1,
+                        max: 9.99,
+                        default_value: 1.0,
+                        step: 0.05,
+                        decimals: 2,
+                        suffix: "",
+                    },
+                );
+            });
+        }
+        AdjustmentSpec::HueSaturation {
+            hue,
+            saturation,
+            lightness,
+            colorize,
+        } => {
+            setting_row(ui, "Hue", |ui, w| {
+                ui.set_width(w);
+                labeled_scrubber(
+                    ui,
+                    hue,
+                    &ScrubberSpec {
+                        id_salt: "adj_hsl_hue",
+                        label: "",
+                        min: -180.0,
+                        max: 180.0,
+                        default_value: 0.0,
+                        step: 1.0,
+                        decimals: 0,
+                        suffix: "°",
+                    },
+                );
+            });
+            setting_row(ui, "Saturation", |ui, w| {
+                ui.set_width(w);
+                labeled_scrubber(
+                    ui,
+                    saturation,
+                    &ScrubberSpec {
+                        id_salt: "adj_hsl_sat",
+                        label: "",
+                        min: -100.0,
+                        max: 100.0,
+                        default_value: 0.0,
+                        step: 1.0,
+                        decimals: 0,
+                        suffix: "",
+                    },
+                );
+            });
+            setting_row(ui, "Lightness", |ui, w| {
+                ui.set_width(w);
+                labeled_scrubber(
+                    ui,
+                    lightness,
+                    &ScrubberSpec {
+                        id_salt: "adj_hsl_light",
+                        label: "",
+                        min: -100.0,
+                        max: 100.0,
+                        default_value: 0.0,
+                        step: 1.0,
+                        decimals: 0,
+                        suffix: "",
+                    },
+                );
+            });
+            setting_toggle_row(ui, "Colorize", colorize, "adj_hsl_colorize");
+        }
+        AdjustmentSpec::ColorBalance {
+            shadows,
+            midtones,
+            highlights,
+            preserve_luminosity,
+        } => {
+            setting_row(ui, "Tone", |ui, w| {
+                let seg = segmented_control_sized(
+                    ui,
+                    &[
+                        SegmentOption {
+                            id: "cb-shadows",
+                            label: "Shadows",
+                            icon: None,
+                            tooltip: "Shadows",
+                        },
+                        SegmentOption {
+                            id: "cb-midtones",
+                            label: "Midtones",
+                            icon: None,
+                            tooltip: "Midtones",
+                        },
+                        SegmentOption {
+                            id: "cb-highlights",
+                            label: "Highlights",
+                            icon: None,
+                            tooltip: "Highlights",
+                        },
+                    ],
+                    *balance_tone_idx,
+                    w,
+                    DesignTokens::CONTROL_HEIGHT,
+                );
+                if let Some(new_idx) = seg.clicked_index {
+                    *balance_tone_idx = new_idx;
+                }
+            });
+            let active_arr = match *balance_tone_idx {
+                0 => shadows,
+                2 => highlights,
+                _ => midtones,
+            };
+            setting_row(ui, "Cyan / Red", |ui, w| {
+                ui.set_width(w);
+                labeled_scrubber(
+                    ui,
+                    &mut active_arr[0],
+                    &ScrubberSpec {
+                        id_salt: "adj_cb_cr",
+                        label: "",
+                        min: -100.0,
+                        max: 100.0,
+                        default_value: 0.0,
+                        step: 1.0,
+                        decimals: 0,
+                        suffix: "",
+                    },
+                );
+            });
+            setting_row(ui, "Magenta / Green", |ui, w| {
+                ui.set_width(w);
+                labeled_scrubber(
+                    ui,
+                    &mut active_arr[1],
+                    &ScrubberSpec {
+                        id_salt: "adj_cb_mg",
+                        label: "",
+                        min: -100.0,
+                        max: 100.0,
+                        default_value: 0.0,
+                        step: 1.0,
+                        decimals: 0,
+                        suffix: "",
+                    },
+                );
+            });
+            setting_row(ui, "Yellow / Blue", |ui, w| {
+                ui.set_width(w);
+                labeled_scrubber(
+                    ui,
+                    &mut active_arr[2],
+                    &ScrubberSpec {
+                        id_salt: "adj_cb_yb",
+                        label: "",
+                        min: -100.0,
+                        max: 100.0,
+                        default_value: 0.0,
+                        step: 1.0,
+                        decimals: 0,
+                        suffix: "",
+                    },
+                );
+            });
+            setting_toggle_row(ui, "Preserve Luma", preserve_luminosity, "adj_cb_luma");
+        }
+        AdjustmentSpec::Vibrance {
+            vibrance,
+            saturation,
+        } => {
+            setting_row(ui, "Vibrance", |ui, w| {
+                ui.set_width(w);
+                labeled_scrubber(
+                    ui,
+                    vibrance,
+                    &ScrubberSpec {
+                        id_salt: "adj_vib_v",
+                        label: "",
+                        min: -100.0,
+                        max: 100.0,
+                        default_value: 0.0,
+                        step: 1.0,
+                        decimals: 0,
+                        suffix: "",
+                    },
+                );
+            });
+            setting_row(ui, "Saturation", |ui, w| {
+                ui.set_width(w);
+                labeled_scrubber(
+                    ui,
+                    saturation,
+                    &ScrubberSpec {
+                        id_salt: "adj_vib_s",
+                        label: "",
+                        min: -100.0,
+                        max: 100.0,
+                        default_value: 0.0,
+                        step: 1.0,
+                        decimals: 0,
+                        suffix: "",
+                    },
+                );
+            });
+        }
+        AdjustmentSpec::Levels {
+            rgb,
+            red,
+            green,
+            blue,
+        } => {
+            setting_row(ui, "Channel", |ui, w| {
+                egui::ComboBox::from_id_salt("adj_levels_channel")
+                    .width(w)
+                    .selected_text(channel_name(*channel_idx))
+                    .show_ui(ui, |ui| {
+                        for (idx, name) in ["RGB", "Red", "Green", "Blue"].iter().enumerate() {
+                            ui.selectable_value(channel_idx, idx, *name);
+                        }
+                    });
+            });
+            draw_histogram_box(ui, hist, *channel_idx, 88.0);
+            ui.add_space(6.0);
+            let ch: &mut LevelsChannelSpec = match *channel_idx {
+                1 => red,
+                2 => green,
+                3 => blue,
+                _ => rgb,
+            };
+            let mut in_black = ch.input_black as f32;
+            let mut in_white = ch.input_white as f32;
+            let mut out_black = ch.output_black as f32;
+            let mut out_white = ch.output_white as f32;
+            setting_row(ui, "Input Black", |ui, w| {
+                ui.set_width(w);
+                labeled_scrubber(
+                    ui,
+                    &mut in_black,
+                    &ScrubberSpec {
+                        id_salt: "adj_lvl_ib",
+                        label: "",
+                        min: 0.0,
+                        max: 253.0,
+                        default_value: 0.0,
+                        step: 1.0,
+                        decimals: 0,
+                        suffix: "",
+                    },
+                );
+            });
+            setting_row(ui, "Gamma", |ui, w| {
+                ui.set_width(w);
+                labeled_scrubber(
+                    ui,
+                    &mut ch.gamma,
+                    &ScrubberSpec {
+                        id_salt: "adj_lvl_gamma",
+                        label: "",
+                        min: 0.1,
+                        max: 9.99,
+                        default_value: 1.0,
+                        step: 0.05,
+                        decimals: 2,
+                        suffix: "",
+                    },
+                );
+            });
+            setting_row(ui, "Input White", |ui, w| {
+                ui.set_width(w);
+                labeled_scrubber(
+                    ui,
+                    &mut in_white,
+                    &ScrubberSpec {
+                        id_salt: "adj_lvl_iw",
+                        label: "",
+                        min: 2.0,
+                        max: 255.0,
+                        default_value: 255.0,
+                        step: 1.0,
+                        decimals: 0,
+                        suffix: "",
+                    },
+                );
+            });
+            setting_row(ui, "Output Black", |ui, w| {
+                ui.set_width(w);
+                labeled_scrubber(
+                    ui,
+                    &mut out_black,
+                    &ScrubberSpec {
+                        id_salt: "adj_lvl_ob",
+                        label: "",
+                        min: 0.0,
+                        max: 255.0,
+                        default_value: 0.0,
+                        step: 1.0,
+                        decimals: 0,
+                        suffix: "",
+                    },
+                );
+            });
+            setting_row(ui, "Output White", |ui, w| {
+                ui.set_width(w);
+                labeled_scrubber(
+                    ui,
+                    &mut out_white,
+                    &ScrubberSpec {
+                        id_salt: "adj_lvl_ow",
+                        label: "",
+                        min: 0.0,
+                        max: 255.0,
+                        default_value: 255.0,
+                        step: 1.0,
+                        decimals: 0,
+                        suffix: "",
+                    },
+                );
+            });
+            ch.input_black = in_black.round().clamp(0.0, 253.0) as u8;
+            ch.input_white = in_white
+                .round()
+                .clamp((ch.input_black as f32 + 2.0).min(255.0), 255.0)
+                as u8;
+            ch.output_black = out_black.round().clamp(0.0, 255.0) as u8;
+            ch.output_white = out_white.round().clamp(0.0, 255.0) as u8;
+        }
+        AdjustmentSpec::Curves {
+            rgb,
+            red,
+            green,
+            blue,
+        } => {
+            setting_row(ui, "Channel", |ui, w| {
+                egui::ComboBox::from_id_salt("adj_curves_channel")
+                    .width(w)
+                    .selected_text(channel_name(*channel_idx))
+                    .show_ui(ui, |ui| {
+                        for (idx, name) in ["RGB", "Red", "Green", "Blue"].iter().enumerate() {
+                            ui.selectable_value(channel_idx, idx, *name);
+                        }
+                    });
+            });
+            let active_pts = match *channel_idx {
+                1 => red,
+                2 => green,
+                3 => blue,
+                _ => rgb,
+            };
+            setting_row(ui, "Preset", |ui, w| {
+                egui::ComboBox::from_id_salt("adj_curves_preset")
+                    .width(w)
+                    .selected_text("Presets…")
+                    .show_ui(ui, |ui| {
+                        if ui.button("Default (Linear)").clicked() {
+                            *active_pts =
+                                vec![CurvePoint { x: 0.0, y: 0.0 }, CurvePoint { x: 1.0, y: 1.0 }];
+                        }
+                        if ui.button("Medium Contrast").clicked() {
+                            *active_pts = vec![
+                                CurvePoint { x: 0.0, y: 0.0 },
+                                CurvePoint { x: 0.25, y: 0.18 },
+                                CurvePoint { x: 0.75, y: 0.82 },
+                                CurvePoint { x: 1.0, y: 1.0 },
+                            ];
+                        }
+                        if ui.button("Strong Contrast").clicked() {
+                            *active_pts = vec![
+                                CurvePoint { x: 0.0, y: 0.0 },
+                                CurvePoint { x: 0.25, y: 0.12 },
+                                CurvePoint { x: 0.75, y: 0.88 },
+                                CurvePoint { x: 1.0, y: 1.0 },
+                            ];
+                        }
+                        if ui.button("Lighter").clicked() {
+                            *active_pts = vec![
+                                CurvePoint { x: 0.0, y: 0.0 },
+                                CurvePoint { x: 0.5, y: 0.65 },
+                                CurvePoint { x: 1.0, y: 1.0 },
+                            ];
+                        }
+                        if ui.button("Darker").clicked() {
+                            *active_pts = vec![
+                                CurvePoint { x: 0.0, y: 0.0 },
+                                CurvePoint { x: 0.5, y: 0.35 },
+                                CurvePoint { x: 1.0, y: 1.0 },
+                            ];
+                        }
+                        if ui.button("Negative").clicked() {
+                            *active_pts =
+                                vec![CurvePoint { x: 0.0, y: 1.0 }, CurvePoint { x: 1.0, y: 0.0 }];
+                        }
+                    });
+            });
+            ui.add_space(6.0);
+            draw_interactive_curve_graph(ui, hist, *channel_idx, active_pts);
+        }
+        AdjustmentSpec::BlackAndWhite {
+            reds,
+            yellows,
+            greens,
+            cyans,
+            blues,
+            magentas,
+            ..
+        } => {
+            for (label, id, val, def) in [
+                ("Reds", "adj_bw_r", reds, 40.0),
+                ("Yellows", "adj_bw_y", yellows, 60.0),
+                ("Greens", "adj_bw_g", greens, 40.0),
+                ("Cyans", "adj_bw_c", cyans, 60.0),
+                ("Blues", "adj_bw_b", blues, 20.0),
+                ("Magentas", "adj_bw_m", magentas, 80.0),
+            ] {
+                setting_row(ui, label, |ui, w| {
+                    ui.set_width(w);
+                    labeled_scrubber(
+                        ui,
+                        val,
+                        &ScrubberSpec {
+                            id_salt: id,
+                            label: "",
+                            min: -200.0,
+                            max: 300.0,
+                            default_value: def,
+                            step: 1.0,
+                            decimals: 0,
+                            suffix: "%",
+                        },
+                    );
+                });
+            }
+        }
+        AdjustmentSpec::Threshold { level } => {
+            let mut lv = *level as f32;
+            setting_row(ui, "Level", |ui, w| {
+                ui.set_width(w);
+                labeled_scrubber(
+                    ui,
+                    &mut lv,
+                    &ScrubberSpec {
+                        id_salt: "adj_thr_lv",
+                        label: "",
+                        min: 1.0,
+                        max: 255.0,
+                        default_value: 128.0,
+                        step: 1.0,
+                        decimals: 0,
+                        suffix: "",
+                    },
+                );
+            });
+            *level = lv.round().clamp(1.0, 255.0) as u8;
+        }
+        AdjustmentSpec::Posterize { levels } => {
+            let mut lv = *levels as f32;
+            setting_row(ui, "Levels", |ui, w| {
+                ui.set_width(w);
+                labeled_scrubber(
+                    ui,
+                    &mut lv,
+                    &ScrubberSpec {
+                        id_salt: "adj_post_lv",
+                        label: "",
+                        min: 2.0,
+                        max: 64.0,
+                        default_value: 4.0,
+                        step: 1.0,
+                        decimals: 0,
+                        suffix: "",
+                    },
+                );
+            });
+            *levels = lv.round().clamp(2.0, 64.0) as u8;
+        }
+        AdjustmentSpec::Invert | AdjustmentSpec::Desaturate => {
+            ui.label(
+                egui::RichText::new("Ready to apply to active layer.").color(pal.text_secondary),
+            );
+        }
+    }
+}
+
+/// Renders the active Filter modal (Rules #15–#16). Returns `true` if modal should remain open.
+pub fn render_filter_modal(
+    ctx: &egui::Context,
+    doc: &DocumentSummary,
+    modal: &mut FilterModalState,
+    intents: &mut Vec<EditorUiIntent>,
+) -> bool {
+    let active_layer = doc
+        .active_layer_id
+        .and_then(|aid| doc.layers.iter().find(|l| l.id == aid));
+    let can_confirm = if let Some(layer) = active_layer {
+        if layer.locked {
+            false
+        } else if doc.active_edit_target == LayerEditTarget::Mask {
+            layer.has_mask && modal.spec.supports_mask_target()
+        } else {
+            layer.kind == LayerKind::Raster
+        }
+    } else {
+        false
+    };
+
+    let live_preview = modal.live_preview;
+    let live_preview_btn = DialogFooterButton::new(
+        DialogAction::Extra(1),
+        "Live Preview",
+        ButtonVariant::Secondary,
+    )
+    .with_icon(Some(if live_preview {
+        Icon::Eye
+    } else {
+        Icon::EyeOff
+    }))
+    .with_selected(live_preview);
+    let apply_btn = DialogFooterButton::new(DialogAction::Ok, "Apply", ButtonVariant::Primary)
+        .with_enabled(can_confirm);
+    let cancel_btn =
+        DialogFooterButton::new(DialogAction::Cancel, "Cancel", ButtonVariant::Secondary);
+    let footer = DialogFooterSpec::custom(vec![live_preview_btn], vec![apply_btn, cancel_btn]);
+
+    let title = modal.spec.label().to_owned();
+    let mut open = true;
+    let out = modal_dialog_with_footer_opts(
+        ctx,
+        &title,
+        360.0,
+        &mut open,
+        &footer,
+        ModalDialogOptions {
+            id_salt: Some("editor_filter_modal"),
+            fixed_height: None,
+            auto_fit_height: true,
+            transparent_backdrop: true,
+        },
+        |ui| {
+            render_filter_body(ui, &mut modal.spec);
+        },
+    );
+
+    match out.and_then(|o| o.action) {
+        Some(DialogAction::Extra(1)) => {
+            modal.live_preview = !modal.live_preview;
+            true
+        }
+        Some(DialogAction::Ok) if can_confirm => {
+            intents.push(EditorUiIntent::ApplyFilter(modal.spec.clone()));
+            false
+        }
+        Some(DialogAction::Cancel) => false,
+        _ => open,
+    }
+}
+
+fn render_filter_body(ui: &mut egui::Ui, spec: &mut FilterSpec) {
+    match spec {
+        FilterSpec::GaussianBlur { radius } | FilterSpec::HighPass { radius } => {
+            setting_row(ui, "Radius", |ui, w| {
+                ui.set_width(w);
+                labeled_scrubber(
+                    ui,
+                    radius,
+                    &ScrubberSpec {
+                        id_salt: "flt_gauss_radius",
+                        label: "",
+                        min: 0.1,
+                        max: 100.0,
+                        default_value: 3.0,
+                        step: 0.2,
+                        decimals: 1,
+                        suffix: " px",
+                    },
+                );
+            });
+        }
+        FilterSpec::BoxBlur { radius } => {
+            let mut r = *radius as f32;
+            setting_row(ui, "Radius", |ui, w| {
+                ui.set_width(w);
+                labeled_scrubber(
+                    ui,
+                    &mut r,
+                    &ScrubberSpec {
+                        id_salt: "flt_box_radius",
+                        label: "",
+                        min: 1.0,
+                        max: 100.0,
+                        default_value: 3.0,
+                        step: 1.0,
+                        decimals: 0,
+                        suffix: " px",
+                    },
+                );
+            });
+            *radius = r.round().clamp(1.0, 100.0) as u32;
+        }
+        FilterSpec::MotionBlur {
+            angle_deg,
+            distance,
+        } => {
+            setting_row(ui, "Angle", |ui, w| {
+                ui.set_width(w);
+                labeled_scrubber(
+                    ui,
+                    angle_deg,
+                    &ScrubberSpec {
+                        id_salt: "flt_motion_angle",
+                        label: "",
+                        min: -180.0,
+                        max: 180.0,
+                        default_value: 0.0,
+                        step: 1.0,
+                        decimals: 0,
+                        suffix: "°",
+                    },
+                );
+            });
+            setting_row(ui, "Distance", |ui, w| {
+                ui.set_width(w);
+                labeled_scrubber(
+                    ui,
+                    distance,
+                    &ScrubberSpec {
+                        id_salt: "flt_motion_dist",
+                        label: "",
+                        min: 1.0,
+                        max: 200.0,
+                        default_value: 12.0,
+                        step: 1.0,
+                        decimals: 0,
+                        suffix: " px",
+                    },
+                );
+            });
+        }
+        FilterSpec::UnsharpMask {
+            amount,
+            radius,
+            threshold,
+        } => {
+            setting_row(ui, "Amount", |ui, w| {
+                ui.set_width(w);
+                labeled_scrubber(
+                    ui,
+                    amount,
+                    &ScrubberSpec {
+                        id_salt: "flt_usm_amt",
+                        label: "",
+                        min: 1.0,
+                        max: 500.0,
+                        default_value: 100.0,
+                        step: 5.0,
+                        decimals: 0,
+                        suffix: "%",
+                    },
+                );
+            });
+            setting_row(ui, "Radius", |ui, w| {
+                ui.set_width(w);
+                labeled_scrubber(
+                    ui,
+                    radius,
+                    &ScrubberSpec {
+                        id_salt: "flt_usm_rad",
+                        label: "",
+                        min: 0.1,
+                        max: 50.0,
+                        default_value: 2.0,
+                        step: 0.2,
+                        decimals: 1,
+                        suffix: " px",
+                    },
+                );
+            });
+            let mut thr = *threshold as f32;
+            setting_row(ui, "Threshold", |ui, w| {
+                ui.set_width(w);
+                labeled_scrubber(
+                    ui,
+                    &mut thr,
+                    &ScrubberSpec {
+                        id_salt: "flt_usm_thr",
+                        label: "",
+                        min: 0.0,
+                        max: 255.0,
+                        default_value: 0.0,
+                        step: 1.0,
+                        decimals: 0,
+                        suffix: "",
+                    },
+                );
+            });
+            *threshold = thr.round().clamp(0.0, 255.0) as u8;
+        }
+        FilterSpec::Sharpen { strength } => {
+            let mut pct = *strength * 100.0;
+            setting_row(ui, "Strength", |ui, w| {
+                ui.set_width(w);
+                labeled_scrubber(
+                    ui,
+                    &mut pct,
+                    &ScrubberSpec {
+                        id_salt: "flt_sharpen_str",
+                        label: "",
+                        min: 10.0,
+                        max: 300.0,
+                        default_value: 100.0,
+                        step: 5.0,
+                        decimals: 0,
+                        suffix: "%",
+                    },
+                );
+            });
+            *strength = (pct / 100.0).clamp(0.1, 3.0);
+        }
+        FilterSpec::AddNoise {
+            amount,
+            gaussian,
+            monochromatic,
+            seed,
+        } => {
+            setting_row(ui, "Amount", |ui, w| {
+                ui.set_width(w);
+                labeled_scrubber(
+                    ui,
+                    amount,
+                    &ScrubberSpec {
+                        id_salt: "flt_noise_amt",
+                        label: "",
+                        min: 0.5,
+                        max: 200.0,
+                        default_value: 15.0,
+                        step: 1.0,
+                        decimals: 1,
+                        suffix: "%",
+                    },
+                );
+            });
+            setting_row(ui, "Distribution", |ui, w| {
+                let idx = if *gaussian { 0 } else { 1 };
+                let seg = segmented_control_sized(
+                    ui,
+                    &[
+                        SegmentOption {
+                            id: "noise-gauss",
+                            label: "Gaussian",
+                            icon: None,
+                            tooltip: "Gaussian distribution",
+                        },
+                        SegmentOption {
+                            id: "noise-unif",
+                            label: "Uniform",
+                            icon: None,
+                            tooltip: "Uniform distribution",
+                        },
+                    ],
+                    idx,
+                    w,
+                    DesignTokens::CONTROL_HEIGHT,
+                );
+                if let Some(new_idx) = seg.clicked_index {
+                    *gaussian = new_idx == 0;
+                }
+            });
+            setting_toggle_row(ui, "Monochromatic", monochromatic, "flt_noise_mono");
+            setting_row(ui, "Seed", |ui, w| {
+                ui.horizontal(|ui| {
+                    ui.set_width(w);
+                    ui.label(format!("{seed}"));
+                    if ui.button("Randomize").clicked() {
+                        *seed = seed
+                            .wrapping_mul(6364136223846793005)
+                            .wrapping_add(1442695040888963407);
+                    }
+                });
+            });
+        }
+        FilterSpec::Median { radius } => {
+            let mut r = *radius as f32;
+            setting_row(ui, "Radius", |ui, w| {
+                ui.set_width(w);
+                labeled_scrubber(
+                    ui,
+                    &mut r,
+                    &ScrubberSpec {
+                        id_salt: "flt_median_rad",
+                        label: "",
+                        min: 1.0,
+                        max: 12.0,
+                        default_value: 2.0,
+                        step: 1.0,
+                        decimals: 0,
+                        suffix: " px",
+                    },
+                );
+            });
+            *radius = r.round().clamp(1.0, 12.0) as u32;
+        }
+        FilterSpec::Mosaic { cell_size } => {
+            let mut cs = *cell_size as f32;
+            setting_row(ui, "Cell Size", |ui, w| {
+                ui.set_width(w);
+                labeled_scrubber(
+                    ui,
+                    &mut cs,
+                    &ScrubberSpec {
+                        id_salt: "flt_mosaic_cs",
+                        label: "",
+                        min: 2.0,
+                        max: 128.0,
+                        default_value: 8.0,
+                        step: 1.0,
+                        decimals: 0,
+                        suffix: " px",
+                    },
+                );
+            });
+            *cell_size = cs.round().clamp(2.0, 128.0) as u32;
+        }
+        FilterSpec::Vignette {
+            amount,
+            midpoint,
+            feather,
+        } => {
+            setting_row(ui, "Amount", |ui, w| {
+                ui.set_width(w);
+                labeled_scrubber(
+                    ui,
+                    amount,
+                    &ScrubberSpec {
+                        id_salt: "flt_vig_amt",
+                        label: "",
+                        min: -100.0,
+                        max: 100.0,
+                        default_value: -35.0,
+                        step: 1.0,
+                        decimals: 0,
+                        suffix: "",
+                    },
+                );
+            });
+            setting_row(ui, "Midpoint", |ui, w| {
+                ui.set_width(w);
+                labeled_scrubber(
+                    ui,
+                    midpoint,
+                    &ScrubberSpec {
+                        id_salt: "flt_vig_mid",
+                        label: "",
+                        min: 0.0,
+                        max: 100.0,
+                        default_value: 50.0,
+                        step: 1.0,
+                        decimals: 0,
+                        suffix: "%",
+                    },
+                );
+            });
+            setting_row(ui, "Feather", |ui, w| {
+                ui.set_width(w);
+                labeled_scrubber(
+                    ui,
+                    feather,
+                    &ScrubberSpec {
+                        id_salt: "flt_vig_fth",
+                        label: "",
+                        min: 1.0,
+                        max: 100.0,
+                        default_value: 50.0,
+                        step: 1.0,
+                        decimals: 0,
+                        suffix: "%",
+                    },
+                );
+            });
+        }
+    }
+}
+
+fn channel_name(idx: usize) -> &'static str {
+    match idx {
+        1 => "Red",
+        2 => "Green",
+        3 => "Blue",
+        _ => "RGB",
+    }
+}
+
+fn channel_color(idx: usize, fallback: Color32) -> Color32 {
+    match idx {
+        1 => Color32::from_rgb(235, 85, 85),
+        2 => Color32::from_rgb(80, 210, 110),
+        3 => Color32::from_rgb(90, 155, 245),
+        _ => fallback,
+    }
+}
+
+fn draw_histogram_in_rect(
+    painter: &egui::Painter,
+    rect: Rect,
+    hist: Option<&ImageHistogram>,
+    channel_idx: usize,
+    fill_color: Color32,
+) {
+    let Some(h) = hist.filter(|h| h.total_pixels > 0) else {
+        return;
+    };
+    let bins = match channel_idx {
+        1 => &h.r,
+        2 => &h.g,
+        3 => &h.b,
+        _ => &h.luma,
+    };
+    let max_bin = bins.iter().copied().max().unwrap_or(1).max(1) as f32;
+    let w = rect.width();
+    let h_px = rect.height();
+    for (i, &cnt) in bins.iter().enumerate() {
+        if cnt == 0 {
+            continue;
+        }
+        let norm = (cnt as f32 / max_bin).sqrt().clamp(0.0, 1.0);
+        let x0 = rect.left() + (i as f32 / 256.0) * w;
+        let x1 = rect.left() + ((i + 1) as f32 / 256.0) * w;
+        let y0 = rect.bottom() - norm * h_px * 0.92;
+        painter.rect_filled(
+            Rect::from_min_max(
+                Pos2::new(x0, y0),
+                Pos2::new(x1.max(x0 + 1.0), rect.bottom()),
+            ),
+            0.0,
+            fill_color,
+        );
+    }
+}
+
+fn draw_histogram_box(
+    ui: &mut egui::Ui,
+    hist: Option<&ImageHistogram>,
+    channel_idx: usize,
+    height: f32,
+) {
+    let pal = active_palette(ui.ctx());
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 4.0, pal.bg_canvas);
+    let base_col = channel_color(channel_idx, pal.text_primary);
+    let fill_col = Color32::from_rgba_unmultiplied(base_col.r(), base_col.g(), base_col.b(), 110);
+    draw_histogram_in_rect(&painter, rect, hist, channel_idx, fill_col);
+    painter.rect_stroke(
+        rect,
+        4.0,
+        Stroke::new(1.0, pal.border),
+        egui::StrokeKind::Inside,
+    );
+}
+
+fn draw_interactive_curve_graph(
+    ui: &mut egui::Ui,
+    hist: Option<&ImageHistogram>,
+    channel_idx: usize,
+    points: &mut Vec<CurvePoint>,
+) {
+    let pal = active_palette(ui.ctx());
+    if points.len() < 2 {
+        *points = vec![CurvePoint { x: 0.0, y: 0.0 }, CurvePoint { x: 1.0, y: 1.0 }];
+    }
+    let side = ui.available_width().min(256.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(side, side), Sense::click_and_drag());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 4.0, pal.bg_canvas);
+
+    // Background histogram
+    let line_col = channel_color(channel_idx, pal.text_primary);
+    let hist_col = Color32::from_rgba_unmultiplied(line_col.r(), line_col.g(), line_col.b(), 60);
+    draw_histogram_in_rect(&painter, rect, hist, channel_idx, hist_col);
+
+    // 4x4 grid + identity diagonal
+    let grid_stroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(128, 128, 128, 45));
+    for step in 1..4 {
+        let t = step as f32 / 4.0;
+        let x = rect.left() + t * rect.width();
+        let y = rect.top() + t * rect.height();
+        painter.line_segment(
+            [Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())],
+            grid_stroke,
+        );
+        painter.line_segment(
+            [Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)],
+            grid_stroke,
+        );
+    }
+    painter.line_segment(
+        [
+            Pos2::new(rect.left(), rect.bottom()),
+            Pos2::new(rect.right(), rect.top()),
+        ],
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(160, 160, 160, 70)),
+    );
+
+    // Pointer interaction: drag existing point, click to add, secondary-click to remove interior point.
+    let drag_id = ui.scope_id().with("curve_drag_idx");
+    let mut active_drag: Option<usize> = ui.data_mut(|d| d.get_temp(drag_id));
+
+    let to_screen = |pt: CurvePoint| -> Pos2 {
+        Pos2::new(
+            rect.left() + pt.x.clamp(0.0, 1.0) * rect.width(),
+            rect.bottom() - pt.y.clamp(0.0, 1.0) * rect.height(),
+        )
+    };
+    let from_screen = |pos: Pos2| -> CurvePoint {
+        CurvePoint {
+            x: ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0),
+            y: ((rect.bottom() - pos.y) / rect.height()).clamp(0.0, 1.0),
+        }
+    };
+
+    if resp.secondary_clicked()
+        && let Some(pos) = resp.interact_pointer_pos()
+        && points.len() > 2
+        && let Some((idx, _)) = points
+            .iter()
+            .enumerate()
+            .skip(1)
+            .take(points.len().saturating_sub(2))
+            .min_by(|(_, a), (_, b)| {
+                to_screen(**a)
+                    .distance(pos)
+                    .total_cmp(&to_screen(**b).distance(pos))
+            })
+        && to_screen(points[idx]).distance(pos) <= 14.0
+    {
+        points.remove(idx);
+    }
+
+    if resp.drag_started()
+        && let Some(pos) = resp.interact_pointer_pos()
+    {
+        let nearest = points.iter().enumerate().min_by(|(_, a), (_, b)| {
+            to_screen(**a)
+                .distance(pos)
+                .total_cmp(&to_screen(**b).distance(pos))
+        });
+        if let Some((idx, pt)) = nearest
+            && to_screen(*pt).distance(pos) <= 14.0
+        {
+            active_drag = Some(idx);
+        } else if points.len() < 16 {
+            let new_pt = from_screen(pos);
+            points.push(new_pt);
+            points.sort_by(|a, b| a.x.total_cmp(&b.x));
+            active_drag = points
+                .iter()
+                .position(|p| (p.x - new_pt.x).abs() < 1e-4 && (p.y - new_pt.y).abs() < 1e-4);
+        }
+    }
+
+    if resp.dragged()
+        && let Some(idx) = active_drag
+        && let Some(pos) = resp.interact_pointer_pos()
+        && idx < points.len()
+    {
+        let mut np = from_screen(pos);
+        if idx == 0 {
+            np.x =
+                np.x.min(points.get(1).map(|p| p.x - 0.02).unwrap_or(0.0))
+                    .max(0.0);
+        } else if idx + 1 == points.len() {
+            np.x = np.x.max(points[idx - 1].x + 0.02).min(1.0);
+        } else {
+            let min_x = points[idx - 1].x + 0.02;
+            let max_x = points[idx + 1].x - 0.02;
+            np.x = np.x.clamp(min_x, max_x);
+        }
+        points[idx] = np;
+    }
+
+    if resp.drag_stopped() {
+        active_drag = None;
+    }
+    ui.data_mut(|d| {
+        if let Some(idx) = active_drag {
+            d.insert_temp(drag_id, idx);
+        } else {
+            d.remove::<usize>(drag_id);
+        }
+    });
+
+    // Draw Fritsch-Carlson spline curve
+    let lut = build_curve_lut(points);
+    let mut curve_pts = Vec::with_capacity(65);
+    for step in 0..=64 {
+        let i = (step * 255) / 64;
+        let x = i as f32 / 255.0;
+        let y = lut[i] as f32 / 255.0;
+        curve_pts.push(to_screen(CurvePoint { x, y }));
+    }
+    painter.add(egui::Shape::line(curve_pts, Stroke::new(2.0, line_col)));
+
+    // Draw control point handles
+    for (idx, pt) in points.iter().enumerate() {
+        let sp = to_screen(*pt);
+        let fill = if active_drag == Some(idx) {
+            pal.accent
+        } else {
+            pal.bg_elevated
+        };
+        painter.circle_filled(sp, 5.0, fill);
+        painter.circle_stroke(sp, 5.0, Stroke::new(1.5, line_col));
+    }
+
+    painter.rect_stroke(
+        rect,
+        4.0,
+        Stroke::new(1.0, pal.border_strong),
+        egui::StrokeKind::Inside,
+    );
+}

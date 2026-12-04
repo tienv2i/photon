@@ -49,9 +49,10 @@ use editor_host::{
     resolve_editor_identity, save_editor_config, try_forward_open_to_default_instance,
 };
 use editor_protocol::{
-    BlendMode, DocumentId, EditorCommand, EditorConfig, EditorDiagnostics, EditorResample,
-    EditorState, EditorTool, GridStyle, GuideOrientation, LayerEditTarget, LayerId, LayerKind,
-    LayerMaskMode, SelectionMode,
+    AdjustmentSpec, AutoAdjustmentKind, BlendMode, BrushKind, BrushStrokeParams, DocumentId,
+    EditorCommand, EditorConfig, EditorDiagnostics, EditorResample, EditorState, EditorTool,
+    FilterSpec, GridStyle, GuideOrientation, LayerEditTarget, LayerId, LayerKind, LayerMaskMode,
+    SelectionMode, TransformSpec, TransformTargetKind,
 };
 use eframe::egui;
 use egui::{Key, PointerButton, Pos2, Rect, TextEdit, Vec2};
@@ -73,6 +74,10 @@ use components::canvas_stage::{
     render_canvas_stage,
 };
 use components::doc_tabs::{DocTabsMenuState, render_doc_tabs};
+use components::filter_dialogs::{
+    AdjustmentModalState, FilterModalState, FilterPreviewCache, compute_active_layer_histogram,
+    render_adjustment_modal, render_filter_modal,
+};
 use components::right_panels::{
     LayerThumbTextureMap, LayersPanelUiState, anchor_3x3_grid, render_right_panels,
 };
@@ -83,10 +88,13 @@ use components::settings_dialog::{
 use components::status_bar::render_status_bar;
 use components::tool_rail::render_tool_rail;
 use components::top_bar::render_top_bar;
+use components::vector_transform_overlay::{VectorCanvasState, build_pen_vector_item};
 use components::{
-    CanvasResizePreview, CanvasSizeModalState, ColorPickerTarget, CropToolState, EditorMenuKind,
-    EditorUiIntent, ImageSizeModalState, LayerContextTarget, MaskViewMode, PaintToolOptions,
-    PasteOptionsState, ResizeBackgroundChoice, SelectionToolOptions,
+    AlignToolOptions, CanvasResizePreview, CanvasSizeModalState, ColorPickerTarget, CropToolState,
+    EditorMenuKind, EditorUiIntent, ImageSizeModalState, LayerContextTarget, MaskViewMode,
+    PaintToolOptions, PasteOptionsState, PenDraftState, ResizeBackgroundChoice,
+    SelectionToolOptions, ShapeOutputMode, ShapeToolOptions, TextToolOptions, TransformMode,
+    TransformSession,
 };
 use ui_prefs::{EditorUiPrefs, load_editor_ui_state, save_editor_ui_state};
 
@@ -272,6 +280,17 @@ struct EditorEguiApp {
     paint_opts: PaintToolOptions,
     brush_canvas: BrushCanvasState,
     crop_tool: CropToolState,
+    shape_opts: ShapeToolOptions,
+    pen_draft: PenDraftState,
+    text_opts: TextToolOptions,
+    align_opts: AlignToolOptions,
+    adjustment_modal: Option<AdjustmentModalState>,
+    filter_modal: Option<FilterModalState>,
+    last_filter_spec: Option<FilterSpec>,
+    filter_preview_cache: FilterPreviewCache,
+    transform_session: Option<TransformSession>,
+    last_transform: Option<(TransformSpec, EditorResample)>,
+    vector_canvas: VectorCanvasState,
     opacity_digit_buf: Option<(u8, f64)>,
     next_gesture_seq: u64,
     open_file_dialog: PendingDialog<Vec<PathBuf>>,
@@ -1306,6 +1325,252 @@ impl EditorEguiApp {
                         self.crop_tool.reset_to_init(doc.id, doc.width, doc.height);
                     }
                 }
+                EditorUiIntent::BeginFreeTransform { mode, target } => {
+                    if let Some(doc) = state.active_document() {
+                        let bounds_opt = if target == TransformTargetKind::SelectionOnly {
+                            doc.selection.map(|s| s.bounds_px)
+                        } else if let Some(sb) = doc.selection.map(|s| s.bounds_px) {
+                            Some(sb)
+                        } else {
+                            doc.active_layer_id
+                                .and_then(|aid| doc.layers.iter().find(|l| l.id == aid))
+                                .and_then(|l| l.bounds_px)
+                        };
+                        if let Some(bounds) = bounds_opt {
+                            self.transform_session =
+                                Some(TransformSession::new(doc.id, bounds, mode, target));
+                            self.prefs.active_utility_tab = 0;
+                        } else {
+                            self.status_is_error = true;
+                            self.status_notice =
+                                Some("Nothing to transform (layer/selection is empty)".to_owned());
+                        }
+                    }
+                }
+                EditorUiIntent::TransformAgainRequested => {
+                    if let Some((spec, resample)) = self.last_transform.clone() {
+                        self.dispatch_cmd(EditorCommand::CommitTransform {
+                            spec,
+                            resample,
+                            target: TransformTargetKind::ActiveLayerOrSelection,
+                        });
+                    } else {
+                        self.status_is_error = false;
+                        self.status_notice = Some("No previous transform to repeat".to_owned());
+                    }
+                }
+                EditorUiIntent::CommitTransformRequested => {
+                    if let Some(sess) = self.transform_session.take() {
+                        let spec = sess.to_transform_spec();
+                        let resample = sess.resample;
+                        self.last_transform = Some((spec.clone(), resample));
+                        self.dispatch_cmd(EditorCommand::CommitTransform {
+                            spec,
+                            resample,
+                            target: sess.target,
+                        });
+                    }
+                }
+                EditorUiIntent::CancelTransformRequested => {
+                    self.transform_session = None;
+                }
+                EditorUiIntent::PenCommitRequested => {
+                    if self.pen_draft.anchors.len() >= 2 {
+                        let item = build_pen_vector_item(
+                            &self.pen_draft,
+                            &self.shape_opts,
+                            state.fg_color,
+                            state.bg_color,
+                        );
+                        match self.shape_opts.output_mode {
+                            ShapeOutputMode::Shape => {
+                                self.dispatch_cmd(EditorCommand::AddVectorItem {
+                                    layer_id: None,
+                                    item,
+                                    force_new_layer: self.shape_opts.new_layer_per_shape,
+                                });
+                                self.pen_draft.clear();
+                            }
+                            ShapeOutputMode::Pixels => {
+                                self.dispatch_cmd(EditorCommand::RasterizeShapeToLayer { item });
+                                self.pen_draft.clear();
+                            }
+                            ShapeOutputMode::Path => {
+                                let cmds = self.pen_draft.to_path_commands();
+                                self.dispatch_cmd(EditorCommand::ConvertPathToSelection {
+                                    commands: cmds,
+                                    closed: self.pen_draft.closed,
+                                    mode: SelectionMode::Replace,
+                                    feather_px: 0.0,
+                                    anti_alias: true,
+                                });
+                            }
+                        }
+                    }
+                }
+                EditorUiIntent::PenMakeSelectionRequested => {
+                    if self.pen_draft.anchors.len() >= 3 {
+                        let cmds = self.pen_draft.to_path_commands();
+                        self.dispatch_cmd(EditorCommand::ConvertPathToSelection {
+                            commands: cmds,
+                            closed: true,
+                            mode: SelectionMode::Replace,
+                            feather_px: 0.0,
+                            anti_alias: true,
+                        });
+                    }
+                }
+                EditorUiIntent::PenStrokePathRequested => {
+                    if self.pen_draft.anchors.len() >= 2 {
+                        let cmds = self.pen_draft.to_path_commands();
+                        let b = &self.paint_opts.brush;
+                        self.dispatch_cmd(EditorCommand::StrokePathWithBrush {
+                            commands: cmds,
+                            closed: self.pen_draft.closed,
+                            params: BrushStrokeParams {
+                                kind: BrushKind::Brush,
+                                size_px: b.size_px,
+                                hardness: b.hardness,
+                                opacity: b.opacity,
+                                flow: b.flow,
+                                spacing: b.spacing,
+                                rgba: state.fg_color,
+                            },
+                        });
+                    }
+                }
+                EditorUiIntent::PenClearRequested => {
+                    self.pen_draft.clear();
+                }
+                EditorUiIntent::OpenAdjustmentDialog(spec) => {
+                    let hist = state
+                        .active_doc_id
+                        .and_then(|id| compute_active_layer_histogram(&self.doc_store, id));
+                    self.filter_modal = None;
+                    self.adjustment_modal = Some(AdjustmentModalState::new_destructive(spec, hist));
+                }
+                EditorUiIntent::OpenNewAdjustmentLayerDialog(spec) => {
+                    let hist = state
+                        .active_doc_id
+                        .and_then(|id| compute_active_layer_histogram(&self.doc_store, id));
+                    self.filter_modal = None;
+                    self.adjustment_modal = Some(AdjustmentModalState::new_layer(spec, None, hist));
+                }
+                EditorUiIntent::OpenEditAdjustmentLayerDialog(layer_id) => {
+                    if let Some(doc_id) = state.active_doc_id {
+                        let existing_spec = self.doc_store.read().ok().and_then(|guard| {
+                            guard
+                                .get(doc_id)
+                                .and_then(|d| d.layers.iter().find(|l| l.meta.id == layer_id))
+                                .and_then(|l| l.adjustment_spec().cloned())
+                        });
+                        if let Some(spec) = existing_spec {
+                            let hist = compute_active_layer_histogram(&self.doc_store, doc_id);
+                            self.filter_modal = None;
+                            self.adjustment_modal =
+                                Some(AdjustmentModalState::new_layer(spec, Some(layer_id), hist));
+                        }
+                    }
+                }
+                EditorUiIntent::OpenFilterDialog(spec) => {
+                    self.adjustment_modal = None;
+                    self.filter_modal = Some(FilterModalState::new(spec));
+                }
+                EditorUiIntent::RepeatLastFilter => {
+                    if let Some(spec) = self.last_filter_spec.clone() {
+                        self.dispatch_cmd(EditorCommand::ApplyFilter { spec });
+                    } else {
+                        self.status_is_error = false;
+                        self.status_notice = Some("No previous filter to repeat".to_owned());
+                    }
+                }
+                EditorUiIntent::ApplyAutoAdjustment(kind) => {
+                    self.dispatch_cmd(EditorCommand::ApplyAutoAdjustment { kind });
+                }
+                EditorUiIntent::ApplyColorAdjustment(spec) => {
+                    self.dispatch_cmd(EditorCommand::ApplyColorAdjustment { spec });
+                }
+                EditorUiIntent::ApplyFilter(spec) => {
+                    self.last_filter_spec = Some(spec.clone());
+                    self.dispatch_cmd(EditorCommand::ApplyFilter { spec });
+                }
+                EditorUiIntent::AddTextLayer { name, spec } => {
+                    self.dispatch_cmd(EditorCommand::AddTextLayer { name, spec });
+                }
+                EditorUiIntent::UpdateTextLayer {
+                    layer_id,
+                    spec,
+                    gesture_id,
+                } => {
+                    self.dispatch_cmd(EditorCommand::UpdateTextLayer {
+                        layer_id,
+                        spec,
+                        gesture_id,
+                    });
+                }
+                EditorUiIntent::AddAdjustmentLayer { name, spec } => {
+                    self.dispatch_cmd(EditorCommand::AddAdjustmentLayer { name, spec });
+                }
+                EditorUiIntent::UpdateAdjustmentLayer {
+                    layer_id,
+                    spec,
+                    gesture_id,
+                } => {
+                    self.dispatch_cmd(EditorCommand::UpdateAdjustmentLayer {
+                        layer_id,
+                        spec,
+                        gesture_id,
+                    });
+                }
+                EditorUiIntent::AlignLayers { kind, reference } => {
+                    let layer_ids = state
+                        .active_document()
+                        .map(|d| d.selected_layer_ids.clone())
+                        .unwrap_or_default();
+                    self.dispatch_cmd(EditorCommand::AlignLayers {
+                        layer_ids,
+                        kind,
+                        reference,
+                    });
+                }
+                EditorUiIntent::DistributeLayers { kind, reference } => {
+                    let layer_ids = state
+                        .active_document()
+                        .map(|d| d.selected_layer_ids.clone())
+                        .unwrap_or_default();
+                    self.dispatch_cmd(EditorCommand::DistributeLayers {
+                        layer_ids,
+                        kind,
+                        reference,
+                    });
+                }
+                EditorUiIntent::DistributeLayerSpacing { axis, gap_px } => {
+                    let layer_ids = state
+                        .active_document()
+                        .map(|d| d.selected_layer_ids.clone())
+                        .unwrap_or_default();
+                    self.dispatch_cmd(EditorCommand::DistributeLayerSpacing {
+                        layer_ids,
+                        axis,
+                        gap_px,
+                        key_layer_id: None,
+                    });
+                }
+                EditorUiIntent::SetLayerPosition {
+                    layer_id,
+                    anchor_x,
+                    anchor_y,
+                    x,
+                    y,
+                } => {
+                    self.dispatch_cmd(EditorCommand::SetLayerPosition {
+                        layer_id,
+                        anchor_x,
+                        anchor_y,
+                        x,
+                        y,
+                    });
+                }
                 EditorUiIntent::QuitApp => {
                     self.begin_close_action(ctx, state, PendingCloseAction::QuitApp);
                 }
@@ -1767,6 +2032,69 @@ impl EditorEguiApp {
                 intents.push(EditorUiIntent::Command(EditorCommand::SetActiveTool {
                     tool: EditorTool::Eyedropper,
                 }));
+            } else if ctrl && !shift && !alt && i.key_pressed(Key::T) {
+                intents.push(EditorUiIntent::BeginFreeTransform {
+                    mode: TransformMode::Free,
+                    target: TransformTargetKind::ActiveLayerOrSelection,
+                });
+            } else if ctrl && shift && !alt && i.key_pressed(Key::T) {
+                intents.push(EditorUiIntent::TransformAgainRequested);
+            } else if ctrl && !shift && !alt && i.key_pressed(Key::M) {
+                intents.push(EditorUiIntent::OpenAdjustmentDialog(
+                    AdjustmentSpec::default_curves(),
+                ));
+            } else if ctrl && !shift && !alt && i.key_pressed(Key::U) {
+                intents.push(EditorUiIntent::OpenAdjustmentDialog(
+                    AdjustmentSpec::HueSaturation {
+                        hue: 0.0,
+                        saturation: 0.0,
+                        lightness: 0.0,
+                        colorize: false,
+                    },
+                ));
+            } else if ctrl && shift && !alt && i.key_pressed(Key::U) {
+                intents.push(EditorUiIntent::ApplyColorAdjustment(
+                    AdjustmentSpec::Desaturate,
+                ));
+            } else if ctrl && !shift && !alt && i.key_pressed(Key::B) {
+                intents.push(EditorUiIntent::OpenAdjustmentDialog(
+                    AdjustmentSpec::ColorBalance {
+                        shadows: [0.0; 3],
+                        midtones: [0.0; 3],
+                        highlights: [0.0; 3],
+                        preserve_luminosity: true,
+                    },
+                ));
+            } else if ctrl && !shift && !alt && i.key_pressed(Key::F) {
+                intents.push(EditorUiIntent::RepeatLastFilter);
+            } else if ctrl && shift && !alt && i.key_pressed(Key::L) {
+                intents.push(EditorUiIntent::ApplyAutoAdjustment(
+                    AutoAdjustmentKind::AutoTone,
+                ));
+            } else if ctrl && shift && alt && i.key_pressed(Key::L) {
+                intents.push(EditorUiIntent::ApplyAutoAdjustment(
+                    AutoAdjustmentKind::AutoContrast,
+                ));
+            } else if ctrl && shift && !alt && i.key_pressed(Key::B) {
+                intents.push(EditorUiIntent::ApplyAutoAdjustment(
+                    AutoAdjustmentKind::AutoColor,
+                ));
+            } else if no_mods && i.key_pressed(Key::T) {
+                intents.push(EditorUiIntent::Command(EditorCommand::SetActiveTool {
+                    tool: EditorTool::Text,
+                }));
+            } else if no_mods && i.key_pressed(Key::U) {
+                intents.push(EditorUiIntent::Command(EditorCommand::SetActiveTool {
+                    tool: EditorTool::Shape,
+                }));
+            } else if no_mods && i.key_pressed(Key::P) {
+                intents.push(EditorUiIntent::Command(EditorCommand::SetActiveTool {
+                    tool: EditorTool::Pen,
+                }));
+            } else if no_mods && i.key_pressed(Key::A) {
+                intents.push(EditorUiIntent::Command(EditorCommand::SetActiveTool {
+                    tool: EditorTool::PathSelect,
+                }));
             } else if no_mods && i.key_pressed(Key::H) {
                 intents.push(EditorUiIntent::Command(EditorCommand::SetActiveTool {
                     tool: EditorTool::Hand,
@@ -1915,6 +2243,8 @@ impl EditorEguiApp {
             || self.contract_modal_open
             || self.save_sel_modal_open
             || self.load_sel_modal_open
+            || self.adjustment_modal.is_some()
+            || self.filter_modal.is_some()
             || self.canvas_size_modal.open
             || self.image_size_modal.open
             || self.unsaved_confirm_modal.is_some()
@@ -3655,6 +3985,11 @@ impl eframe::App for EditorEguiApp {
                 &mut self.selection_opts,
                 &mut self.paint_opts,
                 &mut self.crop_tool,
+                &mut self.shape_opts,
+                &self.pen_draft,
+                &mut self.text_opts,
+                &mut self.align_opts,
+                &mut self.transform_session,
                 f32::from(self.config.workspace.right_sidebar_width),
                 0.0,
                 0.0,
@@ -3676,12 +4011,17 @@ impl eframe::App for EditorEguiApp {
             }
         }
 
+        let new_layer_popover_open = ctx.data(|d| {
+            d.get_temp::<bool>(egui::Id::unique("editor_layers_new_layer_popover"))
+                .unwrap_or(false)
+        });
         let has_canvas_modal = self.has_modal_open()
             || self.quick_color.open
             || self.quick_color.picking_from_canvas
             || self.canvas_ctx_open
             || self.layer_ctx_open
-            || self.active_menu.is_some();
+            || self.active_menu.is_some()
+            || new_layer_popover_open;
 
         let active_resize_preview = if let Some(doc) = state.active_document() {
             if self.canvas_size_modal.open && self.canvas_size_modal.live_preview {
@@ -3722,6 +4062,20 @@ impl eframe::App for EditorEguiApp {
             None
         };
 
+        if let Some(doc) = state.active_document() {
+            self.filter_preview_cache.ensure_preview(
+                &ctx,
+                &self.doc_store,
+                doc.id,
+                doc.doc_revision,
+                self.adjustment_modal.as_ref(),
+                self.filter_modal.as_ref(),
+            );
+        } else {
+            self.filter_preview_cache.clear();
+        }
+        let active_filter_preview_tex = self.filter_preview_cache.texture();
+
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ui, |ui| {
@@ -3742,8 +4096,14 @@ impl eframe::App for EditorEguiApp {
                     &mut self.paint_opts,
                     &mut self.brush_canvas,
                     &mut self.crop_tool,
+                    &self.shape_opts,
+                    &mut self.pen_draft,
+                    &self.text_opts,
+                    &mut self.transform_session,
+                    &mut self.vector_canvas,
                     self.mask_view.map(|(_, lid, mode)| (lid, mode)),
                     active_resize_preview.as_ref(),
+                    active_filter_preview_tex,
                     has_canvas_modal,
                     &mut self.next_gesture_seq,
                     &mut semantics,
@@ -5134,6 +5494,22 @@ impl eframe::App for EditorEguiApp {
 
         if self.image_size_modal.open {
             self.render_image_size_modal(&ctx, &state, &mut semantics, &mut all_intents);
+        }
+
+        if let Some(doc) = state.active_document() {
+            if let Some(mut modal) = self.adjustment_modal.take()
+                && render_adjustment_modal(&ctx, doc, &mut modal, &mut all_intents)
+            {
+                self.adjustment_modal = Some(modal);
+            }
+            if let Some(mut modal) = self.filter_modal.take()
+                && render_filter_modal(&ctx, doc, &mut modal, &mut all_intents)
+            {
+                self.filter_modal = Some(modal);
+            }
+        } else {
+            self.adjustment_modal = None;
+            self.filter_modal = None;
         }
 
         if let Some(modal) = self.unsaved_confirm_modal.take() {
@@ -6599,6 +6975,17 @@ fn main() -> ExitCode {
                 paint_opts: PaintToolOptions::default(),
                 brush_canvas: BrushCanvasState::default(),
                 crop_tool: CropToolState::default(),
+                shape_opts: ShapeToolOptions::default(),
+                pen_draft: PenDraftState::default(),
+                text_opts: TextToolOptions::default(),
+                align_opts: AlignToolOptions::default(),
+                adjustment_modal: None,
+                filter_modal: None,
+                last_filter_spec: None,
+                filter_preview_cache: FilterPreviewCache::default(),
+                transform_session: None,
+                last_transform: None,
+                vector_canvas: VectorCanvasState::default(),
                 opacity_digit_buf: None,
                 next_gesture_seq: 0,
                 open_file_dialog: PendingDialog::new(),

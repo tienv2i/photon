@@ -11,20 +11,25 @@ use comp_egui_kit::{
 };
 use comp_egui_viewport::SemanticCollector;
 use editor_protocol::{
+    AdjustmentSpec, AlignAxis, AlignKind, AlignReference, AutoAdjustmentKind, DistributeKind,
     EditorCommand, EditorQuickActionConfig, EditorQuickActionId, EditorState, EditorTool,
-    LayerMaskMode,
+    FilterSpec, LayerKind, LayerMaskMode, QuickTransformKind, TextLayerSpec, TransformTargetKind,
 };
 use egui::{Align, Context, Frame, Layout, Margin, Pos2, Rect, Stroke, Ui, Vec2};
 
-use super::{ColorPickerTarget, EditorMenuKind, EditorUiIntent, TOOLBAR_BTN_SIZE, push_semantic};
+use super::{
+    ColorPickerTarget, EditorMenuKind, EditorUiIntent, TOOLBAR_BTN_SIZE, TransformMode,
+    push_semantic,
+};
 use crate::ui_prefs::EditorUiPrefs;
 
-const MENU_SPECS: [(EditorMenuKind, &str, &str); 8] = [
+const MENU_SPECS: [(EditorMenuKind, &str, &str); 9] = [
     (EditorMenuKind::File, "menu-file", "File"),
     (EditorMenuKind::Edit, "menu-edit", "Edit"),
     (EditorMenuKind::Image, "menu-image", "Image"),
     (EditorMenuKind::Layer, "menu-layer", "Layer"),
     (EditorMenuKind::Select, "menu-select", "Select"),
+    (EditorMenuKind::Filter, "menu-filter", "Filter"),
     (EditorMenuKind::View, "menu-view", "View"),
     (EditorMenuKind::Window, "menu-window", "Window"),
     (EditorMenuKind::Help, "menu-help", "Help"),
@@ -741,11 +746,29 @@ fn render_desktop_menu(
             danger: false,
         }),
         PopupMenuEntry::Item(PopupMenuItem {
+            id: "add-vector-layer",
+            label: "Vector Layer",
+            shortcut: "",
+            icon: Some(Icon::Shape),
+            enabled: has_doc,
+            active: false,
+            danger: false,
+        }),
+        PopupMenuEntry::Item(PopupMenuItem {
             id: "layer-via-copy",
             label: "Layer via Copy",
             shortcut: "Ctrl+J",
             icon: Some(Icon::Copy),
             enabled: has_selection && active_layer.is_some(),
+            active: false,
+            danger: false,
+        }),
+        PopupMenuEntry::Item(PopupMenuItem {
+            id: "add-text-layer",
+            label: "Text Layer",
+            shortcut: "T",
+            icon: Some(Icon::Text),
+            enabled: has_doc,
             active: false,
             danger: false,
         }),
@@ -759,6 +782,531 @@ fn render_desktop_menu(
             danger: false,
         }),
     ];
+    let can_rasterize_layer =
+        active_layer.is_some_and(|l| matches!(l.kind, LayerKind::Vector | LayerKind::Text));
+    let can_adjust_pixels = has_doc && can_write_layer;
+    let can_filter_pixels = has_doc
+        && can_write_layer
+        && (has_raster_layer
+            || (doc
+                .is_some_and(|d| d.active_edit_target == editor_protocol::LayerEditTarget::Mask)
+                && has_mask));
+    let image_adjustments_sub = [
+        PopupMenuEntry::Item(PopupMenuItem {
+            id: "adj-bc",
+            label: "Brightness / Contrast…",
+            shortcut: "",
+            icon: Some(Icon::SunContrast),
+            enabled: can_adjust_pixels,
+            active: false,
+            danger: false,
+        }),
+        PopupMenuEntry::Item(PopupMenuItem {
+            id: "adj-exposure",
+            label: "Exposure…",
+            shortcut: "",
+            icon: Some(Icon::Exposure),
+            enabled: can_adjust_pixels,
+            active: false,
+            danger: false,
+        }),
+        PopupMenuEntry::Item(PopupMenuItem {
+            id: "adj-levels",
+            label: "Levels…",
+            shortcut: "",
+            icon: Some(Icon::Histogram),
+            enabled: can_adjust_pixels,
+            active: false,
+            danger: false,
+        }),
+        PopupMenuEntry::Item(PopupMenuItem {
+            id: "adj-curves",
+            label: "Curves…",
+            shortcut: "Ctrl+M",
+            icon: Some(Icon::Curves),
+            enabled: can_adjust_pixels,
+            active: false,
+            danger: false,
+        }),
+        PopupMenuEntry::Separator,
+        PopupMenuEntry::Item(PopupMenuItem {
+            id: "adj-hsl",
+            label: "Hue / Saturation…",
+            shortcut: "Ctrl+U",
+            icon: Some(Icon::ColorTune),
+            enabled: can_adjust_pixels,
+            active: false,
+            danger: false,
+        }),
+        PopupMenuEntry::Item(PopupMenuItem {
+            id: "adj-color-balance",
+            label: "Color Balance…",
+            shortcut: "Ctrl+B",
+            icon: Some(Icon::Sliders),
+            enabled: can_adjust_pixels,
+            active: false,
+            danger: false,
+        }),
+        PopupMenuEntry::Item(PopupMenuItem {
+            id: "adj-vibrance",
+            label: "Vibrance…",
+            shortcut: "",
+            icon: Some(Icon::ColorTune),
+            enabled: can_adjust_pixels,
+            active: false,
+            danger: false,
+        }),
+        PopupMenuEntry::Item(PopupMenuItem {
+            id: "adj-bw",
+            label: "Black & White…",
+            shortcut: "",
+            icon: Some(Icon::SunContrast),
+            enabled: can_adjust_pixels,
+            active: false,
+            danger: false,
+        }),
+        PopupMenuEntry::Separator,
+        PopupMenuEntry::Item(PopupMenuItem {
+            id: "adj-invert",
+            label: "Invert",
+            shortcut: "",
+            icon: Some(Icon::SunContrast),
+            enabled: can_adjust_pixels,
+            active: false,
+            danger: false,
+        }),
+        PopupMenuEntry::Item(PopupMenuItem {
+            id: "adj-desaturate",
+            label: "Desaturate",
+            shortcut: "Ctrl+Shift+U",
+            icon: Some(Icon::SunContrast),
+            enabled: can_adjust_pixels,
+            active: false,
+            danger: false,
+        }),
+        PopupMenuEntry::Item(PopupMenuItem {
+            id: "adj-threshold",
+            label: "Threshold…",
+            shortcut: "",
+            icon: Some(Icon::Histogram),
+            enabled: can_adjust_pixels,
+            active: false,
+            danger: false,
+        }),
+        PopupMenuEntry::Item(PopupMenuItem {
+            id: "adj-posterize",
+            label: "Posterize…",
+            shortcut: "",
+            icon: Some(Icon::Mosaic),
+            enabled: can_adjust_pixels,
+            active: false,
+            danger: false,
+        }),
+    ];
+    let layer_new_adj_sub = [
+        PopupMenuEntry::Item(PopupMenuItem {
+            id: "new-adj-bc",
+            label: "Brightness / Contrast…",
+            shortcut: "",
+            icon: Some(Icon::SunContrast),
+            enabled: has_doc,
+            active: false,
+            danger: false,
+        }),
+        PopupMenuEntry::Item(PopupMenuItem {
+            id: "new-adj-curves",
+            label: "Curves…",
+            shortcut: "",
+            icon: Some(Icon::Curves),
+            enabled: has_doc,
+            active: false,
+            danger: false,
+        }),
+        PopupMenuEntry::Item(PopupMenuItem {
+            id: "new-adj-levels",
+            label: "Levels…",
+            shortcut: "",
+            icon: Some(Icon::Histogram),
+            enabled: has_doc,
+            active: false,
+            danger: false,
+        }),
+        PopupMenuEntry::Item(PopupMenuItem {
+            id: "new-adj-hsl",
+            label: "Hue / Saturation…",
+            shortcut: "",
+            icon: Some(Icon::ColorTune),
+            enabled: has_doc,
+            active: false,
+            danger: false,
+        }),
+        PopupMenuEntry::Item(PopupMenuItem {
+            id: "new-adj-cb",
+            label: "Color Balance…",
+            shortcut: "",
+            icon: Some(Icon::Sliders),
+            enabled: has_doc,
+            active: false,
+            danger: false,
+        }),
+        PopupMenuEntry::Item(PopupMenuItem {
+            id: "new-adj-bw",
+            label: "Black & White…",
+            shortcut: "",
+            icon: Some(Icon::SunContrast),
+            enabled: has_doc,
+            active: false,
+            danger: false,
+        }),
+        PopupMenuEntry::Item(PopupMenuItem {
+            id: "new-adj-invert",
+            label: "Invert",
+            shortcut: "",
+            icon: Some(Icon::SunContrast),
+            enabled: has_doc,
+            active: false,
+            danger: false,
+        }),
+    ];
+    let layer_align_sub = [
+        PopupMenuEntry::Item(PopupMenuItem {
+            id: "align-left",
+            label: "Left Edges",
+            shortcut: "",
+            icon: Some(Icon::AlignLeft),
+            enabled: can_write_layer,
+            active: false,
+            danger: false,
+        }),
+        PopupMenuEntry::Item(PopupMenuItem {
+            id: "align-center-x",
+            label: "Horizontal Centers",
+            shortcut: "",
+            icon: Some(Icon::AlignCenterH),
+            enabled: can_write_layer,
+            active: false,
+            danger: false,
+        }),
+        PopupMenuEntry::Item(PopupMenuItem {
+            id: "align-right",
+            label: "Right Edges",
+            shortcut: "",
+            icon: Some(Icon::AlignRight),
+            enabled: can_write_layer,
+            active: false,
+            danger: false,
+        }),
+        PopupMenuEntry::Separator,
+        PopupMenuEntry::Item(PopupMenuItem {
+            id: "align-top",
+            label: "Top Edges",
+            shortcut: "",
+            icon: Some(Icon::AlignTop),
+            enabled: can_write_layer,
+            active: false,
+            danger: false,
+        }),
+        PopupMenuEntry::Item(PopupMenuItem {
+            id: "align-center-y",
+            label: "Vertical Centers",
+            shortcut: "",
+            icon: Some(Icon::AlignCenterV),
+            enabled: can_write_layer,
+            active: false,
+            danger: false,
+        }),
+        PopupMenuEntry::Item(PopupMenuItem {
+            id: "align-bottom",
+            label: "Bottom Edges",
+            shortcut: "",
+            icon: Some(Icon::AlignBottom),
+            enabled: can_write_layer,
+            active: false,
+            danger: false,
+        }),
+    ];
+    let can_distribute = doc.is_some_and(|d| d.selected_layer_ids.len() >= 3);
+    let layer_distribute_sub = [
+        PopupMenuEntry::Item(PopupMenuItem {
+            id: "dist-spacing-h",
+            label: "Horizontal Spacing",
+            shortcut: "",
+            icon: Some(Icon::DistributeH),
+            enabled: can_distribute,
+            active: false,
+            danger: false,
+        }),
+        PopupMenuEntry::Item(PopupMenuItem {
+            id: "dist-spacing-v",
+            label: "Vertical Spacing",
+            shortcut: "",
+            icon: Some(Icon::DistributeV),
+            enabled: can_distribute,
+            active: false,
+            danger: false,
+        }),
+        PopupMenuEntry::Separator,
+        PopupMenuEntry::Item(PopupMenuItem {
+            id: "dist-center-x",
+            label: "Horizontal Centers",
+            shortcut: "",
+            icon: Some(Icon::AlignCenterH),
+            enabled: can_distribute,
+            active: false,
+            danger: false,
+        }),
+        PopupMenuEntry::Item(PopupMenuItem {
+            id: "dist-center-y",
+            label: "Vertical Centers",
+            shortcut: "",
+            icon: Some(Icon::AlignCenterV),
+            enabled: can_distribute,
+            active: false,
+            danger: false,
+        }),
+    ];
+    let filter_blur_sub = [
+        PopupMenuEntry::Item(PopupMenuItem {
+            id: "flt-gaussian-blur",
+            label: "Gaussian Blur…",
+            shortcut: "",
+            icon: None,
+            enabled: can_filter_pixels,
+            active: false,
+            danger: false,
+        }),
+        PopupMenuEntry::Item(PopupMenuItem {
+            id: "flt-box-blur",
+            label: "Box Blur…",
+            shortcut: "",
+            icon: None,
+            enabled: can_filter_pixels,
+            active: false,
+            danger: false,
+        }),
+        PopupMenuEntry::Item(PopupMenuItem {
+            id: "flt-motion-blur",
+            label: "Motion Blur…",
+            shortcut: "",
+            icon: None,
+            enabled: can_filter_pixels,
+            active: false,
+            danger: false,
+        }),
+    ];
+    let filter_sharpen_sub = [
+        PopupMenuEntry::Item(PopupMenuItem {
+            id: "flt-unsharp-mask",
+            label: "Unsharp Mask…",
+            shortcut: "",
+            icon: None,
+            enabled: can_filter_pixels,
+            active: false,
+            danger: false,
+        }),
+        PopupMenuEntry::Item(PopupMenuItem {
+            id: "flt-sharpen",
+            label: "Sharpen…",
+            shortcut: "",
+            icon: None,
+            enabled: can_filter_pixels,
+            active: false,
+            danger: false,
+        }),
+        PopupMenuEntry::Item(PopupMenuItem {
+            id: "flt-high-pass",
+            label: "High Pass…",
+            shortcut: "",
+            icon: None,
+            enabled: can_filter_pixels,
+            active: false,
+            danger: false,
+        }),
+    ];
+    let filter_noise_sub = [
+        PopupMenuEntry::Item(PopupMenuItem {
+            id: "flt-add-noise",
+            label: "Add Noise…",
+            shortcut: "",
+            icon: None,
+            enabled: can_filter_pixels,
+            active: false,
+            danger: false,
+        }),
+        PopupMenuEntry::Item(PopupMenuItem {
+            id: "flt-median",
+            label: "Median…",
+            shortcut: "",
+            icon: None,
+            enabled: can_filter_pixels,
+            active: false,
+            danger: false,
+        }),
+    ];
+    let filter_stylize_sub = [
+        PopupMenuEntry::Item(PopupMenuItem {
+            id: "flt-mosaic",
+            label: "Mosaic / Pixelate…",
+            shortcut: "",
+            icon: None,
+            enabled: can_filter_pixels,
+            active: false,
+            danger: false,
+        }),
+        PopupMenuEntry::Item(PopupMenuItem {
+            id: "flt-vignette",
+            label: "Vignette…",
+            shortcut: "",
+            icon: None,
+            enabled: has_raster_layer && can_write_layer,
+            active: false,
+            danger: false,
+        }),
+    ];
+    let can_transform_layer = has_doc && active_layer.is_some_and(|l| !l.locked);
+    let edit_transform_sub = [
+        PopupMenuEntry::Item(PopupMenuItem {
+            id: "xform-scale",
+            label: "Scale",
+            shortcut: "",
+            icon: Some(Icon::ActualSize),
+            enabled: can_transform_layer,
+            active: false,
+            danger: false,
+        }),
+        PopupMenuEntry::Item(PopupMenuItem {
+            id: "xform-rotate",
+            label: "Rotate",
+            shortcut: "",
+            icon: Some(Icon::Refresh),
+            enabled: can_transform_layer,
+            active: false,
+            danger: false,
+        }),
+        PopupMenuEntry::Item(PopupMenuItem {
+            id: "xform-skew",
+            label: "Skew",
+            shortcut: "",
+            icon: Some(Icon::Sliders),
+            enabled: can_transform_layer,
+            active: false,
+            danger: false,
+        }),
+        PopupMenuEntry::Item(PopupMenuItem {
+            id: "xform-distort",
+            label: "Distort",
+            shortcut: "",
+            icon: Some(Icon::Shape),
+            enabled: can_transform_layer,
+            active: false,
+            danger: false,
+        }),
+        PopupMenuEntry::Item(PopupMenuItem {
+            id: "xform-perspective",
+            label: "Perspective",
+            shortcut: "",
+            icon: Some(Icon::Shape),
+            enabled: can_transform_layer,
+            active: false,
+            danger: false,
+        }),
+        PopupMenuEntry::Separator,
+        PopupMenuEntry::Item(PopupMenuItem {
+            id: "xform-rot-180",
+            label: "Rotate 180°",
+            shortcut: "",
+            icon: Some(Icon::Refresh),
+            enabled: can_transform_layer,
+            active: false,
+            danger: false,
+        }),
+        PopupMenuEntry::Item(PopupMenuItem {
+            id: "xform-rot-90cw",
+            label: "Rotate 90° Clockwise",
+            shortcut: "",
+            icon: Some(Icon::RotateRight),
+            enabled: can_transform_layer,
+            active: false,
+            danger: false,
+        }),
+        PopupMenuEntry::Item(PopupMenuItem {
+            id: "xform-rot-90ccw",
+            label: "Rotate 90° Counter Clockwise",
+            shortcut: "",
+            icon: Some(Icon::RotateLeft),
+            enabled: can_transform_layer,
+            active: false,
+            danger: false,
+        }),
+        PopupMenuEntry::Separator,
+        PopupMenuEntry::Item(PopupMenuItem {
+            id: "xform-flip-h",
+            label: "Flip Horizontal",
+            shortcut: "",
+            icon: Some(Icon::FlipHorizontal),
+            enabled: can_transform_layer,
+            active: false,
+            danger: false,
+        }),
+        PopupMenuEntry::Item(PopupMenuItem {
+            id: "xform-flip-v",
+            label: "Flip Vertical",
+            shortcut: "",
+            icon: Some(Icon::FlipVertical),
+            enabled: can_transform_layer,
+            active: false,
+            danger: false,
+        }),
+    ];
+    let img_rotation_sub = [
+        PopupMenuEntry::Item(PopupMenuItem {
+            id: "img-rot-180",
+            label: "180°",
+            shortcut: "",
+            icon: Some(Icon::Refresh),
+            enabled: has_doc,
+            active: false,
+            danger: false,
+        }),
+        PopupMenuEntry::Item(PopupMenuItem {
+            id: "img-rot-90cw",
+            label: "90° Clockwise",
+            shortcut: "",
+            icon: Some(Icon::RotateRight),
+            enabled: has_doc,
+            active: false,
+            danger: false,
+        }),
+        PopupMenuEntry::Item(PopupMenuItem {
+            id: "img-rot-90ccw",
+            label: "90° Counter Clockwise",
+            shortcut: "",
+            icon: Some(Icon::RotateLeft),
+            enabled: has_doc,
+            active: false,
+            danger: false,
+        }),
+        PopupMenuEntry::Separator,
+        PopupMenuEntry::Item(PopupMenuItem {
+            id: "img-flip-h",
+            label: "Flip Canvas Horizontal",
+            shortcut: "",
+            icon: Some(Icon::FlipHorizontal),
+            enabled: has_doc,
+            active: false,
+            danger: false,
+        }),
+        PopupMenuEntry::Item(PopupMenuItem {
+            id: "img-flip-v",
+            label: "Flip Canvas Vertical",
+            shortcut: "",
+            icon: Some(Icon::FlipVertical),
+            enabled: has_doc,
+            active: false,
+            danger: false,
+        }),
+    ];
+
     let layer_mask_sub = [
         PopupMenuEntry::Item(PopupMenuItem {
             id: "mask-reveal-all",
@@ -1120,6 +1668,32 @@ fn render_desktop_menu(
             }),
             PopupMenuEntry::Separator,
             PopupMenuEntry::Item(PopupMenuItem {
+                id: "edit-free-transform",
+                label: "Free Transform",
+                shortcut: "Ctrl+T",
+                icon: Some(Icon::FreeTransform),
+                enabled: can_transform_layer,
+                active: false,
+                danger: false,
+            }),
+            PopupMenuEntry::Item(PopupMenuItem {
+                id: "edit-transform-again",
+                label: "Transform Again",
+                shortcut: "Ctrl+Shift+T",
+                icon: Some(Icon::Refresh),
+                enabled: can_transform_layer,
+                active: false,
+                danger: false,
+            }),
+            PopupMenuEntry::Submenu {
+                id: "edit-transform-sub",
+                label: "Transform",
+                icon: Some(Icon::Shape),
+                enabled: can_transform_layer,
+                items: &edit_transform_sub,
+            },
+            PopupMenuEntry::Separator,
+            PopupMenuEntry::Item(PopupMenuItem {
                 id: "settings",
                 label: "Preferences…",
                 shortcut: "Ctrl+K",
@@ -1160,6 +1734,13 @@ fn render_desktop_menu(
                     active: false,
                     danger: false,
                 }),
+                PopupMenuEntry::Submenu {
+                    id: "img-rotation-sub",
+                    label: "Image Rotation",
+                    icon: Some(Icon::Refresh),
+                    enabled: has_doc,
+                    items: &img_rotation_sub,
+                },
                 PopupMenuEntry::Item(PopupMenuItem {
                     id: "img-duplicate",
                     label: "Duplicate…",
@@ -1225,6 +1806,13 @@ fn render_desktop_menu(
                 icon: Some(Icon::Plus),
                 enabled: has_doc,
                 items: &layer_new_sub,
+            },
+            PopupMenuEntry::Submenu {
+                id: "layer-new-adj-sub",
+                label: "New Adjustment Layer",
+                icon: Some(Icon::SunContrast),
+                enabled: has_doc,
+                items: &layer_new_adj_sub,
             },
             PopupMenuEntry::Item(PopupMenuItem {
                 id: "dup-layer",
@@ -1311,6 +1899,30 @@ fn render_desktop_menu(
                 active: false,
                 danger: false,
             }),
+            PopupMenuEntry::Item(PopupMenuItem {
+                id: "rasterize-vector-layer",
+                label: "Rasterize Layer",
+                shortcut: "",
+                icon: Some(Icon::Layers),
+                enabled: can_rasterize_layer && active_layer.is_some_and(|l| !l.locked),
+                active: false,
+                danger: false,
+            }),
+            PopupMenuEntry::Separator,
+            PopupMenuEntry::Submenu {
+                id: "layer-align-sub",
+                label: "Align",
+                icon: Some(Icon::AlignLeft),
+                enabled: can_write_layer,
+                items: &layer_align_sub,
+            },
+            PopupMenuEntry::Submenu {
+                id: "layer-distribute-sub",
+                label: "Distribute",
+                icon: Some(Icon::DistributeH),
+                enabled: can_distribute,
+                items: &layer_distribute_sub,
+            },
             PopupMenuEntry::Separator,
             PopupMenuEntry::Submenu {
                 id: "layer-arrange-sub",
@@ -1318,6 +1930,81 @@ fn render_desktop_menu(
                 icon: Some(Icon::Layers),
                 enabled: can_up || can_down,
                 items: &layer_arrange_sub,
+            },
+        ],
+        EditorMenuKind::Filter => vec![
+            PopupMenuEntry::Item(PopupMenuItem {
+                id: "flt-last",
+                label: "Last Filter",
+                shortcut: "Ctrl+F",
+                icon: Some(Icon::Redo),
+                enabled: can_filter_pixels,
+                active: false,
+                danger: false,
+            }),
+            PopupMenuEntry::Separator,
+            PopupMenuEntry::Submenu {
+                id: "img-adjustments-sub",
+                label: "Adjustments",
+                icon: Some(Icon::SunContrast),
+                enabled: can_adjust_pixels,
+                items: &image_adjustments_sub,
+            },
+            PopupMenuEntry::Item(PopupMenuItem {
+                id: "auto-tone",
+                label: "Auto Tone",
+                shortcut: "Ctrl+Shift+L",
+                icon: Some(Icon::Sparkles),
+                enabled: has_raster_layer && can_write_layer,
+                active: false,
+                danger: false,
+            }),
+            PopupMenuEntry::Item(PopupMenuItem {
+                id: "auto-contrast",
+                label: "Auto Contrast",
+                shortcut: "Ctrl+Alt+Shift+L",
+                icon: Some(Icon::Sparkles),
+                enabled: has_raster_layer && can_write_layer,
+                active: false,
+                danger: false,
+            }),
+            PopupMenuEntry::Item(PopupMenuItem {
+                id: "auto-color",
+                label: "Auto Color",
+                shortcut: "Ctrl+Shift+B",
+                icon: Some(Icon::Sparkles),
+                enabled: has_raster_layer && can_write_layer,
+                active: false,
+                danger: false,
+            }),
+            PopupMenuEntry::Separator,
+            PopupMenuEntry::Submenu {
+                id: "flt-blur-sub",
+                label: "Blur",
+                icon: Some(Icon::Blur),
+                enabled: can_filter_pixels,
+                items: &filter_blur_sub,
+            },
+            PopupMenuEntry::Submenu {
+                id: "flt-sharpen-sub",
+                label: "Sharpen",
+                icon: Some(Icon::Sharpen),
+                enabled: can_filter_pixels,
+                items: &filter_sharpen_sub,
+            },
+            PopupMenuEntry::Submenu {
+                id: "flt-noise-sub",
+                label: "Noise",
+                icon: Some(Icon::Noise),
+                enabled: can_filter_pixels,
+                items: &filter_noise_sub,
+            },
+            PopupMenuEntry::Submenu {
+                id: "flt-stylize-sub",
+                label: "Stylize / Other",
+                icon: Some(Icon::Mosaic),
+                enabled: can_filter_pixels,
+                items: &filter_stylize_sub,
             },
         ],
         EditorMenuKind::Select => vec![
@@ -1381,6 +2068,15 @@ fn render_desktop_menu(
                 label: "Modify: Contract…",
                 shortcut: "",
                 icon: Some(Icon::Sliders),
+                enabled: has_selection,
+                active: false,
+                danger: false,
+            }),
+            PopupMenuEntry::Item(PopupMenuItem {
+                id: "sel-transform",
+                label: "Transform Selection",
+                shortcut: "",
+                icon: Some(Icon::FreeTransform),
                 enabled: has_selection,
                 active: false,
                 danger: false,
@@ -1770,6 +2466,102 @@ fn render_desktop_menu(
             "add-layer" => intents.push(EditorUiIntent::Command(EditorCommand::AddEmptyLayer {
                 name: None,
             })),
+            "add-vector-layer" => {
+                intents.push(EditorUiIntent::Command(EditorCommand::AddVectorLayer {
+                    name: None,
+                }))
+            }
+            "rasterize-vector-layer" => {
+                if let Some(l) = active_layer {
+                    intents.push(EditorUiIntent::Command(EditorCommand::RasterizeLayer {
+                        layer_id: l.id,
+                    }));
+                }
+            }
+            "edit-free-transform" => intents.push(EditorUiIntent::BeginFreeTransform {
+                mode: TransformMode::Free,
+                target: TransformTargetKind::ActiveLayerOrSelection,
+            }),
+            "edit-transform-again" => intents.push(EditorUiIntent::TransformAgainRequested),
+            "xform-scale" => intents.push(EditorUiIntent::BeginFreeTransform {
+                mode: TransformMode::Scale,
+                target: TransformTargetKind::ActiveLayerOrSelection,
+            }),
+            "xform-rotate" => intents.push(EditorUiIntent::BeginFreeTransform {
+                mode: TransformMode::Rotate,
+                target: TransformTargetKind::ActiveLayerOrSelection,
+            }),
+            "xform-skew" => intents.push(EditorUiIntent::BeginFreeTransform {
+                mode: TransformMode::Skew,
+                target: TransformTargetKind::ActiveLayerOrSelection,
+            }),
+            "xform-distort" => intents.push(EditorUiIntent::BeginFreeTransform {
+                mode: TransformMode::Distort,
+                target: TransformTargetKind::ActiveLayerOrSelection,
+            }),
+            "xform-perspective" => intents.push(EditorUiIntent::BeginFreeTransform {
+                mode: TransformMode::Perspective,
+                target: TransformTargetKind::ActiveLayerOrSelection,
+            }),
+            "xform-rot-180" => intents.push(EditorUiIntent::Command(
+                EditorCommand::QuickTransformLayer {
+                    kind: QuickTransformKind::Rotate180,
+                    target: TransformTargetKind::ActiveLayerOrSelection,
+                },
+            )),
+            "xform-rot-90cw" => intents.push(EditorUiIntent::Command(
+                EditorCommand::QuickTransformLayer {
+                    kind: QuickTransformKind::Rotate90Cw,
+                    target: TransformTargetKind::ActiveLayerOrSelection,
+                },
+            )),
+            "xform-rot-90ccw" => intents.push(EditorUiIntent::Command(
+                EditorCommand::QuickTransformLayer {
+                    kind: QuickTransformKind::Rotate90Ccw,
+                    target: TransformTargetKind::ActiveLayerOrSelection,
+                },
+            )),
+            "xform-flip-h" => intents.push(EditorUiIntent::Command(
+                EditorCommand::QuickTransformLayer {
+                    kind: QuickTransformKind::FlipHorizontal,
+                    target: TransformTargetKind::ActiveLayerOrSelection,
+                },
+            )),
+            "xform-flip-v" => intents.push(EditorUiIntent::Command(
+                EditorCommand::QuickTransformLayer {
+                    kind: QuickTransformKind::FlipVertical,
+                    target: TransformTargetKind::ActiveLayerOrSelection,
+                },
+            )),
+            "img-rot-180" => intents.push(EditorUiIntent::Command(
+                EditorCommand::RotateImageDocument {
+                    kind: QuickTransformKind::Rotate180,
+                },
+            )),
+            "img-rot-90cw" => intents.push(EditorUiIntent::Command(
+                EditorCommand::RotateImageDocument {
+                    kind: QuickTransformKind::Rotate90Cw,
+                },
+            )),
+            "img-rot-90ccw" => intents.push(EditorUiIntent::Command(
+                EditorCommand::RotateImageDocument {
+                    kind: QuickTransformKind::Rotate90Ccw,
+                },
+            )),
+            "img-flip-h" => intents.push(EditorUiIntent::Command(
+                EditorCommand::RotateImageDocument {
+                    kind: QuickTransformKind::FlipHorizontal,
+                },
+            )),
+            "img-flip-v" => intents.push(EditorUiIntent::Command(
+                EditorCommand::RotateImageDocument {
+                    kind: QuickTransformKind::FlipVertical,
+                },
+            )),
+            "sel-transform" => intents.push(EditorUiIntent::BeginFreeTransform {
+                mode: TransformMode::Free,
+                target: TransformTargetKind::SelectionOnly,
+            }),
             "dup-layer" => {
                 if let Some(l) = active_layer {
                     intents.push(EditorUiIntent::Command(EditorCommand::DuplicateLayer {
@@ -2061,6 +2853,214 @@ fn render_desktop_menu(
                 "Photon Editor v{}",
                 env!("CARGO_PKG_VERSION")
             ))),
+            "add-text-layer" => {
+                let spec = TextLayerSpec {
+                    color: state.fg_color,
+                    ..Default::default()
+                };
+                intents.push(EditorUiIntent::AddTextLayer { name: None, spec });
+            }
+            "auto-tone" => {
+                intents.push(EditorUiIntent::ApplyAutoAdjustment(
+                    AutoAdjustmentKind::AutoTone,
+                ));
+            }
+            "auto-contrast" => {
+                intents.push(EditorUiIntent::ApplyAutoAdjustment(
+                    AutoAdjustmentKind::AutoContrast,
+                ));
+            }
+            "auto-color" => {
+                intents.push(EditorUiIntent::ApplyAutoAdjustment(
+                    AutoAdjustmentKind::AutoColor,
+                ));
+            }
+            "adj-bc" => intents.push(EditorUiIntent::OpenAdjustmentDialog(
+                AdjustmentSpec::BrightnessContrast {
+                    brightness: 0.0,
+                    contrast: 0.0,
+                    use_legacy: false,
+                },
+            )),
+            "adj-exposure" => intents.push(EditorUiIntent::OpenAdjustmentDialog(
+                AdjustmentSpec::Exposure {
+                    exposure: 0.0,
+                    offset: 0.0,
+                    gamma: 1.0,
+                },
+            )),
+            "adj-levels" => intents.push(EditorUiIntent::OpenAdjustmentDialog(
+                AdjustmentSpec::default_levels(),
+            )),
+            "adj-curves" => intents.push(EditorUiIntent::OpenAdjustmentDialog(
+                AdjustmentSpec::default_curves(),
+            )),
+            "adj-hsl" => intents.push(EditorUiIntent::OpenAdjustmentDialog(
+                AdjustmentSpec::HueSaturation {
+                    hue: 0.0,
+                    saturation: 0.0,
+                    lightness: 0.0,
+                    colorize: false,
+                },
+            )),
+            "adj-color-balance" => intents.push(EditorUiIntent::OpenAdjustmentDialog(
+                AdjustmentSpec::ColorBalance {
+                    shadows: [0.0; 3],
+                    midtones: [0.0; 3],
+                    highlights: [0.0; 3],
+                    preserve_luminosity: true,
+                },
+            )),
+            "adj-vibrance" => intents.push(EditorUiIntent::OpenAdjustmentDialog(
+                AdjustmentSpec::Vibrance {
+                    vibrance: 0.0,
+                    saturation: 0.0,
+                },
+            )),
+            "adj-bw" => intents.push(EditorUiIntent::OpenAdjustmentDialog(
+                AdjustmentSpec::default_black_and_white(),
+            )),
+            "adj-invert" => {
+                intents.push(EditorUiIntent::ApplyColorAdjustment(AdjustmentSpec::Invert));
+            }
+            "adj-desaturate" => {
+                intents.push(EditorUiIntent::ApplyColorAdjustment(
+                    AdjustmentSpec::Desaturate,
+                ));
+            }
+            "adj-threshold" => intents.push(EditorUiIntent::OpenAdjustmentDialog(
+                AdjustmentSpec::Threshold { level: 128 },
+            )),
+            "adj-posterize" => intents.push(EditorUiIntent::OpenAdjustmentDialog(
+                AdjustmentSpec::Posterize { levels: 4 },
+            )),
+            "new-adj-bc" => intents.push(EditorUiIntent::OpenNewAdjustmentLayerDialog(
+                AdjustmentSpec::BrightnessContrast {
+                    brightness: 0.0,
+                    contrast: 0.0,
+                    use_legacy: false,
+                },
+            )),
+            "new-adj-curves" => intents.push(EditorUiIntent::OpenNewAdjustmentLayerDialog(
+                AdjustmentSpec::default_curves(),
+            )),
+            "new-adj-levels" => intents.push(EditorUiIntent::OpenNewAdjustmentLayerDialog(
+                AdjustmentSpec::default_levels(),
+            )),
+            "new-adj-hsl" => intents.push(EditorUiIntent::OpenNewAdjustmentLayerDialog(
+                AdjustmentSpec::HueSaturation {
+                    hue: 0.0,
+                    saturation: 0.0,
+                    lightness: 0.0,
+                    colorize: false,
+                },
+            )),
+            "new-adj-cb" => intents.push(EditorUiIntent::OpenNewAdjustmentLayerDialog(
+                AdjustmentSpec::ColorBalance {
+                    shadows: [0.0; 3],
+                    midtones: [0.0; 3],
+                    highlights: [0.0; 3],
+                    preserve_luminosity: true,
+                },
+            )),
+            "new-adj-bw" => intents.push(EditorUiIntent::OpenNewAdjustmentLayerDialog(
+                AdjustmentSpec::default_black_and_white(),
+            )),
+            "new-adj-invert" => intents.push(EditorUiIntent::AddAdjustmentLayer {
+                name: None,
+                spec: AdjustmentSpec::Invert,
+            }),
+            "align-left" => intents.push(EditorUiIntent::AlignLayers {
+                kind: AlignKind::Left,
+                reference: AlignReference::Auto,
+            }),
+            "align-center-x" => intents.push(EditorUiIntent::AlignLayers {
+                kind: AlignKind::CenterX,
+                reference: AlignReference::Auto,
+            }),
+            "align-right" => intents.push(EditorUiIntent::AlignLayers {
+                kind: AlignKind::Right,
+                reference: AlignReference::Auto,
+            }),
+            "align-top" => intents.push(EditorUiIntent::AlignLayers {
+                kind: AlignKind::Top,
+                reference: AlignReference::Auto,
+            }),
+            "align-center-y" => intents.push(EditorUiIntent::AlignLayers {
+                kind: AlignKind::CenterY,
+                reference: AlignReference::Auto,
+            }),
+            "align-bottom" => intents.push(EditorUiIntent::AlignLayers {
+                kind: AlignKind::Bottom,
+                reference: AlignReference::Auto,
+            }),
+            "dist-spacing-h" => intents.push(EditorUiIntent::DistributeLayerSpacing {
+                axis: AlignAxis::Horizontal,
+                gap_px: None,
+            }),
+            "dist-spacing-v" => intents.push(EditorUiIntent::DistributeLayerSpacing {
+                axis: AlignAxis::Vertical,
+                gap_px: None,
+            }),
+            "dist-center-x" => intents.push(EditorUiIntent::DistributeLayers {
+                kind: DistributeKind::CenterX,
+                reference: AlignReference::Auto,
+            }),
+            "dist-center-y" => intents.push(EditorUiIntent::DistributeLayers {
+                kind: DistributeKind::CenterY,
+                reference: AlignReference::Auto,
+            }),
+            "flt-last" => intents.push(EditorUiIntent::RepeatLastFilter),
+            "flt-gaussian-blur" => {
+                intents.push(EditorUiIntent::OpenFilterDialog(FilterSpec::GaussianBlur {
+                    radius: 4.0,
+                }))
+            }
+            "flt-box-blur" => intents.push(EditorUiIntent::OpenFilterDialog(FilterSpec::BoxBlur {
+                radius: 4,
+            })),
+            "flt-motion-blur" => {
+                intents.push(EditorUiIntent::OpenFilterDialog(FilterSpec::MotionBlur {
+                    angle_deg: 0.0,
+                    distance: 16.0,
+                }))
+            }
+            "flt-unsharp-mask" => {
+                intents.push(EditorUiIntent::OpenFilterDialog(FilterSpec::UnsharpMask {
+                    amount: 100.0,
+                    radius: 2.0,
+                    threshold: 0,
+                }))
+            }
+            "flt-sharpen" => intents.push(EditorUiIntent::OpenFilterDialog(FilterSpec::Sharpen {
+                strength: 1.0,
+            })),
+            "flt-high-pass" => {
+                intents.push(EditorUiIntent::OpenFilterDialog(FilterSpec::HighPass {
+                    radius: 3.0,
+                }))
+            }
+            "flt-add-noise" => {
+                intents.push(EditorUiIntent::OpenFilterDialog(FilterSpec::AddNoise {
+                    amount: 15.0,
+                    gaussian: true,
+                    monochromatic: false,
+                    seed: 42,
+                }))
+            }
+            "flt-median" => intents.push(EditorUiIntent::OpenFilterDialog(FilterSpec::Median {
+                radius: 2,
+            })),
+            "flt-mosaic" => intents.push(EditorUiIntent::OpenFilterDialog(FilterSpec::Mosaic {
+                cell_size: 8,
+            })),
+            "flt-vignette" => {
+                intents.push(EditorUiIntent::OpenFilterDialog(FilterSpec::Vignette {
+                    amount: -35.0,
+                    midpoint: 50.0,
+                    feather: 50.0,
+                }))
+            }
             _ => {}
         }
     }

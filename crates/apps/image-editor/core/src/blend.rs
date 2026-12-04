@@ -3,9 +3,10 @@
 //! Pure Rust, zero GPU dependency — shared identically by `editor-headless`, golden unit tests,
 //! the Milestone 9D incremental tile compositor, and Milestone 9E ORA/flat export.
 
-use editor_protocol::BlendMode;
+use editor_protocol::{AdjustmentSpec, BlendMode};
 
 use crate::document::{Layer, LayerContent};
+use crate::filters::CompiledAdjustment;
 use crate::tile::{CPU_TILE_SIZE, CPU_TILE_SIZE_I64, TileCoord, TiledMask, TiledSurface};
 
 const INV_255: f32 = 1.0 / 255.0;
@@ -199,9 +200,7 @@ struct CachedClipBaseReader<'a> {
 
 impl<'a> CachedClipBaseReader<'a> {
     fn new(base: &'a Layer) -> Option<Self> {
-        let LayerContent::Raster(surf) = &base.content else {
-            return None;
-        };
+        let surf = base.render_surface()?;
         let mask = if base.meta.mask_enabled {
             base.mask.as_ref().map(|m| {
                 (
@@ -272,7 +271,13 @@ pub fn composite_single_layer_onto(
     if !layer.meta.visible || layer.meta.opacity <= 1e-5 {
         return;
     }
-    let LayerContent::Raster(surf) = &layer.content else {
+    if let LayerContent::Adjustment(spec) = &layer.content {
+        composite_adjustment_layer_onto(
+            layer, spec, clip_base, rect_x0, rect_y0, w, h, 0, out_rgba,
+        );
+        return;
+    }
+    let Some(surf) = layer.render_surface() else {
         return;
     };
     let Some([bx0, by0, bx1, by1]) =
@@ -474,6 +479,107 @@ pub fn composite_single_layer_onto(
                         blend_mode_straight_fast(dst, src, sa, mode);
                     }
                 }
+            }
+        }
+    }
+}
+
+/// Composites a non-destructive `LayerKind::Adjustment` onto `out_rgba` for canvas/LOD rect
+/// `[rect_x0..rect_x0+w, rect_y0..rect_y0+h]` (at mip level `lod`: canvas coord = lod_coord << lod).
+#[allow(clippy::too_many_arguments)]
+pub fn composite_adjustment_layer_onto(
+    layer: &Layer,
+    spec: &AdjustmentSpec,
+    clip_base: Option<&Layer>,
+    rect_x0: i64,
+    rect_y0: i64,
+    w: u32,
+    h: u32,
+    lod: u8,
+    out_rgba: &mut [u8],
+) {
+    const INV_255: f32 = 1.0 / 255.0;
+    let opacity = layer.meta.opacity.clamp(0.0, 1.0);
+    if !layer.meta.visible || opacity <= 1e-5 {
+        return;
+    }
+    let compiled = CompiledAdjustment::compile(spec);
+    let mode = layer.meta.blend_mode;
+    let mask_opt = if layer.meta.mask_enabled {
+        layer.mask.as_ref()
+    } else {
+        None
+    };
+    let mask_off_x = i64::from(layer.meta.mask_offset_x);
+    let mask_off_y = i64::from(layer.meta.mask_offset_y);
+    let mut mask_reader = mask_opt.map(CachedMaskReader::new);
+    let mut clip_reader = clip_base.and_then(CachedClipBaseReader::new);
+    let stride = (w as usize) * 4;
+
+    for row in 0..(h as usize) {
+        let cy = (rect_y0 + row as i64) << lod;
+        let dst_row = &mut out_rgba[row * stride..(row + 1) * stride];
+        for col in 0..(w as usize) {
+            let off = col * 4;
+            let dst_a = dst_row[off + 3];
+            if dst_a == 0 {
+                continue;
+            }
+            let cx = (rect_x0 + col as i64) << lod;
+            let mut eff = opacity;
+            if let Some(ref mut mr) = mask_reader {
+                let ma = mr.get_alpha(cx - mask_off_x, cy - mask_off_y);
+                if ma == 0 {
+                    continue;
+                }
+                eff *= f32::from(ma) * INV_255;
+            }
+            if let Some(ref mut cr) = clip_reader {
+                let ca = cr.get_alpha(cx, cy);
+                if ca == 0 {
+                    continue;
+                }
+                eff *= f32::from(ca) * INV_255;
+            }
+            if eff <= 1e-5 {
+                continue;
+            }
+            let r = dst_row[off];
+            let g = dst_row[off + 1];
+            let b = dst_row[off + 2];
+            let [ar, ag, ab] = compiled.apply_rgb(r, g, b);
+            let adj_rgb = if mode == BlendMode::Normal {
+                [ar, ag, ab]
+            } else {
+                let br = (blend_channel(mode, f32::from(r) * INV_255, f32::from(ar) * INV_255)
+                    * 255.0)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+                let bg = (blend_channel(mode, f32::from(g) * INV_255, f32::from(ag) * INV_255)
+                    * 255.0)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+                let bb = (blend_channel(mode, f32::from(b) * INV_255, f32::from(ab) * INV_255)
+                    * 255.0)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+                [br, bg, bb]
+            };
+            if eff >= 1.0 - 1e-5 {
+                dst_row[off] = adj_rgb[0];
+                dst_row[off + 1] = adj_rgb[1];
+                dst_row[off + 2] = adj_rgb[2];
+            } else {
+                let inv = 1.0 - eff;
+                dst_row[off] = (f32::from(r) * inv + f32::from(adj_rgb[0]) * eff)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+                dst_row[off + 1] = (f32::from(g) * inv + f32::from(adj_rgb[1]) * eff)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+                dst_row[off + 2] = (f32::from(b) * inv + f32::from(adj_rgb[2]) * eff)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
             }
         }
     }

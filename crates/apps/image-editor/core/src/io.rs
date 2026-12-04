@@ -15,7 +15,7 @@ use comp_image::{
     encode_png_rgba8, encode_png_rgba8_by_strips, probe_png_bytes_dimensions,
 };
 use comp_open::{VirtualEntryRef, decode_uri_or_path, is_openraster_extension};
-use editor_protocol::{BlendMode, LayerId};
+use editor_protocol::{AdjustmentSpec, BlendMode, LayerId};
 use fw_storage::{backup_existing_file, write_bytes_atomically};
 use xmlwriter::{Options as XmlOptions, XmlWriter};
 use zip::write::SimpleFileOptions;
@@ -23,7 +23,9 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 use crate::document::{EditorDocument, Layer, LayerContent, LayerMetadata};
 use crate::selection::{SavedSelection, SelectionMask, SelectionReader};
+use crate::text::TextLayerData;
 use crate::tile::{CPU_TILE_MASK_BYTES, CPU_TILE_RGBA_BYTES, TiledMask, TiledSurface};
+use crate::vector::VectorLayerData;
 
 pub const ORA_MIMETYPE: &[u8] = b"image/openraster";
 pub const PHOTON_ORA_NS: &str = "https://github.com/tienv2i/photon/ns/ora";
@@ -230,8 +232,45 @@ pub fn encode_ora_bytes(doc: &EditorDocument) -> Result<Vec<u8>, (&'static str, 
     // ORA stack order is top-to-bottom.
     for (idx, layer) in doc.layers.iter().rev().enumerate() {
         let src_name = format!("data/layer_{idx}.png");
-        let (layer_x, layer_y) = match &layer.content {
-            LayerContent::Raster(surf) => match surf.bounds_px() {
+        let vector_src_name: Option<String> = if let LayerContent::Vector(vdata) = &layer.content {
+            let vname = format!("data/vector_{idx}.json");
+            let vbytes = vdata.to_json_bytes().map_err(|e| {
+                (
+                    "ora_encode_failed",
+                    format!("vector json encode failed: {e}"),
+                )
+            })?;
+            png_entries.push((vname.clone(), vbytes));
+            Some(vname)
+        } else {
+            None
+        };
+        let text_src_name: Option<String> = if let LayerContent::Text(tdata) = &layer.content {
+            let tname = format!("data/text_{idx}.json");
+            let tbytes = tdata
+                .to_json_bytes()
+                .map_err(|e| ("ora_encode_failed", format!("text json encode failed: {e}")))?;
+            png_entries.push((tname.clone(), tbytes));
+            Some(tname)
+        } else {
+            None
+        };
+        let adjustment_src_name: Option<String> =
+            if let LayerContent::Adjustment(spec) = &layer.content {
+                let aname = format!("data/adjustment_{idx}.json");
+                let abytes = serde_json::to_vec(spec).map_err(|e| {
+                    (
+                        "ora_encode_failed",
+                        format!("adjustment json encode failed: {e}"),
+                    )
+                })?;
+                png_entries.push((aname.clone(), abytes));
+                Some(aname)
+            } else {
+                None
+            };
+        let (layer_x, layer_y) = match layer.render_surface() {
+            Some(surf) => match surf.bounds_px() {
                 None => {
                     let empty_png = encode_png_rgba8(1, 1, &[0, 0, 0, 0])
                         .map_err(|e| ("ora_encode_failed", e.to_string()))?;
@@ -328,7 +367,7 @@ pub fn encode_ora_bytes(doc: &EditorDocument) -> Result<Vec<u8>, (&'static str, 
                     )
                 }
             },
-            _ => {
+            None => {
                 let empty_png = encode_png_rgba8(1, 1, &[0, 0, 0, 0])
                     .map_err(|e| ("ora_encode_failed", e.to_string()))?;
                 png_entries.push((src_name.clone(), empty_png));
@@ -392,9 +431,22 @@ pub fn encode_ora_bytes(doc: &EditorDocument) -> Result<Vec<u8>, (&'static str, 
         if layer.meta.alpha_lock {
             xml.write_attribute("photon:alpha-lock", "true");
         }
+        if let Some(ref vsrc) = vector_src_name {
+            xml.write_attribute("photon:vector", vsrc);
+            xml.write_attribute("photon:layer-offset-x", &layer.meta.offset_x);
+            xml.write_attribute("photon:layer-offset-y", &layer.meta.offset_y);
+        }
+        if let Some(ref tsrc) = text_src_name {
+            xml.write_attribute("photon:text", tsrc);
+            xml.write_attribute("photon:layer-offset-x", &layer.meta.offset_x);
+            xml.write_attribute("photon:layer-offset-y", &layer.meta.offset_y);
+        }
+        if let Some(ref asrc) = adjustment_src_name {
+            xml.write_attribute("photon:adjustment", asrc);
+        }
         if let Some(mask) = &layer.mask {
             if layer.meta.mask_enabled
-                && layer.raster_surface().and_then(|s| s.bounds_px()).is_some()
+                && layer.render_surface().and_then(|s| s.bounds_px()).is_some()
             {
                 xml.write_attribute("photon:raw-src", &format!("data/raw_layer_{idx}.png"));
             }
@@ -553,6 +605,11 @@ struct ParsedOraLayer {
     mask_src: Option<String>,
     mask_x: i32,
     mask_y: i32,
+    vector_src: Option<String>,
+    text_src: Option<String>,
+    adjustment_src: Option<String>,
+    vector_offset_x: Option<i32>,
+    vector_offset_y: Option<i32>,
 }
 
 fn photon_attr<'a>(node: roxmltree::Node<'a, 'a>, local: &str) -> Option<&'a str> {
@@ -649,6 +706,22 @@ fn collect_stack_layers(
                 let mask_y = photon_attr(child, "mask-y")
                     .and_then(|v| v.parse::<i32>().ok())
                     .unwrap_or(0);
+                let vector_src = photon_attr(child, "vector")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                let text_src = photon_attr(child, "text")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                let adjustment_src = photon_attr(child, "adjustment")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                let vector_offset_x =
+                    photon_attr(child, "layer-offset-x").and_then(|v| v.parse::<i32>().ok());
+                let vector_offset_y =
+                    photon_attr(child, "layer-offset-y").and_then(|v| v.parse::<i32>().ok());
 
                 out_top_to_bottom.push(ParsedOraLayer {
                     name,
@@ -668,6 +741,11 @@ fn collect_stack_layers(
                     mask_src,
                     mask_x,
                     mask_y,
+                    vector_src,
+                    text_src,
+                    adjustment_src,
+                    vector_offset_x,
+                    vector_offset_y,
                 });
             }
             _ => {}
@@ -827,6 +905,11 @@ pub fn read_ora_document_full(
             mask_src: None,
             mask_x: 0,
             mask_y: 0,
+            vector_src: None,
+            text_src: None,
+            adjustment_src: None,
+            vector_offset_x: None,
+            vector_offset_y: None,
         });
     }
     if parsed_bottom_to_top.is_empty() {
@@ -948,12 +1031,45 @@ pub fn read_ora_document_full(
             }
         }
 
-        let thumb_revision =
-            if surface.tile_count() > 0 || mask.as_ref().is_some_and(|m| m.tile_count() > 0) {
-                2
-            } else {
-                1
-            };
+        let (content, final_off_x, final_off_y, tile_count) = if let Some(ref vsrc) =
+            spec.vector_src
+            && let Ok(vbytes) = read_zip_entry_bounded(&mut archive, vsrc, MAX_ORA_XML_BYTES)
+            && let Ok(vdata) = VectorLayerData::from_json_bytes(&vbytes)
+        {
+            let tc = vdata.cached_surface.tile_count();
+            (
+                LayerContent::Vector(vdata),
+                spec.vector_offset_x.unwrap_or(0),
+                spec.vector_offset_y.unwrap_or(0),
+                tc,
+            )
+        } else if let Some(ref tsrc) = spec.text_src
+            && let Ok(tbytes) = read_zip_entry_bounded(&mut archive, tsrc, MAX_ORA_XML_BYTES)
+            && let Ok(tdata) = TextLayerData::from_json_bytes(&tbytes)
+        {
+            let tc = tdata.cached_surface.tile_count();
+            (
+                LayerContent::Text(tdata),
+                spec.vector_offset_x.unwrap_or(0),
+                spec.vector_offset_y.unwrap_or(0),
+                tc,
+            )
+        } else if let Some(ref asrc) = spec.adjustment_src
+            && let Ok(abytes) = read_zip_entry_bounded(&mut archive, asrc, MAX_ORA_XML_BYTES)
+            && let Ok(aspec) = serde_json::from_slice::<AdjustmentSpec>(&abytes)
+        {
+            (LayerContent::Adjustment(aspec), 0, 0, 0)
+        } else {
+            let tc = surface.tile_count();
+            (LayerContent::Raster(surface), spec.x, spec.y, tc)
+        };
+
+        let thumb_revision = if tile_count > 0 || mask.as_ref().is_some_and(|m| m.tile_count() > 0)
+        {
+            2
+        } else {
+            1
+        };
 
         let mask_thumb_revision = if mask.is_some() { 2 } else { 1 };
         layers.push(Layer {
@@ -965,15 +1081,15 @@ pub fn read_ora_document_full(
                 alpha_lock: spec.alpha_lock,
                 opacity: spec.opacity,
                 blend_mode: spec.blend_mode,
-                offset_x: spec.x,
-                offset_y: spec.y,
+                offset_x: final_off_x,
+                offset_y: final_off_y,
                 clipped_to_below: spec.clipped_to_below,
                 mask_enabled: spec.mask_enabled,
                 mask_linked: spec.mask_linked,
                 mask_offset_x: spec.mask_x,
                 mask_offset_y: spec.mask_y,
             },
-            content: LayerContent::Raster(surface),
+            content,
             mask,
             thumb_revision,
             mask_thumb_revision,

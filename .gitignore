@@ -4,5 +4,6 @@
 *.tmp
 .DS_Store
 /artifacts
+/dist
 __pycache__/
 *.pyc

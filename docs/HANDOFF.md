@@ -12,7 +12,7 @@
 |---|---|
 | Repository | `/mnt/sdd-data/Projects/photon` (symlink `~/Projects/photon`), `origin = git@github.com:tienv2i/photon` |
 | Nhánh làm việc | `main` |
-| Phiên bản | `0.1.9-dev` · Rust edition 2024 · Toolchain `1.100.0` (MSRV 1.95) · resolver 2 |
+| Phiên bản | `1.0.0-beta.1` · Rust edition 2024 · Toolchain `1.100.0` (MSRV 1.95) · resolver 2 |
 | Nhánh khác | `origin/feat/viewer-plugin-engine` (`179af1b`, đã gộp vào `main`), `legacy` (`8422969`, mã `iced`/`wgpu` cũ), `wip-legacy` (`db98bf6`, dirty edits cũ) |
 | L1/L2 | **in-repo** `crates/framework/*` + `crates/components/*`, nối bằng `path =`. `Cargo.lock` **không** tham chiếu `photon-framework` |
 | Sibling repo | `~/Projects/photon-framework` tồn tại song song nhưng **không** được `photon` dùng; `.cargo/config.toml` của repo này chỉ cấu hình `clang` + `lld` |
@@ -20,7 +20,14 @@
 
 ---
 
-## 2. Việc đã hoàn thành (mốc gần nhất — 2026-12-04, `0.1.9-dev`)
+## 2. Việc đã hoàn thành (mốc gần nhất — 2026-12-04, `1.0.0-beta.1`)
+
+- **Release `v1.0.0-beta.1`, Linux Packaging (`.deb`, `.rpm`, Arch `.pkg.tar.zst`, `.AppImage`, `.flatpak`), Pre-Beta UX Fixes & Refreshed READMEs (`main`)**:
+  - **`Filter → Levels…` (`Ctrl+L`)**: Đưa `Levels…` trực tiếp ra menu `Filter` kèm phím tắt `Ctrl+L`; nâng cấp dialog `Levels` với Histogram tương tác, 3 chốt kéo Input (Black/Gamma/White), thanh kéo Output gradient (Black/White), cùng nút `Auto` (0.5% clip theo kênh) & `Reset`.
+  - **Top-Down `Select (V)` & Clean Bounding Box**: Sửa `vector_transform_overlay.rs` + `canvas_stage.rs` để `Select (V)` luôn chọn đối tượng từ layer trên cùng xuống dưới (kể cả khi layer dưới đang được chọn), tôn trọng trạng thái ẩn/khoá của Group cha; ẩn toàn bộ node/path wireframe khỏi `Select (V)` (chỉ hiện trong `PathSelect (Shift+P)`), vẽ khung bounding box hợp nhất sạch sẽ cho Raster/Text/Vector đơn hoặc đa đối tượng, và sửa `marquee_rect` sang toạ độ màn hình (`doc_to_screen`).
+  - **Shared Paper & Display Size Presets (`comp-egui-kit`)**: Thêm `PAPER_PRESETS` (300 DPI: `A4`, `A4 Landscape`, `A3`, `A5`, `A6`, `B5`, `US Letter`, `US Legal`, `US Tabloid`, `Photo 4×6"`, `Photo 5×7"`) và `STANDARD_SIZE_PRESETS` dùng chung cho Viewer (`Quick Edit Resize`), Manager (`Batch Resize`), và Editor (`New Document` kèm `Clipboard`, `Image Size`).
+  - **Linux Packaging & Release CI**: Thêm `packaging/linux/{nfpm.yaml,io.github.tienv2i.Photon.metainfo.xml,appimage/AppRun,flatpak/io.github.tienv2i.Photon.yml}`, `scripts/package_linux.py`, recipe `just package-linux`, và workflow `.github/workflows/release.yml` tự động build & phát hành `.deb`, `.rpm`, `.pkg.tar.zst`, `.AppImage`, `.flatpak`, `.tar.gz`, `SHA256SUMS.txt` trên tag `v*`.
+  - **Docs**: Viết lại `README.md` (chuẩn người dùng cuối với hướng dẫn cài đặt 5 định dạng Linux) và `README.dev.md` (dành riêng cho lập trình viên).
 
 - **Editor 1.0-beta Readiness — 3×3 Bicubic Bézier Mesh Warp, Layer Group, Blend-If, Smart Distance Guides, Pen Snap/Flatten & Path Properties (`main`)**:
   - **3×3 Bicubic Bézier Mesh `Warp`** (`editor-protocol`, `editor-core/src/transform.rs`, `editor-gui`): Thêm `TransformSpec::MeshWarp { src_rect, grid: [[f64; 2]; 16] }`, bộ giải Newton-Raphson với 9×9 seed + 7 preset (`Custom`, `Arc`, `Arch`, `Bulge`, `Flag`, `Wave`, `Fish`) + `Bend`, lưới 4×4 kéo 16 điểm trực tiếp trên canvas, live GPU preview `12×12`, nối vào Tool Rail Transform flyout và `Edit > Transform > Warp (Mesh)`.

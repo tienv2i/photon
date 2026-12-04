@@ -79,6 +79,10 @@ config-path profile="prod":
 bump-phase *args:
     python3 scripts/bump_version.py {{args}}
 
+# Package release binaries into Linux formats (deb, rpm, arch, appimage, flatpak, tarball, or all)
+package-linux formats="deb,rpm,arch,tarball" *args:
+    python3 scripts/package_linux.py --formats {{formats}} {{args}}
+
 # Run all L3 architectural dependency gates, formatting, clippy, and unit/integration tests
 check:
     python3 scripts/check_deps.py

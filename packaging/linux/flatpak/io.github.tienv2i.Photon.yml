@@ -1,0 +1,41 @@
+id: io.github.tienv2i.Photon
+runtime: org.freedesktop.Platform
+runtime-version: '24.08'
+sdk: org.freedesktop.Sdk
+command: photon-image-viewer
+finish-args:
+  - --share=ipc
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --device=dri
+  - --filesystem=home
+  - --filesystem=xdg-pictures
+  - --filesystem=xdg-download
+  - --talk-name=org.freedesktop.portal.Desktop
+modules:
+  - name: photon-image-suite
+    buildsystem: simple
+    build-commands:
+      - install -Dm755 bin/photon-image-viewer /app/bin/photon-image-viewer
+      - install -Dm755 bin/photon-image-manager /app/bin/photon-image-manager
+      - install -Dm755 bin/photon-image-editor /app/bin/photon-image-editor
+      - install -Dm755 bin/photon-image-viewerctl /app/bin/photon-image-viewerctl
+      - install -Dm755 bin/photon-image-managerctl /app/bin/photon-image-managerctl
+      - install -Dm755 bin/photon-image-editorctl /app/bin/photon-image-editorctl
+      - install -Dm755 bin/photon-mcp /app/bin/photon-mcp
+      - install -Dm644 share/applications/io.github.tienv2i.Photon.ImageViewer.desktop /app/share/applications/io.github.tienv2i.Photon.ImageViewer.desktop
+      - install -Dm644 share/applications/io.github.tienv2i.Photon.ImageManager.desktop /app/share/applications/io.github.tienv2i.Photon.ImageManager.desktop
+      - install -Dm644 share/applications/io.github.tienv2i.Photon.ImageEditor.desktop /app/share/applications/io.github.tienv2i.Photon.ImageEditor.desktop
+      - install -Dm644 share/icons/hicolor/scalable/apps/io.github.tienv2i.Photon.ImageViewer.svg /app/share/icons/hicolor/scalable/apps/io.github.tienv2i.Photon.ImageViewer.svg
+      - install -Dm644 share/icons/hicolor/scalable/apps/io.github.tienv2i.Photon.ImageManager.svg /app/share/icons/hicolor/scalable/apps/io.github.tienv2i.Photon.ImageManager.svg
+      - install -Dm644 share/icons/hicolor/scalable/apps/io.github.tienv2i.Photon.ImageEditor.svg /app/share/icons/hicolor/scalable/apps/io.github.tienv2i.Photon.ImageEditor.svg
+      - install -Dm644 share/metainfo/io.github.tienv2i.Photon.metainfo.xml /app/share/metainfo/io.github.tienv2i.Photon.metainfo.xml
+      - install -Dm644 share/licenses/photon-image-suite/LICENSE /app/share/licenses/photon-image-suite/LICENSE
+      - |
+        if [ -d lib ] && [ -n "$(ls -A lib 2>/dev/null)" ]; then
+          mkdir -p /app/lib
+          cp -av lib/* /app/lib/
+        fi
+    sources:
+      - type: dir
+        path: stage

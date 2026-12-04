@@ -10,7 +10,7 @@
 
 use std::path::Path;
 
-use comp_egui_kit::size_presets::{LORA_768, LORA_1024, SizePreset};
+use comp_egui_kit::size_presets::{LORA_768, LORA_1024, PAPER_PRESETS, STANDARD_SIZE_PRESETS};
 use comp_egui_kit::{
     ButtonVariant, ColorPresetOption, DesignTokens, DialogAction, DialogFooterButton,
     DialogFooterSpec, Icon, ModalDialogOptions, SegmentOption, active_palette, button,
@@ -445,18 +445,6 @@ fn render_anchor_grid(ui: &mut Ui, selected: &mut BatchCropAnchor) {
     });
 }
 
-/// Standard photo / social / display pixel presets (paired with `LORA_1024` & `LORA_768`).
-const STANDARD_SIZE_PRESETS: [SizePreset; 8] = [
-    SizePreset::new("Square 512", 512, 512),
-    SizePreset::new("Square 1080", 1080, 1080),
-    SizePreset::new("Portrait 4:5", 1080, 1350),
-    SizePreset::new("Story 9:16", 1080, 1920),
-    SizePreset::new("HD 720p", 1280, 720),
-    SizePreset::new("Full HD 1080p", 1920, 1080),
-    SizePreset::new("2K QHD", 2560, 1440),
-    SizePreset::new("4K UHD", 3840, 2160),
-];
-
 /// Percentage presets for Crop when `Unit == Percent`.
 const PERCENT_CROP_PRESETS: [(&str, u32, u32); 8] = [
     ("Full", 100, 100),
@@ -471,8 +459,9 @@ const PERCENT_CROP_PRESETS: [(&str, u32, u32); 8] = [
 
 fn render_pixel_size_preset_row(ui: &mut Ui, id_salt: &str, width: &mut u32, height: &mut u32) {
     let cur = (*width, *height);
-    let selected_text = STANDARD_SIZE_PRESETS
+    let selected_text = PAPER_PRESETS
         .iter()
+        .chain(STANDARD_SIZE_PRESETS.iter())
         .chain(LORA_1024.iter())
         .chain(LORA_768.iter())
         .find(|p| (p.width, p.height) == cur)
@@ -487,6 +476,22 @@ fn render_pixel_size_preset_row(ui: &mut Ui, id_salt: &str, width: &mut u32, hei
             .truncate()
             .selected_text(&selected_text)
             .show_ui(ui, |ui| {
+                ui.label(
+                    RichText::new("Paper (300 DPI)")
+                        .size(DesignTokens::TEXT_CAPTION)
+                        .color(pal.text_muted),
+                );
+                for p in &PAPER_PRESETS {
+                    let lbl = format!("{} · {}", p.label, p.dimensions_text());
+                    if ui
+                        .selectable_label((p.width, p.height) == cur, lbl)
+                        .clicked()
+                    {
+                        *width = p.width;
+                        *height = p.height;
+                    }
+                }
+                ui.separator();
                 ui.label(
                     RichText::new("Standard")
                         .size(DesignTokens::TEXT_CAPTION)

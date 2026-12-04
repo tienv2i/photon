@@ -963,23 +963,52 @@ fn render_adjustment_body(ui: &mut egui::Ui, modal: &mut AdjustmentModalState) {
             blue,
         } => {
             setting_row(ui, "Channel", |ui, w| {
-                egui::ComboBox::from_id_salt("adj_levels_channel")
-                    .width(w)
-                    .selected_text(channel_name(*channel_idx))
-                    .show_ui(ui, |ui| {
-                        for (idx, name) in ["RGB", "Red", "Green", "Blue"].iter().enumerate() {
-                            ui.selectable_value(channel_idx, idx, *name);
-                        }
-                    });
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let btn_w = 54.0;
+                    let combo_w = (w - btn_w * 2.0 - 12.0).max(88.0);
+                    egui::ComboBox::from_id_salt("adj_levels_channel")
+                        .width(combo_w)
+                        .selected_text(channel_name(*channel_idx))
+                        .show_ui(ui, |ui| {
+                            for (idx, name) in ["RGB", "Red", "Green", "Blue"].iter().enumerate() {
+                                ui.selectable_value(channel_idx, idx, *name);
+                            }
+                        });
+                    let ch_target: &mut LevelsChannelSpec = match *channel_idx {
+                        1 => red,
+                        2 => green,
+                        3 => blue,
+                        _ => rgb,
+                    };
+                    if ui
+                        .add_enabled(
+                            hist.is_some_and(|h| h.total_pixels > 0),
+                            egui::Button::new("Auto").min_size(Vec2::new(btn_w, 24.0)),
+                        )
+                        .clicked()
+                        && let Some(h) = hist
+                    {
+                        apply_auto_levels_channel(h, *channel_idx, ch_target);
+                    }
+                    if ui
+                        .add(egui::Button::new("Reset").min_size(Vec2::new(btn_w, 24.0)))
+                        .clicked()
+                    {
+                        *ch_target = LevelsChannelSpec::default();
+                    }
+                });
             });
-            draw_histogram_box(ui, hist, *channel_idx, 88.0);
-            ui.add_space(6.0);
             let ch: &mut LevelsChannelSpec = match *channel_idx {
                 1 => red,
                 2 => green,
                 3 => blue,
                 _ => rgb,
             };
+            draw_interactive_levels_histogram(ui, hist, *channel_idx, ch, 92.0);
+            ui.add_space(4.0);
+            draw_interactive_levels_output_bar(ui, ch);
+            ui.add_space(6.0);
             let mut in_black = ch.input_black as f32;
             let mut in_white = ch.input_white as f32;
             let mut out_black = ch.output_black as f32;
@@ -1074,6 +1103,7 @@ fn render_adjustment_body(ui: &mut egui::Ui, modal: &mut AdjustmentModalState) {
                 .round()
                 .clamp((ch.input_black as f32 + 2.0).min(255.0), 255.0)
                 as u8;
+            ch.gamma = ch.gamma.clamp(0.1, 9.99);
             ch.output_black = out_black.round().clamp(0.0, 255.0) as u8;
             ch.output_white = out_white.round().clamp(0.0, 255.0) as u8;
         }
@@ -1714,25 +1744,304 @@ fn draw_histogram_in_rect(
     }
 }
 
-fn draw_histogram_box(
+fn apply_auto_levels_channel(
+    hist: &ImageHistogram,
+    channel_idx: usize,
+    ch: &mut LevelsChannelSpec,
+) {
+    if hist.total_pixels == 0 {
+        return;
+    }
+    let bins = match channel_idx {
+        1 => &hist.r,
+        2 => &hist.g,
+        3 => &hist.b,
+        _ => &hist.luma,
+    };
+    let clip = ((hist.total_pixels as f64) * 0.005).max(1.0) as u64;
+    let mut acc = 0u64;
+    let mut lo = 0u8;
+    for (i, &c) in bins.iter().enumerate() {
+        acc = acc.saturating_add(c);
+        if acc >= clip {
+            lo = i as u8;
+            break;
+        }
+    }
+    acc = 0;
+    let mut hi = 255u8;
+    for (i, &c) in bins.iter().enumerate().rev() {
+        acc = acc.saturating_add(c);
+        if acc >= clip {
+            hi = i as u8;
+            break;
+        }
+    }
+    if hi <= lo.saturating_add(1) {
+        lo = 0;
+        hi = 255;
+    }
+    ch.input_black = lo.min(253);
+    ch.input_white = hi.max(ch.input_black.saturating_add(2));
+    ch.gamma = 1.0;
+}
+
+fn draw_level_triangle(
+    painter: &egui::Painter,
+    tip: Pos2,
+    size: f32,
+    fill: Color32,
+    stroke: Color32,
+) {
+    let pts = vec![
+        tip,
+        Pos2::new(tip.x - size * 0.55, tip.y + size),
+        Pos2::new(tip.x + size * 0.55, tip.y + size),
+    ];
+    painter.add(egui::Shape::convex_polygon(
+        pts,
+        fill,
+        Stroke::new(1.2, stroke),
+    ));
+}
+
+fn draw_interactive_levels_histogram(
     ui: &mut egui::Ui,
     hist: Option<&ImageHistogram>,
     channel_idx: usize,
-    height: f32,
+    ch: &mut LevelsChannelSpec,
+    hist_height: f32,
 ) {
     let pal = active_palette(ui.ctx());
     let width = ui.available_width();
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
-    let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 4.0, pal.bg_canvas);
+    let handle_h = 16.0;
+    let total_h = hist_height + handle_h;
+    let (outer, resp) = ui.allocate_exact_size(Vec2::new(width, total_h), Sense::click_and_drag());
+    let hist_rect = Rect::from_min_max(
+        outer.min,
+        Pos2::new(outer.right(), outer.top() + hist_height),
+    );
+    let pad = 6.0;
+    let track_l = outer.left() + pad;
+    let track_r = (outer.right() - pad).max(track_l + 1.0);
+    let track_w = track_r - track_l;
+    let val_to_x = |v: f32| track_l + (v.clamp(0.0, 255.0) / 255.0) * track_w;
+    let x_to_val = |x: f32| ((x - track_l) / track_w).clamp(0.0, 1.0) * 255.0;
+
+    let ib = ch.input_black as f32;
+    let iw = (ch.input_white as f32).max(ib + 2.0);
+    let gamma = ch.gamma.clamp(0.1, 9.99);
+    // Standard Photoshop midtone handle position: t = 0.5^(1/gamma)
+    let mid_t = 0.5_f32.powf(1.0 / gamma).clamp(0.02, 0.98);
+    let mid_v = ib + (iw - ib) * mid_t;
+
+    let x_b = val_to_x(ib);
+    let x_m = val_to_x(mid_v);
+    let x_w = val_to_x(iw);
+
+    let drag_id = ui.scope_id().with("levels_in_drag");
+    let mut active_drag: Option<u8> = ui.data_mut(|d| d.get_temp(drag_id));
+    if (resp.drag_started() || resp.clicked())
+        && let Some(pos) = resp.interact_pointer_pos()
+    {
+        let d_b = (pos.x - x_b).abs();
+        let d_m = (pos.x - x_m).abs();
+        let d_w = (pos.x - x_w).abs();
+        let picked = if d_b <= d_m && d_b <= d_w {
+            0u8
+        } else if d_w <= d_m {
+            2u8
+        } else {
+            1u8
+        };
+        active_drag = Some(picked);
+    }
+    if (resp.dragged() || resp.clicked())
+        && let Some(which) = active_drag
+        && let Some(pos) = resp.interact_pointer_pos()
+    {
+        let v = x_to_val(pos.x);
+        match which {
+            0 => {
+                ch.input_black = v.round().clamp(0.0, (iw - 2.0).max(0.0)) as u8;
+            }
+            2 => {
+                ch.input_white = v.round().clamp((ib + 2.0).min(255.0), 255.0) as u8;
+            }
+            _ => {
+                let t = ((v - ib) / (iw - ib).max(2.0)).clamp(0.01, 0.99);
+                ch.gamma = (0.5_f32.ln() / t.ln()).clamp(0.1, 9.99);
+            }
+        }
+    }
+    if resp.drag_stopped() || !ui.input(|i| i.pointer.primary_down()) {
+        active_drag = None;
+    }
+    ui.data_mut(|d| {
+        if let Some(w) = active_drag {
+            d.insert_temp(drag_id, w);
+        } else {
+            d.remove::<u8>(drag_id);
+        }
+    });
+
+    // Recompute visual handle positions after potential drag update
+    let ib2 = ch.input_black as f32;
+    let iw2 = (ch.input_white as f32).max(ib2 + 2.0);
+    let mid_v2 = ib2
+        + (iw2 - ib2)
+            * 0.5_f32
+                .powf(1.0 / ch.gamma.clamp(0.1, 9.99))
+                .clamp(0.02, 0.98);
+    let xb = val_to_x(ib2);
+    let xm = val_to_x(mid_v2);
+    let xw = val_to_x(iw2);
+
+    let painter = ui.painter_at(outer);
+    painter.rect_filled(hist_rect, 4.0, pal.bg_canvas);
     let base_col = channel_color(channel_idx, pal.text_primary);
-    let fill_col = Color32::from_rgba_unmultiplied(base_col.r(), base_col.g(), base_col.b(), 110);
-    draw_histogram_in_rect(&painter, rect, hist, channel_idx, fill_col);
+    let fill_col = Color32::from_rgba_unmultiplied(base_col.r(), base_col.g(), base_col.b(), 115);
+    draw_histogram_in_rect(&painter, hist_rect, hist, channel_idx, fill_col);
+    // Vertical guides inside histogram
+    let guide_col = Color32::from_rgba_unmultiplied(
+        pal.text_secondary.r(),
+        pal.text_secondary.g(),
+        pal.text_secondary.b(),
+        95,
+    );
+    for gx in [xb, xm, xw] {
+        painter.line_segment(
+            [
+                Pos2::new(gx, hist_rect.top() + 1.0),
+                Pos2::new(gx, hist_rect.bottom() - 1.0),
+            ],
+            Stroke::new(1.0, guide_col),
+        );
+    }
     painter.rect_stroke(
-        rect,
+        hist_rect,
         4.0,
         Stroke::new(1.0, pal.border),
         egui::StrokeKind::Inside,
+    );
+    // Draggable triangular handles below histogram
+    let tip_y = hist_rect.bottom() + 1.0;
+    draw_level_triangle(
+        &painter,
+        Pos2::new(xb, tip_y),
+        11.0,
+        Color32::from_rgb(24, 24, 28),
+        pal.text_primary,
+    );
+    draw_level_triangle(
+        &painter,
+        Pos2::new(xm, tip_y),
+        11.0,
+        Color32::from_rgb(138, 138, 145),
+        pal.text_primary,
+    );
+    draw_level_triangle(
+        &painter,
+        Pos2::new(xw, tip_y),
+        11.0,
+        Color32::from_rgb(245, 245, 248),
+        pal.border_strong,
+    );
+}
+
+fn draw_interactive_levels_output_bar(ui: &mut egui::Ui, ch: &mut LevelsChannelSpec) {
+    let pal = active_palette(ui.ctx());
+    let width = ui.available_width();
+    let bar_h = 12.0;
+    let handle_h = 14.0;
+    let (outer, resp) =
+        ui.allocate_exact_size(Vec2::new(width, bar_h + handle_h), Sense::click_and_drag());
+    let pad = 6.0;
+    let track_l = outer.left() + pad;
+    let track_r = (outer.right() - pad).max(track_l + 1.0);
+    let track_w = track_r - track_l;
+    let val_to_x = |v: f32| track_l + (v.clamp(0.0, 255.0) / 255.0) * track_w;
+    let x_to_val = |x: f32| ((x - track_l) / track_w).clamp(0.0, 1.0) * 255.0;
+
+    let x_ob = val_to_x(ch.output_black as f32);
+    let x_ow = val_to_x(ch.output_white as f32);
+
+    let drag_id = ui.scope_id().with("levels_out_drag");
+    let mut active_drag: Option<u8> = ui.data_mut(|d| d.get_temp(drag_id));
+    if (resp.drag_started() || resp.clicked())
+        && let Some(pos) = resp.interact_pointer_pos()
+    {
+        let picked = if (pos.x - x_ob).abs() <= (pos.x - x_ow).abs() {
+            0u8
+        } else {
+            1u8
+        };
+        active_drag = Some(picked);
+    }
+    if (resp.dragged() || resp.clicked())
+        && let Some(which) = active_drag
+        && let Some(pos) = resp.interact_pointer_pos()
+    {
+        let v = x_to_val(pos.x).round().clamp(0.0, 255.0) as u8;
+        if which == 0 {
+            ch.output_black = v;
+        } else {
+            ch.output_white = v;
+        }
+    }
+    if resp.drag_stopped() || !ui.input(|i| i.pointer.primary_down()) {
+        active_drag = None;
+    }
+    ui.data_mut(|d| {
+        if let Some(w) = active_drag {
+            d.insert_temp(drag_id, w);
+        } else {
+            d.remove::<u8>(drag_id);
+        }
+    });
+
+    let bar_rect = Rect::from_min_max(
+        Pos2::new(track_l, outer.top()),
+        Pos2::new(track_r, outer.top() + bar_h),
+    );
+    let painter = ui.painter_at(outer);
+    let steps = 32usize;
+    for s in 0..steps {
+        let t0 = s as f32 / steps as f32;
+        let t1 = (s + 1) as f32 / steps as f32;
+        let lum = ((t0 + t1) * 0.5 * 255.0).round() as u8;
+        painter.rect_filled(
+            Rect::from_min_max(
+                Pos2::new(bar_rect.left() + t0 * bar_rect.width(), bar_rect.top()),
+                Pos2::new(
+                    bar_rect.left() + t1 * bar_rect.width() + 0.5,
+                    bar_rect.bottom(),
+                ),
+            ),
+            0.0,
+            Color32::from_gray(lum),
+        );
+    }
+    painter.rect_stroke(
+        bar_rect,
+        2.0,
+        Stroke::new(1.0, pal.border),
+        egui::StrokeKind::Inside,
+    );
+    let tip_y = bar_rect.bottom() + 1.0;
+    draw_level_triangle(
+        &painter,
+        Pos2::new(val_to_x(ch.output_black as f32), tip_y),
+        10.0,
+        Color32::from_rgb(24, 24, 28),
+        pal.text_primary,
+    );
+    draw_level_triangle(
+        &painter,
+        Pos2::new(val_to_x(ch.output_white as f32), tip_y),
+        10.0,
+        Color32::from_rgb(245, 245, 248),
+        pal.border_strong,
     );
 }
 

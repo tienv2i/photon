@@ -1,0 +1,111 @@
+# nFPM configuration for Photon Image Suite (.deb, .rpm, Arch .pkg.tar.zst)
+# Invoked via `scripts/package_linux.py` (which sets PHOTON_VERSION, PHOTON_RELEASE,
+# PHOTON_PRERELEASE, and populates `dist/stage/usr/...`).
+name: photon-image-suite
+arch: amd64
+platform: linux
+version: "${PHOTON_VERSION}"
+release: "${PHOTON_RELEASE}"
+prerelease: "${PHOTON_PRERELEASE}"
+section: graphics
+priority: optional
+maintainer: "Photon Image Suite Contributors <noreply@github.com>"
+description: |
+  Photon Image Suite — fast native Linux Image Viewer, Image Manager, and
+  non-destructive layered Image Editor built in Rust on Photon Framework.
+  Includes standalone GUI apps, lightweight CLI controllers (*ctl), and the
+  unified photon-mcp gateway.
+vendor: "Photon Image Suite"
+homepage: "https://github.com/tienv2i/photon"
+license: "Apache-2.0"
+
+contents:
+  - src: dist/stage/usr/bin/photon-image-viewer
+    dst: /usr/bin/photon-image-viewer
+    file_info:
+      mode: 0755
+  - src: dist/stage/usr/bin/photon-image-manager
+    dst: /usr/bin/photon-image-manager
+    file_info:
+      mode: 0755
+  - src: dist/stage/usr/bin/photon-image-editor
+    dst: /usr/bin/photon-image-editor
+    file_info:
+      mode: 0755
+  - src: dist/stage/usr/bin/photon-image-viewerctl
+    dst: /usr/bin/photon-image-viewerctl
+    file_info:
+      mode: 0755
+  - src: dist/stage/usr/bin/photon-image-managerctl
+    dst: /usr/bin/photon-image-managerctl
+    file_info:
+      mode: 0755
+  - src: dist/stage/usr/bin/photon-image-editorctl
+    dst: /usr/bin/photon-image-editorctl
+    file_info:
+      mode: 0755
+  - src: dist/stage/usr/bin/photon-mcp
+    dst: /usr/bin/photon-mcp
+    file_info:
+      mode: 0755
+  - src: dist/stage/usr/share/applications/io.github.tienv2i.Photon.ImageViewer.desktop
+    dst: /usr/share/applications/io.github.tienv2i.Photon.ImageViewer.desktop
+    file_info:
+      mode: 0644
+  - src: dist/stage/usr/share/applications/io.github.tienv2i.Photon.ImageManager.desktop
+    dst: /usr/share/applications/io.github.tienv2i.Photon.ImageManager.desktop
+    file_info:
+      mode: 0644
+  - src: dist/stage/usr/share/applications/io.github.tienv2i.Photon.ImageEditor.desktop
+    dst: /usr/share/applications/io.github.tienv2i.Photon.ImageEditor.desktop
+    file_info:
+      mode: 0644
+  - src: dist/stage/usr/share/icons/hicolor/scalable/apps/io.github.tienv2i.Photon.ImageViewer.svg
+    dst: /usr/share/icons/hicolor/scalable/apps/io.github.tienv2i.Photon.ImageViewer.svg
+    file_info:
+      mode: 0644
+  - src: dist/stage/usr/share/icons/hicolor/scalable/apps/io.github.tienv2i.Photon.ImageManager.svg
+    dst: /usr/share/icons/hicolor/scalable/apps/io.github.tienv2i.Photon.ImageManager.svg
+    file_info:
+      mode: 0644
+  - src: dist/stage/usr/share/icons/hicolor/scalable/apps/io.github.tienv2i.Photon.ImageEditor.svg
+    dst: /usr/share/icons/hicolor/scalable/apps/io.github.tienv2i.Photon.ImageEditor.svg
+    file_info:
+      mode: 0644
+  - src: dist/stage/usr/share/metainfo/io.github.tienv2i.Photon.metainfo.xml
+    dst: /usr/share/metainfo/io.github.tienv2i.Photon.metainfo.xml
+    file_info:
+      mode: 0644
+  - src: dist/stage/usr/share/licenses/photon-image-suite/LICENSE
+    dst: /usr/share/licenses/photon-image-suite/LICENSE
+    file_info:
+      mode: 0644
+
+overrides:
+  deb:
+    depends:
+      - libgtk-3-0 | libgtk-3-0t64
+      - libxkbcommon0
+      - libgl1
+      - libheif1
+      - libturbojpeg0 | libturbojpeg
+    recommends:
+      - poppler-utils
+  rpm:
+    depends:
+      - gtk3
+      - libxkbcommon
+      - mesa-libGL
+      - libheif
+      - turbojpeg
+    recommends:
+      - poppler-utils
+  archlinux:
+    depends:
+      - gtk3
+      - libxkbcommon
+      - libglvnd
+      - libheif
+      - libjpeg-turbo
+    recommends:
+      - poppler

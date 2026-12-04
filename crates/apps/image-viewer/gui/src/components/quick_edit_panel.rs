@@ -14,7 +14,9 @@
 //! and only Export / Print / Save As ever produce a new file.
 
 use comp_egui_kit::size_binding::SizeBindingNode;
-use comp_egui_kit::size_presets::{RATIO_PRESETS, fit_ratio_to_grid, lora_presets_for};
+use comp_egui_kit::size_presets::{
+    PAPER_PRESETS, RATIO_PRESETS, STANDARD_SIZE_PRESETS, fit_ratio_to_grid, lora_presets_for,
+};
 use comp_egui_kit::{
     ButtonVariant, ColorPresetOption, DesignTokens, Icon, SegmentOption, SizeBinding,
     active_palette, button, color_picker_dialog, icon_button, preset_color_dropdown,
@@ -629,19 +631,53 @@ pub fn render_quick_edit_panel(
             }
         }
         let cur_resize_px = draft.resize.binding.pixel_size();
-        let selected_resize_text = resize_presets
+        let selected_resize_text = PAPER_PRESETS
             .iter()
+            .chain(STANDARD_SIZE_PRESETS.iter())
+            .chain(resize_presets.iter())
             .find(|p| [p.width, p.height] == cur_resize_px)
             .map_or_else(
                 || format!("Custom · {}×{}", cur_resize_px[0], cur_resize_px[1]),
                 |p| format!("{} · {}", p.label, p.dimensions_text()),
             );
         quick_edit_row(ui, "Preset", |ui, ctrl_w| {
+            let pal = active_palette(ui.ctx());
             let combo = egui::ComboBox::from_id_salt("qe-resize-preset")
                 .width(ctrl_w)
                 .truncate()
                 .selected_text(&selected_resize_text)
                 .show_ui(ui, |ui| {
+                    ui.label(
+                        egui::RichText::new("Paper (300 DPI)")
+                            .size(DesignTokens::TEXT_CAPTION)
+                            .color(pal.text_muted),
+                    );
+                    for preset in &PAPER_PRESETS {
+                        let item_text = format!("{} · {}", preset.label, preset.dimensions_text());
+                        let selected = [preset.width, preset.height] == cur_resize_px;
+                        if ui.selectable_label(selected, item_text).clicked() {
+                            draft.resize.binding.set_pixels(preset.width, preset.height);
+                        }
+                    }
+                    ui.separator();
+                    ui.label(
+                        egui::RichText::new("Standard")
+                            .size(DesignTokens::TEXT_CAPTION)
+                            .color(pal.text_muted),
+                    );
+                    for preset in &STANDARD_SIZE_PRESETS {
+                        let item_text = format!("{} · {}", preset.label, preset.dimensions_text());
+                        let selected = [preset.width, preset.height] == cur_resize_px;
+                        if ui.selectable_label(selected, item_text).clicked() {
+                            draft.resize.binding.set_pixels(preset.width, preset.height);
+                        }
+                    }
+                    ui.separator();
+                    ui.label(
+                        egui::RichText::new("AI / LoRA")
+                            .size(DesignTokens::TEXT_CAPTION)
+                            .color(pal.text_muted),
+                    );
                     for preset in &resize_presets {
                         let item_text = format!("{} · {}", preset.label, preset.dimensions_text());
                         let selected = [preset.width, preset.height] == cur_resize_px;

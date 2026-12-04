@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.tienv2i.Photon</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>Apache-2.0</project_license>
+  <name>Photon Image Suite</name>
+  <summary>Fast native Linux image viewer, library manager, and non-destructive layered editor</summary>
+  <description>
+    <p>
+      Photon Image Suite is a native, high-performance image suite written in Rust on top of the
+      Photon Framework and egui/OpenGL. It ships three focused standalone applications:
+    </p>
+    <ul>
+      <li>Photon Viewer: ultra-fast image viewer with tiled/LOD rendering, Quick Edit, comic/PDF reader modes, and OCR/Translate plugins.</li>
+      <li>Photon Manager: virtualized large-library browser with persistent QOI thumbnail cache, instant filtering, and batch operations.</li>
+      <li>Photon Editor: non-destructive layered image editor with sparse 256x256 CoW tiles, Adjustment Layers, Levels/Curves/Filters with Live Preview, Vector/Pen/Node tools, Free Transform &amp; Mesh Warp, and AI plugin integration.</li>
+    </ul>
+  </description>
+  <launchable type="desktop-id">io.github.tienv2i.Photon.ImageViewer.desktop</launchable>
+  <launchable type="desktop-id">io.github.tienv2i.Photon.ImageManager.desktop</launchable>
+  <launchable type="desktop-id">io.github.tienv2i.Photon.ImageEditor.desktop</launchable>
+  <url type="homepage">https://github.com/tienv2i/photon</url>
+  <url type="bugtracker">https://github.com/tienv2i/photon/issues</url>
+  <developer id="io.github.tienv2i">
+    <name>Photon Image Suite Contributors</name>
+  </developer>
+  <content_rating type="oars-1.1" />
+  <releases>
+    <release version="1.0.0-beta.1" date="2026-12-04" type="development">
+      <description>
+        <p>First 1.0-beta release of Photon Image Suite (Viewer, Manager, Editor, CLI controllers, and unified MCP gateway).</p>
+      </description>
+    </release>
+  </releases>
+</component>

@@ -856,7 +856,7 @@ fn render_desktop_menu(
         PopupMenuEntry::Item(PopupMenuItem {
             id: "adj-levels",
             label: "Levels…",
-            shortcut: "",
+            shortcut: "Ctrl+L",
             icon: Some(Icon::Histogram),
             enabled: can_adjust_pixels,
             active: false,
@@ -2068,6 +2068,15 @@ fn render_desktop_menu(
                 enabled: can_adjust_pixels,
                 items: &image_adjustments_sub,
             },
+            PopupMenuEntry::Item(PopupMenuItem {
+                id: "adj-levels",
+                label: "Levels…",
+                shortcut: "Ctrl+L",
+                icon: Some(Icon::Histogram),
+                enabled: can_adjust_pixels,
+                active: false,
+                danger: false,
+            }),
             PopupMenuEntry::Item(PopupMenuItem {
                 id: "auto-tone",
                 label: "Auto Tone",

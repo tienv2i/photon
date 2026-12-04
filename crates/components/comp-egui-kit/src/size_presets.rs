@@ -114,6 +114,33 @@ pub const LORA_768: [SizePreset; 9] = [
     SizePreset::new("1:2", 512, 1088),
 ];
 
+/// Standard display / web / social pixel presets shared across Viewer, Manager, and Editor.
+pub const STANDARD_SIZE_PRESETS: [SizePreset; 8] = [
+    SizePreset::new("Square 512", 512, 512),
+    SizePreset::new("Square 1080", 1080, 1080),
+    SizePreset::new("Portrait 4:5", 1080, 1350),
+    SizePreset::new("Story 9:16", 1080, 1920),
+    SizePreset::new("HD 720p", 1280, 720),
+    SizePreset::new("Full HD 1080p", 1920, 1080),
+    SizePreset::new("2K QHD", 2560, 1440),
+    SizePreset::new("4K UHD", 3840, 2160),
+];
+
+/// Common print paper & photo sizes at 300 DPI (ISO A/B, US Letter/Legal/Tabloid, Photo).
+pub const PAPER_PRESETS: [SizePreset; 11] = [
+    SizePreset::new("A4 (210×297 mm)", 2480, 3508),
+    SizePreset::new("A4 Landscape", 3508, 2480),
+    SizePreset::new("A3 (297×420 mm)", 3508, 4961),
+    SizePreset::new("A5 (148×210 mm)", 1748, 2480),
+    SizePreset::new("A6 (105×148 mm)", 1240, 1748),
+    SizePreset::new("B5 (176×250 mm)", 2079, 2953),
+    SizePreset::new("US Letter (8.5×11 in)", 2550, 3300),
+    SizePreset::new("US Legal (8.5×14 in)", 2550, 4200),
+    SizePreset::new("US Tabloid (11×17 in)", 3300, 5100),
+    SizePreset::new("Photo 4×6 in", 1200, 1800),
+    SizePreset::new("Photo 5×7 in", 1500, 2100),
+];
+
 /// Every bucket of both tiers, flat. Mostly useful for tests and "does anything fit" checks.
 pub const PIXEL_PRESETS: [SizePreset; 18] = [
     LORA_768[0],

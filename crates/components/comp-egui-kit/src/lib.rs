@@ -83,9 +83,9 @@ pub use size_binding::{
     width_height_ratio,
 };
 pub use size_presets::{
-    LORA_768, LORA_1024, PIXEL_PRESETS, PRESET_ANCHORS, PRESET_GRID, RATIO_PRESETS, SizePreset,
-    anchor_factor, anchor_for, fit_ratio_to_grid, lora_presets_for, lora_tier, lora_tier_for,
-    pixel_presets_for, snap_down_to_grid, snap_to_grid,
+    LORA_768, LORA_1024, PAPER_PRESETS, PIXEL_PRESETS, PRESET_ANCHORS, PRESET_GRID, RATIO_PRESETS,
+    STANDARD_SIZE_PRESETS, SizePreset, anchor_factor, anchor_for, fit_ratio_to_grid,
+    lora_presets_for, lora_tier, lora_tier_for, pixel_presets_for, snap_down_to_grid, snap_to_grid,
 };
 pub use theme::{
     AntiAliasingMode, DesignTokens, PaletteTokens, ThemeController, ThemeMode, active_palette,

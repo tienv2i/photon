@@ -2696,6 +2696,10 @@ impl EditorEguiApp {
                         member_ids: doc.selected_layer_ids.clone(),
                     }));
                 }
+            } else if ctrl && !shift && !alt && i.key_pressed(Key::L) {
+                intents.push(EditorUiIntent::OpenAdjustmentDialog(
+                    AdjustmentSpec::default_levels(),
+                ));
             } else if ctrl && !shift && !alt && i.key_pressed(Key::F) {
                 intents.push(EditorUiIntent::RepeatLastFilter);
             } else if ctrl && shift && !alt && i.key_pressed(Key::L) {
@@ -3361,8 +3365,10 @@ impl EditorEguiApp {
                         resize_presets.push(p);
                     }
                 }
-                let preset_text = resize_presets
+                let preset_text = comp_egui_kit::PAPER_PRESETS
                     .iter()
+                    .chain(comp_egui_kit::STANDARD_SIZE_PRESETS.iter())
+                    .chain(resize_presets.iter())
                     .find(|p| p.width == target_w && p.height == target_h)
                     .map_or_else(
                         || format!("Custom · {target_w}×{target_h}"),
@@ -3374,6 +3380,47 @@ impl EditorEguiApp {
                         .truncate()
                         .selected_text(&preset_text)
                         .show_ui(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new("Paper (300 DPI)")
+                                    .size(DesignTokens::TEXT_CAPTION)
+                                    .color(pal.text_muted),
+                            );
+                            for preset in &comp_egui_kit::PAPER_PRESETS {
+                                let item_text =
+                                    format!("{} · {}", preset.label, preset.dimensions_text());
+                                let selected =
+                                    preset.width == target_w && preset.height == target_h;
+                                if ui.selectable_label(selected, item_text).clicked() {
+                                    modal.binding.set_pixels(
+                                        preset.width.clamp(16, 16_384),
+                                        preset.height.clamp(16, 16_384),
+                                    );
+                                }
+                            }
+                            ui.separator();
+                            ui.label(
+                                egui::RichText::new("Standard")
+                                    .size(DesignTokens::TEXT_CAPTION)
+                                    .color(pal.text_muted),
+                            );
+                            for preset in &comp_egui_kit::STANDARD_SIZE_PRESETS {
+                                let item_text =
+                                    format!("{} · {}", preset.label, preset.dimensions_text());
+                                let selected =
+                                    preset.width == target_w && preset.height == target_h;
+                                if ui.selectable_label(selected, item_text).clicked() {
+                                    modal.binding.set_pixels(
+                                        preset.width.clamp(16, 16_384),
+                                        preset.height.clamp(16, 16_384),
+                                    );
+                                }
+                            }
+                            ui.separator();
+                            ui.label(
+                                egui::RichText::new("AI / LoRA")
+                                    .size(DesignTokens::TEXT_CAPTION)
+                                    .color(pal.text_muted),
+                            );
                             for preset in &resize_presets {
                                 let item_text =
                                     format!("{} · {}", preset.label, preset.dimensions_text());
@@ -4931,6 +4978,105 @@ impl eframe::App for EditorEguiApp {
                             Vec2::new(w, DesignTokens::CONTROL_HEIGHT),
                             TextEdit::singleline(&mut self.new_doc_title).hint_text("Untitled"),
                         );
+                    });
+                    setting_row(ui, "Preset", |ui, w| {
+                        let cur = (self.new_doc_width, self.new_doc_height);
+                        let is_clip = self.new_doc_clipboard_dims.is_some_and(|(cw, ch)| {
+                            (cw.clamp(16, 16_384), ch.clamp(16, 16_384)) == cur
+                        });
+                        let preset_label = if is_clip {
+                            format!("Clipboard · {} × {}", cur.0, cur.1)
+                        } else {
+                            comp_egui_kit::PAPER_PRESETS
+                                .iter()
+                                .chain(comp_egui_kit::STANDARD_SIZE_PRESETS.iter())
+                                .chain(comp_egui_kit::LORA_1024.iter())
+                                .chain(comp_egui_kit::LORA_768.iter())
+                                .find(|p| (p.width, p.height) == cur)
+                                .map_or_else(
+                                    || format!("Custom · {} × {}", cur.0, cur.1),
+                                    |p| format!("{} · {}", p.label, p.dimensions_text()),
+                                )
+                        };
+                        let pal = active_palette(ui.ctx());
+                        egui::ComboBox::from_id_salt("new-doc-size-preset")
+                            .width(w)
+                            .truncate()
+                            .selected_text(&preset_label)
+                            .show_ui(ui, |ui| {
+                                if let Some((cw, ch)) = self.new_doc_clipboard_dims {
+                                    let lbl = format!("Clipboard · {cw} × {ch}");
+                                    if ui.selectable_label(is_clip, lbl).clicked() {
+                                        self.new_doc_width = cw.clamp(16, 16_384);
+                                        self.new_doc_height = ch.clamp(16, 16_384);
+                                        self.new_doc_paste_clipboard = true;
+                                    }
+                                    ui.separator();
+                                }
+                                ui.label(
+                                    egui::RichText::new("Paper (300 DPI)")
+                                        .size(DesignTokens::TEXT_CAPTION)
+                                        .color(pal.text_muted),
+                                );
+                                for p in &comp_egui_kit::PAPER_PRESETS {
+                                    let lbl = format!("{} · {}", p.label, p.dimensions_text());
+                                    if ui
+                                        .selectable_label((p.width, p.height) == cur, lbl)
+                                        .clicked()
+                                    {
+                                        self.new_doc_width = p.width;
+                                        self.new_doc_height = p.height;
+                                    }
+                                }
+                                ui.separator();
+                                ui.label(
+                                    egui::RichText::new("Standard")
+                                        .size(DesignTokens::TEXT_CAPTION)
+                                        .color(pal.text_muted),
+                                );
+                                for p in &comp_egui_kit::STANDARD_SIZE_PRESETS {
+                                    let lbl = format!("{} · {}", p.label, p.dimensions_text());
+                                    if ui
+                                        .selectable_label((p.width, p.height) == cur, lbl)
+                                        .clicked()
+                                    {
+                                        self.new_doc_width = p.width;
+                                        self.new_doc_height = p.height;
+                                    }
+                                }
+                                ui.separator();
+                                ui.label(
+                                    egui::RichText::new("1024 Bucket")
+                                        .size(DesignTokens::TEXT_CAPTION)
+                                        .color(pal.text_muted),
+                                );
+                                for p in &comp_egui_kit::LORA_1024 {
+                                    let lbl = format!("{} · {}", p.label, p.dimensions_text());
+                                    if ui
+                                        .selectable_label((p.width, p.height) == cur, lbl)
+                                        .clicked()
+                                    {
+                                        self.new_doc_width = p.width;
+                                        self.new_doc_height = p.height;
+                                    }
+                                }
+                                ui.separator();
+                                ui.label(
+                                    egui::RichText::new("768 Bucket")
+                                        .size(DesignTokens::TEXT_CAPTION)
+                                        .color(pal.text_muted),
+                                );
+                                for p in &comp_egui_kit::LORA_768 {
+                                    let lbl = format!("{} · {}", p.label, p.dimensions_text());
+                                    if ui
+                                        .selectable_label((p.width, p.height) == cur, lbl)
+                                        .clicked()
+                                    {
+                                        self.new_doc_width = p.width;
+                                        self.new_doc_height = p.height;
+                                    }
+                                }
+                            });
                     });
                     setting_dimensions_row(
                         ui,

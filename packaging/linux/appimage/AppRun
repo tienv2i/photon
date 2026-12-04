@@ -1,0 +1,53 @@
+#!/usr/bin/env sh
+set -eu
+
+HERE="$(dirname "$(readlink -f "$0")")"
+BIN_DIR="$HERE/usr/bin"
+export PATH="$BIN_DIR:${PATH:-}"
+if [ -d "$HERE/usr/lib" ]; then
+  export LD_LIBRARY_PATH="$HERE/usr/lib:${LD_LIBRARY_PATH:-}"
+fi
+
+# Allow invoking sub-apps via first argument (`viewer`, `manager`, `editor`, `mcp`, `*ctl`)
+# or via symlink name (`photon-image-editor`, etc.). Defaults to `photon-image-viewer`.
+ARGV0_BASE="$(basename "${ARGV0:-$0}")"
+case "$ARGV0_BASE" in
+  photon-image-viewer|photon-image-manager|photon-image-editor|photon-image-viewerctl|photon-image-managerctl|photon-image-editorctl|photon-mcp)
+    exec "$BIN_DIR/$ARGV0_BASE" "$@"
+    ;;
+esac
+
+if [ "$#" -gt 0 ]; then
+  case "$1" in
+    viewer|image-viewer|photon-image-viewer)
+      shift
+      exec "$BIN_DIR/photon-image-viewer" "$@"
+      ;;
+    manager|image-manager|photon-image-manager)
+      shift
+      exec "$BIN_DIR/photon-image-manager" "$@"
+      ;;
+    editor|image-editor|photon-image-editor)
+      shift
+      exec "$BIN_DIR/photon-image-editor" "$@"
+      ;;
+    viewerctl|photon-image-viewerctl)
+      shift
+      exec "$BIN_DIR/photon-image-viewerctl" "$@"
+      ;;
+    managerctl|photon-image-managerctl)
+      shift
+      exec "$BIN_DIR/photon-image-managerctl" "$@"
+      ;;
+    editorctl|photon-image-editorctl)
+      shift
+      exec "$BIN_DIR/photon-image-editorctl" "$@"
+      ;;
+    mcp|photon-mcp)
+      shift
+      exec "$BIN_DIR/photon-mcp" "$@"
+      ;;
+  esac
+fi
+
+exec "$BIN_DIR/photon-image-viewer" "$@"

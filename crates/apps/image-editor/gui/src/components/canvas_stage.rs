@@ -2220,20 +2220,25 @@ fn handle_canvas_input(
     // Select absorbs the legacy Move behavior: dragging a selected layer-object, selected
     // pixels, or an unlinked mask moves that target. Vector child objects are handled by the
     // vector overlay through TransformObjects.
-    let active_layer_for_move = doc
-        .active_layer_id
-        .and_then(|aid| doc.layers.iter().find(|l| l.id == aid));
+    let selected_single_layer_id = if state.active_tool == EditorTool::ObjectSelect
+        && vector_canvas.selected_objects.len() == 1
+        && let Some(editor_protocol::EditorObjectRef::Layer { layer_id }) =
+            vector_canvas.selected_objects.first()
+    {
+        Some(*layer_id)
+    } else {
+        None
+    };
+    let drag_target_layer_id = selected_single_layer_id.or(doc.active_layer_id);
+    let active_layer_for_move =
+        drag_target_layer_id.and_then(|aid| doc.layers.iter().find(|l| l.id == aid));
     let object_select_layer_drag = state.active_tool == EditorTool::ObjectSelect
         && active_layer_for_move.is_some_and(|layer| {
             let moving_unlinked_mask = doc.active_edit_target == LayerEditTarget::Mask
                 && layer.has_mask
                 && !layer.mask_linked;
             let has_sel = doc.selection.is_some();
-            let single_layer_selected = vector_canvas.selected_objects.len() == 1
-                && matches!(
-                    vector_canvas.selected_objects.first(),
-                    Some(editor_protocol::EditorObjectRef::Layer { layer_id }) if *layer_id == layer.id
-                );
+            let single_layer_selected = selected_single_layer_id == Some(layer.id);
             !layer.locked
                 && (moving_unlinked_mask
                     || (has_sel && layer.kind == editor_protocol::LayerKind::Raster)
@@ -2248,7 +2253,7 @@ fn handle_canvas_input(
             .or_else(|| resp.interact_pointer_pos());
         if resp.drag_started_by(PointerButton::Primary)
             && layer_drag_origin.is_none_or(|p| canvas_area.contains(p))
-            && let Some(aid) = doc.active_layer_id
+            && let Some(aid) = drag_target_layer_id
             && let Some(layer) = doc.layers.iter().find(|l| l.id == aid)
             && !layer.locked
         {

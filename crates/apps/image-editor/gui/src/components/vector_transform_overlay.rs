@@ -278,6 +278,32 @@ struct CanvasObject {
     item: Option<VectorItem>,
 }
 
+fn layer_is_effectively_editable(
+    doc: &DocumentSummary,
+    layer: &editor_protocol::LayerSummary,
+) -> bool {
+    if !layer.visible || layer.locked {
+        return false;
+    }
+    let mut parent = layer.parent_id;
+    let mut guard = 0usize;
+    while let Some(pid) = parent {
+        guard += 1;
+        if guard > doc.layers.len() {
+            break;
+        }
+        if let Some(pl) = doc.layers.iter().find(|l| l.id == pid) {
+            if !pl.visible || pl.locked {
+                return false;
+            }
+            parent = pl.parent_id;
+        } else {
+            break;
+        }
+    }
+    true
+}
+
 fn collect_canvas_objects(
     doc: &DocumentSummary,
     doc_store: &SharedDocumentStore,
@@ -285,8 +311,7 @@ fn collect_canvas_objects(
     let guard = doc_store.read().ok();
     let mut out = Vec::new();
     for layer in doc.layers.iter().rev() {
-        if !layer.visible
-            || layer.locked
+        if !layer_is_effectively_editable(doc, layer)
             || matches!(layer.kind, LayerKind::Adjustment | LayerKind::Group)
         {
             continue;
@@ -1541,7 +1566,7 @@ fn visible_vector_layer_items(
     let guard = doc_store.read().ok();
     let mut out = Vec::new();
     for layer in doc.layers.iter().rev() {
-        if !layer.visible || layer.locked || layer.kind != LayerKind::Vector {
+        if !layer_is_effectively_editable(doc, layer) || layer.kind != LayerKind::Vector {
             continue;
         }
         let Some(items) = guard
@@ -2248,74 +2273,84 @@ fn handle_vector_item_edit(
                     .selected_objects
                     .iter()
                     .all(|object| matches!(object, EditorObjectRef::VectorItem { .. }));
-            let hit_handle = if all_selected_are_items {
-                active.as_ref().and_then(|active| {
-                    selected_items.iter().rev().find_map(|sel| {
-                        hit_test_parametric_handles(sel, active.off_x, active.off_y, tf, pos)
-                    })
+            // In Select (Object) mode, only the 8 union bounding-box resize handles are active
+            // (never parametric shape/path nodes, which belong exclusively to Path Select).
+            let hit_bbox_handle: Option<usize> = if all_selected_are_items {
+                let sel_bounds: Vec<[f32; 4]> = collect_canvas_objects(doc, doc_store)
+                    .into_iter()
+                    .filter(|obj| vector_canvas.selected_objects.contains(&obj.reference))
+                    .map(|obj| obj.bounds)
+                    .collect();
+                union_bounds_f32(&sel_bounds).and_then(|b| {
+                    let hs = bbox_8_handles_screen(b, 0.0, 0.0, tf);
+                    hs.iter().position(|&hp| pos.distance(hp) <= 8.0)
                 })
             } else {
                 None
             };
-            let selected_canvas = collect_canvas_objects(doc, doc_store)
-                .into_iter()
-                .filter(|object| vector_canvas.selected_objects.contains(&object.reference))
-                .collect::<Vec<_>>();
-            let hit_body = |object: &CanvasObject| {
-                let [x0, y0, x1, y1] = object.bounds;
-                doc_p[0] >= x0 - 6.0
-                    && doc_p[0] <= x1 + 6.0
-                    && doc_p[1] >= y0 - 6.0
-                    && doc_p[1] <= y1 + 6.0
-            };
-            let on_selected_layer_body = selected_canvas.iter().any(|object| {
-                matches!(object.reference, EditorObjectRef::Layer { .. }) && hit_body(object)
-            });
-            let on_selected_body = selected_canvas
-                .iter()
-                .any(|object| object.item.is_some() && hit_body(object))
-                || (vector_canvas.selected_objects.len() > 1 && on_selected_layer_body);
 
             if primary_pressed {
-                if on_selected_layer_body && vector_canvas.selected_objects.len() == 1 {
-                    // Canvas stage owns single layer-object drags (MoveLayer).
-                    return true;
-                }
-                if hit_handle.is_some() || on_selected_body {
+                let additive = vector_canvas.object_mode == super::ObjectSelectMode::Add
+                    || shift_down
+                    || ctrl_down;
+                let subtractive =
+                    vector_canvas.object_mode == super::ObjectSelectMode::Subtract || alt_down;
+
+                if let Some(handle_idx) = hit_bbox_handle {
                     let (bases, base_bounds) = selected_canvas_bases(doc, doc_store, vector_canvas);
-                    let handle_idx = hit_handle
-                        .and_then(|(_, kind)| match kind {
-                            PathDragKind::ResizeHandle { handle_idx, .. } => Some(handle_idx),
-                            _ => None,
-                        })
-                        .unwrap_or(255);
                     vector_canvas.object_drag = Some(VectorDragState {
                         bases,
                         base_bounds,
-                        kind: if handle_idx != 255 {
-                            VectorDragKind::Resize(handle_idx)
-                        } else {
-                            VectorDragKind::Move
-                        },
+                        kind: VectorDragKind::Resize(handle_idx as u8),
                         start_px: doc_p,
                         gesture_id: format!("object-drag-{}", *next_gesture_seq),
                     });
                     *next_gesture_seq = next_gesture_seq.saturating_add(1);
                 } else if let Some(hit) = hit_canvas_object(doc, doc_store, doc_p, false) {
-                    let additive = vector_canvas.object_mode == super::ObjectSelectMode::Add
-                        || shift_down
-                        || ctrl_down;
-                    let subtractive =
-                        vector_canvas.object_mode == super::ObjectSelectMode::Subtract || alt_down;
-                    select_object(vector_canvas, doc.id, hit.reference, additive, subtractive);
-                    push_activate_layer_intent(intents, hit.layer_id);
-                    if let Some(item) = &hit.item {
-                        ui.ctx().data_mut(|d| {
-                            d.insert_temp(
-                                egui::Id::unique("editor_vector_inspector_item_id"),
-                                item.id,
-                            )
+                    // Strictly top-down hit testing: always pick the topmost visible object
+                    // under the cursor, even when a lower layer is currently selected.
+                    let already_selected = vector_canvas.selected_objects.contains(&hit.reference);
+                    if already_selected && !additive && !subtractive {
+                        if vector_canvas.selected_objects.len() == 1
+                            && matches!(hit.reference, EditorObjectRef::Layer { .. })
+                        {
+                            // Canvas stage owns single layer-object drags (MoveLayer).
+                            return true;
+                        }
+                        let (bases, base_bounds) =
+                            selected_canvas_bases(doc, doc_store, vector_canvas);
+                        vector_canvas.object_drag = Some(VectorDragState {
+                            bases,
+                            base_bounds,
+                            kind: VectorDragKind::Move,
+                            start_px: doc_p,
+                            gesture_id: format!("object-drag-{}", *next_gesture_seq),
                         });
+                        *next_gesture_seq = next_gesture_seq.saturating_add(1);
+                    } else {
+                        select_object(vector_canvas, doc.id, hit.reference, additive, subtractive);
+                        push_activate_layer_intent(intents, hit.layer_id);
+                        if let Some(item) = &hit.item {
+                            ui.ctx().data_mut(|d| {
+                                d.insert_temp(
+                                    egui::Id::unique("editor_vector_inspector_item_id"),
+                                    item.id,
+                                )
+                            });
+                        }
+                        // Allow single-motion click-and-drag on a newly picked VectorItem.
+                        if !additive && !subtractive && hit.item.is_some() {
+                            let (bases, base_bounds) =
+                                selected_canvas_bases(doc, doc_store, vector_canvas);
+                            vector_canvas.object_drag = Some(VectorDragState {
+                                bases,
+                                base_bounds,
+                                kind: VectorDragKind::Move,
+                                start_px: doc_p,
+                                gesture_id: format!("object-drag-{}", *next_gesture_seq),
+                            });
+                            *next_gesture_seq = next_gesture_seq.saturating_add(1);
+                        }
                     }
                 } else {
                     let p = Pos2::new(doc_p[0], doc_p[1]);
@@ -2965,11 +3000,9 @@ pub fn paint_vector_and_transform_overlays(
         }
     }
 
-    // 3. Select / Path Select overlays across every visible Vector Layer.
-    if matches!(
-        state.active_tool,
-        EditorTool::ObjectSelect | EditorTool::PathSelect
-    ) {
+    // 3. Path Select overlays (path outlines, parametric handles, and Bézier anchor/tangent nodes)
+    //    — shown ONLY when Path Select (Shift+P) is active, never during Object Select (V).
+    if state.active_tool == EditorTool::PathSelect {
         let layers = visible_vector_layer_items(doc, doc_store);
         for active in &layers {
             for item in &active.items {
@@ -3011,76 +3044,51 @@ pub fn paint_vector_and_transform_overlays(
                         accent,
                     );
                 }
-                if state.active_tool == EditorTool::PathSelect {
-                    let commands = geometry_path_commands(&item.geometry);
-                    let closing_alias = closing_anchor_alias(&commands);
-                    let item_nodes =
-                        selected_nodes_for_item(vector_canvas, active.layer_id, item.id);
-                    for (ci, cmd) in commands.iter().enumerate() {
-                        let screen = |p: [f32; 2]| -> Pos2 {
-                            let tp = editor_core::apply_affine_point(
-                                item.transform,
-                                [f64::from(p[0]), f64::from(p[1])],
-                            );
-                            doc_to_screen(
-                                tf,
-                                tp[0] as f32 + active.off_x,
-                                tp[1] as f32 + active.off_y,
-                            )
-                        };
-                        let is_node_selected =
-                            |slot: u8| item_nodes.iter().any(|n| n.cmd_idx == ci && n.slot == slot);
-                        match *cmd {
-                            VectorPathCommand::MoveTo { x, y }
-                            | VectorPathCommand::LineTo { x, y } => {
-                                let p = screen([x, y]);
-                                paint_path_anchor(stage_painter, p, is_node_selected(0), accent);
-                            }
-                            VectorPathCommand::CubicTo {
-                                cx1,
-                                cy1,
-                                cx2,
-                                cy2,
-                                x,
-                                y,
-                            } => {
-                                let p_ep = screen([x, y]);
-                                let p_c1 = screen([cx1, cy1]);
-                                let p_c2 = screen([cx2, cy2]);
-                                stage_painter.line_segment(
-                                    [p_ep, p_c2],
-                                    Stroke::new(1.0, accent.gamma_multiply(0.8)),
-                                );
-                                paint_path_tangent(
-                                    stage_painter,
-                                    p_c1,
-                                    is_node_selected(1),
-                                    accent,
-                                );
-                                paint_path_tangent(
-                                    stage_painter,
-                                    p_c2,
-                                    is_node_selected(2),
-                                    accent,
-                                );
-                                if closing_alias != Some(ci) {
-                                    paint_path_anchor(
-                                        stage_painter,
-                                        p_ep,
-                                        is_node_selected(0),
-                                        accent,
-                                    );
-                                }
-                            }
-                            VectorPathCommand::Close => {}
+                let commands = geometry_path_commands(&item.geometry);
+                let closing_alias = closing_anchor_alias(&commands);
+                let item_nodes = selected_nodes_for_item(vector_canvas, active.layer_id, item.id);
+                for (ci, cmd) in commands.iter().enumerate() {
+                    let screen = |p: [f32; 2]| -> Pos2 {
+                        let tp = editor_core::apply_affine_point(
+                            item.transform,
+                            [f64::from(p[0]), f64::from(p[1])],
+                        );
+                        doc_to_screen(tf, tp[0] as f32 + active.off_x, tp[1] as f32 + active.off_y)
+                    };
+                    let is_node_selected =
+                        |slot: u8| item_nodes.iter().any(|n| n.cmd_idx == ci && n.slot == slot);
+                    match *cmd {
+                        VectorPathCommand::MoveTo { x, y } | VectorPathCommand::LineTo { x, y } => {
+                            let p = screen([x, y]);
+                            paint_path_anchor(stage_painter, p, is_node_selected(0), accent);
                         }
+                        VectorPathCommand::CubicTo {
+                            cx1,
+                            cy1,
+                            cx2,
+                            cy2,
+                            x,
+                            y,
+                        } => {
+                            let p_ep = screen([x, y]);
+                            let p_c1 = screen([cx1, cy1]);
+                            let p_c2 = screen([cx2, cy2]);
+                            stage_painter.line_segment(
+                                [p_ep, p_c2],
+                                Stroke::new(1.0, accent.gamma_multiply(0.8)),
+                            );
+                            paint_path_tangent(stage_painter, p_c1, is_node_selected(1), accent);
+                            paint_path_tangent(stage_painter, p_c2, is_node_selected(2), accent);
+                            if closing_alias != Some(ci) {
+                                paint_path_anchor(stage_painter, p_ep, is_node_selected(0), accent);
+                            }
+                        }
+                        VectorPathCommand::Close => {}
                     }
                 }
             }
         }
-        if state.active_tool == EditorTool::PathSelect
-            && let Some((_, marquee)) = vector_canvas.node_marquee_rect
-        {
+        if let Some((_, marquee)) = vector_canvas.node_marquee_rect {
             stage_painter.rect_stroke(
                 Rect::from_two_pos(
                     doc_to_screen(tf, marquee.min.x, marquee.min.y),
@@ -3093,70 +3101,51 @@ pub fn paint_vector_and_transform_overlays(
         }
     }
 
-    // Multi-object selection: union bbox + 8 handles, and marquee preview.
-    if state.active_tool == EditorTool::ObjectSelect && vector_canvas.selected_objects.len() >= 2 {
-        let Some(layer_sum) = doc
-            .active_layer_id
-            .and_then(|aid| doc.layers.iter().find(|l| l.id == aid))
-            .filter(|l| l.kind == LayerKind::Vector)
-        else {
-            return;
-        };
-        let off_x = layer_sum.offset_x as f32;
-        let off_y = layer_sum.offset_y as f32;
-        let sel_items: Vec<VectorItem> = doc_store
-            .read()
-            .ok()
-            .and_then(|guard| {
-                guard
-                    .get(doc.id)
-                    .and_then(|d| d.layers.iter().find(|l| l.meta.id == layer_sum.id))
-                    .and_then(|l| l.vector_data())
-                    .map(|v| v.items.clone())
-            })
-            .unwrap_or_default();
-        let sel_bounds: Vec<[f32; 4]> = sel_items
-            .iter()
-            .filter(|it| {
-                vector_canvas
-                    .selected_objects
-                    .contains(&EditorObjectRef::VectorItem {
-                        layer_id: layer_sum.id,
-                        item_id: it.id,
-                    })
-            })
-            .filter_map(vector_item_bounds)
+    // Object Select (V): clean union bounding box across all selected objects (Raster, Text,
+    // Vector, single or multi-layer) — never shows path/shape nodes.
+    if state.active_tool == EditorTool::ObjectSelect && !vector_canvas.selected_objects.is_empty() {
+        let sel_objects: Vec<CanvasObject> = collect_canvas_objects(doc, doc_store)
+            .into_iter()
+            .filter(|obj| vector_canvas.selected_objects.contains(&obj.reference))
             .collect();
+        let sel_bounds: Vec<[f32; 4]> = sel_objects.iter().map(|obj| obj.bounds).collect();
         if let Some(b) = union_bounds_f32(&sel_bounds) {
-            let hs = bbox_8_handles_screen(b, off_x, off_y, tf);
+            let hs = bbox_8_handles_screen(b, 0.0, 0.0, tf);
+            let bbox_rect = Rect::from_two_pos(hs[0], hs[2]);
             stage_painter.rect_stroke(
-                Rect::from_two_pos(hs[0], hs[2]),
+                bbox_rect,
                 0.0,
                 Stroke::new(1.2, accent),
                 egui::StrokeKind::Middle,
             );
-            for (i, &p) in hs.iter().enumerate() {
-                let sz = if i < 4 { 7.5 } else { 6.5 };
-                let r = Rect::from_center_size(p, Vec2::splat(sz));
-                stage_painter.rect_filled(r, CornerRadius::same(1), Color32::WHITE);
-                stage_painter.rect_stroke(
-                    r,
-                    CornerRadius::same(1),
-                    Stroke::new(1.4, accent),
-                    egui::StrokeKind::Middle,
-                );
+            let all_selected_are_items = !sel_objects.is_empty()
+                && sel_objects
+                    .iter()
+                    .all(|obj| matches!(obj.reference, EditorObjectRef::VectorItem { .. }));
+            if all_selected_are_items {
+                for (i, &p) in hs.iter().enumerate() {
+                    let sz = if i < 4 { 7.5 } else { 6.5 };
+                    let r = Rect::from_center_size(p, Vec2::splat(sz));
+                    stage_painter.rect_filled(r, CornerRadius::same(1), Color32::WHITE);
+                    stage_painter.rect_stroke(
+                        r,
+                        CornerRadius::same(1),
+                        Stroke::new(1.4, accent),
+                        egui::StrokeKind::Middle,
+                    );
+                }
             }
         }
     }
     if state.active_tool == EditorTool::ObjectSelect
         && let Some(marquee) = vector_canvas.marquee_rect
     {
-        stage_painter.rect_stroke(
-            marquee,
-            0.0,
-            Stroke::new(1.0, accent),
-            egui::StrokeKind::Middle,
+        let sr = Rect::from_two_pos(
+            doc_to_screen(tf, marquee.min.x, marquee.min.y),
+            doc_to_screen(tf, marquee.max.x, marquee.max.y),
         );
+        stage_painter.rect_filled(sr, 0.0, accent.gamma_multiply(0.08));
+        stage_painter.rect_stroke(sr, 0.0, Stroke::new(1.0, accent), egui::StrokeKind::Middle);
     }
 
     // 4. Free Transform (`Ctrl+T`) interactive bounding quad + 8 handles + pivot crosshair

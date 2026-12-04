@@ -115,7 +115,7 @@ Dùng ở Viewer Quick Edit (Resize) và Editor (New Document, Image Size, Canva
 | `sidebar_spring` / `sidebar_spring_reserving` | hấp thụ khoảng dư **trong body**, trả `egui::Response` |
 | `SidebarDockState` | serde state để lưu `ui_state.json` (Viewer/Manager) |
 | `DockTabGroup` / `TabbedSidebarDockState` | state dock động cho Editor: nhiều nhóm tab, collapse/pin/float/split; `move_tab_to_group` dùng **visual insert slot** (cùng nhóm tự trừ shift khi kéo tới sau), `split_tab_to_new_group` dùng chỉ số nhóm **trước khi rút tab** |
-| `SidebarPanelOutcome` | trả `tab_rects`, `tab_secondary_clicked/pos` (context menu) và `tab_drop` (`SidebarTabDrop::Insert`/`SplitBefore`/`SplitAfter`) |
+| `SidebarPanelOutcome` | trả `tab_rects`, `tab_secondary_clicked/pos` (context menu) và `tab_drop` (`SidebarTabDrop::Insert`/`SplitBefore`/`SplitAfter`); `has_options` có thể bật/tắt theo frame (Editor chỉ hiện `+` khi còn panel đóng) |
 | `TabDragPayload` | payload DnD dùng chung: kéo tab bằng `Sense::click_and_drag()`, ghost badge theo con trỏ, vạch dọc tại vị trí chèn, vạch ngang 3px ở mép tách nhóm |
 
 Bất biến kiểm bằng test rect:

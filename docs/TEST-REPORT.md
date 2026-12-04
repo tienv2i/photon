@@ -252,3 +252,14 @@ Kiểm chứng căn chỉnh **`AutoFit` Startup Window Sizing trên KDE Plasma W
 | Reader Modes & Streaming Containers | `python3 scripts/verify_phase6_ux_reader_modes.py` + `python3 scripts/verify_phase8_containers_and_streaming.py` | **PASS** — 4 screenshots Phase 6 + 6 screenshots Phase 8 |
 
 > Chưa chạy trong đợt này (`--no-release`, ngoài phạm vi): `verify_phase4_open_and_formats.py`, `verify_phase5_glow_tiled_lod.py`, `verify_phase7_manager.py`, `verify_phase9_editor.py`, `verify_viewer_quick_edit_export.py`. Mục `[manual]`: marquee drag chuột thật trên canvas, chạy thực tế OCR/translation engine Python bên ngoài (nếu hệ thống chưa cài `rapidocr`/`paddleocr`/`tesseract`/`argostranslate`).
+
+---
+
+## 14. Editor UX Plan (`0.1.8-dev`) — 2026-12-04
+
+| Kiểm chứng | Lệnh / phương thức | Kết quả thực tế |
+|---|---|---|
+| Cổng workspace + build | `just check` · `just build editor --with-headless` · `python3 scripts/verify_phase9_editor.py` | **PASS** — `check_deps.py`, `fmt --check`, `clippy -D warnings`, `cargo test --workspace`; `idle_gpu_uploads=0`, `pan_zoom_recomposite_delta=0`, `replay_divergences=0` |
+| Unit test L2/L3 | `cargo test -p comp-egui-kit -p editor-gui -p editor-core` | **PASS** — `comp-egui-kit 91`, `editor-gui 10` (gồm DnD slot/split semantics, `float_tab_detaches_only_the_requested_tab`), `editor-core 88` |
+| Kiểm chứng thị giác tự động | GUI sandbox `photon-image-editor` (`debug ui-tree`, `debug ui-action`, `debug screenshot`) + OCR (`tesseract`) + pixel-diff (PIL) | **PASS** — 6 ảnh `artifacts/visual_editor_01_default.png`, `02/06_properties_{text}.png`, `03_properties_raster.png`, `04_plus_visible.png`, `05_properties_adjustment.png`; OCR xác nhận tab `Properties`, giá trị `64 px`, `640 × 480`, `Brightness / Contrast`; pixel-diff/ASCII xác nhận glyph `+` xuất hiện ở header group khi đóng tab `History` và vắng mặt khi đủ 4 tab |
+| `[manual]` | WM thật | Chưa thử kéo-thả tab bằng chuột, hold/right-click/`Shift+U` trên rail, kéo handle `V` → `A` → `Esc` |

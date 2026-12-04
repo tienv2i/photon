@@ -242,15 +242,26 @@ impl TabbedSidebarDockState {
         let Some(from_idx) = self.group_of(tab_id) else {
             return false;
         };
-        if self.groups[from_idx].tabs.len() < 2 {
+        // A single-tab group disappears when its tab is taken: only allow the split if the
+        // new group lands somewhere other than the vacated slot.
+        let vanishing = self.groups[from_idx].tabs.len() == 1;
+        let insert_group_idx =
+            if vanishing && (insert_group_idx == from_idx || insert_group_idx == from_idx + 1) {
+                return false;
+            } else if vanishing && from_idx < insert_group_idx {
+                insert_group_idx - 1
+            } else {
+                insert_group_idx
+            };
+        let Some(tab_pos) = self.groups[from_idx].tabs.iter().position(|t| t == tab_id) else {
             return false;
+        };
+        let tab = self.groups[from_idx].tabs.remove(tab_pos);
+        if vanishing {
+            // Drop the now-empty source group before insertion so the target index refers to
+            // the post-removal group list (the new group really lands at the requested slot).
+            self.groups.remove(from_idx);
         }
-        let tab = self.groups[from_idx]
-            .tabs
-            .iter()
-            .position(|t| t == tab_id)
-            .map(|i| self.groups[from_idx].tabs.remove(i));
-        let Some(tab) = tab else { return false };
         let id = self.next_group_id();
         let idx = insert_group_idx.min(self.groups.len());
         self.groups.insert(
@@ -2302,6 +2313,30 @@ mod tests {
         assert!(dock.split_tab_to_new_group("e", 2));
         assert_eq!(dock.groups[2].tabs, vec!["e"]);
         assert_eq!(dock.groups[3].tabs, vec!["b"]);
+    }
+
+    #[test]
+    fn tabbed_dock_split_single_tab_only_when_slot_changes() {
+        let mut dock = TabbedSidebarDockState::new(&[&["a"], &["b"], &["c"]]);
+        assert!(!dock.split_tab_to_new_group("a", 0));
+        assert!(!dock.split_tab_to_new_group("a", 1));
+        assert!(dock.split_tab_to_new_group("a", 2));
+        assert_eq!(
+            dock.groups
+                .iter()
+                .map(|g| g.tabs.as_slice())
+                .collect::<Vec<_>>(),
+            vec![
+                &["b".to_owned()][..],
+                &["a".to_owned()][..],
+                &["c".to_owned()][..]
+            ]
+        );
+        assert!(dock.split_tab_to_new_group("c", 0));
+        assert_eq!(
+            dock.groups.first().map(|g| g.tabs.as_slice()),
+            Some(&["c".to_owned()][..])
+        );
     }
 
     #[test]

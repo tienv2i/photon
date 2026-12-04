@@ -34,4 +34,12 @@ Tuân thủ đồng thời `AGENTS.md` gốc và `.agents/skills/image-editor-en
    - **Spring**: `sidebar_spring` cho Tool Options/History (cuối body), `sidebar_spring_reserving` cho Layers (reserve = separator + control row + bottom padding). Spring chỉ hấp thụ dư trong body, không tạo gap giữa panel, không thay inset/margin, không đẩy control row chạm divider dưới.
    - **Bất biến kiểm chứng**: `(upper.bottom() - lower.top()).abs() <= 0.5`, `divider_count == 1`, `content_inset >= 8`, `controls.bottom() <= panel.bottom() - 8`; screenshot Dark/Light `[auto]` ở `1920×988` và kích thước nhỏ nhất hợp lệ `1200×775` (min `960×620 pt`), DPI `1.25×`, trạng thái docked/collapsed/floating/kéo splitter. `1024×620` là `[manual]` (dưới min size, cần người dùng tự resize).
    - **Ngoại lệ liền khối có chủ đích**: tab strip trong header, `segmented_control`, toolbar group — không áp gap.
+5. **Dynamic Tabbed Right Dock (`TabbedSidebarDockState`)**:
+   - **4 panel độc lập**: `tool_options`, `properties`, `history`, `layers`; group mặc định `["tool_options", "properties", "history"]` + `["layers"]`.
+   - **`+` add-tab**: chỉ hiện khi còn panel đang đóng (`closed_tabs` khác rỗng); áp dụng cho cả group dock và group floating. Không hiển thị `+` giả khi đủ 4 tab.
+   - **Context menu tab** (chuột phải, fallback chính xác): `Move Left` / `Move Right`, `Move to Group Above` / `Below`, `Split to New Group Above` / `Below`, `Float Tab`, `Close Tab`.
+   - **`Float Tab`**: nếu group có `>= 2` tab → tách đúng tab đó thành group mới rồi đặt floating; group chỉ 1 tab → toggle floating cho chính group đó.
+   - **Kéo-thả tab**: ghost badge theo con trỏ, vạch dọc tại slot chèn, vạch ngang 3px ở mép tách; thả vào tab bar = Insert/Reorder (`move_tab_to_group`), thả vào mép trên/dưới = Split (`split_tab_to_new_group`).
+   - **`Properties` là inspector context-sensitive**: `Vector` → Shape Properties; `Text` → Text Properties (nội dung, cỡ chữ, màu, căn lề, B/I); `Adjustment` → Adjustment Properties (label + `Edit…`); `Raster`/`Group` → thông tin layer (tên, X/Y, W×H, opacity).
+   - **Persistence**: `ui_state.json` (`right_dock_groups`), migration tự động từ `right_dock` cũ; menu `Window` toggle từng panel và `Reset Workspace`.
    - **Thao tác tay**: mục kiểm chứng cần resize / gỡ maximize / đổi theme bằng tay trên WM → **dừng, nhờ người dùng** thực hiện rồi kiểm chứng lại; không tự dựng workaround (Xvfb, DBus/WM script, vá `config.json`/`ui_state.json` người dùng).

@@ -472,7 +472,7 @@ cargo test --workspace
 | Trước phát hành / benchmark | `just check` + đủ script verify |
 | Người dùng yêu cầu | theo yêu cầu |
 
-`rust-toolchain.toml` (`1.100.0`) và `rustfmt.toml` đã được ghim tại root workspace nên `just check` **PASS 4/4** trên `HEAD` (`2543976`). Lưu ý các thay đổi đang nằm ở working tree (Editor `Crop`/`Brush`/`Eraser`/`Eyedropper`/`Image Size` + docs/plans) chưa chạy lại `just check`.
+`rust-toolchain.toml` (`1.100.0`) và `rustfmt.toml` đã được ghim tại root workspace; `just check` **PASS 4/4** trên nhánh `main` sau đợt Editor UX (`Shape flyout`, `Object/Node Select`, Dynamic Tabbed Dock + DnD + audit-fix). Working tree sạch.
 
 ### 6.2 Script E2E
 

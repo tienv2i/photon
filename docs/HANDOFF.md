@@ -11,12 +11,12 @@
 | Mục | Giá trị (2026-12-04) |
 |---|---|
 | Repository | `/mnt/sdd-data/Projects/photon` (symlink `~/Projects/photon`), `origin = git@github.com:tienv2i/photon` |
-| Nhánh làm việc | `main` (`HEAD` = 4 commit UX Editor mới trên nền `1d380d4`; working tree sạch) |
+| Nhánh làm việc | `main` (`HEAD` = `f49c467` + 1 commit audit-fix dock; working tree sạch) |
 | Phiên bản | `0.1.8-dev` · Rust edition 2024 · Toolchain `1.100.0` (MSRV 1.95) · resolver 2 |
 | Nhánh khác | `origin/feat/viewer-plugin-engine` (`179af1b`, đã gộp vào `main`), `legacy` (`8422969`, mã `iced`/`wgpu` cũ), `wip-legacy` (`db98bf6`, dirty edits cũ) |
 | L1/L2 | **in-repo** `crates/framework/*` + `crates/components/*`, nối bằng `path =`. `Cargo.lock` **không** tham chiếu `photon-framework` |
 | Sibling repo | `~/Projects/photon-framework` tồn tại song song nhưng **không** được `photon` dùng; `.cargo/config.toml` của repo này chỉ cấu hình `clang` + `lld` |
-| Working tree | Sạch. 4 commit gần đây: shape rail flyout + 5 icon, tách Object/Node Select, dynamic tabbed right dock + context menu, tab drag-and-drop. Xem `git log -4`. Bộ tính năng Editor lớn (`Text Layer`, `Adjustment Layer`, `Vector/Shape/Pen/PathSelect` + on-canvas handles + `Convert to Path`, `Free Transform`, `Auto Tone/Contrast/Color`, 12 `Adjustments` + `Curves` spline/histogram, 10 `Filters` với Live Preview modal Rule #15–#16, `Align/Distribute`, 25 SVG icon mới + `selectable_labels = false` ở `comp-egui-kit`, sửa full-row Layers + popover `+ New Layer` + sửa cursor menu & giữ viền Selection khi preview) + kế hoạch UX tiếp theo [`docs/plans/editor-tools-select-and-dock-plan.md`](plans/editor-tools-select-and-dock-plan.md) |
+| Working tree | Sạch. 5 commit gần đây: shape rail flyout + 5 icon, tách Object/Node Select, dynamic tabbed right dock + context menu, tab drag-and-drop, audit-fix (`+` có điều kiện, `Float Tab`, `Properties` context-sensitive). Xem `git log -5`. Bộ tính năng Editor lớn (`Text Layer`, `Adjustment Layer`, `Vector/Shape/Pen/PathSelect` + on-canvas handles + `Convert to Path`, `Free Transform`, `Auto Tone/Contrast/Color`, 12 `Adjustments` + `Curves` spline/histogram, 10 `Filters` với Live Preview modal Rule #15–#16, `Align/Distribute`, 25 SVG icon mới + `selectable_labels = false` ở `comp-egui-kit`, sửa full-row Layers + popover `+ New Layer` + sửa cursor menu & giữ viền Selection khi preview) + kế hoạch UX tiếp theo [`docs/plans/editor-tools-select-and-dock-plan.md`](plans/editor-tools-select-and-dock-plan.md) |
 
 ---
 
@@ -25,7 +25,8 @@
 - **Editor UX Plan — Shape flyout · Object/Node Select · Dynamic Tabbed Dock (4 commit, `main`)**:
   - `comp-egui-kit`: 5 icon shape (`ShapeRect/Ellipse/Polygon/Star/Line`) + `DockTabGroup`/`TabbedSidebarDockState` + `TabDragPayload`/`SidebarTabDrop`; tab bar tự rút gọn nhãn, ghost badge, vạch chèn dọc/vạch tách ngang; helper dùng chung (`active_vector_layer_items`, `hit_test_item_body`, `vector_object_hit_test`, …) không nhân bản logic giữa Object/Node Select.
   - `editor-gui`: rail `Shape` flyout + `Shift+U`, `Move (V)` object vs `Node Select (A)`, right dock 4 panel (`Tool Options`/`Properties`/`History`/`Layers`), `+`, context menu tab, kéo-thả gộp/đổi thứ tự/tách nhóm, migration state và menu `Window`.
-  - Kiểm chứng: `just check` **PASS**, `just build editor --with-headless` **PASS**, `python3 scripts/verify_phase9_editor.py` **PASS** (`idle_gpu_uploads = 0`, `pan_zoom_recomposite_delta = 0`), `clippy -D warnings` + unit tests L2/Editor PASS. Chưa kiểm chứng tay trên WM: thao tác kéo/thả thực tế với cửa sổ Editor (`[manual]`).
+  - Audit-fix (sau đối chiếu plan): `+` chỉ hiện khi còn panel đóng; `Float Tab` tách đúng tab thành group nổi; `Properties` context-sensitive cho Vector/Text/Adjustment/Raster/Group; `split_tab_to_new_group` cho phép tab đơn khi đổi slot.
+  - Kiểm chứng: `just check` **PASS**, `just build editor --with-headless` **PASS**, `python3 scripts/verify_phase9_editor.py` **PASS** (`idle_gpu_uploads = 0`, `pan_zoom_recomposite_delta = 0`), `clippy -D warnings` + unit tests L2/Editor PASS. Kiểm chứng thị giác tự động: 6 screenshot `artifacts/visual_editor_*.png` + OCR/pixel-diff xác nhận `+` chỉ xuất hiện khi đóng tab, `Properties` đổi theo layer. Chưa kiểm chứng tay trên WM: kéo/thả chuột thật, shape flyout (`[manual]`).
 
 - **Photon Editor — Bộ công cụ Vector/Text/Adjustment/Filters/Transform/Align & UI Polish (working tree, `0.1.8-dev`)**:
   - **Core & Protocol (`editor-protocol`, `editor-core`, `editor-cli`)**:

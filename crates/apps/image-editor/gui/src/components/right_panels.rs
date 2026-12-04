@@ -11,7 +11,7 @@ use comp_egui_kit::{
     SidebarPanelOutcome, SidebarPanelSpec, SidebarPanelTab, SidebarSide, SidebarTabDrop,
     TabbedSidebarDockState, active_palette, button, fit_ratio_to_grid, floating_panel_tabbed,
     format_ratio, labeled_scrubber, lora_presets_for, paint_alpha_checkerboard, paint_icon,
-    popup_menu_with_options, segmented_control_sized, sidebar_container_side_styled,
+    popup_menu_with_options, segmented_control_sized, setting_row, sidebar_container_side_styled,
     sidebar_panel_tabbed, sidebar_seamless_splitter, sidebar_spring, sidebar_spring_reserving,
     toggle_switch, toolbar_icon_button, truncated_label,
 };
@@ -20,8 +20,8 @@ use editor_core::{SharedDocumentStore, fetch_layer_mask_thumbnail, fetch_layer_t
 use editor_protocol::{
     AdjustmentSpec, AlignAxis, AlignKind, AlignReference, BlendMode, DocumentId, DocumentSummary,
     EditorCommand, EditorResample, EditorState, EditorTool, LayerEditTarget, LayerId, LayerKind,
-    LayerMaskMode, SelectionMode, TextAlign, TextLayerSpec, VectorGeometry, VectorItem,
-    VectorItemId, VectorStrokeAlign, VectorStrokeStyle,
+    LayerMaskMode, LayerSummary, SelectionMode, TextAlign, TextLayerSpec, VectorGeometry,
+    VectorItem, VectorItemId, VectorStrokeAlign, VectorStrokeStyle,
 };
 use egui::{
     Color32, ColorImage, ComboBox, CornerRadius, Frame, Margin, Pos2, Rect, Sense, Stroke,
@@ -46,6 +46,26 @@ pub struct LayersPanelUiState<'a> {
     pub drag_mask_layer: &'a mut Option<LayerId>,
     pub opacity_gesture_id: &'a mut Option<String>,
     pub next_gesture_seq: &'a mut u64,
+}
+
+/// Detach a single tab into its own floating group. A group that already holds only this tab
+/// just toggles floating state instead of splitting into an identical second group.
+fn float_tab_in_dock(dock: &mut TabbedSidebarDockState, tab_id: &str) {
+    let Some(gi) = dock.group_of(tab_id) else {
+        return;
+    };
+    if dock.groups[gi].tabs.len() > 1 {
+        if dock.split_tab_to_new_group(tab_id, gi + 1)
+            && let Some(ni) = dock.group_of(tab_id)
+        {
+            let floating_gid = dock.groups[ni].id.clone();
+            dock.set_floating(&floating_gid, true);
+        }
+    } else {
+        let gid = dock.groups[gi].id.clone();
+        let next = !dock.is_floating(&gid);
+        dock.set_floating(&gid, next);
+    }
 }
 
 /// Apply a completed tab drag reported by the shared sidebar primitive.
@@ -129,6 +149,8 @@ pub fn render_right_panels(
             &["layers"][..],
         ]);
     }
+
+    let has_closed_tabs = !dock.closed_tabs(&RIGHT_DOCK_PANEL_IDS).is_empty();
 
     let docked_indices: Vec<usize> = dock
         .groups
@@ -220,7 +242,7 @@ pub fn render_right_panels(
                         id: &gid,
                         title: &gid,
                         tabs: &tabs,
-                        has_options: true,
+                        has_options: has_closed_tabs,
                         options_text: Some("+"),
                         options_tooltip: Some("Add tab"),
                         pinned,
@@ -378,7 +400,9 @@ pub fn render_right_panels(
                 id: &gid,
                 title: &gid,
                 tabs: &tabs,
-                has_options: false,
+                has_options: has_closed_tabs,
+                options_text: Some("+"),
+                options_tooltip: Some("Add tab"),
                 pinned,
                 allow_floating: true,
                 floating: true,
@@ -434,6 +458,12 @@ pub fn render_right_panels(
             }
             if out.float_toggle_clicked {
                 dock.set_floating(&gid, false);
+            }
+            if out.options_clicked {
+                *dock_add_menu = Some((
+                    gid.clone(),
+                    out.options_anchor.unwrap_or(out.response.rect.left_top()),
+                ));
             }
             if let Some(drop) = out.tab_drop {
                 apply_dock_tab_drop(&mut dock, drop);
@@ -562,7 +592,7 @@ pub fn render_right_panels(
             }),
             PopupMenuEntry::Item(PopupMenuItem {
                 id: "tab-float",
-                label: "Float Group",
+                label: "Float Tab",
                 shortcut: "",
                 icon: Some(Icon::FloatPanel),
                 enabled: true,
@@ -614,8 +644,7 @@ pub fn render_right_panels(
                 dock.split_tab_to_new_group(&menu.tab_id, gi + 1);
             }
             Some("tab-float") => {
-                let next = !dock.is_floating(&gid);
-                dock.set_floating(&gid, next);
+                float_tab_in_dock(&mut dock, &menu.tab_id);
             }
             Some("tab-close") => {
                 dock.close_tab(&menu.tab_id);
@@ -667,7 +696,7 @@ fn render_dock_tab_body(
             semantics,
         ),
         "properties" => {
-            render_vector_properties_inspector(ui, state, layers_ui.doc_store, intents);
+            render_properties_inspector(ui, state, layers_ui.doc_store, intents);
             sidebar_spring(ui);
         }
         "history" => render_history_body(ui, state, intents, semantics),
@@ -4249,6 +4278,228 @@ fn vector_item_short_label(item: &VectorItem) -> &'static str {
     }
 }
 
+/// Context-sensitive inspector for the active layer, hosted in the independent `Properties` tab.
+fn render_properties_inspector(
+    ui: &mut Ui,
+    state: &EditorState,
+    doc_store: &SharedDocumentStore,
+    intents: &mut Vec<EditorUiIntent>,
+) {
+    let Some(doc) = state.active_document() else {
+        return;
+    };
+    let Some(aid) = doc.active_layer_id else {
+        return;
+    };
+    let Some(layer) = doc.layers.iter().find(|l| l.id == aid) else {
+        return;
+    };
+    match layer.kind {
+        LayerKind::Vector => render_vector_properties_inspector(ui, state, doc_store, intents),
+        LayerKind::Text => {
+            render_text_properties_inspector(ui, state, doc_store, layer, intents);
+        }
+        LayerKind::Adjustment => render_adjustment_properties_inspector(ui, layer, intents),
+        _ => render_layer_properties_info(ui, layer),
+    }
+}
+
+/// Read-only geometry metadata for Raster/Group layers (and a footer on Text/Adjustment).
+fn render_layer_properties_info(ui: &mut Ui, layer: &LayerSummary) {
+    setting_row(ui, "Layer", |ui, ctrl_w| {
+        truncated_label(ui, &layer.name, ctrl_w);
+    });
+    let [x0, y0, x1, y1] = layer.bounds_px.unwrap_or([0, 0, 0, 0]);
+    setting_row(ui, "Position", |ui, ctrl_w| {
+        ui.add_sized(
+            [ctrl_w, DesignTokens::CONTROL_HEIGHT],
+            egui::Label::new(
+                egui::RichText::new(format!("{x0}, {y0}"))
+                    .monospace()
+                    .color(active_palette(ui.ctx()).text_primary),
+            )
+            .truncate(),
+        );
+    });
+    setting_row(ui, "Bounds", |ui, ctrl_w| {
+        ui.add_sized(
+            [ctrl_w, DesignTokens::CONTROL_HEIGHT],
+            egui::Label::new(
+                egui::RichText::new(format!("{} × {}", (x1 - x0).max(0), (y1 - y0).max(0)))
+                    .monospace()
+                    .color(active_palette(ui.ctx()).text_primary),
+            )
+            .truncate(),
+        );
+    });
+    setting_row(ui, "Opacity", |ui, ctrl_w| {
+        ui.add_sized(
+            [ctrl_w, DesignTokens::CONTROL_HEIGHT],
+            egui::Label::new(
+                egui::RichText::new(format!("{}%", (layer.opacity * 100.0).round() as i32))
+                    .monospace()
+                    .color(active_palette(ui.ctx()).text_primary),
+            )
+            .truncate(),
+        );
+    });
+}
+
+/// Live parametric Text layer properties; edits go through `UpdateTextLayer` with a gesture id.
+fn render_text_properties_inspector(
+    ui: &mut Ui,
+    state: &EditorState,
+    doc_store: &SharedDocumentStore,
+    layer: &LayerSummary,
+    intents: &mut Vec<EditorUiIntent>,
+) {
+    let pal = active_palette(ui.ctx());
+    let Some(doc) = state.active_document() else {
+        return;
+    };
+    let Some(mut spec) = doc_store.read().ok().and_then(|guard| {
+        guard
+            .get(doc.id)
+            .and_then(|d| d.layers.iter().find(|l| l.meta.id == layer.id))
+            .and_then(|l| l.text_data())
+            .map(|t| t.spec.clone())
+    }) else {
+        render_layer_properties_info(ui, layer);
+        return;
+    };
+
+    ui.label(
+        egui::RichText::new("Text Properties")
+            .size(DesignTokens::TEXT_CAPTION)
+            .strong()
+            .color(pal.text_primary),
+    );
+    let mut changed = ui
+        .add(
+            egui::TextEdit::multiline(&mut spec.text)
+                .desired_rows(3)
+                .desired_width(ui.available_width()),
+        )
+        .changed();
+    setting_row(ui, "Font Size", |ui, ctrl_w| {
+        changed |= ui
+            .add_sized(
+                [ctrl_w, DesignTokens::CONTROL_HEIGHT],
+                egui::DragValue::new(&mut spec.font_size)
+                    .range(6.0..=600.0)
+                    .speed(1.0)
+                    .suffix(" px"),
+            )
+            .changed();
+    });
+    setting_row(ui, "Color", |ui, _ctrl_w| {
+        let mut color = Color32::from_rgba_unmultiplied(
+            spec.color[0],
+            spec.color[1],
+            spec.color[2],
+            spec.color[3],
+        );
+        if egui::color_picker::color_edit_button_srgba(
+            ui,
+            &mut color,
+            egui::color_picker::Alpha::OnlyBlend,
+        )
+        .changed()
+        {
+            spec.color = color.to_srgba_unmultiplied();
+            changed = true;
+        }
+    });
+    setting_row(ui, "Align", |ui, ctrl_w| {
+        let idx = match spec.align {
+            TextAlign::Left => 0,
+            TextAlign::Center => 1,
+            TextAlign::Right => 2,
+        };
+        let out = segmented_control_sized(
+            ui,
+            &[
+                SegmentOption {
+                    id: "text-prop-left",
+                    label: "Left",
+                    icon: None,
+                    tooltip: "Align Left",
+                },
+                SegmentOption {
+                    id: "text-prop-center",
+                    label: "Center",
+                    icon: None,
+                    tooltip: "Align Center",
+                },
+                SegmentOption {
+                    id: "text-prop-right",
+                    label: "Right",
+                    icon: None,
+                    tooltip: "Align Right",
+                },
+            ],
+            idx,
+            ctrl_w,
+            DesignTokens::CONTROL_HEIGHT,
+        );
+        if let Some(new_idx) = out.clicked_index {
+            spec.align = match new_idx {
+                1 => TextAlign::Center,
+                2 => TextAlign::Right,
+                _ => TextAlign::Left,
+            };
+            changed = true;
+        }
+    });
+    setting_row(ui, "Style", |ui, _ctrl_w| {
+        changed |= ui.toggle_value(&mut spec.bold, "B").changed();
+        changed |= ui.toggle_value(&mut spec.italic, "I").changed();
+    });
+    render_layer_properties_info(ui, layer);
+
+    if changed && !layer.locked {
+        let [bx, by, _, _] = layer.bounds_px.unwrap_or([32, 64, 32, 64]);
+        spec.x = bx as f32 - layer.offset_x as f32;
+        spec.y = by as f32 - layer.offset_y as f32;
+        intents.push(EditorUiIntent::UpdateTextLayer {
+            layer_id: layer.id,
+            spec,
+            gesture_id: Some(format!("text-props-{}", layer.id.0)),
+        });
+    }
+}
+
+/// Non-destructive Adjustment layer properties: effect label + full editor + geometry.
+fn render_adjustment_properties_inspector(
+    ui: &mut Ui,
+    layer: &LayerSummary,
+    intents: &mut Vec<EditorUiIntent>,
+) {
+    ui.label(
+        egui::RichText::new("Adjustment Properties")
+            .size(DesignTokens::TEXT_CAPTION)
+            .strong()
+            .color(active_palette(ui.ctx()).text_primary),
+    );
+    setting_row(ui, "Effect", |ui, ctrl_w| {
+        ui.add_sized(
+            [ctrl_w, DesignTokens::CONTROL_HEIGHT],
+            egui::Label::new(
+                egui::RichText::new(layer.adjustment_label.as_deref().unwrap_or("Adjustment"))
+                    .monospace(),
+            )
+            .truncate(),
+        );
+    });
+    if ui
+        .add_enabled(!layer.locked, egui::Button::new("Edit…"))
+        .clicked()
+    {
+        intents.push(EditorUiIntent::OpenEditAdjustmentLayerDialog(layer.id));
+    }
+    render_layer_properties_info(ui, layer);
+}
+
 /// Live Vector Shape Properties Inspector (Photoshop-style realtime Fill, Stroke, Width,
 /// Corner Radius, Sides, Star ratio, Arrows via coalesced `UpdateVectorItem`).
 fn render_vector_properties_inspector(
@@ -4602,4 +4853,33 @@ fn render_vector_properties_inspector(
     }
 
     ui.separator();
+}
+
+#[cfg(test)]
+mod dock_tests {
+    use super::*;
+
+    #[test]
+    fn float_tab_detaches_only_the_requested_tab() {
+        let mut dock = TabbedSidebarDockState::new(&[
+            &["tool_options", "properties", "history"][..],
+            &["layers"][..],
+        ]);
+        float_tab_in_dock(&mut dock, "properties");
+        assert!(dock.is_open("properties"));
+        let gi = dock.group_of("properties").unwrap();
+        assert_eq!(dock.groups[gi].tabs, vec!["properties"]);
+        assert!(dock.is_floating(&dock.groups[gi].id));
+        assert_eq!(dock.groups[0].tabs, vec!["tool_options", "history"]);
+    }
+
+    #[test]
+    fn float_tab_toggles_single_tab_group() {
+        let mut dock = TabbedSidebarDockState::new(&[&["layers"]]);
+        float_tab_in_dock(&mut dock, "layers");
+        let gid = dock.groups[0].id.clone();
+        assert!(dock.is_floating(&gid));
+        float_tab_in_dock(&mut dock, "layers");
+        assert!(!dock.is_floating(&gid));
+    }
 }

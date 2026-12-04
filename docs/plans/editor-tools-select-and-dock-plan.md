@@ -188,3 +188,19 @@ Files:
   - Ấn giữ / chuột phải / `Shift+U` trên nút `Shape` ở rail trái → đổi icon & loại hình mượt.
   - Vẽ `Rect` / `Star` → dùng `V` kéo 8 handle resize + smart handle → double-click sang `A` sửa Bézier node → `Esc` về `V`.
   - Kéo tab `Properties` tách thành nhóm riêng giữa `Tool Options` và `Layers`, kéo `History` gộp xuống `Layers`, đóng tab rồi bấm `+` mở lại, tắt mở lại app vẫn giữ nguyên bố cục, bấm `Window → Reset Workspace` về mặc định.
+
+---
+
+## Trạng thái triển khai (2026-12-04)
+
+Plan đã hoàn tất trên `main` (`0.1.8-dev`), gồm 5 commit: A (shape flyout + 5 icon), B (Object/Node Select), C1 (dock state + context menu), C2 (tab DnD), C3 (audit-fix).
+
+| Mục | Trạng thái | Ghi chú |
+|---|---|---|
+| 1.1–1.4 Shape flyout & tinh gọn Shape Options | ✅ | `tool_rail.rs`, `icons.rs`, `right_panels.rs`; giữ `EditorTool::Shape`, không đổi protocol |
+| 2.1–2.2 Object/Node Select | ✅ | Mô hình 2 (`V` object, `A` node); helper dùng chung; cursor có guard `has_modal` |
+| 3.1 State ops & unit test | ✅ | Bổ sung visual insert-slot cho `move_tab_to_group`; `split_tab_to_new_group` cũng xử lý tab đơn khi đích đổi slot |
+| 3.2 DnD / `+` / context menu / splitter | ✅ | `+` chỉ hiện khi còn panel đóng; `Float Tab` tách đúng 1 tab; ghost + vạch chèn/tách |
+| 3.3 Panel L3 & `Window` menu | ✅ | 4 panel độc lập; `Properties` context-sensitive (Vector/Text/Adjustment/layer info); migration `ui_state.json`; `Reset Workspace` |
+| Verification tự động | ✅ | `just check` 4/4, `verify_phase9_editor.py`, unit tests, 6 screenshot `artifacts/visual_editor_*.png` |
+| Verification tay trên WM | `[manual]` | hold/right-click/`Shift+U`, kéo handle `V` → double-click `A` → `Esc`, kéo-thả tab bằng chuột |

@@ -244,3 +244,17 @@ Lưu trữ chi tiết các giai đoạn trước của dự án.
 
 ---
 
+## Phase 10.6 — Editor Masked Layer chuẩn Photoshop, Layer/Tab Context Menus & Rename Tab/File/Layer (`0.1.7-dev`)
+
+- **Ngày**: 2026-12-03 · **Nhánh**: `main`
+- **Mục tiêu**: Hoàn thiện cơ chế Masked Layer chuẩn Photoshop (focus `Pixels`/`Mask`, `Reveal/Hide All & Selection`, `Link/Unlink`, `Apply`, `Invert`, `Transfer` 0-byte CoW, `Solo`/`Rubylith`), menu chuột phải 3 ngữ cảnh trên Layers Panel + Tab Bar context menu + đổi tên Tab/File/Layer (`F2`).
+- **Kết quả chính**:
+  1. **Protocol & Core (`editor-protocol`, `editor-core`, `editor-host`)**: Thêm `LayerMaskMode`, `LayerEditTarget`, `AddLayerWithOptions`, `AddLayerMask { mode }`, `ApplyLayerMask` (CoW `TilePixelDelta` + gỡ mask 1 bước Undo), `InvertLayerMask`, `SetLayerMaskLinked`, `MoveLayerMask` (gesture coalescing), `SetLayerEditTarget`, `LoadSelectionFromMask`, `TransferLayerMask`, `SoloLayerVisibility`, `RenameDocument`, `RenameDocumentFile`; `FillSelection`/`ClearSelectionPixels` hỗ trợ target `Mask`; `TiledMask::render_thumbnail` (`48×48` lazy) và `sample_canvas_preview_rgba` (Solo/Rubylith); chặn clip layer đáy (`cannot_clip_bottom_layer`).
+  2. **CLI (`editor-cli`)**: Nối đủ 12 lệnh mới vào `photon-image-editorctl` và tự động hỗ trợ qua MCP `editor_dispatch`.
+  3. **GUI (`editor-gui`)**:
+     - Layers Panel chuẩn `[Eye] [Layer Thumb] [Link] [Mask Thumb] [Name] [Lock]`, viền focus `Pixels`/`Mask`, dấu `X` đỏ khi disable mask, thụt lề `↳` + gạch chân clip-base, `Shift+Click` chọn dải, `Alt+Click` mắt Solo / seam clipping / mask Solo, `Ctrl+Click` Layer/Mask thumb nạp selection, kéo-thả mask (`Alt+Drag` copy), nút `Add Mask` không xóa nhầm mask; sửa lỗi `.interact(Sense::click())` đè click widget con trong dòng Layer/Background.
+     - Menu chuột phải 3 ngữ cảnh (`Layer` + `PluginContextTarget::EditorLayer`, `Mask`, `Background`), Top Bar `Layer > New ▸` / `Layer Mask ▸` / `Arrange ▸`, modal `New Layer…` (`Ctrl+Shift+N`), phím tắt `Ctrl+Shift+Alt+N`, `Ctrl+I` (đảo mask), `\` (Rubylith), `F2` (Rename Layer, auto-focus).
+     - Tab Bar context menu (trên toàn bộ tab + vùng trống tab bar): `Rename Tab…` (double-click), `Rename File…`, `Copy Path`, `Close`, `Close Others`, `Close to the Right`, `Close All`, đồng bộ lên `File` menu.
+     - Canvas hiển thị cached Mask Solo / Rubylith (`0` idle GPU uploads) và Move Tool di chuyển riêng mask khi Unlinked + focus Mask.
+- **Kiểm chứng**: `[auto]` — `just check` **PASS 4/4** (**54 suites / 361 passed / 0 failed**), `just build editor --with-headless` + `python3 scripts/verify_phase9_editor.py` **PASS 3/3** (`sparse_16k_empty_bytes = 0`, `journal_divergences = 0`, `idle_gpu_uploads = 0`, `pan_zoom_recomposite_delta = 0`, `open_4k_ms = 33.5 ms`).
+

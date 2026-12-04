@@ -62,8 +62,10 @@ def archive_if_needed(
     # Detect by phase number so both conventions rotate the OLDEST phases!
     def phase_num(item: tuple[int, tuple[str, str]]) -> tuple[int, int]:
         idx, (title, _) = item
-        m = re.search(r"Phase\s+(\d+)", title)
-        return (int(m.group(1)) if m else 9999, idx)
+        m = re.search(r"Phase\s+(\d+)(?:\.(\d+))?", title)
+        if not m:
+            return (9999, 0, idx)
+        return (int(m.group(1)), int(m.group(2) or 0), idx)
 
     indexed = list(enumerate(sections))
     by_age = sorted(indexed, key=phase_num)

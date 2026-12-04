@@ -11,6 +11,24 @@ bằng `python3 scripts/archive_walkthrough.py` (ngưỡng mặc định `220` d
 
 - Lịch sử các phase trước đã được lưu trữ tại: [docs/archive/walkthrough-archive.md](archive/walkthrough-archive.md)
 
+## Phase 10.9 — Editor Shape Flyout, Object/Node Select & Dynamic Tabbed Right Dock (`0.1.8-dev`)
+
+- **Ngày**: 2026-12-04 · **Nhánh**: `main` (4 commit riêng theo milestone)
+- **Mục tiêu**: Theo [`docs/plans/editor-tools-select-and-dock-plan.md`](plans/editor-tools-select-and-dock-plan.md): shape rail có icon riêng từng loại, tách rõ `Object Select` vs `Node Select`, thay dock 2 slot cố định bằng dock tab động có context menu & kéo-thả.
+- **Kết quả chính**:
+  1. **Milestone A** — 5 SVG icon shape mới trong `comp-egui-kit`, rail `Shape` flyout (right-click/hold) + `Shift+U`, nhãn tab/tool options động theo loại hình.
+  2. **Milestone B** — `Move (V)` chọn object (thân shape + 8 handle + smart handle, double-click → `A`), `Node Select (A)` sửa Bézier (`Shift+Click` thêm anchor, `Alt+Click` Corner↔Smooth, `Esc` → `V`); dùng chung helper hit-test/drag, `canvas_stage` chặn `MoveLayerDragState` khi trúng object.
+  3. **Milestone C1** — `DockTabGroup`/`TabbedSidebarDockState` (migration từ `SidebarDockState`), 4 panel độc lập, `+` add-tab, context menu tab (Move/Split/Float/Close), `Properties` tách khỏi `Tool Options`, menu `Window` toggle/reset.
+  4. **Milestone C2** — Tab DnD trong `sidebar.rs`: `TabDragPayload` + `SidebarTabDrop::{Insert,SplitBefore,SplitAfter}`, ghost badge theo con trỏ, vạch dọc vị trí chèn, vạch ngang 3px mép nhóm; nhãn tab rút gọn `…` khi header hẹp; state xử lý visual insert slot & chỉ số split trước khi rút tab; Editor áp dụng drop vào dock state.
+- **Kiểm chứng**: `just check` **PASS**, `just build editor --with-headless` **PASS**, `python3 scripts/verify_phase9_editor.py` **PASS** (`idle_gpu_uploads = 0`, `pan_zoom_recomposite_delta = 0`); unit test L2 (`tab_drag_reports_insert_and_split_drop_zones`, index semantics) + `editor-gui`/`editor-core` PASS. `[manual]` chưa thử kéo-thả bằng chuột trên cửa sổ WM thật.
+- **Tài liệu**: `docs/{COMPONENTS,STATE,HANDOFF,WALKTHROUGH}.md` đồng bộ API dock/DnD và trạng thái.
+
+---
+
+---
+
+---
+
 ## Phase 10.7 — Editor Crop / Brush / Eraser / Eyedropper, Image/Canvas Size & Planning (`0.1.7-dev`, working tree)
 
 - **Ngày**: 2026-12-03 · **Nhánh**: `main` (chưa commit, trên nền `2543976`)
@@ -27,17 +45,3 @@ bằng `python3 scripts/archive_walkthrough.py` (ngưỡng mặc định `220` d
 - **Kiểm chứng**: `[working tree — chưa chạy full check]` (chưa chạy lại `just check` / `verify_phase9_editor.py` sau các thay đổi code ở working tree; mốc đã kiểm chứng gần nhất vẫn là `2543976` ở Phase 10.6).
 
 ---
-
-## Phase 10.6 — Editor Masked Layer chuẩn Photoshop, Layer/Tab Context Menus & Rename Tab/File/Layer (`0.1.7-dev`)
-
-- **Ngày**: 2026-12-03 · **Nhánh**: `main`
-- **Mục tiêu**: Hoàn thiện cơ chế Masked Layer chuẩn Photoshop (focus `Pixels`/`Mask`, `Reveal/Hide All & Selection`, `Link/Unlink`, `Apply`, `Invert`, `Transfer` 0-byte CoW, `Solo`/`Rubylith`), menu chuột phải 3 ngữ cảnh trên Layers Panel + Tab Bar context menu + đổi tên Tab/File/Layer (`F2`).
-- **Kết quả chính**:
-  1. **Protocol & Core (`editor-protocol`, `editor-core`, `editor-host`)**: Thêm `LayerMaskMode`, `LayerEditTarget`, `AddLayerWithOptions`, `AddLayerMask { mode }`, `ApplyLayerMask` (CoW `TilePixelDelta` + gỡ mask 1 bước Undo), `InvertLayerMask`, `SetLayerMaskLinked`, `MoveLayerMask` (gesture coalescing), `SetLayerEditTarget`, `LoadSelectionFromMask`, `TransferLayerMask`, `SoloLayerVisibility`, `RenameDocument`, `RenameDocumentFile`; `FillSelection`/`ClearSelectionPixels` hỗ trợ target `Mask`; `TiledMask::render_thumbnail` (`48×48` lazy) và `sample_canvas_preview_rgba` (Solo/Rubylith); chặn clip layer đáy (`cannot_clip_bottom_layer`).
-  2. **CLI (`editor-cli`)**: Nối đủ 12 lệnh mới vào `photon-image-editorctl` và tự động hỗ trợ qua MCP `editor_dispatch`.
-  3. **GUI (`editor-gui`)**:
-     - Layers Panel chuẩn `[Eye] [Layer Thumb] [Link] [Mask Thumb] [Name] [Lock]`, viền focus `Pixels`/`Mask`, dấu `X` đỏ khi disable mask, thụt lề `↳` + gạch chân clip-base, `Shift+Click` chọn dải, `Alt+Click` mắt Solo / seam clipping / mask Solo, `Ctrl+Click` Layer/Mask thumb nạp selection, kéo-thả mask (`Alt+Drag` copy), nút `Add Mask` không xóa nhầm mask; sửa lỗi `.interact(Sense::click())` đè click widget con trong dòng Layer/Background.
-     - Menu chuột phải 3 ngữ cảnh (`Layer` + `PluginContextTarget::EditorLayer`, `Mask`, `Background`), Top Bar `Layer > New ▸` / `Layer Mask ▸` / `Arrange ▸`, modal `New Layer…` (`Ctrl+Shift+N`), phím tắt `Ctrl+Shift+Alt+N`, `Ctrl+I` (đảo mask), `\` (Rubylith), `F2` (Rename Layer, auto-focus).
-     - Tab Bar context menu (trên toàn bộ tab + vùng trống tab bar): `Rename Tab…` (double-click), `Rename File…`, `Copy Path`, `Close`, `Close Others`, `Close to the Right`, `Close All`, đồng bộ lên `File` menu.
-     - Canvas hiển thị cached Mask Solo / Rubylith (`0` idle GPU uploads) và Move Tool di chuyển riêng mask khi Unlinked + focus Mask.
-- **Kiểm chứng**: `[auto]` — `just check` **PASS 4/4** (**54 suites / 361 passed / 0 failed**), `just build editor --with-headless` + `python3 scripts/verify_phase9_editor.py` **PASS 3/3** (`sparse_16k_empty_bytes = 0`, `journal_divergences = 0`, `idle_gpu_uploads = 0`, `pan_zoom_recomposite_delta = 0`, `open_4k_ms = 33.5 ms`).

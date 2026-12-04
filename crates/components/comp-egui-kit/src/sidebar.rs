@@ -214,12 +214,16 @@ impl TabbedSidebarDockState {
         if from_idx == to_idx && insert_idx.is_none() {
             return false;
         }
-        let tab = self.groups[from_idx]
-            .tabs
-            .iter()
-            .position(|t| t == tab_id)
-            .map(|i| self.groups[from_idx].tabs.remove(i));
-        let Some(tab) = tab else { return false };
+        // `insert_idx` is a visual slot in the tab bar (before the tab currently at that
+        // slot). Moving forward inside one group must account for the removal shift.
+        let Some(tab_pos) = self.groups[from_idx].tabs.iter().position(|t| t == tab_id) else {
+            return false;
+        };
+        let insert_idx = match insert_idx {
+            Some(i) if from_idx == to_idx && i > tab_pos => Some(i - 1),
+            other => other,
+        };
+        let tab = self.groups[from_idx].tabs.remove(tab_pos);
         self.normalize();
         let to_idx = self
             .groups
@@ -600,6 +604,32 @@ pub struct SidebarPanelOutcome {
     pub tab_secondary_clicked: Option<usize>,
     /// Pointer position of the tab secondary click (menu anchor).
     pub tab_secondary_pos: Option<Pos2>,
+    /// Structured tab drag-and-drop intent, emitted once on pointer release.
+    pub tab_drop: Option<SidebarTabDrop>,
+}
+
+/// Payload carried by the shared egui drag-and-drop plugin while a dock tab is held.
+#[derive(Clone, Debug)]
+pub struct TabDragPayload {
+    pub tab_id: String,
+    pub group_id: String,
+    pub tab_label: String,
+}
+
+/// A completed tab drag, reported by the sidebar primitive for the app to apply to its
+/// persistent [`TabbedSidebarDockState`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SidebarTabDrop {
+    /// Insert/reorder `tab_id` at visual `index` of `group_id` (`index == len` means append).
+    Insert {
+        tab_id: String,
+        group_id: String,
+        index: usize,
+    },
+    /// Move `tab_id` into a new group directly above `group_id`.
+    SplitBefore { tab_id: String, group_id: String },
+    /// Move `tab_id` into a new group directly below `group_id`.
+    SplitAfter { tab_id: String, group_id: String },
 }
 
 /// Tab descriptor rendered in a panel's title strip. A panel whose `spec.tabs` is non-empty
@@ -1592,6 +1622,7 @@ fn render_panel_card(
     let mut tab_rects: Vec<Rect> = Vec::new();
     let mut tab_secondary_clicked: Option<usize> = None;
     let mut tab_secondary_pos: Option<Pos2> = None;
+    let mut tab_drop: Option<SidebarTabDrop> = None;
     if !spec.tabs.is_empty() {
         *active_tab = (*active_tab).min(spec.tabs.len() - 1);
     } else {
@@ -1816,16 +1847,48 @@ fn render_panel_card(
                                 None => drag_lbl,
                             });
                         } else {
+                            let pad_x = 6.0;
+                            let tab_font = egui::FontId::proportional(DesignTokens::TEXT_CONTROL);
+                            let tab_budget = ui.available_width().max(36.0);
+                            let natural_widths: Vec<f32> = spec
+                                .tabs
+                                .iter()
+                                .map(|t| {
+                                    ui.painter()
+                                        .layout_no_wrap(
+                                            t.label.to_owned(),
+                                            tab_font.clone(),
+                                            pal.text_primary,
+                                        )
+                                        .size()
+                                        .x
+                                        + pad_x * 2.0
+                                })
+                                .collect();
+                            let natural_total: f32 = natural_widths.iter().sum();
+                            let fit_scale = if natural_total > tab_budget && natural_total > 0.0 {
+                                tab_budget / natural_total
+                            } else {
+                                1.0
+                            };
+                            let tab_widths: Vec<f32> = natural_widths
+                                .iter()
+                                .map(|w| (w * fit_scale).max(24.0))
+                                .collect();
                             for (i, tab) in spec.tabs.iter().enumerate() {
                                 let is_active = i == active_tab_idx;
-                                let font = egui::FontId::proportional(DesignTokens::TEXT_CONTROL);
-                                let galley = ui.painter().layout_no_wrap(
+                                let mut job = egui::text::LayoutJob::single_section(
                                     tab.label.to_owned(),
-                                    font,
-                                    pal.text_primary,
+                                    egui::TextFormat::simple(tab_font.clone(), pal.text_primary),
                                 );
-                                let pad_x = 6.0;
-                                let size = Vec2::new(galley.size().x + pad_x * 2.0, 20.0);
+                                job.wrap = egui::text::TextWrapping {
+                                    max_width: (tab_widths[i] - pad_x * 2.0).max(8.0),
+                                    max_rows: 1,
+                                    break_anywhere: false,
+                                    overflow_character: Some('…'),
+                                };
+                                let galley = ui.painter().layout_job(job);
+                                let size = Vec2::new(tab_widths[i], 20.0);
                                 let (rect, resp) =
                                     ui.allocate_exact_size(size, Sense::click_and_drag());
                                 tab_rects.push(rect);
@@ -1866,6 +1929,16 @@ fn render_panel_card(
                                     tab_secondary_clicked = Some(i);
                                     tab_secondary_pos =
                                         ui.input(|input| input.pointer.latest_pos());
+                                }
+                                if resp.drag_started() {
+                                    egui::DragAndDrop::set_payload(
+                                        ui.ctx(),
+                                        TabDragPayload {
+                                            tab_id: tab.id.to_owned(),
+                                            group_id: spec.id.to_owned(),
+                                            tab_label: tab.label.to_owned(),
+                                        },
+                                    );
                                 }
                                 drag_union = Some(match drag_union {
                                     Some(prev) => prev.union(resp),
@@ -1985,6 +2058,120 @@ fn render_panel_card(
         );
     }
 
+    // Tab drag-and-drop: insertion slot in the tab bar, split edges between groups, and a
+    // ghost badge that follows the pointer while a tab is held.
+    let ctx = ui.ctx().clone();
+    if let Some(payload) = egui::DragAndDrop::payload::<TabDragPayload>(&ctx)
+        && let Some(pointer) = ctx.pointer_latest_pos()
+    {
+        let card_rect = card_resp.response.rect;
+        let split_strip = 7.0;
+        let over_top_split = !spec.floating && pointer.y <= card_rect.top() + split_strip;
+        let over_bottom_split =
+            !spec.floating && !can_move_down && pointer.y >= card_rect.bottom() - split_strip;
+        let bar_rect = if !*collapsed && !tab_rects.is_empty() {
+            Rect::from_min_max(
+                Pos2::new(tab_rects[0].left(), header_rect.top() + 2.0),
+                Pos2::new(
+                    tab_rects[tab_rects.len() - 1].right() + 2.0,
+                    header_rect.bottom() - 2.0,
+                ),
+            )
+        } else {
+            Rect::NOTHING
+        };
+        let over_bar = bar_rect.contains(pointer) && !over_top_split && !over_bottom_split;
+
+        if over_bar {
+            let idx = tab_rects
+                .iter()
+                .position(|r| pointer.x < r.center().x)
+                .unwrap_or(tab_rects.len());
+            let line_x = if idx < tab_rects.len() {
+                tab_rects[idx].left()
+            } else {
+                tab_rects[tab_rects.len() - 1].right()
+            };
+            ui.painter().line_segment(
+                [
+                    Pos2::new(line_x, header_rect.top() + 1.0),
+                    Pos2::new(line_x, header_rect.bottom() - 1.0),
+                ],
+                Stroke::new(2.0, pal.accent),
+            );
+            let resp = ui.interact(
+                bar_rect,
+                egui::Id::unique(("photon_tab_bar_drop", spec.id)),
+                Sense::hover(),
+            );
+            if let Some(dropped) = resp.dnd_release_payload::<TabDragPayload>() {
+                tab_drop = Some(SidebarTabDrop::Insert {
+                    tab_id: dropped.tab_id.clone(),
+                    group_id: spec.id.to_owned(),
+                    index: idx,
+                });
+            }
+        }
+
+        if !spec.floating {
+            let top_zone = Rect::from_min_max(
+                card_rect.left_top(),
+                Pos2::new(card_rect.right(), card_rect.top() + split_strip),
+            );
+            if over_top_split {
+                ui.painter().line_segment(
+                    [
+                        Pos2::new(card_rect.left() + 2.0, card_rect.top()),
+                        Pos2::new(card_rect.right() - 2.0, card_rect.top()),
+                    ],
+                    Stroke::new(3.0, pal.accent),
+                );
+            }
+            let top_resp = ui.interact(
+                top_zone,
+                egui::Id::unique(("photon_tab_split_before", spec.id)),
+                Sense::hover(),
+            );
+            if let Some(dropped) = top_resp.dnd_release_payload::<TabDragPayload>() {
+                tab_drop = Some(SidebarTabDrop::SplitBefore {
+                    tab_id: dropped.tab_id.clone(),
+                    group_id: spec.id.to_owned(),
+                });
+            }
+
+            if !can_move_down {
+                let bottom_zone = Rect::from_min_max(
+                    Pos2::new(card_rect.left(), card_rect.bottom() - split_strip),
+                    card_rect.right_bottom(),
+                );
+                if over_bottom_split {
+                    ui.painter().line_segment(
+                        [
+                            Pos2::new(card_rect.left() + 2.0, card_rect.bottom()),
+                            Pos2::new(card_rect.right() - 2.0, card_rect.bottom()),
+                        ],
+                        Stroke::new(3.0, pal.accent),
+                    );
+                }
+                let bottom_resp = ui.interact(
+                    bottom_zone,
+                    egui::Id::unique(("photon_tab_split_after", spec.id)),
+                    Sense::hover(),
+                );
+                if let Some(dropped) = bottom_resp.dnd_release_payload::<TabDragPayload>() {
+                    tab_drop = Some(SidebarTabDrop::SplitAfter {
+                        tab_id: dropped.tab_id.clone(),
+                        group_id: spec.id.to_owned(),
+                    });
+                }
+            }
+        }
+
+        if payload.group_id == spec.id {
+            paint_tab_drag_ghost(&ctx, pointer, &payload.tab_label);
+        }
+    }
+
     let natural_height_pt = if *collapsed {
         header_h
     } else {
@@ -2014,11 +2201,38 @@ fn render_panel_card(
         tab_rects,
         tab_secondary_clicked,
         tab_secondary_pos,
+        tab_drop,
     }
 }
 
 fn card_outer_left(rect: Rect) -> f32 {
     rect.left()
+}
+
+/// Paint the floating badge that follows the pointer while a dock tab is dragged.
+fn paint_tab_drag_ghost(ctx: &egui::Context, pointer: Pos2, label: &str) {
+    let pal = active_palette(ctx);
+    let layer = egui::LayerId::new(
+        egui::Order::Tooltip,
+        egui::Id::unique("photon.sidebar.tab_drag_ghost"),
+    );
+    let painter = ctx.layer_painter(layer);
+    let font = egui::FontId::proportional(DesignTokens::TEXT_CONTROL);
+    let galley = painter.layout_no_wrap(label.to_owned(), font, pal.text_primary);
+    let pad = Vec2::new(8.0, 5.0);
+    let rect = Rect::from_min_size(pointer + Vec2::new(12.0, 12.0), galley.size() + pad * 2.0);
+    painter.rect_filled(
+        rect,
+        CornerRadius::same(DesignTokens::RADIUS_SM),
+        pal.bg_elevated,
+    );
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(DesignTokens::RADIUS_SM),
+        Stroke::new(1.0, pal.accent),
+        StrokeKind::Inside,
+    );
+    painter.galley(rect.min + pad, galley, pal.text_primary);
 }
 
 #[cfg(test)]
@@ -2058,6 +2272,163 @@ mod tests {
         assert_eq!(
             dock.groups[0].tabs.last().map(String::as_str),
             Some("history")
+        );
+    }
+
+    #[test]
+    fn tabbed_dock_move_slot_respects_visual_insertion_index() {
+        let mut dock = TabbedSidebarDockState::new(&[&["a", "b", "c"], &["d"]]);
+        assert!(dock.move_tab_to_group("a", "grp_0", Some(2)));
+        assert_eq!(dock.groups[0].tabs, vec!["b", "a", "c"]);
+
+        assert!(dock.move_tab_to_group("a", "grp_0", Some(1)));
+        assert_eq!(dock.groups[0].tabs, vec!["b", "a", "c"]);
+
+        assert!(dock.move_tab_to_group("a", "grp_1", Some(1)));
+        assert_eq!(dock.groups[1].tabs, vec!["d", "a"]);
+        assert!(dock.groups[0].tabs == vec!["b", "c"]);
+    }
+
+    #[test]
+    fn tabbed_dock_split_uses_pre_removal_group_indices() {
+        let mut dock = TabbedSidebarDockState::new(&[&["a"], &["b", "c", "e"], &["d"]]);
+        assert!(dock.split_tab_to_new_group("b", 2));
+        assert_eq!(dock.group_of("b"), Some(2));
+        assert_eq!(dock.groups[2].tabs, vec!["b"]);
+        assert_eq!(dock.groups[3].tabs, vec!["d"]);
+
+        // Source group stays alive (2 tabs left), so the pre-removal target index still
+        // lands the new group directly before the group that used to sit at index 2.
+        assert!(dock.split_tab_to_new_group("e", 2));
+        assert_eq!(dock.groups[2].tabs, vec!["e"]);
+        assert_eq!(dock.groups[3].tabs, vec!["b"]);
+    }
+
+    #[test]
+    fn tab_drag_reports_insert_and_split_drop_zones() {
+        let ctx = egui::Context::default();
+        crate::fonts::install_builtin_noto(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 800.0));
+        let tabs0 = [
+            SidebarPanelTab {
+                id: "a",
+                label: "Alpha",
+            },
+            SidebarPanelTab {
+                id: "b",
+                label: "Beta",
+            },
+        ];
+        let tabs1 = [SidebarPanelTab {
+            id: "c",
+            label: "Gamma",
+        }];
+        let mut active0 = 0usize;
+        let mut active1 = 0usize;
+        let mut collapsed0 = false;
+        let mut collapsed1 = false;
+
+        struct FrameResult {
+            drop_grp0: Option<SidebarTabDrop>,
+            drop_grp1: Option<SidebarTabDrop>,
+            rects0: Vec<Rect>,
+            rects1: Vec<Rect>,
+        }
+
+        let mut run = |events: Vec<egui::Event>| -> FrameResult {
+            let mut result = FrameResult {
+                drop_grp0: None,
+                drop_grp1: None,
+                rects0: Vec::new(),
+                rects1: Vec::new(),
+            };
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let o0 = sidebar_panel_tabbed(
+                        ui,
+                        SidebarPanelSpec {
+                            id: "grp0",
+                            title: "grp0",
+                            tabs: &tabs0,
+                            chrome: PanelChrome::Seamless,
+                            ..Default::default()
+                        },
+                        &mut active0,
+                        &mut collapsed0,
+                        false,
+                        true,
+                        |_, _| {},
+                    );
+                    result.rects0 = o0.tab_rects.clone();
+                    result.drop_grp0 = o0.tab_drop;
+                    let o1 = sidebar_panel_tabbed(
+                        ui,
+                        SidebarPanelSpec {
+                            id: "grp1",
+                            title: "grp1",
+                            tabs: &tabs1,
+                            chrome: PanelChrome::Seamless,
+                            ..Default::default()
+                        },
+                        &mut active1,
+                        &mut collapsed1,
+                        true,
+                        false,
+                        |_, _| {},
+                    );
+                    result.rects1 = o1.tab_rects.clone();
+                    result.drop_grp1 = o1.tab_drop;
+                },
+            );
+            out.textures_delta.clear();
+            result
+        };
+
+        let first = run(Vec::new());
+        assert_eq!(first.rects0.len(), 2);
+        assert_eq!(first.rects1.len(), 1);
+        let press = first.rects0[1].center();
+        let insert_target = Pos2::new(first.rects1[0].left() + 1.0, first.rects1[0].center().y);
+        let press_ev = |pos| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: Default::default(),
+        };
+        let release_ev = |pos| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: Default::default(),
+        };
+
+        run(vec![egui::Event::PointerMoved(press), press_ev(press)]);
+        run(vec![egui::Event::PointerMoved(insert_target)]);
+        let dropped = run(vec![release_ev(insert_target)]);
+        assert_eq!(
+            dropped.drop_grp1,
+            Some(SidebarTabDrop::Insert {
+                tab_id: "b".to_owned(),
+                group_id: "grp1".to_owned(),
+                index: 0,
+            })
+        );
+
+        let split_target = Pos2::new(first.rects1[0].center().x, first.rects1[0].top() - 2.0);
+        run(vec![egui::Event::PointerMoved(press), press_ev(press)]);
+        run(vec![egui::Event::PointerMoved(split_target)]);
+        let dropped = run(vec![release_ev(split_target)]);
+        assert_eq!(
+            dropped.drop_grp1,
+            Some(SidebarTabDrop::SplitBefore {
+                tab_id: "b".to_owned(),
+                group_id: "grp1".to_owned(),
+            })
         );
     }
 

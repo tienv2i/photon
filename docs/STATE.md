@@ -64,7 +64,7 @@
 | Vector Shape & Path Editing | Auto-naming (`Rectangle 1`, `Star 1`…), `Add to Layer` / `New Layer`, 8 handle resize, smart handles (`Corner Radius`, `Star Inner`, `Polygon Radius+Rotate`, `Line Endpoints`), Bézier anchor/handle drag, `Shift+Click` add anchor, `Alt+Click` Corner↔Smooth, `Convert to Path`, Live Shape Properties Inspector | ✅ Verified (2026-12-04) |
 | Adjustments, Auto Tone & Filters (menu `Filter`) | `Auto Tone/Contrast/Color`, 12 Adjustments (gồm `Curves` spline+histogram, `Levels`), 10 Spatial Filters (`Gaussian/Box/Motion Blur`, `Unsharp Mask`, `Sharpen`, `High Pass`, `Add Noise`, `Median`, `Mosaic`, `Vignette`), modal Rule #15–#16 (`transparent_backdrop` + `Live Preview` + giữ viền Selection) | ✅ Verified (2026-12-04) |
 | Align / Distribute / Numeric Position | 6 phép Align, 2 phép Distribute, nhập tọa độ X/Y | ✅ Verified (2026-12-04) |
-| Kế hoạch UX tiếp theo | Flyout nhóm `Shape (U)`, tách vai trò `Object Select` vs `Node Select`, Dynamic Tabbed Sidebar (`DockTabGroup`) — [`docs/plans/editor-tools-select-and-dock-plan.md`](plans/editor-tools-select-and-dock-plan.md) | 📋 Planned |
+| Kế hoạch UX Editor (Shape flyout/Object vs Node Select/Dynamic Tabbed Dock) | `Shift+U` + flyout 5 loại shape; `V` = Object Select, `A` = Node Select (shared helpers); dock 4 tab độc lập, `+`/context menu/kéo-thả tab (Insert/Split) + migration `ui_state.json` — [`docs/plans/editor-tools-select-and-dock-plan.md`](plans/editor-tools-select-and-dock-plan.md) | ✅ Implemented & Verified (2026-12-04) |
 
 ---
 

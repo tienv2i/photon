@@ -8,9 +8,9 @@ use comp_egui_kit::size_binding::{SizeBindingNode, width_height_ratio};
 use comp_egui_kit::{
     ButtonVariant, DesignTokens, FloatingPanelPlacement, Icon, PanelChrome, PopupMenuEntry,
     PopupMenuItem, PopupMenuOptions, RATIO_PRESETS, ScrubberSpec, SegmentOption, SidebarDockStyle,
-    SidebarPanelOutcome, SidebarPanelSpec, SidebarPanelTab, SidebarSide, TabbedSidebarDockState,
-    active_palette, button, fit_ratio_to_grid, floating_panel_tabbed, format_ratio,
-    labeled_scrubber, lora_presets_for, paint_alpha_checkerboard, paint_icon,
+    SidebarPanelOutcome, SidebarPanelSpec, SidebarPanelTab, SidebarSide, SidebarTabDrop,
+    TabbedSidebarDockState, active_palette, button, fit_ratio_to_grid, floating_panel_tabbed,
+    format_ratio, labeled_scrubber, lora_presets_for, paint_alpha_checkerboard, paint_icon,
     popup_menu_with_options, segmented_control_sized, sidebar_container_side_styled,
     sidebar_panel_tabbed, sidebar_seamless_splitter, sidebar_spring, sidebar_spring_reserving,
     toggle_switch, toolbar_icon_button, truncated_label,
@@ -46,6 +46,29 @@ pub struct LayersPanelUiState<'a> {
     pub drag_mask_layer: &'a mut Option<LayerId>,
     pub opacity_gesture_id: &'a mut Option<String>,
     pub next_gesture_seq: &'a mut u64,
+}
+
+/// Apply a completed tab drag reported by the shared sidebar primitive.
+fn apply_dock_tab_drop(dock: &mut TabbedSidebarDockState, drop: SidebarTabDrop) {
+    match drop {
+        SidebarTabDrop::Insert {
+            tab_id,
+            group_id,
+            index,
+        } => {
+            dock.move_tab_to_group(&tab_id, &group_id, Some(index));
+        }
+        SidebarTabDrop::SplitBefore { tab_id, group_id } => {
+            if let Some(gi) = dock.group_of(&group_id) {
+                dock.split_tab_to_new_group(&tab_id, gi);
+            }
+        }
+        SidebarTabDrop::SplitAfter { tab_id, group_id } => {
+            if let Some(gi) = dock.group_of(&group_id) {
+                dock.split_tab_to_new_group(&tab_id, gi + 1);
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -142,6 +165,7 @@ pub fn render_right_panels(
                 let mut pending_pin: Option<(String, bool)> = None;
                 let mut pending_float: Option<String> = None;
                 let mut pending_close: Option<String> = None;
+                let mut pending_drop: Option<SidebarTabDrop> = None;
 
                 for (pos, &gi) in docked_indices.iter().enumerate() {
                     let gid = dock.groups[gi].id.clone();
@@ -289,6 +313,9 @@ pub fn render_right_panels(
                     if out.move_delta != 0 {
                         pending_moves.push((gid.clone(), out.move_delta));
                     }
+                    if let Some(drop) = out.tab_drop {
+                        pending_drop = Some(drop);
+                    }
                     prev_seam =
                         Some((gid, out.response.rect.bottom(), out.response.rect.x_range()));
                 }
@@ -304,6 +331,9 @@ pub fn render_right_panels(
                 }
                 if let Some(tab_id) = pending_close {
                     dock.close_tab(&tab_id);
+                }
+                if let Some(drop) = pending_drop {
+                    apply_dock_tab_drop(&mut dock, drop);
                 }
             },
         );
@@ -404,6 +434,9 @@ pub fn render_right_panels(
             }
             if out.float_toggle_clicked {
                 dock.set_floating(&gid, false);
+            }
+            if let Some(drop) = out.tab_drop {
+                apply_dock_tab_drop(&mut dock, drop);
             }
             if let (Some(idx), Some(anchor)) = (out.tab_secondary_clicked, out.tab_secondary_pos)
                 && let Some(tab_id) = tab_ids.get(idx)

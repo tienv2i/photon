@@ -113,13 +113,17 @@ Dùng ở Viewer Quick Edit (Resize) và Editor (New Document, Image Size, Canva
 | `floating_panel` / `floating_panel_tabbed` (`FloatingPanelPlacement`) | panel nổi, kéo tiêu đề, resize đa cạnh & 2 góc dưới, khôi phục qua `SidebarDockState` |
 | `sidebar_splitter` / `sidebar_seamless_splitter` | splitter trong gutter (Card) hoặc hairline overlay (Seamless) |
 | `sidebar_spring` / `sidebar_spring_reserving` | hấp thụ khoảng dư **trong body**, trả `egui::Response` |
-| `SidebarDockState` | serde state để lưu `ui_state.json` |
+| `SidebarDockState` | serde state để lưu `ui_state.json` (Viewer/Manager) |
+| `DockTabGroup` / `TabbedSidebarDockState` | state dock động cho Editor: nhiều nhóm tab, collapse/pin/float/split; `move_tab_to_group` dùng **visual insert slot** (cùng nhóm tự trừ shift khi kéo tới sau), `split_tab_to_new_group` dùng chỉ số nhóm **trước khi rút tab** |
+| `SidebarPanelOutcome` | trả `tab_rects`, `tab_secondary_clicked/pos` (context menu) và `tab_drop` (`SidebarTabDrop::Insert`/`SplitBefore`/`SplitAfter`) |
+| `TabDragPayload` | payload DnD dùng chung: kéo tab bằng `Sense::click_and_drag()`, ghost badge theo con trỏ, vạch dọc tại vị trí chèn, vạch ngang 3px ở mép tách nhóm |
 
 Bất biến kiểm bằng test rect:
 
 - `Card`: `upper.bottom() + SPACE_SM <= lower.top()`.
 - `Seamless`: `(upper.bottom() - lower.top()).abs() <= 0.5`, `divider_count == 1`, `content_inset >= SPACE_SM`.
 - Floating luôn `Card` ở cả 3 app.
+- Tab DnD: thả vào thanh tab → gộp/đổi thứ tự; thả vào mép trên nhóm hoặc mép dưới nhóm cuối → tách nhóm dọc; context menu chuột phải vẫn là fallback chính xác. Nhãn tab tự rút gọn bằng `…` khi header hẹp.
 
 ### 1.8 `dialogs`
 

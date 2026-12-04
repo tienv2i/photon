@@ -90,7 +90,7 @@ pub(crate) fn find_clip_base_index(layers: &[Layer], idx: usize) -> Option<usize
         i -= 1;
         let cand = &layers[i];
         if !cand.meta.clipped_to_below {
-            if cand.meta.visible && cand.meta.opacity > 1e-4 {
+            if cand.meta.visible && cand.meta.effective_opacity() > 1e-4 {
                 return Some(i);
             }
             return None;
@@ -216,7 +216,7 @@ impl<'a> CachedClipBaseReader<'a> {
             surf,
             off_x: i64::from(base.meta.offset_x),
             off_y: i64::from(base.meta.offset_y),
-            opacity: base.meta.opacity.clamp(0.0, 1.0),
+            opacity: base.meta.effective_opacity(),
             mask,
             cached_coord: None,
             cached_data: None,
@@ -268,7 +268,7 @@ pub fn composite_single_layer_onto(
     h: u32,
     out_rgba: &mut [u8],
 ) {
-    if !layer.meta.visible || layer.meta.opacity <= 1e-5 {
+    if !layer.meta.visible || layer.meta.effective_opacity() <= 1e-5 {
         return;
     }
     if let LayerContent::Adjustment(spec) = &layer.content {
@@ -295,7 +295,7 @@ pub fn composite_single_layer_onto(
         return;
     }
 
-    let opacity = layer.meta.opacity.clamp(0.0, 1.0);
+    let opacity = layer.meta.effective_opacity();
     let opacity_is_one = opacity >= 1.0 - 1e-5;
     let mode = layer.meta.blend_mode;
     let off_x = i64::from(layer.meta.offset_x);
@@ -499,7 +499,7 @@ pub fn composite_adjustment_layer_onto(
     out_rgba: &mut [u8],
 ) {
     const INV_255: f32 = 1.0 / 255.0;
-    let opacity = layer.meta.opacity.clamp(0.0, 1.0);
+    let opacity = layer.meta.effective_opacity();
     if !layer.meta.visible || opacity <= 1e-5 {
         return;
     }
@@ -638,7 +638,7 @@ pub fn composite_layers_range_onto(
         let Some(layer) = layers.get(idx) else {
             break;
         };
-        if !layer.meta.visible || layer.meta.opacity <= 1e-5 {
+        if !layer.meta.visible || layer.meta.effective_opacity() <= 1e-5 {
             continue;
         }
         let clip_base = if layer.meta.clipped_to_below {

@@ -42,6 +42,19 @@ pub struct LayerMetadata {
     pub properties: Option<editor_protocol::LayerProperties>,
 }
 
+impl LayerMetadata {
+    /// Effective opacity combining layer `opacity` with optional `LayerProperties::fill_opacity`.
+    #[inline]
+    pub fn effective_opacity(&self) -> f32 {
+        let fill = self
+            .properties
+            .as_ref()
+            .map(|p| p.fill_opacity)
+            .unwrap_or(1.0);
+        (self.opacity * fill).clamp(0.0, 1.0)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum LayerContent {
     Raster(TiledSurface),

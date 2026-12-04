@@ -4842,8 +4842,12 @@ impl eframe::App for EditorEguiApp {
             &mut self.quick_color,
         ));
 
+        let settings_was_open = self.prefs.show_settings_dialog;
         let settings_out =
             render_editor_settings_dialog(&ctx, &mut self.prefs, &mut self.config, &mut semantics);
+        if settings_was_open && !self.prefs.show_settings_dialog {
+            self.plugin_bridge.ensure_discovered(true);
+        }
         if settings_out.config_changed || prefs_changed {
             self.apply_config_if_dirty(&ctx);
         }

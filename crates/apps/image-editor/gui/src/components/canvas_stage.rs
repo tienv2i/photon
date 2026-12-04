@@ -1307,11 +1307,12 @@ fn snap_kind_priority(kind: SnapKind) -> u8 {
     }
 }
 
-fn collect_axis_targets(
+fn collect_axis_targets_excluding(
     state: &EditorState,
     doc: &DocumentSummary,
     orientation: GuideOrientation,
     exclude_layer_id: Option<LayerId>,
+    exclude_items: &[(LayerId, editor_protocol::VectorItemId)],
     exclude_guide_id: Option<u64>,
 ) -> Vec<(f32, SnapKind)> {
     let mut targets = Vec::new();
@@ -1333,7 +1334,10 @@ fn collect_axis_targets(
     }
     if state.snap_to_layers {
         for l in &doc.layers {
-            if Some(l.id) == exclude_layer_id || !l.visible {
+            if Some(l.id) == exclude_layer_id
+                || !l.visible
+                || exclude_items.iter().any(|(lid, _)| *lid == l.id)
+            {
                 continue;
             }
             if let Some([lx0, ly0, lx1, ly1]) = l.bounds_px {
@@ -1348,6 +1352,23 @@ fn collect_axis_targets(
         }
     }
     targets
+}
+
+fn collect_axis_targets(
+    state: &EditorState,
+    doc: &DocumentSummary,
+    orientation: GuideOrientation,
+    exclude_layer_id: Option<LayerId>,
+    exclude_guide_id: Option<u64>,
+) -> Vec<(f32, SnapKind)> {
+    collect_axis_targets_excluding(
+        state,
+        doc,
+        orientation,
+        exclude_layer_id,
+        &[],
+        exclude_guide_id,
+    )
 }
 
 fn snap_axis_anchors(
@@ -1550,11 +1571,12 @@ pub(crate) fn compute_rect_snap_f32(
     let x_anchors = [x0, (x0 + x1) * 0.5, x1];
     let y_anchors = [y0, (y0 + y1) * 0.5, y1];
 
-    let mut x_targets = collect_axis_targets(
+    let mut x_targets = collect_axis_targets_excluding(
         state,
         doc,
         GuideOrientation::Vertical,
         exclude_layer_id,
+        exclude_items,
         None,
     );
     x_targets.extend(collect_object_axis_targets(
@@ -1565,11 +1587,12 @@ pub(crate) fn compute_rect_snap_f32(
         exclude_layer_id,
         exclude_items,
     ));
-    let mut y_targets = collect_axis_targets(
+    let mut y_targets = collect_axis_targets_excluding(
         state,
         doc,
         GuideOrientation::Horizontal,
         exclude_layer_id,
+        exclude_items,
         None,
     );
     y_targets.extend(collect_object_axis_targets(
@@ -1632,11 +1655,12 @@ pub(crate) fn compute_point_snap_f32(
         None
     };
 
-    let mut x_targets = collect_axis_targets(
+    let mut x_targets = collect_axis_targets_excluding(
         state,
         doc,
         GuideOrientation::Vertical,
         exclude_layer_id,
+        exclude_items,
         None,
     );
     x_targets.extend(collect_object_axis_targets(
@@ -1651,11 +1675,12 @@ pub(crate) fn compute_point_snap_f32(
         x_targets.push((ex, SnapKind::LayerEdge));
     }
 
-    let mut y_targets = collect_axis_targets(
+    let mut y_targets = collect_axis_targets_excluding(
         state,
         doc,
         GuideOrientation::Horizontal,
         exclude_layer_id,
+        exclude_items,
         None,
     );
     y_targets.extend(collect_object_axis_targets(

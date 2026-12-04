@@ -2158,9 +2158,9 @@ fn render_transform_options(
 ) {
     let pal = active_palette(ui.ctx());
     let row_w = ui.available_width().max(170.0);
-    let label_w = 56.0_f32;
+    let label_w = 52.0_f32;
     let gap = 6.0_f32;
-    let ctrl_w = (row_w - label_w - gap).max(100.0);
+    let ctrl_w = (row_w - label_w - gap).max(110.0);
 
     // Dedicated per-mode controls (each transform type has its own focused panel)
     match sess.mode {
@@ -3910,6 +3910,19 @@ fn render_layers_body(
                         egui::StrokeKind::Middle,
                     );
                     mask_drop_target = Some(layer.id);
+                }
+
+                // Optional LayerProperties Color Tag accent bar on left edge of the row
+                if let Some([tr, tg, tb]) = layer.properties.as_ref().and_then(|p| p.color_tag) {
+                    let bar = Rect::from_min_max(
+                        Pos2::new(row_resp.rect.left() + 1.0, row_resp.rect.top() + 3.0),
+                        Pos2::new(row_resp.rect.left() + 4.5, row_resp.rect.bottom() - 3.0),
+                    );
+                    ui.painter().rect_filled(
+                        bar,
+                        CornerRadius::same(2),
+                        Color32::from_rgb(tr, tg, tb),
+                    );
                 }
 
                 push_semantic(
@@ -5667,9 +5680,9 @@ fn render_move_align_options(
 fn render_paint_bucket_options(ui: &mut Ui, opts: &mut FillToolOptions) {
     let pal = active_palette(ui.ctx());
     let row_w = ui.available_width().max(170.0);
-    let label_w = 56.0_f32;
+    let label_w = 52.0_f32;
     let gap = 6.0_f32;
-    let ctrl_w = (row_w - label_w - gap).max(100.0);
+    let ctrl_w = (row_w - label_w - gap).max(110.0);
 
     let mut tol = f32::from(opts.tolerance);
     if labeled_scrubber(
@@ -5757,9 +5770,9 @@ fn render_gradient_options(
 ) {
     let pal = active_palette(ui.ctx());
     let row_w = ui.available_width().max(170.0);
-    let label_w = 56.0_f32;
+    let label_w = 52.0_f32;
     let gap = 6.0_f32;
-    let ctrl_w = (row_w - label_w - gap).max(100.0);
+    let ctrl_w = (row_w - label_w - gap).max(110.0);
     let fg = state.fg_color;
     let bg = state.bg_color;
 
@@ -6122,9 +6135,9 @@ fn render_gradient_options(
 fn render_liquify_options(ui: &mut Ui, opts: &mut LiquifyToolOptions) {
     let pal = active_palette(ui.ctx());
     let row_w = ui.available_width().max(170.0);
-    let label_w = 56.0_f32;
+    let label_w = 52.0_f32;
     let gap = 6.0_f32;
-    let ctrl_w = (row_w - label_w - gap).max(100.0);
+    let ctrl_w = (row_w - label_w - gap).max(110.0);
 
     ui.horizontal(|ui| {
         ui.set_min_width(row_w);
@@ -6482,10 +6495,10 @@ fn render_layer_custom_properties_section(
         ];
         setting_row(ui, "Color Tag", |ui, _ctrl_w| {
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.spacing_mut().item_spacing.x = 3.0;
                 for (name, rgb) in COLOR_TAGS {
                     let selected = props.color_tag == rgb;
-                    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::click());
+                    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::click());
                     let fill = match rgb {
                         Some([r, g, b]) => Color32::from_rgb(r, g, b),
                         None => pal.bg_canvas,

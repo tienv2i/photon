@@ -268,7 +268,7 @@ impl TileMipCache {
             return;
         }
         for (idx, layer) in layers.iter().enumerate() {
-            if !layer.meta.visible || layer.meta.opacity <= 1e-5 {
+            if !layer.meta.visible || layer.meta.effective_opacity() <= 1e-5 {
                 continue;
             }
             if let Some(surf) = layer.render_surface() {
@@ -848,7 +848,7 @@ impl<'a> CachedLodClipBaseReader<'a> {
             lod,
             off_x: i64::from(base.meta.offset_x) >> lod,
             off_y: i64::from(base.meta.offset_y) >> lod,
-            opacity: base.meta.opacity.clamp(0.0, 1.0),
+            opacity: base.meta.effective_opacity(),
             mask,
             cached_coord: None,
             cached_data: None,
@@ -929,7 +929,7 @@ pub fn composite_layers_range_lod_onto(
         let Some(layer) = layers.get(idx) else {
             break;
         };
-        if !layer.meta.visible || layer.meta.opacity <= 1e-5 {
+        if !layer.meta.visible || layer.meta.effective_opacity() <= 1e-5 {
             continue;
         }
         if let crate::document::LayerContent::Adjustment(spec) = &layer.content {
@@ -971,7 +971,7 @@ pub fn composite_layers_range_lod_onto(
             None
         };
 
-        let opacity = layer.meta.opacity.clamp(0.0, 1.0);
+        let opacity = layer.meta.effective_opacity();
         let opacity_is_one = opacity >= 1.0 - 1e-5;
         let mode = layer.meta.blend_mode;
         let off_x = i64::from(layer.meta.offset_x) >> lod;

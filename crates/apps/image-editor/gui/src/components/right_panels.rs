@@ -92,6 +92,8 @@ pub fn render_right_panels(
     // its first tab label follows the active tool ("Move Options", "Zoom Options", ...).
     let tool_tab_label = if transform_session.is_some() {
         "Transform".to_owned()
+    } else if state.active_tool == EditorTool::Shape {
+        format!("{} Options", shape_opts.kind.label())
     } else {
         format!("{} Options", state.active_tool.short_name())
     };
@@ -1736,9 +1738,7 @@ fn render_shape_options(
 ) {
     let pal = active_palette(ui.ctx());
     let row_w = ui.available_width().max(170.0);
-    let label_w = 56.0_f32;
     let gap = 6.0_f32;
-    let ctrl_w = (row_w - label_w - gap).max(100.0);
 
     // Output mode segmented control (Shape | Path | Pixels)
     let mode_opts = [
@@ -1801,31 +1801,6 @@ fn render_shape_options(
             opts.new_layer_per_shape = idx == 1;
         }
     }
-
-    // Shape kind ComboBox (>= 4 options -> UI Rule #2)
-    ui.horizontal(|ui| {
-        ui.set_min_width(row_w);
-        ui.set_max_width(row_w);
-        ui.spacing_mut().item_spacing.x = gap;
-        ui.add_sized(
-            Vec2::new(label_w, DesignTokens::CONTROL_HEIGHT),
-            egui::Label::new(
-                egui::RichText::new("Shape")
-                    .small()
-                    .color(pal.text_secondary),
-            ),
-        );
-        ComboBox::from_id_salt("shape_kind_combo")
-            .width(ctrl_w)
-            .selected_text(opts.kind.label())
-            .show_ui(ui, |ui| {
-                for k in ShapeKind::ALL {
-                    if ui.selectable_label(opts.kind == k, k.label()).clicked() {
-                        opts.kind = k;
-                    }
-                }
-            });
-    });
 
     // Fill & Stroke toggles
     ui.horizontal(|ui| {

@@ -63,7 +63,7 @@ Nhóm icon: điều hướng (`ArrowLeft/Right/Up/Down`, `ChevronDown`), tệp (
 `ZoomIn`, `ZoomOut`, `Fit`, `ActualSize`, `RotateCcw/Cw`, `FlipH/V`), panel (`FloatPanel`,
 `DockPanel`, `Info`, `Inspector`, `Filmstrip`, `ColorPalette`), công cụ Editor (`SelectRect`,
 `SelectEllipse`, `Lasso`, `PolyLasso`, `MagneticLasso`, `MagicWand`, `PenTool`, `DirectSelect`,
-`FreeTransform`, `Gradient`, `SunContrast`, `Exposure`, `Curves`, `Histogram`, `Sparkles`, `Blur`,
+`ShapeRect`, `ShapeEllipse`, `ShapePolygon`, `ShapeStar`, `ShapeLine`, `FreeTransform`, `Gradient`, `SunContrast`, `Exposure`, `Curves`, `Histogram`, `Sparkles`, `Blur`,
 `Sharpen`, `Noise`, `Mosaic`, `AlignLeft/CenterH/Right/Top/CenterV/Bottom`, `DistributeH/V`), và
 hành động (`Edit`, `Print`, `Resize`, `Export`, `Search`, `Eye`, `Star`, `Pin`, `Check`, `Settings`, `Fullscreen`).
 

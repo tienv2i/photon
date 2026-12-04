@@ -6,8 +6,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use egui::{
-    Color32, ColorImage, Context, Id, Painter, Pos2, Rect, Stroke, TextureHandle, TextureOptions,
-    Vec2,
+    Color32, ColorImage, Context, CornerRadius, Id, Painter, Pos2, Rect, Stroke, TextureHandle,
+    TextureOptions, Vec2,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -89,6 +89,11 @@ pub enum Icon {
     Eyedropper,
     Text,
     Shape,
+    ShapeRect,
+    ShapeEllipse,
+    ShapePolygon,
+    ShapeStar,
+    ShapeLine,
     Gradient,
     EyeOff,
     Lock,
@@ -361,6 +366,21 @@ impl Icon {
             }
             Self::Shape => {
                 r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="10" height="10" rx="1.5"/><circle cx="15" cy="15" r="6"/></svg>"##
+            }
+            Self::ShapeRect => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="5" width="16" height="14" rx="2"/></svg>"##
+            }
+            Self::ShapeEllipse => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="12" rx="8" ry="7"/></svg>"##
+            }
+            Self::ShapePolygon => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m12 3 7.8 4.5v9L12 21l-7.8-4.5v-9Z"/></svg>"##
+            }
+            Self::ShapeStar => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m12 3 2.7 5.6 6.1.9-4.4 4.3 1 6.1-5.4-2.9-5.4 2.9 1-6.1-4.4-4.3 6.1-.9Z"/></svg>"##
+            }
+            Self::ShapeLine => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M5 19 19 5"/><circle cx="5" cy="19" r="1.6"/><circle cx="19" cy="5" r="1.6"/></svg>"##
             }
             Self::Gradient => {
                 r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><rect x="3" y="3" width="6" height="18" rx="1" fill="#ffffff" fill-opacity="0.75" stroke="none"/><rect x="9" y="3" width="5" height="18" fill="#ffffff" fill-opacity="0.35" stroke="none"/><path d="M14 5v14M17.5 6.5v11"/></svg>"##
@@ -1983,6 +2003,43 @@ pub fn paint_icon_painter(painter: &Painter, rect: Rect, icon: Icon, color: Colo
                 stroke,
             );
         }
+        Icon::ShapeRect => {
+            let b = r.shrink(side * 0.17);
+            painter.rect_stroke(b, CornerRadius::same(2), stroke, egui::StrokeKind::Middle);
+        }
+        Icon::ShapeEllipse => {
+            painter.circle_stroke(c, side * 0.35, stroke);
+        }
+        Icon::ShapePolygon => {
+            let pts = [
+                Pos2::new(c.x, r.top() + side * 0.14),
+                Pos2::new(r.right() - side * 0.16, c.y - side * 0.10),
+                Pos2::new(r.right() - side * 0.16, c.y + side * 0.20),
+                Pos2::new(c.x, r.bottom() - side * 0.14),
+                Pos2::new(r.left() + side * 0.16, c.y + side * 0.20),
+                Pos2::new(r.left() + side * 0.16, c.y - side * 0.10),
+            ];
+            let mut closed = pts.to_vec();
+            closed.push(pts[0]);
+            painter.add(egui::Shape::line(closed, stroke));
+        }
+        Icon::ShapeStar => {
+            let mut pts = Vec::with_capacity(11);
+            for i in 0..10 {
+                let a = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::TAU / 10.0;
+                let rad = if i % 2 == 0 { side * 0.36 } else { side * 0.16 };
+                pts.push(Pos2::new(c.x + a.cos() * rad, c.y + a.sin() * rad));
+            }
+            pts.push(pts[0]);
+            painter.add(egui::Shape::line(pts, stroke));
+        }
+        Icon::ShapeLine => {
+            let a = Pos2::new(r.left() + side * 0.18, r.bottom() - side * 0.18);
+            let b = Pos2::new(r.right() - side * 0.18, r.top() + side * 0.18);
+            painter.line_segment([a, b], stroke);
+            painter.circle_filled(a, side * 0.07, color);
+            painter.circle_filled(b, side * 0.07, color);
+        }
         Icon::Gradient => {
             let b = r.shrink(side * 0.16);
             painter.rect_stroke(b, 1.5, stroke, egui::StrokeKind::Middle);
@@ -2466,6 +2523,11 @@ mod tests {
             Icon::Eyedropper,
             Icon::Text,
             Icon::Shape,
+            Icon::ShapeRect,
+            Icon::ShapeEllipse,
+            Icon::ShapePolygon,
+            Icon::ShapeStar,
+            Icon::ShapeLine,
             Icon::Gradient,
             Icon::EyeOff,
             Icon::Lock,

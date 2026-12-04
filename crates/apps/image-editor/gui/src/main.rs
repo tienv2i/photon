@@ -3958,6 +3958,7 @@ impl eframe::App for EditorEguiApp {
                     ui,
                     &state,
                     &mut self.prefs.tool_rail_two_columns,
+                    &mut self.shape_opts,
                     &mut self.last_tool_per_group,
                     &mut self.open_flyout_group,
                     &mut self.flyout_anchor,

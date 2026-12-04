@@ -13,7 +13,9 @@ use comp_egui_viewport::SemanticCollector;
 use editor_protocol::{EditorCommand, EditorState, EditorTool};
 use egui::{Color32, Context, CornerRadius, Frame, Margin, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 
-use super::{ColorPickerTarget, EditorUiIntent, TOOLBAR_BTN_SIZE, push_semantic};
+use super::{
+    ColorPickerTarget, EditorUiIntent, ShapeKind, ShapeToolOptions, TOOLBAR_BTN_SIZE, push_semantic,
+};
 
 #[derive(Debug, Clone, Copy)]
 struct ToolGroup {
@@ -114,6 +116,16 @@ pub fn tool_icon(tool: EditorTool) -> Icon {
 
 const HOLD_FLYOUT_SECS: f64 = 0.25;
 
+fn shape_kind_icon(kind: ShapeKind) -> Icon {
+    match kind {
+        ShapeKind::Rect => Icon::ShapeRect,
+        ShapeKind::Ellipse => Icon::ShapeEllipse,
+        ShapeKind::Polygon => Icon::ShapePolygon,
+        ShapeKind::Star => Icon::ShapeStar,
+        ShapeKind::Line => Icon::ShapeLine,
+    }
+}
+
 /// Shortcut key per group for `Shift+<key>` cycling.
 fn group_key(id: &str) -> Option<egui::Key> {
     match id {
@@ -144,6 +156,7 @@ pub fn render_tool_rail(
     ui: &mut Ui,
     state: &EditorState,
     two_columns: &mut bool,
+    shape_opts: &mut ShapeToolOptions,
     last_tool_per_group: &mut HashMap<&'static str, EditorTool>,
     open_flyout_group: &mut Option<&'static str>,
     flyout_anchor: &mut Option<(Pos2, Rect)>,
@@ -168,7 +181,20 @@ pub fn render_tool_rail(
             )
         });
         if shift && !other_mods {
+            if ctx.input(|i| i.key_pressed(egui::Key::U)) {
+                let idx = ShapeKind::ALL
+                    .iter()
+                    .position(|&k| k == shape_opts.kind)
+                    .unwrap_or(0);
+                shape_opts.kind = ShapeKind::ALL[(idx + 1) % ShapeKind::ALL.len()];
+                intents.push(EditorUiIntent::Command(EditorCommand::SetActiveTool {
+                    tool: EditorTool::Shape,
+                }));
+            }
             for grp in TOOL_GROUPS {
+                if grp.id == "grp-shape" {
+                    continue;
+                }
                 if grp.members.len() > 1
                     && let Some(key) = group_key(grp.id)
                     && ctx.input(|i| i.key_pressed(key))
@@ -245,9 +271,14 @@ pub fn render_tool_rail(
                     };
                     let is_selected = grp.members.contains(&state.active_tool);
                     let any_implemented = grp.members.iter().any(|t| t.is_implemented_phase9());
-                    let has_flyout = grp.members.len() > 1;
+                    let has_flyout = grp.members.len() > 1 || grp.id == "grp-shape";
 
-                    let tooltip = if has_flyout {
+                    let tooltip = if grp.id == "grp-shape" {
+                        format!(
+                            "{} Tool (U) — Right-click or hold for shapes",
+                            shape_opts.kind.label()
+                        )
+                    } else if has_flyout {
                         format!(
                             "{} (Right-click or hold for group)",
                             active_in_group.label()
@@ -256,9 +287,15 @@ pub fn render_tool_rail(
                         active_in_group.label().to_owned()
                     };
 
+                    let rail_icon = if grp.id == "grp-shape" {
+                        shape_kind_icon(shape_opts.kind)
+                    } else {
+                        tool_icon(active_in_group)
+                    };
+
                     let resp = toolbar_icon_button(
                         ui,
-                        tool_icon(active_in_group),
+                        rail_icon,
                         is_selected,
                         any_implemented,
                         &tooltip,
@@ -478,21 +515,42 @@ pub fn render_tool_rail(
         && let Some((pos, trigger_rect)) = *flyout_anchor
     {
         let mut is_open = true;
-        let entries: Vec<PopupMenuEntry<'_>> = grp
-            .members
-            .iter()
-            .map(|&t| {
+        let mut shape_entries = Vec::new();
+        let entries: Vec<PopupMenuEntry<'_>> = if grp.id == "grp-shape" {
+            shape_entries.extend(ShapeKind::ALL.iter().map(|&k| {
                 PopupMenuEntry::Item(PopupMenuItem {
-                    id: t.short_name(),
-                    label: t.label(),
+                    id: match k {
+                        ShapeKind::Rect => "shape-rect",
+                        ShapeKind::Ellipse => "shape-ellipse",
+                        ShapeKind::Polygon => "shape-polygon",
+                        ShapeKind::Star => "shape-star",
+                        ShapeKind::Line => "shape-line",
+                    },
+                    label: k.label(),
                     shortcut: "",
-                    icon: Some(tool_icon(t)),
-                    enabled: t.is_implemented_phase9(),
-                    active: state.active_tool == t,
+                    icon: Some(shape_kind_icon(k)),
+                    enabled: true,
+                    active: shape_opts.kind == k,
                     danger: false,
                 })
-            })
-            .collect();
+            }));
+            shape_entries
+        } else {
+            grp.members
+                .iter()
+                .map(|&t| {
+                    PopupMenuEntry::Item(PopupMenuItem {
+                        id: t.short_name(),
+                        label: t.label(),
+                        shortcut: "",
+                        icon: Some(tool_icon(t)),
+                        enabled: t.is_implemented_phase9(),
+                        active: state.active_tool == t,
+                        danger: false,
+                    })
+                })
+                .collect()
+        };
         let out = popup_menu_with_options(
             ctx,
             "editor_tool_flyout",
@@ -505,12 +563,35 @@ pub fn render_tool_rail(
                 stay_open_ids: &[],
             },
         );
-        if let Some(sel_name) = out.clicked_id.as_deref()
-            && let Some(&tool) = grp.members.iter().find(|t| t.short_name() == sel_name)
-        {
-            intents.push(EditorUiIntent::Command(EditorCommand::SetActiveTool {
-                tool,
-            }));
+        if let Some(sel_name) = out.clicked_id.as_deref() {
+            let shape_kind = match sel_name {
+                "shape-rect" => Some(ShapeKind::Rect),
+                "shape-ellipse" => Some(ShapeKind::Ellipse),
+                "shape-polygon" => Some(ShapeKind::Polygon),
+                "shape-star" => Some(ShapeKind::Star),
+                "shape-line" => Some(ShapeKind::Line),
+                _ => None,
+            };
+            if let Some(kind) = shape_kind {
+                shape_opts.kind = kind;
+                intents.push(EditorUiIntent::Command(EditorCommand::SetActiveTool {
+                    tool: EditorTool::Shape,
+                }));
+            } else if let Some(&tool) = grp.members.iter().find(|t| t.short_name() == sel_name) {
+                intents.push(EditorUiIntent::Command(EditorCommand::SetActiveTool {
+                    tool,
+                }));
+            }
+        }
+        for (item_id, rect) in out.item_rects {
+            push_semantic(
+                semantics,
+                format!("tool-flyout-{item_id}"),
+                "button",
+                item_id,
+                rect,
+                false,
+            );
         }
         if !is_open {
             *open_flyout_group = None;

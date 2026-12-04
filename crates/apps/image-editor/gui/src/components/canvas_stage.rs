@@ -71,6 +71,13 @@ pub struct ActiveSnapLine {
     pub kind: SnapKind,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ActiveDistanceGuide {
+    pub start_px: [f32; 2],
+    pub end_px: [f32; 2],
+    pub distance_px: u32,
+}
+
 #[derive(Debug, Clone)]
 pub struct MoveLayerDragState {
     pub layer_id: LayerId,
@@ -1127,6 +1134,9 @@ pub fn render_canvas_stage(
         transform_session.as_ref(),
         active_snaps,
     );
+    if !vector_canvas.active_distance_guides.is_empty() {
+        paint_distance_guides(&stage_painter, tf, &vector_canvas.active_distance_guides);
+    }
 
     if let Some(preview) = resize_preview {
         paint_resize_preview_overlay(
@@ -1718,6 +1728,180 @@ pub(crate) fn compute_point_snap_f32(
         lines.push(l);
     }
     (snap_dx, snap_dy, lines)
+}
+
+/// Computes Figma-style Smart Distance Guides (`XX px`) from a moving rect `[x0, y0, x1, y1]`
+/// to the nearest overlapping visible peer layer or vector object horizontally and vertically.
+pub(crate) fn compute_distance_guides(
+    doc: &DocumentSummary,
+    doc_store: &SharedDocumentStore,
+    rect: [f32; 4],
+    exclude_layer_id: Option<LayerId>,
+    exclude_items: &[(LayerId, editor_protocol::VectorItemId)],
+) -> Vec<ActiveDistanceGuide> {
+    let mut peers: Vec<[f32; 4]> = Vec::new();
+    for l in &doc.layers {
+        if !l.visible
+            || Some(l.id) == exclude_layer_id
+            || exclude_items.iter().any(|(lid, _)| *lid == l.id)
+        {
+            continue;
+        }
+        if l.kind != editor_protocol::LayerKind::Vector
+            && let Some([lx0, ly0, lx1, ly1]) = l.bounds_px
+        {
+            peers.push([lx0 as f32, ly0 as f32, lx1 as f32, ly1 as f32]);
+        }
+    }
+    if let Ok(guard) = doc_store.read()
+        && let Some(real_doc) = guard.get(doc.id)
+    {
+        for layer in &real_doc.layers {
+            if !layer.meta.visible || Some(layer.meta.id) == exclude_layer_id {
+                continue;
+            }
+            let Some(vdata) = layer.vector_data() else {
+                continue;
+            };
+            let ox = layer.meta.offset_x as f32;
+            let oy = layer.meta.offset_y as f32;
+            for item in &vdata.items {
+                if !item.visible || exclude_items.contains(&(layer.meta.id, item.id)) {
+                    continue;
+                }
+                if let Some([ix0, iy0, ix1, iy1]) = editor_core::vector::vector_item_bounds(item) {
+                    peers.push([ix0 + ox, iy0 + oy, ix1 + ox, iy1 + oy]);
+                }
+            }
+        }
+    }
+
+    let [x0, y0, x1, y1] = rect;
+    let mut best_h: Option<(f32, ActiveDistanceGuide)> = None;
+    let mut best_v: Option<(f32, ActiveDistanceGuide)> = None;
+
+    for [px0, py0, px1, py1] in peers {
+        // Horizontal gap (vertical overlap required)
+        let ov_y0 = y0.max(py0);
+        let ov_y1 = y1.min(py1);
+        if ov_y1 > ov_y0 {
+            let mid_y = (ov_y0 + ov_y1) * 0.5;
+            if x0 >= px1 {
+                let gap = x0 - px1;
+                if gap >= 2.0 && best_h.as_ref().is_none_or(|(d, _)| gap < *d) {
+                    best_h = Some((
+                        gap,
+                        ActiveDistanceGuide {
+                            start_px: [px1, mid_y],
+                            end_px: [x0, mid_y],
+                            distance_px: gap.round() as u32,
+                        },
+                    ));
+                }
+            } else if px0 >= x1 {
+                let gap = px0 - x1;
+                if gap >= 2.0 && best_h.as_ref().is_none_or(|(d, _)| gap < *d) {
+                    best_h = Some((
+                        gap,
+                        ActiveDistanceGuide {
+                            start_px: [x1, mid_y],
+                            end_px: [px0, mid_y],
+                            distance_px: gap.round() as u32,
+                        },
+                    ));
+                }
+            }
+        }
+        // Vertical gap (horizontal overlap required)
+        let ov_x0 = x0.max(px0);
+        let ov_x1 = x1.min(px1);
+        if ov_x1 > ov_x0 {
+            let mid_x = (ov_x0 + ov_x1) * 0.5;
+            if y0 >= py1 {
+                let gap = y0 - py1;
+                if gap >= 2.0 && best_v.as_ref().is_none_or(|(d, _)| gap < *d) {
+                    best_v = Some((
+                        gap,
+                        ActiveDistanceGuide {
+                            start_px: [mid_x, py1],
+                            end_px: [mid_x, y0],
+                            distance_px: gap.round() as u32,
+                        },
+                    ));
+                }
+            } else if py0 >= y1 {
+                let gap = py0 - y1;
+                if gap >= 2.0 && best_v.as_ref().is_none_or(|(d, _)| gap < *d) {
+                    best_v = Some((
+                        gap,
+                        ActiveDistanceGuide {
+                            start_px: [mid_x, y1],
+                            end_px: [mid_x, py0],
+                            distance_px: gap.round() as u32,
+                        },
+                    ));
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(2);
+    if let Some((_, g)) = best_h {
+        out.push(g);
+    }
+    if let Some((_, g)) = best_v {
+        out.push(g);
+    }
+    out
+}
+
+fn paint_distance_guides(
+    painter: &egui::Painter,
+    tf: ViewportTransform,
+    guides: &[ActiveDistanceGuide],
+) {
+    let color = Color32::from_rgb(236, 72, 153);
+    let stroke = Stroke::new(1.2, color);
+    for g in guides {
+        let a = Pos2::new(
+            tf.image_rect.left() + g.start_px[0] * tf.effective_scale,
+            tf.image_rect.top() + g.start_px[1] * tf.effective_scale,
+        );
+        let b = Pos2::new(
+            tf.image_rect.left() + g.end_px[0] * tf.effective_scale,
+            tf.image_rect.top() + g.end_px[1] * tf.effective_scale,
+        );
+        if a.distance(b) < 12.0 {
+            continue;
+        }
+        painter.line_segment([a, b], stroke);
+        let horiz = (a.y - b.y).abs() < (a.x - b.x).abs();
+        if horiz {
+            painter.line_segment(
+                [Pos2::new(a.x, a.y - 4.0), Pos2::new(a.x, a.y + 4.0)],
+                stroke,
+            );
+            painter.line_segment(
+                [Pos2::new(b.x, b.y - 4.0), Pos2::new(b.x, b.y + 4.0)],
+                stroke,
+            );
+        } else {
+            painter.line_segment(
+                [Pos2::new(a.x - 4.0, a.y), Pos2::new(a.x + 4.0, a.y)],
+                stroke,
+            );
+            painter.line_segment(
+                [Pos2::new(b.x - 4.0, b.y), Pos2::new(b.x + 4.0, b.y)],
+                stroke,
+            );
+        }
+        let mid = Pos2::new((a.x + b.x) * 0.5, (a.y + b.y) * 0.5);
+        let text = format!("{} px", g.distance_px);
+        let galley = painter.layout_no_wrap(text, egui::FontId::monospace(10.0), Color32::WHITE);
+        let pill = Rect::from_center_size(mid, galley.size() + Vec2::new(8.0, 4.0));
+        painter.rect_filled(pill, egui::CornerRadius::same(3), color);
+        painter.galley(pill.min + Vec2::new(4.0, 2.0), galley, Color32::WHITE);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3940,7 +4124,7 @@ fn paint_canvas_overlays(
     // (Hidden while Quick Mask Mode or Crop Tool is active, without touching doc.selection)
     let vector_target_active = matches!(
         state.active_tool,
-        EditorTool::ObjectSelect | EditorTool::PathSelect
+        EditorTool::ObjectSelect | EditorTool::PathSelect | EditorTool::Pen | EditorTool::Shape
     ) && doc
         .active_layer_id
         .and_then(|id| doc.layers.iter().find(|l| l.id == id))

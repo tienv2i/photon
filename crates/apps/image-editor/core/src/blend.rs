@@ -319,7 +319,9 @@ pub fn composite_single_layer_onto(
     let tx1 = (lx1 - 1).div_euclid(CPU_TILE_SIZE_I64) as i32;
     let ty1 = (ly1 - 1).div_euclid(CPU_TILE_SIZE_I64) as i32;
 
-    if mask_opt.is_none() && clip_base.is_none() {
+    let blend_if = layer.meta.blend_if_ranges();
+
+    if mask_opt.is_none() && clip_base.is_none() && blend_if.is_none() {
         // Fast path: no mask, no clipping — direct tile slice scanline blitting
         for ty in ty0..=ty1 {
             let tile_cy0 = i64::from(ty) * CPU_TILE_SIZE_I64 + off_y;
@@ -440,6 +442,24 @@ pub fn composite_single_layer_onto(
                 for (i, (dst, &src)) in dst_chunks.iter_mut().zip(src_chunks.iter()).enumerate() {
                     if src[3] == 0 {
                         continue;
+                    }
+                    if let Some(([this_lo, this_hi], [under_lo, under_hi])) = blend_if {
+                        let this_luma = ((54u32 * u32::from(src[0])
+                            + 183u32 * u32::from(src[1])
+                            + 19u32 * u32::from(src[2]))
+                            >> 8) as u8;
+                        if this_luma < this_lo || this_luma > this_hi {
+                            continue;
+                        }
+                        if dst[3] > 0 {
+                            let under_luma = ((54u32 * u32::from(dst[0])
+                                + 183u32 * u32::from(dst[1])
+                                + 19u32 * u32::from(dst[2]))
+                                >> 8) as u8;
+                            if under_luma < under_lo || under_luma > under_hi {
+                                continue;
+                            }
+                        }
                     }
                     let cx = sub_cx0 + i as i64;
                     let mask_a = match &mut mask_reader {

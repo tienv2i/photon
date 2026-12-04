@@ -9308,3 +9308,76 @@ fn path_node_ops_delete_add_corner_smooth_round_join_break_and_undo() {
         );
     }
 }
+
+#[test]
+fn layer_properties_blend_if_gates_pixels_by_luminance() {
+    let mut core = EditorCore::new(EditorConfig::default());
+    let _ = core.dispatch_inner(env(
+        "1",
+        EditorCommand::NewDocument {
+            title: Some("BlendIfDoc".into()),
+            width: 8,
+            height: 8,
+        },
+    ));
+    // Fill bottom layer with solid white, add top layer filled with dark red (luma ~21)
+    assert!(
+        core.dispatch_inner(env(
+            "2",
+            EditorCommand::FillSelection {
+                rgba: [255, 255, 255, 255],
+            },
+        ))
+        .ok
+    );
+    assert!(
+        core.dispatch_inner(env(
+            "3",
+            EditorCommand::AddEmptyLayer {
+                name: Some("DarkTop".into()),
+            },
+        ))
+        .ok
+    );
+    let top_id = core
+        .state()
+        .active_document()
+        .unwrap()
+        .active_layer_id
+        .unwrap();
+    assert!(
+        core.dispatch_inner(env(
+            "4",
+            EditorCommand::FillSelection {
+                rgba: [100, 0, 0, 255],
+            },
+        ))
+        .ok
+    );
+
+    let doc_id = core.state().active_document().unwrap().id;
+    let sample_center = |core: &EditorCore| -> [u8; 4] {
+        let (_, _, _, rgba) = render_document_preview_rgba(core.doc_store(), doc_id, 8).unwrap();
+        let idx = (4 * 8 + 4) * 4;
+        [rgba[idx], rgba[idx + 1], rgba[idx + 2], rgba[idx + 3]]
+    };
+    assert_eq!(sample_center(&core), [100, 0, 0, 255]);
+
+    // Enable Blend-If requiring this_luma >= 128 -> dark red pixel (luma ~21) is gated out -> white shows through
+    assert!(
+        core.dispatch_inner(env(
+            "5",
+            EditorCommand::SetLayerProperties {
+                layer_id: top_id,
+                properties: Some(editor_protocol::LayerProperties {
+                    blend_if_enabled: true,
+                    blend_if_this_range: [128, 255],
+                    ..Default::default()
+                }),
+                gesture_id: None,
+            },
+        ))
+        .ok
+    );
+    assert_eq!(sample_center(&core), [255, 255, 255, 255]);
+}

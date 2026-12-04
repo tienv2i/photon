@@ -1,6 +1,6 @@
 # Kế hoạch Bộ Công cụ Align, Distribute & Căn chỉnh Vị trí cho Photon Editor
 
-- **Trạng thái**: Layer-level đã triển khai; object-level nay xem [`editor-object-select-multiple-align-plan.md`](editor-object-select-multiple-align-plan.md).
+- **Trạng thái**: ✅ Đã triển khai hoàn tất (2026-12-04, `0.1.9-dev` — 6 Align, Distribute, panel Align độc lập, Object-level Align, Snap biên/tâm Object & Smart Distance Guides `XX px`).
 - **Ngày lập**: 2026-12-03
 - **Phạm vi**: `crates/apps/image-editor/{protocol,core,cli,gui}` (`L3`)
 - **Mục tiêu cốt lõi**: Bổ sung bộ công cụ **Align** (căn mép/tâm), **Distribute** (phân bố đều tâm/cạnh/khoảng cách), **Key Object**, **Numeric Position (`X/Y/W/H`)**, và **Smart Distance Guides** trên nền tảng `MoveLayer` / `selected_layer_ids` / `Snap` sẵn có của Photon Editor, đảm bảo Undo nguyên tử 1 bước (`HistoryOp::Batch`), Menu Completeness, và `0` divergences trên `editor-headless`.

@@ -1,6 +1,6 @@
 # Kế hoạch Menu `Filter`, Tinh chỉnh Ánh sáng / Màu sắc / Curve / Auto / Gaussian Blur / Noise cho Photon Editor
 
-- **Trạng thái**: Bản phân tích & kế hoạch thiết kế (`Draft`, chưa triển khai)
+- **Trạng thái**: ✅ Đã triển khai hoàn tất (2026-12-04, `0.1.9-dev` — đủ 12 Adjustments, 10 Spatial Filters, Auto Tone/Contrast/Color, `ALL_FILTER_CATALOG` + Live Preview Rule #15–#16).
 - **Ngày lập**: 2026-12-03
 - **Phạm vi**: `crates/apps/image-editor/{protocol,core,cli,gui}` (`L3`) & `crates/components/{comp-image,comp-egui-kit}` (`L2`)
 - **Liên kết thiết kế**: Bổ trợ song song với [`editor-layer-types-plan.md`](editor-layer-types-plan.md) (`Adjustment Layer`) và tuân thủ Luật UI #15–#16 (`AGENTS.md` §4)

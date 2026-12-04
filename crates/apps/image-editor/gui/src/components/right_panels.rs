@@ -36,7 +36,7 @@ use super::vector_transform_overlay::{
     VectorCanvasState, align_selected_objects, clear_path_node_selection, clear_vector_selection,
     collect_path_anchor_refs, distribute_selected_objects_spacing, primary_selected_object,
     selected_vector_items, selected_vector_refs, set_selected_layer_objects,
-    set_selected_path_nodes, set_selected_vector_items,
+    set_selected_path_nodes, set_selected_vector_items, transform_selected_nodes_targets,
 };
 use super::{
     AlignToolOptions, ColorPickerTarget, CropAnchor, CropToolState, EditorUiIntent,
@@ -2974,6 +2974,74 @@ fn render_path_select_options(
         intents.push(EditorUiIntent::PathNodeOpRequested(
             editor_protocol::PathNodeOp::DeleteSegment,
         ));
+    }
+
+    if has_two_nodes {
+        ui.add_space(6.0);
+        ui.label(
+            egui::RichText::new("Transform Nodes")
+                .size(DesignTokens::TEXT_CAPTION)
+                .strong()
+                .color(pal.text_secondary),
+        );
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            for (lbl, sc, ang) in [("-10%", 0.9f32, 0.0f32), ("+10%", 1.1, 0.0)] {
+                if ui
+                    .add(
+                        egui::Button::new(lbl)
+                            .min_size(Vec2::new(half_w, DesignTokens::CONTROL_HEIGHT)),
+                    )
+                    .clicked()
+                {
+                    let targets = transform_selected_nodes_targets(
+                        doc,
+                        doc_store,
+                        &vector_canvas.selected_nodes,
+                        sc,
+                        ang,
+                    );
+                    if !targets.is_empty() {
+                        intents.push(EditorUiIntent::Command(
+                            EditorCommand::MoveVectorPathNodes {
+                                nodes: targets,
+                                gesture_id: None,
+                            },
+                        ));
+                    }
+                }
+            }
+        });
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            for (lbl, ang) in [("Rot -15°", -15.0f32), ("Rot +15°", 15.0f32)] {
+                if ui
+                    .add(
+                        egui::Button::new(lbl)
+                            .min_size(Vec2::new(half_w, DesignTokens::CONTROL_HEIGHT)),
+                    )
+                    .clicked()
+                {
+                    let targets = transform_selected_nodes_targets(
+                        doc,
+                        doc_store,
+                        &vector_canvas.selected_nodes,
+                        1.0,
+                        ang,
+                    );
+                    if !targets.is_empty() {
+                        intents.push(EditorUiIntent::Command(
+                            EditorCommand::MoveVectorPathNodes {
+                                nodes: targets,
+                                gesture_id: None,
+                            },
+                        ));
+                    }
+                }
+            }
+        });
     }
 
     ui.add_space(DesignTokens::SPACE_SM);

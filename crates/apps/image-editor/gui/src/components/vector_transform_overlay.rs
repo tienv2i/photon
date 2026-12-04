@@ -127,6 +127,8 @@ pub struct VectorCanvasState {
     pub object_mode: super::ObjectSelectMode,
     /// Live Smart Guides emitted while dragging Transform, ObjectSelect, or PathSelect.
     pub active_snaps: Vec<super::canvas_stage::ActiveSnapLine>,
+    /// Live Smart Distance Guides (`XX px`) emitted while moving objects/transform.
+    pub active_distance_guides: Vec<super::canvas_stage::ActiveDistanceGuide>,
     /// Default fillet radius (px) for `PathNodeOp::RoundCorner`.
     pub node_round_radius_px: f32,
 }
@@ -881,6 +883,7 @@ pub fn handle_vector_and_transform_input(
     let primary_released = ui.input(|i| i.pointer.primary_released());
 
     vector_canvas.active_snaps.clear();
+    vector_canvas.active_distance_guides.clear();
 
     // 1. Active Free Transform Session (`Ctrl+T`) takes top priority
     if let Some(sess) = transform_session.as_mut() {
@@ -1012,6 +1015,14 @@ pub fn handle_vector_and_transform_input(
                         alt_down,
                     );
                     vector_canvas.active_snaps = lines;
+                    vector_canvas.active_distance_guides =
+                        super::canvas_stage::compute_distance_guides(
+                            doc,
+                            doc_store,
+                            [min_x + sdx, min_y + sdy, max_x + sdx, max_y + sdy],
+                            doc.active_layer_id,
+                            &[],
+                        );
                     let snap_dx = dx + f64::from(sdx);
                     let snap_dy = dy + f64::from(sdy);
                     if sess.use_homography {
@@ -1697,6 +1708,65 @@ fn nudge_node_targets(
     node_targets_from_drag(&pseudo, [dx, dy])
 }
 
+/// Scales and/or rotates all selected Bézier path nodes around their document-space centroid,
+/// returning a single batch of [`VectorPathNodeTarget`]s for one atomic `MoveVectorPathNodes` Undo step.
+pub fn transform_selected_nodes_targets(
+    doc: &DocumentSummary,
+    doc_store: &SharedDocumentStore,
+    nodes: &[VectorPathNodeRef],
+    scale: f32,
+    angle_deg: f32,
+) -> Vec<VectorPathNodeTarget> {
+    let layers = visible_vector_layer_items(doc, doc_store);
+    let bases = build_node_drag_bases(&layers, nodes);
+    if bases.len() < 2 {
+        return Vec::new();
+    }
+    let mut cx = 0.0f64;
+    let mut cy = 0.0f64;
+    let mut doc_pts = Vec::with_capacity(bases.len());
+    for base in &bases {
+        let off = layers
+            .iter()
+            .find(|l| l.layer_id == base.node.layer_id)
+            .map(|l| [f64::from(l.off_x), f64::from(l.off_y)])
+            .unwrap_or([0.0, 0.0]);
+        let p = editor_core::apply_affine_point(
+            base.transform,
+            [f64::from(base.local[0]), f64::from(base.local[1])],
+        );
+        let dp = [p[0] + off[0], p[1] + off[1]];
+        cx += dp[0];
+        cy += dp[1];
+        doc_pts.push(dp);
+    }
+    cx /= bases.len() as f64;
+    cy /= bases.len() as f64;
+    let rad = f64::from(angle_deg).to_radians();
+    let (cos_a, sin_a) = (rad.cos(), rad.sin());
+    let s = f64::from(scale);
+
+    bases
+        .iter()
+        .zip(doc_pts.iter())
+        .map(|(base, dp)| {
+            let rx = (dp[0] - cx) * s;
+            let ry = (dp[1] - cy) * s;
+            let nx = cx + cos_a * rx - sin_a * ry;
+            let ny = cy + sin_a * rx + cos_a * ry;
+            let [ldx, ldy] = local_delta_for_transform(base.transform, nx - dp[0], ny - dp[1]);
+            VectorPathNodeTarget {
+                layer_id: base.node.layer_id,
+                item_id: base.node.item_id,
+                cmd_idx: base.node.cmd_idx,
+                slot: base.node.slot,
+                x: base.local[0] + ldx,
+                y: base.local[1] + ldy,
+            }
+        })
+        .collect()
+}
+
 fn drag_cursor(kind: &PathDragKind) -> CursorIcon {
     match kind {
         PathDragKind::ResizeHandle { handle_idx, .. } => match handle_idx {
@@ -2245,6 +2315,19 @@ fn handle_vector_item_edit(
                     delta[0] += sdx;
                     delta[1] += sdy;
                     snap_lines = lines;
+                    vector_canvas.active_distance_guides =
+                        super::canvas_stage::compute_distance_guides(
+                            doc,
+                            doc_store,
+                            [
+                                moved_rect[0] + sdx,
+                                moved_rect[1] + sdy,
+                                moved_rect[2] + sdx,
+                                moved_rect[3] + sdy,
+                            ],
+                            exclude_layer,
+                            &exclude_items,
+                        );
                 }
                 vector_canvas.active_snaps = snap_lines;
                 let targets: Vec<ObjectTransformTarget> = match drag.kind {

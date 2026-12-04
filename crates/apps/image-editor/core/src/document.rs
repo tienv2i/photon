@@ -53,6 +53,15 @@ impl LayerMetadata {
             .unwrap_or(1.0);
         (self.opacity * fill).clamp(0.0, 1.0)
     }
+
+    /// Optional Blend-If luminance gate `(this_range, underlying_range)` when enabled.
+    #[inline]
+    pub fn blend_if_ranges(&self) -> Option<([u8; 2], [u8; 2])> {
+        self.properties.as_ref().and_then(|p| {
+            p.blend_if_enabled
+                .then_some((p.blend_if_this_range, p.blend_if_underlying_range))
+        })
+    }
 }
 
 #[derive(Debug, Clone)]

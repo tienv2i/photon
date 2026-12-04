@@ -1,6 +1,6 @@
 # Kế hoạch Bộ Công cụ Vẽ Shape & Đường cong (Bézier / Pen) cho Photon Editor
 
-- **Trạng thái**: Bản phân tích & kế hoạch thiết kế (`Draft`, chưa triển khai)
+- **Trạng thái**: ✅ Đã triển khai hoàn tất (2026-12-04, `0.1.9-dev` — Shape Flyout, Pen/Bézier + Snap + Double-Click Close + Live Border Size, PathSelect + 8 thao tác Node + Scale/Rotate nhóm node, Booleans, Path Properties, và tự flatten trên Raster layer).
 - **Ngày lập**: 2026-12-03
 - **Phạm vi**: `crates/apps/image-editor/{protocol,core,cli,gui}` (`L3`)
 - **Phụ thuộc thiết kế**: Kết hợp chặt chẽ với [`editor-layer-types-plan.md`](editor-layer-types-plan.md) (`LayerKind::Vector`)

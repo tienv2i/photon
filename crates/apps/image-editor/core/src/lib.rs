@@ -36,8 +36,9 @@ use editor_protocol::{
     AdjustmentSpec, AlignAxis, AlignKind, AlignReference, AutoAdjustmentKind, BrushStrokeParams,
     DistributeKind, DocumentId, EditorCommand, EditorConfig, EditorDiagnostics, EditorEvent,
     EditorQuery, EditorResample, EditorState, FilterSpec, Guide, LayerEditTarget, LayerId,
-    LayerMaskMode, QuickTransformKind, SelectionMode, TextLayerSpec, TransformSpec,
-    TransformTargetKind, VectorItem, VectorItemId, VectorPathCommand, protocol_schemas,
+    LayerMaskMode, ObjectAlignReference, QuickTransformKind, SelectionMode, TextLayerSpec,
+    TransformSpec, TransformTargetKind, VectorItem, VectorItemId, VectorItemTransform,
+    VectorPathCommand, protocol_schemas,
 };
 use fw_protocol::{CommandResponse, CommandStatus, Envelope, ProtocolError};
 use fw_runtime::{AppCore, RuntimeContext};
@@ -2524,6 +2525,68 @@ impl EditorCore {
                     Err((c, m)) => self.err_response(&env, c, m),
                 }
             }
+            EditorCommand::TransformVectorItems {
+                layer_id,
+                transforms,
+                gesture_id,
+            } => {
+                let res = self.with_active_doc_mut(|doc| {
+                    transform_vector_items_doc(doc, layer_id, &transforms, gesture_id.as_deref())
+                });
+                match res {
+                    Ok(()) => self.ok_response(&env),
+                    Err((c, m)) => self.err_response(&env, c, m),
+                }
+            }
+            EditorCommand::AlignVectorItems {
+                layer_id,
+                item_ids,
+                kind,
+                reference,
+            } => {
+                let res = self.with_active_doc_mut(|doc| {
+                    align_vector_items_doc(doc, layer_id, &item_ids, kind, reference)
+                });
+                match res {
+                    Ok(()) => self.ok_response(&env),
+                    Err((c, m)) => self.err_response(&env, c, m),
+                }
+            }
+            EditorCommand::DistributeVectorItems {
+                layer_id,
+                item_ids,
+                kind,
+            } => {
+                let res = self.with_active_doc_mut(|doc| {
+                    distribute_vector_items_doc(doc, layer_id, &item_ids, kind)
+                });
+                match res {
+                    Ok(()) => self.ok_response(&env),
+                    Err((c, m)) => self.err_response(&env, c, m),
+                }
+            }
+            EditorCommand::DistributeVectorItemSpacing {
+                layer_id,
+                item_ids,
+                axis,
+                gap_px,
+            } => {
+                let res = self.with_active_doc_mut(|doc| {
+                    distribute_vector_item_spacing_doc(doc, layer_id, &item_ids, axis, gap_px)
+                });
+                match res {
+                    Ok(()) => self.ok_response(&env),
+                    Err((c, m)) => self.err_response(&env, c, m),
+                }
+            }
+            EditorCommand::DeleteVectorItems { layer_id, item_ids } => {
+                let res = self
+                    .with_active_doc_mut(|doc| delete_vector_items_doc(doc, layer_id, &item_ids));
+                match res {
+                    Ok(()) => self.ok_response(&env),
+                    Err((c, m)) => self.err_response(&env, c, m),
+                }
+            }
             EditorCommand::RasterizeLayer { layer_id } => {
                 let res = self.with_active_doc_mut(|doc| rasterize_layer_doc(doc, layer_id));
                 match res {
@@ -3577,6 +3640,443 @@ fn update_vector_item_doc(
     doc.apply_history_op(&op, true);
     doc.push_history(HistoryRecord::new("Edit Vector Path", op, gesture_id));
     Ok(())
+}
+
+fn resolved_vector_items(
+    doc: &EditorDocument,
+    layer_id: LayerId,
+    item_ids: &[VectorItemId],
+) -> Result<(usize, Vec<VectorItem>), (&'static str, String)> {
+    let Some(pos) = doc.layers.iter().position(|l| l.meta.id == layer_id) else {
+        return Err(("layer_not_found", "layer not found".to_owned()));
+    };
+    let layer = &doc.layers[pos];
+    if layer.meta.locked {
+        return Err(("layer_locked", "cannot edit a locked layer".to_owned()));
+    }
+    let Some(vdata) = layer.vector_data() else {
+        return Err((
+            "not_vector_layer",
+            "target layer is not a Vector layer".to_owned(),
+        ));
+    };
+    let ids: Vec<VectorItemId> = if item_ids.is_empty() {
+        vdata.items.iter().map(|it| it.id).collect()
+    } else {
+        item_ids.to_vec()
+    };
+    let mut found: Vec<VectorItem> = Vec::with_capacity(ids.len());
+    for id in ids {
+        let Some(item) = vdata.items.iter().find(|it| it.id == id) else {
+            return Err((
+                "vector_item_not_found",
+                "one or more vector items not found on layer".to_owned(),
+            ));
+        };
+        found.push(item.clone());
+    }
+    Ok((pos, found))
+}
+
+fn union_bounds_f32(bounds: &[[f32; 4]]) -> Option<[f32; 4]> {
+    let mut out: Option<[f32; 4]> = None;
+    for b in bounds {
+        out = Some(match out {
+            Some([x0, y0, x1, y1]) => [x0.min(b[0]), y0.min(b[1]), x1.max(b[2]), y1.max(b[3])],
+            None => *b,
+        });
+    }
+    out
+}
+
+fn object_target_rect(
+    doc: &EditorDocument,
+    layer: &Layer,
+    items: &[VectorItem],
+    reference: ObjectAlignReference,
+) -> Result<[f32; 4], (&'static str, String)> {
+    let off_x = f32::from(layer.meta.offset_x as i16);
+    let off_y = f32::from(layer.meta.offset_y as i16);
+    let canvas = [
+        0.0 - off_x,
+        0.0 - off_y,
+        doc.canvas_width as f32 - off_x,
+        doc.canvas_height as f32 - off_y,
+    ];
+    match reference {
+        ObjectAlignReference::Canvas => Ok(canvas),
+        ObjectAlignReference::Selection => {
+            let Some(sb) = doc.selection().and_then(|s| s.bounds_px()) else {
+                return Err((
+                    "no_selection",
+                    "Selection reference requires an active selection".to_owned(),
+                ));
+            };
+            Ok([
+                sb[0] as f32 - off_x,
+                sb[1] as f32 - off_y,
+                sb[2] as f32 - off_x,
+                sb[3] as f32 - off_y,
+            ])
+        }
+        ObjectAlignReference::Auto => {
+            let bounds: Vec<[f32; 4]> = items
+                .iter()
+                .filter_map(vector::vector_item_bounds)
+                .collect();
+            if let Some(sb) = doc.selection().and_then(|s| s.bounds_px()) {
+                return Ok([
+                    sb[0] as f32 - off_x,
+                    sb[1] as f32 - off_y,
+                    sb[2] as f32 - off_x,
+                    sb[3] as f32 - off_y,
+                ]);
+            }
+            if bounds.len() >= 2 {
+                return union_bounds_f32(&bounds).ok_or((
+                    "no_alignable_objects",
+                    "selected vector items have no bounds".to_owned(),
+                ));
+            }
+            Ok(canvas)
+        }
+        ObjectAlignReference::KeyObject { item_id } => {
+            let item = items.iter().find(|it| it.id == item_id).ok_or((
+                "key_object_not_found",
+                "Key Object must be one of the selected vector items".to_owned(),
+            ))?;
+            vector::vector_item_bounds(item).ok_or((
+                "no_alignable_objects",
+                "Key Object has no bounds".to_owned(),
+            ))
+        }
+    }
+}
+
+fn write_vector_items(
+    doc: &mut EditorDocument,
+    layer_id: LayerId,
+    label: &str,
+    gesture_id: Option<&str>,
+    mutate: impl FnOnce(&mut Vec<VectorItem>) -> bool,
+) -> Result<(), (&'static str, String)> {
+    let Some(pos) = doc.layers.iter().position(|l| l.meta.id == layer_id) else {
+        return Err(("layer_not_found", "layer not found".to_owned()));
+    };
+    let layer = &doc.layers[pos];
+    if layer.meta.locked {
+        return Err(("layer_locked", "cannot edit a locked layer".to_owned()));
+    }
+    let Some(vdata) = layer.vector_data() else {
+        return Err((
+            "not_vector_layer",
+            "target layer is not a Vector layer".to_owned(),
+        ));
+    };
+    let mut new_vdata = vdata.clone();
+    if !mutate(&mut new_vdata.items) {
+        return Err((
+            "vector_items_not_found",
+            "vector items not found on layer".to_owned(),
+        ));
+    }
+    new_vdata.rebuild_cache();
+    let op = HistoryOp::ReplaceLayerContent {
+        layer_id,
+        old_content: layer.content.clone(),
+        old_offset_x: layer.meta.offset_x,
+        old_offset_y: layer.meta.offset_y,
+        new_content: LayerContent::Vector(new_vdata),
+        new_offset_x: layer.meta.offset_x,
+        new_offset_y: layer.meta.offset_y,
+    };
+    doc.apply_history_op(&op, true);
+    doc.push_history(HistoryRecord::new(
+        label.to_owned(),
+        op,
+        gesture_id.map(str::to_owned),
+    ));
+    Ok(())
+}
+
+fn transform_vector_items_doc(
+    doc: &mut EditorDocument,
+    layer_id: LayerId,
+    transforms: &[VectorItemTransform],
+    gesture_id: Option<&str>,
+) -> Result<(), (&'static str, String)> {
+    write_vector_items(doc, layer_id, "Transform Objects", gesture_id, |items| {
+        let mut any = false;
+        for item in items {
+            if let Some(target) = transforms.iter().find(|t| t.id == item.id) {
+                item.transform = target.transform;
+                any = true;
+            }
+        }
+        any
+    })
+}
+
+fn align_vector_items_doc(
+    doc: &mut EditorDocument,
+    layer_id: LayerId,
+    item_ids: &[VectorItemId],
+    kind: AlignKind,
+    reference: ObjectAlignReference,
+) -> Result<(), (&'static str, String)> {
+    let (_, items) = resolved_vector_items(doc, layer_id, item_ids)?;
+    if items.is_empty() {
+        return Err((
+            "no_alignable_objects",
+            "no vector items selected to align".to_owned(),
+        ));
+    }
+    let layer = doc.layers.iter().find(|l| l.meta.id == layer_id).unwrap();
+    let target = object_target_rect(doc, layer, &items, reference)?;
+    let deltas: Vec<(VectorItemId, f32, f32)> = {
+        let mut deltas = Vec::with_capacity(items.len());
+        let skip_id = match reference {
+            ObjectAlignReference::KeyObject { item_id } => Some(item_id),
+            _ => None,
+        };
+        for item in &items {
+            if Some(item.id) == skip_id {
+                continue;
+            }
+            let Some(b) = vector::vector_item_bounds(item) else {
+                continue;
+            };
+            let (dx, dy) = match kind {
+                AlignKind::Left => (target[0] - b[0], 0.0),
+                AlignKind::CenterX => ((target[0] + target[2] - b[0] - b[2]) * 0.5, 0.0),
+                AlignKind::Right => (target[2] - b[2], 0.0),
+                AlignKind::Top => (0.0, target[1] - b[1]),
+                AlignKind::CenterY => (0.0, (target[1] + target[3] - b[1] - b[3]) * 0.5),
+                AlignKind::Bottom => (0.0, target[3] - b[3]),
+            };
+            deltas.push((item.id, dx.round(), dy.round()));
+        }
+        deltas
+    };
+    let deltas: Vec<(VectorItemId, f32, f32)> = deltas
+        .into_iter()
+        .filter(|(_, dx, dy)| *dx != 0.0 || *dy != 0.0)
+        .collect();
+    if deltas.is_empty() {
+        return Ok(());
+    }
+    write_vector_items(doc, layer_id, kind.label(), None, |items| {
+        for item in items {
+            if let Some((_, dx, dy)) = deltas.iter().find(|(id, _, _)| *id == item.id) {
+                item.transform[4] += f64::from(*dx);
+                item.transform[5] += f64::from(*dy);
+            }
+        }
+        true
+    })?;
+    Ok(())
+}
+
+fn distribute_vector_items_doc(
+    doc: &mut EditorDocument,
+    layer_id: LayerId,
+    item_ids: &[VectorItemId],
+    kind: DistributeKind,
+) -> Result<(), (&'static str, String)> {
+    let (_, items) = resolved_vector_items(doc, layer_id, item_ids)?;
+    if items.len() < 3 {
+        return Err((
+            "need_three_objects",
+            "Distribute requires at least 3 unlocked vector items".to_owned(),
+        ));
+    }
+    let key_val = |b: [f32; 4]| -> f64 {
+        match kind {
+            DistributeKind::Left => f64::from(b[0]),
+            DistributeKind::CenterX => f64::from(b[0] + b[2]) * 0.5,
+            DistributeKind::Right => f64::from(b[2]),
+            DistributeKind::Top => f64::from(b[1]),
+            DistributeKind::CenterY => f64::from(b[1] + b[3]) * 0.5,
+            DistributeKind::Bottom => f64::from(b[3]),
+        }
+    };
+    let mut targets: Vec<(VectorItemId, [f32; 4])> = items
+        .iter()
+        .filter_map(|it| vector::vector_item_bounds(it).map(|b| (it.id, b)))
+        .collect();
+    if targets.len() < 3 {
+        return Err((
+            "need_three_objects",
+            "Distribute requires at least 3 vector items with bounds".to_owned(),
+        ));
+    }
+    targets.sort_by(|a, b| key_val(a.1).total_cmp(&key_val(b.1)));
+    let first = key_val(targets.first().unwrap().1);
+    let last = key_val(targets.last().unwrap().1);
+    let step = (last - first) / (targets.len() - 1) as f64;
+    let is_horiz = matches!(
+        kind,
+        DistributeKind::Left | DistributeKind::CenterX | DistributeKind::Right
+    );
+    let deltas: Vec<(VectorItemId, f32, f32)> = targets
+        .iter()
+        .enumerate()
+        .skip(1)
+        .take(targets.len().saturating_sub(2))
+        .map(|(i, (id, b))| {
+            let target_v = first + step * (i as f64);
+            let delta = (target_v - key_val(*b)).round() as f32;
+            if is_horiz {
+                (*id, delta, 0.0)
+            } else {
+                (*id, 0.0, delta)
+            }
+        })
+        .filter(|(_, dx, dy)| *dx != 0.0 || *dy != 0.0)
+        .collect();
+    if deltas.is_empty() {
+        return Ok(());
+    }
+    write_vector_items(doc, layer_id, kind.label(), None, |items| {
+        for item in items {
+            if let Some((_, dx, dy)) = deltas.iter().find(|(id, _, _)| *id == item.id) {
+                item.transform[4] += f64::from(*dx);
+                item.transform[5] += f64::from(*dy);
+            }
+        }
+        true
+    })
+}
+
+fn distribute_vector_item_spacing_doc(
+    doc: &mut EditorDocument,
+    layer_id: LayerId,
+    item_ids: &[VectorItemId],
+    axis: AlignAxis,
+    gap_px: Option<i32>,
+) -> Result<(), (&'static str, String)> {
+    let (_, items) = resolved_vector_items(doc, layer_id, item_ids)?;
+    let min_count = if gap_px.is_some() { 2 } else { 3 };
+    if items.len() < min_count {
+        return Err((
+            "insufficient_objects",
+            format!("Distribute Spacing requires at least {min_count} unlocked vector items"),
+        ));
+    }
+    let is_horiz = axis == AlignAxis::Horizontal;
+    let mut targets: Vec<(VectorItemId, [f32; 4])> = items
+        .iter()
+        .filter_map(|it| vector::vector_item_bounds(it).map(|b| (it.id, b)))
+        .collect();
+    if targets.len() < min_count {
+        return Err((
+            "insufficient_objects",
+            "selected vector items have no bounds".to_owned(),
+        ));
+    }
+    targets.sort_by_key(|(_, b)| {
+        if is_horiz {
+            b[0].round() as i32
+        } else {
+            b[1].round() as i32
+        }
+    });
+    let deltas: Vec<(VectorItemId, f32, f32)> = match gap_px {
+        Some(gap) => {
+            let mut cursor = if is_horiz {
+                targets[0].1[2]
+            } else {
+                targets[0].1[3]
+            };
+            targets[1..]
+                .iter()
+                .map(|(id, b)| {
+                    let desired_start = cursor + gap as f32;
+                    let delta = if is_horiz {
+                        desired_start - b[0]
+                    } else {
+                        desired_start - b[1]
+                    };
+                    if is_horiz {
+                        cursor = desired_start + (b[2] - b[0]);
+                    } else {
+                        cursor = desired_start + (b[3] - b[1]);
+                    }
+                    if is_horiz {
+                        (*id, delta.round(), 0.0)
+                    } else {
+                        (*id, 0.0, delta.round())
+                    }
+                })
+                .collect()
+        }
+        None => {
+            let span = if is_horiz {
+                targets.last().unwrap().1[2] - targets.first().unwrap().1[0]
+            } else {
+                targets.last().unwrap().1[3] - targets.first().unwrap().1[1]
+            };
+            let sum_sizes: f32 = targets
+                .iter()
+                .map(|(_, b)| if is_horiz { b[2] - b[0] } else { b[3] - b[1] })
+                .sum();
+            let gap_f = f64::from(span - sum_sizes) / (targets.len() - 1) as f64;
+            let mut cursor = if is_horiz {
+                f64::from(targets[0].1[2])
+            } else {
+                f64::from(targets[0].1[3])
+            };
+            targets[1..targets.len() - 1]
+                .iter()
+                .map(|(id, b)| {
+                    let desired_start = cursor + gap_f;
+                    let delta = if is_horiz {
+                        desired_start - f64::from(b[0])
+                    } else {
+                        desired_start - f64::from(b[1])
+                    };
+                    if is_horiz {
+                        cursor = desired_start + f64::from(b[2] - b[0]);
+                    } else {
+                        cursor = desired_start + f64::from(b[3] - b[1]);
+                    }
+                    if is_horiz {
+                        (*id, delta.round() as f32, 0.0)
+                    } else {
+                        (*id, 0.0, delta.round() as f32)
+                    }
+                })
+                .collect()
+        }
+    };
+    let deltas: Vec<(VectorItemId, f32, f32)> = deltas
+        .into_iter()
+        .filter(|(_, dx, dy)| *dx != 0.0 || *dy != 0.0)
+        .collect();
+    if deltas.is_empty() {
+        return Ok(());
+    }
+    write_vector_items(doc, layer_id, "Distribute Spacing", None, |items| {
+        for item in items {
+            if let Some((_, dx, dy)) = deltas.iter().find(|(id, _, _)| *id == item.id) {
+                item.transform[4] += f64::from(*dx);
+                item.transform[5] += f64::from(*dy);
+            }
+        }
+        true
+    })
+}
+
+fn delete_vector_items_doc(
+    doc: &mut EditorDocument,
+    layer_id: LayerId,
+    item_ids: &[VectorItemId],
+) -> Result<(), (&'static str, String)> {
+    write_vector_items(doc, layer_id, "Delete Vector Items", None, |items| {
+        let before = items.len();
+        items.retain(|it| !item_ids.contains(&it.id));
+        items.len() != before
+    })
 }
 
 fn delete_vector_item_doc(

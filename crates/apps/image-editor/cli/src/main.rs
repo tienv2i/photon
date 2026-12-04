@@ -19,8 +19,8 @@ use editor_protocol::{
     BrushStrokeParams, DistributeKind, DocumentId, EDITOR_APP_ID_BASE, EDITOR_APP_SLUG,
     EDITOR_DISPLAY_NAME, EDITOR_ENV_PREFIX, EditorCommand, EditorConfig, EditorEvent, EditorQuery,
     EditorResample, EditorTool, FilterSpec, LayerEditTarget, LayerId, LayerMaskMode,
-    QuickTransformKind, SelectionMode, TextAlign, TextLayerSpec, TransformSpec,
-    TransformTargetKind,
+    ObjectAlignReference, QuickTransformKind, SelectionMode, TextAlign, TextLayerSpec,
+    TransformSpec, TransformTargetKind, VectorItem, VectorItemId,
 };
 use fw_automation::{parse_scenario, run_scenario_over_ipc};
 use fw_cli::{CommonCliArgs, next_req_id, print_ipc_response, print_json};
@@ -70,6 +70,7 @@ enum QueryTarget {
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum CliTool {
     Move,
+    ObjectSelect,
     Hand,
     Zoom,
     SelectRect,
@@ -93,6 +94,7 @@ impl From<CliTool> for EditorTool {
     fn from(v: CliTool) -> Self {
         match v {
             CliTool::Move => Self::Move,
+            CliTool::ObjectSelect => Self::ObjectSelect,
             CliTool::Hand => Self::Hand,
             CliTool::Zoom => Self::Zoom,
             CliTool::SelectRect => Self::SelectRect,
@@ -111,6 +113,42 @@ impl From<CliTool> for EditorTool {
             CliTool::Pen => Self::Pen,
             CliTool::PathSelect => Self::PathSelect,
         }
+    }
+}
+
+fn parse_align_kind(raw: &str) -> Option<AlignKind> {
+    match raw.to_ascii_lowercase().as_str() {
+        "left" => Some(AlignKind::Left),
+        "center-x" | "center-h" => Some(AlignKind::CenterX),
+        "right" => Some(AlignKind::Right),
+        "top" => Some(AlignKind::Top),
+        "center-y" | "center-v" => Some(AlignKind::CenterY),
+        "bottom" => Some(AlignKind::Bottom),
+        _ => None,
+    }
+}
+
+fn parse_distribute_kind(raw: &str) -> Option<DistributeKind> {
+    match raw.to_ascii_lowercase().as_str() {
+        "left" => Some(DistributeKind::Left),
+        "center-x" | "center-h" => Some(DistributeKind::CenterX),
+        "right" => Some(DistributeKind::Right),
+        "top" => Some(DistributeKind::Top),
+        "center-y" | "center-v" => Some(DistributeKind::CenterY),
+        "bottom" => Some(DistributeKind::Bottom),
+        _ => None,
+    }
+}
+
+fn parse_object_align_reference(raw: &str, key_item: Option<u64>) -> Option<ObjectAlignReference> {
+    match (raw.to_ascii_lowercase().as_str(), key_item) {
+        ("auto", _) => Some(ObjectAlignReference::Auto),
+        ("canvas", _) => Some(ObjectAlignReference::Canvas),
+        ("selection", _) => Some(ObjectAlignReference::Selection),
+        ("key-object" | "key_object" | "key", Some(id)) => Some(ObjectAlignReference::KeyObject {
+            item_id: VectorItemId(id),
+        }),
+        _ => None,
     }
 }
 
@@ -716,6 +754,35 @@ enum SubCmd {
         cell_size: u32,
         #[arg(long, default_value_t = 42)]
         seed: u64,
+    },
+    AddVectorItem {
+        /// Path to a JSON file containing a VectorItem
+        #[arg(long)]
+        json: String,
+        #[arg(long)]
+        layer: Option<u64>,
+    },
+    ObjectAlign {
+        /// Kind: left | center-x | right | top | center-y | bottom
+        kind: String,
+        #[arg(long, default_value = "auto")]
+        to: String,
+        #[arg(long)]
+        layer: u64,
+        #[arg(long)]
+        items: Vec<u64>,
+        #[arg(long)]
+        key_item: Option<u64>,
+    },
+    ObjectDistribute {
+        /// Kind: left | center-x | right | top | center-y | bottom | spacing-h | spacing-v
+        kind: String,
+        #[arg(long, allow_hyphen_values = true)]
+        gap: Option<i32>,
+        #[arg(long)]
+        layer: u64,
+        #[arg(long)]
+        items: Vec<u64>,
     },
     Align {
         /// Kind: left | center-x | right | top | center-y | bottom
@@ -1675,6 +1742,95 @@ fn main() -> ExitCode {
                 Ok(s) => dispatch(EditorCommand::ApplyFilter { spec: s }),
                 Err(err) => {
                     print_json(&json!({ "ok": false, "error": err }), pretty);
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        SubCmd::AddVectorItem { json, layer } => {
+            let raw = match std::fs::read_to_string(&json) {
+                Ok(v) => v,
+                Err(err) => {
+                    print_json(
+                        &json!({ "ok": false, "error": format!("cannot read {json}: {err}") }),
+                        pretty,
+                    );
+                    return ExitCode::FAILURE;
+                }
+            };
+            match serde_json::from_str::<VectorItem>(&raw) {
+                Ok(item) => dispatch(EditorCommand::AddVectorItem {
+                    layer_id: layer.map(LayerId),
+                    item,
+                    force_new_layer: false,
+                }),
+                Err(err) => {
+                    print_json(
+                        &json!({ "ok": false, "error": format!("invalid VectorItem JSON: {err}") }),
+                        pretty,
+                    );
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        SubCmd::ObjectAlign {
+            kind,
+            to,
+            layer,
+            items,
+            key_item,
+        } => {
+            let parsed = parse_align_kind(&kind).zip(parse_object_align_reference(&to, key_item));
+            match parsed {
+                Some((k, r)) => dispatch(EditorCommand::AlignVectorItems {
+                    layer_id: LayerId(layer),
+                    item_ids: items.into_iter().map(VectorItemId).collect(),
+                    kind: k,
+                    reference: r,
+                }),
+                None => {
+                    print_json(
+                        &json!({ "ok": false, "error": "invalid align kind or reference" }),
+                        pretty,
+                    );
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        SubCmd::ObjectDistribute {
+            kind,
+            gap,
+            layer,
+            items,
+        } => {
+            let item_ids: Vec<VectorItemId> = items.into_iter().map(VectorItemId).collect();
+            let cmd = match kind.to_ascii_lowercase().as_str() {
+                "spacing-h" => Some(EditorCommand::DistributeVectorItemSpacing {
+                    layer_id: LayerId(layer),
+                    item_ids,
+                    axis: AlignAxis::Horizontal,
+                    gap_px: gap,
+                }),
+                "spacing-v" => Some(EditorCommand::DistributeVectorItemSpacing {
+                    layer_id: LayerId(layer),
+                    item_ids,
+                    axis: AlignAxis::Vertical,
+                    gap_px: gap,
+                }),
+                other => {
+                    parse_distribute_kind(other).map(|k| EditorCommand::DistributeVectorItems {
+                        layer_id: LayerId(layer),
+                        item_ids,
+                        kind: k,
+                    })
+                }
+            };
+            match cmd {
+                Some(c) => dispatch(c),
+                None => {
+                    print_json(
+                        &json!({ "ok": false, "error": "invalid distribute kind" }),
+                        pretty,
+                    );
                     ExitCode::FAILURE
                 }
             }

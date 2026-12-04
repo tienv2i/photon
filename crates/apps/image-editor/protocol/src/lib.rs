@@ -128,6 +128,7 @@ pub enum LayerKind {
 pub enum EditorTool {
     #[default]
     Move,
+    ObjectSelect,
     Hand,
     Zoom,
     SelectRect,
@@ -152,6 +153,7 @@ impl EditorTool {
         matches!(
             self,
             Self::Move
+                | Self::ObjectSelect
                 | Self::Hand
                 | Self::Zoom
                 | Self::SelectRect
@@ -174,6 +176,7 @@ impl EditorTool {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Move => "Move (V)",
+            Self::ObjectSelect => "Object Select (A)",
             Self::Hand => "Hand / Pan (H)",
             Self::Zoom => "Zoom (Z)",
             Self::SelectRect => "Rectangular Marquee (M)",
@@ -197,6 +200,7 @@ impl EditorTool {
     pub const fn short_name(self) -> &'static str {
         match self {
             Self::Move => "Move",
+            Self::ObjectSelect => "Object Select",
             Self::Hand => "Hand",
             Self::Zoom => "Zoom",
             Self::SelectRect => "Marquee",
@@ -224,6 +228,14 @@ impl EditorTool {
 )]
 #[serde(transparent)]
 pub struct VectorItemId(pub u64);
+
+/// Absolute new transform for a selected vector item (id + full `[a,b,c,d,tx,ty]`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct VectorItemTransform {
+    pub id: VectorItemId,
+    #[serde(default)]
+    pub transform: [f64; 6],
+}
 
 /// Winding rule used when filling vector paths.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
@@ -945,6 +957,21 @@ pub enum AlignReference {
     Selection,
     KeyObject {
         layer_id: LayerId,
+    },
+}
+
+/// Reference bounding box for object-level Align/Distribute (`VectorItem`s).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum ObjectAlignReference {
+    /// Selection bbox if a pixel Selection is active, else union bbox of >= 2 objects,
+    /// else canvas.
+    #[default]
+    Auto,
+    Canvas,
+    Selection,
+    KeyObject {
+        item_id: VectorItemId,
     },
 }
 
@@ -1680,6 +1707,46 @@ pub enum EditorCommand {
         layer_id: LayerId,
         item_id: VectorItemId,
     },
+    /// Replaces the transforms of several `VectorItem`s on a Vector Layer in 1 Undo step.
+    /// Consecutive calls sharing `gesture_id` coalesce into a single Undo step.
+    TransformVectorItems {
+        layer_id: LayerId,
+        #[serde(default)]
+        transforms: Vec<VectorItemTransform>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gesture_id: Option<String>,
+    },
+    /// Aligns the given `VectorItem`s on `layer_id` (1 Undo step).
+    AlignVectorItems {
+        layer_id: LayerId,
+        #[serde(default)]
+        item_ids: Vec<VectorItemId>,
+        kind: AlignKind,
+        #[serde(default)]
+        reference: ObjectAlignReference,
+    },
+    /// Distributes the given `VectorItem`s evenly by edges/centers (1 Undo step).
+    DistributeVectorItems {
+        layer_id: LayerId,
+        #[serde(default)]
+        item_ids: Vec<VectorItemId>,
+        kind: DistributeKind,
+    },
+    /// Distributes the given `VectorItem`s with equal gaps (or fixed `gap_px`) along `axis`.
+    DistributeVectorItemSpacing {
+        layer_id: LayerId,
+        #[serde(default)]
+        item_ids: Vec<VectorItemId>,
+        axis: AlignAxis,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gap_px: Option<i32>,
+    },
+    /// Removes several `VectorItem`s by ID from a Vector Layer (1 Undo step).
+    DeleteVectorItems {
+        layer_id: LayerId,
+        #[serde(default)]
+        item_ids: Vec<VectorItemId>,
+    },
     /// Converts a `LayerKind::Vector` layer into a `LayerKind::Raster` layer in 1 Undo step.
     RasterizeLayer {
         layer_id: LayerId,
@@ -1907,6 +1974,11 @@ impl ProtocolCommand for EditorCommand {
             Self::AddVectorItem { .. } => "add_vector_item",
             Self::UpdateVectorItem { .. } => "update_vector_item",
             Self::DeleteVectorItem { .. } => "delete_vector_item",
+            Self::TransformVectorItems { .. } => "transform_vector_items",
+            Self::AlignVectorItems { .. } => "align_vector_items",
+            Self::DistributeVectorItems { .. } => "distribute_vector_items",
+            Self::DistributeVectorItemSpacing { .. } => "distribute_vector_item_spacing",
+            Self::DeleteVectorItems { .. } => "delete_vector_items",
             Self::RasterizeLayer { .. } => "rasterize_layer",
             Self::RasterizeShapeToLayer { .. } => "rasterize_shape_to_layer",
             Self::ConvertPathToSelection { .. } => "convert_path_to_selection",
@@ -2025,6 +2097,7 @@ mod tests {
         assert_eq!(cfg.workspace.grid_spacing_px, 4);
 
         assert!(EditorTool::Move.is_implemented_phase9());
+        assert!(EditorTool::ObjectSelect.is_implemented_phase9());
         assert!(EditorTool::Hand.is_implemented_phase9());
         assert!(EditorTool::Zoom.is_implemented_phase9());
         assert!(EditorTool::Brush.is_implemented_phase9());

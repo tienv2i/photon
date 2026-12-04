@@ -7895,3 +7895,162 @@ fn shape_auto_naming_and_force_new_layer_mode() {
         .unwrap();
     assert_eq!(active.name, "Rectangle 2");
 }
+
+#[test]
+fn object_align_distribute_transform_and_delete_use_one_undo_each() {
+    use editor_protocol::{
+        AlignKind, IDENTITY_AFFINE_2D, ObjectAlignReference, VectorFillRule, VectorGeometry,
+        VectorItem, VectorItemId, VectorItemTransform,
+    };
+
+    let mut core = EditorCore::new(EditorConfig::default());
+    assert!(
+        core.dispatch_inner(env(
+            "new",
+            EditorCommand::NewDocument {
+                title: Some("Object Ops".to_owned()),
+                width: 640,
+                height: 480,
+            }
+        ))
+        .ok
+    );
+    assert!(
+        core.dispatch_inner(env("vec", EditorCommand::AddVectorLayer { name: None }))
+            .ok
+    );
+    let layer_id = core
+        .state()
+        .active_document()
+        .unwrap()
+        .active_layer_id
+        .unwrap();
+
+    let mut ids = Vec::new();
+    for (i, (tx, ty)) in [(20.0_f64, 40.0_f64), (160.0, 80.0), (320.0, 120.0)]
+        .into_iter()
+        .enumerate()
+    {
+        let mut t = IDENTITY_AFFINE_2D;
+        t[4] = tx;
+        t[5] = ty;
+        assert!(
+            core.dispatch_inner(env(
+                &format!("item-{i}"),
+                EditorCommand::AddVectorItem {
+                    layer_id: Some(layer_id),
+                    item: VectorItem {
+                        id: VectorItemId(0),
+                        geometry: VectorGeometry::Rect {
+                            x: 0.0,
+                            y: 0.0,
+                            width: 40.0,
+                            height: 30.0,
+                            corner_radius: 0.0
+                        },
+                        fill_rgba: Some([200, 60, 60, 255]),
+                        fill_rule: VectorFillRule::NonZero,
+                        stroke: None,
+                        transform: t,
+                    },
+                    force_new_layer: false,
+                },
+            ))
+            .ok
+        );
+        ids.push(VectorItemId((i + 1) as u64));
+    }
+
+    let hist = core.state().active_document().unwrap().history.len();
+    assert!(
+        core.dispatch_inner(env(
+            "align",
+            EditorCommand::AlignVectorItems {
+                layer_id,
+                item_ids: ids.clone(),
+                kind: AlignKind::Top,
+                reference: ObjectAlignReference::Auto,
+            },
+        ))
+        .ok
+    );
+    assert_eq!(
+        core.state().active_document().unwrap().history.len(),
+        hist + 1
+    );
+    let items = core.doc_store().read().unwrap();
+    let doc = items
+        .get(core.state().active_document().unwrap().id)
+        .unwrap();
+    let layer = doc.layers.iter().find(|l| l.meta.id == layer_id).unwrap();
+    let top = layer
+        .vector_data()
+        .unwrap()
+        .items
+        .iter()
+        .map(|it| it.transform[5])
+        .collect::<Vec<_>>();
+    assert_eq!(top, vec![40.0, 40.0, 40.0]);
+    drop(items);
+
+    let hist = core.state().active_document().unwrap().history.len();
+    assert!(
+        core.dispatch_inner(env(
+            "spread",
+            EditorCommand::DistributeVectorItemSpacing {
+                layer_id,
+                item_ids: ids.clone(),
+                axis: editor_protocol::AlignAxis::Horizontal,
+                gap_px: Some(16),
+            },
+        ))
+        .ok
+    );
+    assert_eq!(
+        core.state().active_document().unwrap().history.len(),
+        hist + 1
+    );
+
+    let hist = core.state().active_document().unwrap().history.len();
+    let moved = VectorItemTransform {
+        id: ids[0],
+        transform: [1.0, 0.0, 0.0, 1.0, 8.0, 8.0],
+    };
+    assert!(
+        core.dispatch_inner(env(
+            "move",
+            EditorCommand::TransformVectorItems {
+                layer_id,
+                transforms: vec![moved],
+                gesture_id: Some("drag-objects".to_owned()),
+            },
+        ))
+        .ok
+    );
+    assert_eq!(
+        core.state().active_document().unwrap().history.len(),
+        hist + 1
+    );
+
+    let hist = core.state().active_document().unwrap().history.len();
+    assert!(
+        core.dispatch_inner(env(
+            "delete",
+            EditorCommand::DeleteVectorItems {
+                layer_id,
+                item_ids: vec![ids[1], ids[2]]
+            },
+        ))
+        .ok
+    );
+    assert_eq!(
+        core.state().active_document().unwrap().history.len(),
+        hist + 1
+    );
+    let store = core.doc_store().read().unwrap();
+    let doc = store
+        .get(core.state().active_document().unwrap().id)
+        .unwrap();
+    let layer = doc.layers.iter().find(|l| l.meta.id == layer_id).unwrap();
+    assert_eq!(layer.vector_data().unwrap().items.len(), 1);
+}

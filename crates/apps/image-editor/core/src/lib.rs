@@ -2447,6 +2447,7 @@ impl EditorCore {
             | EditorCommand::FeatherSelection { .. }
             | EditorCommand::ClearSelectionPixels
             | EditorCommand::FillSelection { .. }
+            | EditorCommand::StrokeSelection { .. }
             | EditorCommand::LayerViaCopy
             | EditorCommand::LayerViaCut
             | EditorCommand::CropToSelection

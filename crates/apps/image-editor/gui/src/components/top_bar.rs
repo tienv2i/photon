@@ -1749,6 +1749,24 @@ fn render_desktop_menu(
             }),
             PopupMenuEntry::Separator,
             PopupMenuEntry::Item(PopupMenuItem {
+                id: "edit-fill-dialog",
+                label: "Fill…",
+                shortcut: "Shift+F5",
+                icon: Some(Icon::PaintBucket),
+                enabled: has_doc && can_write_layer,
+                active: false,
+                danger: false,
+            }),
+            PopupMenuEntry::Item(PopupMenuItem {
+                id: "edit-stroke-dialog",
+                label: "Stroke…",
+                shortcut: "",
+                icon: Some(Icon::Shape),
+                enabled: has_selection && can_write_layer,
+                active: false,
+                danger: false,
+            }),
+            PopupMenuEntry::Item(PopupMenuItem {
                 id: "edit-fill-fg",
                 label: "Fill Foreground",
                 shortcut: "Alt+Backspace",
@@ -3242,6 +3260,12 @@ fn render_desktop_menu(
                         layer_id: l.id,
                     }));
                 }
+            }
+            "edit-fill-dialog" => {
+                intents.push(EditorUiIntent::OpenFillSelectionModal);
+            }
+            "edit-stroke-dialog" => {
+                intents.push(EditorUiIntent::OpenStrokeSelectionModal);
             }
             "edit-fill-fg" => {
                 let c = state.fg_color;

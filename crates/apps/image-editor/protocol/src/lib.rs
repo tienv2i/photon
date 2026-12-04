@@ -1721,6 +1721,16 @@ fn normalize_path_str(raw: &str) -> String {
         .unwrap_or_else(|| "<path>".to_owned())
 }
 
+/// Placement of a selection stroke relative to the marching-ants boundary (Photoshop `Edit > Stroke…`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SelectionStrokePosition {
+    Inside,
+    #[default]
+    Center,
+    Outside,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum EditorCommand {
@@ -2095,6 +2105,13 @@ pub enum EditorCommand {
     /// Fills the selection on the active layer with a straight RGBA color (source-over).
     FillSelection {
         rgba: [u8; 4],
+    },
+    /// Stroke the active selection boundary on the active raster layer (or mask).
+    StrokeSelection {
+        rgba: [u8; 4],
+        width_px: f32,
+        #[serde(default)]
+        position: SelectionStrokePosition,
     },
     /// Copies the selected pixels of the active layer into a new layer (duplicates layer if no selection).
     LayerViaCopy,
@@ -2546,6 +2563,7 @@ impl ProtocolCommand for EditorCommand {
             Self::CropToSelection => "crop_to_selection",
             Self::CropCanvas { .. } => "crop_canvas",
             Self::FillSelection { .. } => "fill_selection",
+            Self::StrokeSelection { .. } => "stroke_selection",
             Self::AddMaskFromSelection { .. } => "add_mask_from_selection",
             Self::ApplyBrushStroke { .. } => "apply_brush_stroke",
             Self::AddVectorLayer { .. } => "add_vector_layer",

@@ -232,6 +232,14 @@ pub const ALL_FILTER_CATALOG: &[FilterCatalogEntry] = &[
     },
 ];
 
+/// Tone calibration eyedropper mode shared by `Levels` and `Curves` dialogs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToneEyedropper {
+    Black,
+    Gray,
+    White,
+}
+
 #[derive(Debug, Clone)]
 pub struct AdjustmentModalState {
     pub spec: AdjustmentSpec,
@@ -241,6 +249,8 @@ pub struct AdjustmentModalState {
     pub as_adjustment_layer: bool,
     pub target_layer_id: Option<LayerId>,
     pub histogram: Option<ImageHistogram>,
+    pub active_eyedropper: Option<ToneEyedropper>,
+    pub last_dialog_rect: Option<Rect>,
 }
 
 impl AdjustmentModalState {
@@ -253,6 +263,8 @@ impl AdjustmentModalState {
             as_adjustment_layer: false,
             target_layer_id: None,
             histogram,
+            active_eyedropper: None,
+            last_dialog_rect: None,
         }
     }
 
@@ -269,7 +281,84 @@ impl AdjustmentModalState {
             as_adjustment_layer: true,
             target_layer_id,
             histogram,
+            active_eyedropper: None,
+            last_dialog_rect: None,
         }
+    }
+}
+
+/// Apply a sampled `[r, g, b]` canvas pixel from the Black / Gray / White eyedropper to `Levels` or `Curves`.
+pub fn apply_tone_eyedropper(spec: &mut AdjustmentSpec, dropper: ToneEyedropper, rgb_px: [u8; 3]) {
+    let [r, g, b] = rgb_px;
+    match spec {
+        AdjustmentSpec::Levels {
+            red, green, blue, ..
+        } => match dropper {
+            ToneEyedropper::Black => {
+                for (ch, v) in [(red, r), (green, g), (blue, b)] {
+                    ch.input_black = v.min(ch.input_white.saturating_sub(2)).min(253);
+                }
+            }
+            ToneEyedropper::White => {
+                for (ch, v) in [(red, r), (green, g), (blue, b)] {
+                    ch.input_white = v.max(ch.input_black.saturating_add(2)).max(2);
+                }
+            }
+            ToneEyedropper::Gray => {
+                // White-balance midtones: shift each channel's gamma so the sampled color
+                // maps to neutral luminance `(0.299*R + 0.587*G + 0.114*B)`.
+                let target =
+                    (0.299 * f32::from(r) + 0.587 * f32::from(g) + 0.114 * f32::from(b)) / 255.0;
+                let target = target.clamp(0.05, 0.95);
+                for (ch, v) in [(red, r), (green, g), (blue, b)] {
+                    let ib = f32::from(ch.input_black);
+                    let iw = f32::from(ch.input_white).max(ib + 2.0);
+                    let norm = ((f32::from(v) - ib) / (iw - ib)).clamp(0.02, 0.98);
+                    // norm^(1/gamma) = target  =>  gamma = ln(norm) / ln(target)
+                    ch.gamma = (norm.ln() / target.ln()).clamp(0.1, 9.99);
+                }
+            }
+        },
+        AdjustmentSpec::Curves {
+            red, green, blue, ..
+        } => match dropper {
+            ToneEyedropper::Black => {
+                for (pts, v) in [(red, r), (green, g), (blue, b)] {
+                    let x = (f32::from(v) / 255.0).clamp(0.0, 0.92);
+                    if let Some(first) = pts.first_mut() {
+                        first.x = x;
+                        first.y = 0.0;
+                    }
+                    pts.retain(|p| p.x >= x - 1e-4);
+                }
+            }
+            ToneEyedropper::White => {
+                for (pts, v) in [(red, r), (green, g), (blue, b)] {
+                    let x = (f32::from(v) / 255.0).clamp(0.08, 1.0);
+                    if let Some(last) = pts.last_mut() {
+                        last.x = x;
+                        last.y = 1.0;
+                    }
+                    pts.retain(|p| p.x <= x + 1e-4);
+                }
+            }
+            ToneEyedropper::Gray => {
+                let target =
+                    (0.299 * f32::from(r) + 0.587 * f32::from(g) + 0.114 * f32::from(b)) / 255.0;
+                let target = target.clamp(0.05, 0.95);
+                for (pts, v) in [(red, r), (green, g), (blue, b)] {
+                    let x = (f32::from(v) / 255.0).clamp(0.04, 0.96);
+                    if let Some(existing) = pts.iter_mut().find(|p| (p.x - x).abs() < 0.05) {
+                        existing.x = x;
+                        existing.y = target;
+                    } else {
+                        pts.push(CurvePoint { x, y: target });
+                        pts.sort_by(|a, b| a.x.total_cmp(&b.x));
+                    }
+                }
+            }
+        },
+        _ => {}
     }
 }
 
@@ -608,6 +697,7 @@ pub fn render_adjustment_modal(
                                 format!("{} — {}", entry.group, entry.label)
                             };
                             if ui.selectable_label(selected, display).clicked() && !selected {
+                                modal.active_eyedropper = None;
                                 match (entry.default_kind)() {
                                     CatalogFilterKind::Adjustment(next_adj) => {
                                         modal.spec = next_adj;
@@ -621,6 +711,34 @@ pub fn render_adjustment_modal(
                         }
                     });
             });
+            if modal.target_layer_id.is_none() {
+                setting_row(ui, "Apply To", |ui, w| {
+                    let opts = [
+                        comp_egui_kit::SegmentOption {
+                            id: "adj-scope-layer",
+                            label: "Layer",
+                            icon: None,
+                            tooltip: "Apply to active layer",
+                        },
+                        comp_egui_kit::SegmentOption {
+                            id: "adj-scope-adj-layer",
+                            label: "Adj. Layer",
+                            icon: None,
+                            tooltip: "Create non-destructive Adjustment Layer",
+                        },
+                    ];
+                    let out = comp_egui_kit::segmented_control_sized(
+                        ui,
+                        &opts,
+                        usize::from(modal.as_adjustment_layer),
+                        w,
+                        comp_egui_kit::DesignTokens::CONTROL_HEIGHT,
+                    );
+                    if let Some(idx) = out.clicked_index {
+                        modal.as_adjustment_layer = idx == 1;
+                    }
+                });
+            }
             ui.separator();
             render_adjustment_body(ui, modal);
             if let Some(next_flt) = switched_to_filter {
@@ -628,6 +746,7 @@ pub fn render_adjustment_modal(
             }
         },
     );
+    modal.last_dialog_rect = out.as_ref().and_then(|o| o.dialog_rect);
 
     match out.and_then(|o| o.action) {
         Some(DialogAction::Extra(1)) => {
@@ -662,6 +781,7 @@ fn render_adjustment_body(ui: &mut egui::Ui, modal: &mut AdjustmentModalState) {
     let pal = active_palette(ui.ctx());
     let channel_idx = &mut modal.channel_idx;
     let balance_tone_idx = &mut modal.balance_tone_idx;
+    let active_eyedropper = &mut modal.active_eyedropper;
     let hist = modal.histogram.as_ref();
 
     match &mut modal.spec {
@@ -962,19 +1082,19 @@ fn render_adjustment_body(ui: &mut egui::Ui, modal: &mut AdjustmentModalState) {
             green,
             blue,
         } => {
-            setting_row(ui, "Channel", |ui, w| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    let btn_w = 54.0;
-                    let combo_w = (w - btn_w * 2.0 - 12.0).max(88.0);
-                    egui::ComboBox::from_id_salt("adj_levels_channel")
-                        .width(combo_w)
-                        .selected_text(channel_name(*channel_idx))
-                        .show_ui(ui, |ui| {
-                            for (idx, name) in ["RGB", "Red", "Green", "Blue"].iter().enumerate() {
-                                ui.selectable_value(channel_idx, idx, *name);
-                            }
-                        });
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                egui::ComboBox::from_id_salt("adj_levels_channel")
+                    .width(74.0)
+                    .selected_text(channel_name(*channel_idx))
+                    .show_ui(ui, |ui| {
+                        for (idx, name) in ["RGB", "Red", "Green", "Blue"].iter().enumerate() {
+                            ui.selectable_value(channel_idx, idx, *name);
+                        }
+                    });
+                render_tone_eyedropper_strip(ui, active_eyedropper);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
                     let ch_target: &mut LevelsChannelSpec = match *channel_idx {
                         1 => red,
                         2 => green,
@@ -982,121 +1102,88 @@ fn render_adjustment_body(ui: &mut egui::Ui, modal: &mut AdjustmentModalState) {
                         _ => rgb,
                     };
                     if ui
+                        .add(egui::Button::new("Reset").min_size(Vec2::new(46.0, 24.0)))
+                        .clicked()
+                    {
+                        *ch_target = LevelsChannelSpec::default();
+                    }
+                    if ui
                         .add_enabled(
                             hist.is_some_and(|h| h.total_pixels > 0),
-                            egui::Button::new("Auto").min_size(Vec2::new(btn_w, 24.0)),
+                            egui::Button::new("Auto").min_size(Vec2::new(42.0, 24.0)),
                         )
                         .clicked()
                         && let Some(h) = hist
                     {
                         apply_auto_levels_channel(h, *channel_idx, ch_target);
                     }
-                    if ui
-                        .add(egui::Button::new("Reset").min_size(Vec2::new(btn_w, 24.0)))
-                        .clicked()
-                    {
-                        *ch_target = LevelsChannelSpec::default();
-                    }
                 });
             });
+            ui.add_space(4.0);
             let ch: &mut LevelsChannelSpec = match *channel_idx {
                 1 => red,
                 2 => green,
                 3 => blue,
                 _ => rgb,
             };
-            draw_interactive_levels_histogram(ui, hist, *channel_idx, ch, 92.0);
-            ui.add_space(4.0);
-            draw_interactive_levels_output_bar(ui, ch);
-            ui.add_space(6.0);
+            draw_interactive_levels_histogram(ui, hist, *channel_idx, ch, 90.0);
             let mut in_black = ch.input_black as f32;
             let mut in_white = ch.input_white as f32;
             let mut out_black = ch.output_black as f32;
             let mut out_white = ch.output_white as f32;
-            setting_row(ui, "Input Black", |ui, w| {
-                ui.set_width(w);
-                labeled_scrubber(
-                    ui,
-                    &mut in_black,
-                    &ScrubberSpec {
-                        id_salt: "adj_lvl_ib",
-                        label: "",
-                        min: 0.0,
-                        max: 253.0,
-                        default_value: 0.0,
-                        step: 1.0,
-                        decimals: 0,
-                        suffix: "",
+            ui.horizontal(|ui| {
+                let pal = active_palette(ui.ctx());
+                ui.label(egui::RichText::new("In").size(11.0).color(pal.text_muted));
+                ui.add(
+                    egui::DragValue::new(&mut in_black)
+                        .range(0.0..=253.0)
+                        .speed(1.0)
+                        .fixed_decimals(0),
+                )
+                .on_hover_text("Input Black (0–253)");
+                ui.with_layout(
+                    egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
+                    |ui| {
+                        ui.add(
+                            egui::DragValue::new(&mut ch.gamma)
+                                .range(0.1..=9.99)
+                                .speed(0.02)
+                                .fixed_decimals(2),
+                        )
+                        .on_hover_text("Midtone Gamma (0.10–9.99)");
                     },
                 );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.add(
+                        egui::DragValue::new(&mut in_white)
+                            .range(2.0..=255.0)
+                            .speed(1.0)
+                            .fixed_decimals(0),
+                    )
+                    .on_hover_text("Input White (2–255)");
+                });
             });
-            setting_row(ui, "Gamma", |ui, w| {
-                ui.set_width(w);
-                labeled_scrubber(
-                    ui,
-                    &mut ch.gamma,
-                    &ScrubberSpec {
-                        id_salt: "adj_lvl_gamma",
-                        label: "",
-                        min: 0.1,
-                        max: 9.99,
-                        default_value: 1.0,
-                        step: 0.05,
-                        decimals: 2,
-                        suffix: "",
-                    },
-                );
-            });
-            setting_row(ui, "Input White", |ui, w| {
-                ui.set_width(w);
-                labeled_scrubber(
-                    ui,
-                    &mut in_white,
-                    &ScrubberSpec {
-                        id_salt: "adj_lvl_iw",
-                        label: "",
-                        min: 2.0,
-                        max: 255.0,
-                        default_value: 255.0,
-                        step: 1.0,
-                        decimals: 0,
-                        suffix: "",
-                    },
-                );
-            });
-            setting_row(ui, "Output Black", |ui, w| {
-                ui.set_width(w);
-                labeled_scrubber(
-                    ui,
-                    &mut out_black,
-                    &ScrubberSpec {
-                        id_salt: "adj_lvl_ob",
-                        label: "",
-                        min: 0.0,
-                        max: 255.0,
-                        default_value: 0.0,
-                        step: 1.0,
-                        decimals: 0,
-                        suffix: "",
-                    },
-                );
-            });
-            setting_row(ui, "Output White", |ui, w| {
-                ui.set_width(w);
-                labeled_scrubber(
-                    ui,
-                    &mut out_white,
-                    &ScrubberSpec {
-                        id_salt: "adj_lvl_ow",
-                        label: "",
-                        min: 0.0,
-                        max: 255.0,
-                        default_value: 255.0,
-                        step: 1.0,
-                        decimals: 0,
-                        suffix: "",
-                    },
-                );
+            ui.add_space(4.0);
+            draw_interactive_levels_output_bar(ui, ch);
+            ui.horizontal(|ui| {
+                let pal = active_palette(ui.ctx());
+                ui.label(egui::RichText::new("Out").size(11.0).color(pal.text_muted));
+                ui.add(
+                    egui::DragValue::new(&mut out_black)
+                        .range(0.0..=255.0)
+                        .speed(1.0)
+                        .fixed_decimals(0),
+                )
+                .on_hover_text("Output Black (0–255)");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.add(
+                        egui::DragValue::new(&mut out_white)
+                            .range(0.0..=255.0)
+                            .speed(1.0)
+                            .fixed_decimals(0),
+                    )
+                    .on_hover_text("Output White (0–255)");
+                });
             });
             ch.input_black = in_black.round().clamp(0.0, 253.0) as u8;
             ch.input_white = in_white
@@ -1113,26 +1200,25 @@ fn render_adjustment_body(ui: &mut egui::Ui, modal: &mut AdjustmentModalState) {
             green,
             blue,
         } => {
-            setting_row(ui, "Channel", |ui, w| {
-                egui::ComboBox::from_id_salt("adj_curves_channel")
-                    .width(w)
-                    .selected_text(channel_name(*channel_idx))
-                    .show_ui(ui, |ui| {
-                        for (idx, name) in ["RGB", "Red", "Green", "Blue"].iter().enumerate() {
-                            ui.selectable_value(channel_idx, idx, *name);
-                        }
-                    });
-            });
             let active_pts = match *channel_idx {
                 1 => red,
                 2 => green,
                 3 => blue,
                 _ => rgb,
             };
-            setting_row(ui, "Preset", |ui, w| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                egui::ComboBox::from_id_salt("adj_curves_channel")
+                    .width(70.0)
+                    .selected_text(channel_name(*channel_idx))
+                    .show_ui(ui, |ui| {
+                        for (idx, name) in ["RGB", "Red", "Green", "Blue"].iter().enumerate() {
+                            ui.selectable_value(channel_idx, idx, *name);
+                        }
+                    });
                 egui::ComboBox::from_id_salt("adj_curves_preset")
-                    .width(w)
-                    .selected_text("Presets…")
+                    .width(86.0)
+                    .selected_text("Preset")
                     .show_ui(ui, |ui| {
                         if ui.button("Default (Linear)").clicked() {
                             *active_pts =
@@ -1173,6 +1259,16 @@ fn render_adjustment_body(ui: &mut egui::Ui, modal: &mut AdjustmentModalState) {
                                 vec![CurvePoint { x: 0.0, y: 1.0 }, CurvePoint { x: 1.0, y: 0.0 }];
                         }
                     });
+                render_tone_eyedropper_strip(ui, active_eyedropper);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add(egui::Button::new("Reset").min_size(Vec2::new(46.0, 24.0)))
+                        .clicked()
+                    {
+                        *active_pts =
+                            vec![CurvePoint { x: 0.0, y: 0.0 }, CurvePoint { x: 1.0, y: 1.0 }];
+                    }
+                });
             });
             ui.add_space(6.0);
             draw_interactive_curve_graph(ui, hist, *channel_idx, active_pts);
@@ -2045,6 +2141,58 @@ fn draw_interactive_levels_output_bar(ui: &mut egui::Ui, ch: &mut LevelsChannelS
     );
 }
 
+fn render_tone_eyedropper_strip(ui: &mut egui::Ui, active: &mut Option<ToneEyedropper>) {
+    let pal = active_palette(ui.ctx());
+    let specs = [
+        (
+            ToneEyedropper::Black,
+            Color32::from_rgb(20, 20, 24),
+            "Set Black Point (click on image)",
+        ),
+        (
+            ToneEyedropper::Gray,
+            Color32::from_rgb(134, 134, 140),
+            "Set Gray Point / White Balance (click on image)",
+        ),
+        (
+            ToneEyedropper::White,
+            Color32::from_rgb(244, 244, 248),
+            "Set White Point (click on image)",
+        ),
+    ];
+    for (kind, swatch, tip) in specs {
+        let is_on = *active == Some(kind);
+        let (rect, resp) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
+        let bg = if is_on {
+            pal.accent.gamma_multiply(0.24)
+        } else if resp.hovered() {
+            pal.bg_hover
+        } else {
+            pal.bg_elevated
+        };
+        let border = if is_on { pal.accent } else { pal.border };
+        ui.painter().rect_filled(rect, 4.0, bg);
+        ui.painter().rect_stroke(
+            rect,
+            4.0,
+            Stroke::new(1.0, border),
+            egui::StrokeKind::Inside,
+        );
+        // Compact eyedropper swatch badge
+        let inner = rect.shrink(6.0);
+        ui.painter().rect_filled(inner, 2.0, swatch);
+        ui.painter().rect_stroke(
+            inner,
+            2.0,
+            Stroke::new(1.0, pal.border_strong),
+            egui::StrokeKind::Inside,
+        );
+        if resp.on_hover_text(tip).clicked() {
+            *active = if is_on { None } else { Some(kind) };
+        }
+    }
+}
+
 fn draw_interactive_curve_graph(
     ui: &mut egui::Ui,
     hist: Option<&ImageHistogram>,
@@ -2058,7 +2206,7 @@ fn draw_interactive_curve_graph(
     let w = ui.available_width().max(180.0);
     let default_h = (w * 0.80).clamp(220.0, 520.0);
     let avail_h = ui.available_height();
-    let h = if avail_h.is_finite() && avail_h >= 180.0 && avail_h <= 900.0 {
+    let h = if avail_h.is_finite() && (180.0..=900.0).contains(&avail_h) {
         // Stretch to fill user-resized height while keeping initial auto-fit proportional to width.
         if avail_h > default_h + 16.0 && avail_h < 720.0 {
             avail_h

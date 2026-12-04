@@ -1517,6 +1517,8 @@ pub enum ObjectCommitSelection {
 pub enum EditorUiIntent {
     Command(EditorCommand),
     OpenNewDocModal,
+    OpenFillSelectionModal,
+    OpenStrokeSelectionModal,
     OpenNewLayerModal,
     OpenCanvasSizeModal,
     OpenImageSizeModal,

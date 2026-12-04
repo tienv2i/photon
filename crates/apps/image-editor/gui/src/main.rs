@@ -75,8 +75,8 @@ use components::canvas_stage::{
 };
 use components::doc_tabs::{DocTabsMenuState, render_doc_tabs};
 use components::filter_dialogs::{
-    AdjustmentModalState, FilterModalState, FilterPreviewCache, compute_active_layer_histogram,
-    render_adjustment_modal, render_filter_modal,
+    AdjustmentModalState, FilterModalState, FilterPreviewCache, apply_tone_eyedropper,
+    compute_active_layer_histogram, render_adjustment_modal, render_filter_modal,
 };
 use components::right_panels::{
     DockTabMenuState, LayerThumbTextureMap, LayersPanelUiState, anchor_3x3_grid,
@@ -374,6 +374,16 @@ struct EditorEguiApp {
     new_guide_unit_percent: bool,
     new_guide_position_input: String,
     feather_modal_open: bool,
+    fill_sel_modal_open: bool,
+    fill_sel_source: u8, // 0=FG, 1=BG, 2=Black, 3=50% Gray, 4=White, 5=Custom
+    fill_sel_custom_rgb: [u8; 3],
+    fill_sel_opacity_pct: f32,
+    stroke_sel_modal_open: bool,
+    stroke_sel_width_px: f32,
+    stroke_sel_position: editor_protocol::SelectionStrokePosition,
+    stroke_sel_source: u8, // 0=FG, 1=BG, 2=Black, 3=White, 4=Custom
+    stroke_sel_custom_rgb: [u8; 3],
+    stroke_sel_opacity_pct: f32,
     feather_radius_input: String,
     expand_modal_open: bool,
     expand_radius_input: String,
@@ -754,6 +764,19 @@ impl EditorEguiApp {
                     self.new_guide_unit_percent = true;
                     self.new_guide_position_input = "50".to_owned();
                     self.new_guide_modal_open = true;
+                }
+                EditorUiIntent::OpenFillSelectionModal => {
+                    if state.active_document().is_some() {
+                        self.fill_sel_modal_open = true;
+                    }
+                }
+                EditorUiIntent::OpenStrokeSelectionModal => {
+                    if state
+                        .active_document()
+                        .is_some_and(|d| d.selection.is_some())
+                    {
+                        self.stroke_sel_modal_open = true;
+                    }
                 }
                 EditorUiIntent::OpenFeatherSelectionModal => {
                     if state
@@ -2302,6 +2325,10 @@ impl EditorEguiApp {
                         layer_id,
                     }));
                 }
+            } else if !ctrl && shift && !alt && i.key_pressed(Key::F5) {
+                if state.active_document().is_some() {
+                    intents.push(EditorUiIntent::OpenFillSelectionModal);
+                }
             } else if !ctrl && shift && !alt && i.key_pressed(Key::F6) {
                 if state
                     .active_document()
@@ -2883,6 +2910,8 @@ impl EditorEguiApp {
             || self.grid_options_modal_open
             || self.new_guide_modal_open
             || self.feather_modal_open
+            || self.fill_sel_modal_open
+            || self.stroke_sel_modal_open
             || self.expand_modal_open
             || self.contract_modal_open
             || self.save_sel_modal_open
@@ -5844,6 +5873,255 @@ impl eframe::App for EditorEguiApp {
             }
         }
 
+        if self.fill_sel_modal_open {
+            let mut open = true;
+            let footer = DialogFooterSpec::ok_cancel("Apply", "Cancel");
+            let out = modal_dialog_with_footer_opts(
+                &ctx,
+                "Fill Selection",
+                330.0,
+                &mut open,
+                &footer,
+                ModalDialogOptions {
+                    id_salt: Some("editor_fill_selection_modal"),
+                    fixed_height: None,
+                    auto_fit_height: true,
+                    transparent_backdrop: true,
+                },
+                |ui| {
+                    let sources = [
+                        (0u8, "Foreground Color"),
+                        (1, "Background Color"),
+                        (2, "Black"),
+                        (3, "50% Gray"),
+                        (4, "White"),
+                        (5, "Custom Color"),
+                    ];
+                    let cur_lbl = sources
+                        .iter()
+                        .find(|(k, _)| *k == self.fill_sel_source)
+                        .map_or("Foreground Color", |(_, l)| *l);
+                    setting_row(ui, "Contents", |ui, w| {
+                        egui::ComboBox::from_id_salt("fill_sel_contents")
+                            .width(w)
+                            .selected_text(cur_lbl)
+                            .show_ui(ui, |ui| {
+                                for &(k, lbl) in &sources {
+                                    ui.selectable_value(&mut self.fill_sel_source, k, lbl);
+                                }
+                            });
+                    });
+                    if self.fill_sel_source == 5 {
+                        setting_row(ui, "Color", |ui, _w| {
+                            let mut c = egui::Color32::from_rgb(
+                                self.fill_sel_custom_rgb[0],
+                                self.fill_sel_custom_rgb[1],
+                                self.fill_sel_custom_rgb[2],
+                            );
+                            if ui.color_edit_button_srgba(&mut c).changed() {
+                                self.fill_sel_custom_rgb = [c.r(), c.g(), c.b()];
+                            }
+                        });
+                    }
+                    setting_row(ui, "Opacity", |ui, w| {
+                        ui.set_width(w);
+                        labeled_scrubber(
+                            ui,
+                            &mut self.fill_sel_opacity_pct,
+                            &ScrubberSpec {
+                                id_salt: "fill_sel_opacity",
+                                label: "",
+                                min: 1.0,
+                                max: 100.0,
+                                default_value: 100.0,
+                                step: 1.0,
+                                decimals: 0,
+                                suffix: "%",
+                            },
+                        );
+                    });
+                },
+            );
+            match out.and_then(|o| o.action) {
+                Some(DialogAction::Ok) => {
+                    let rgb = match self.fill_sel_source {
+                        0 => [state.fg_color[0], state.fg_color[1], state.fg_color[2]],
+                        1 => [state.bg_color[0], state.bg_color[1], state.bg_color[2]],
+                        2 => [0, 0, 0],
+                        3 => [128, 128, 128],
+                        4 => [255, 255, 255],
+                        _ => self.fill_sel_custom_rgb,
+                    };
+                    let alpha = (self.fill_sel_opacity_pct.clamp(1.0, 100.0) * 2.55).round() as u8;
+                    all_intents.push(EditorUiIntent::Command(EditorCommand::FillSelection {
+                        rgba: [rgb[0], rgb[1], rgb[2], alpha],
+                    }));
+                    self.fill_sel_modal_open = false;
+                }
+                Some(DialogAction::Cancel) => {
+                    self.fill_sel_modal_open = false;
+                }
+                _ if !open => {
+                    self.fill_sel_modal_open = false;
+                }
+                _ => {}
+            }
+        }
+
+        if self.stroke_sel_modal_open {
+            let mut open = true;
+            let footer = DialogFooterSpec::ok_cancel("Apply", "Cancel");
+            let out = modal_dialog_with_footer_opts(
+                &ctx,
+                "Stroke Selection",
+                340.0,
+                &mut open,
+                &footer,
+                ModalDialogOptions {
+                    id_salt: Some("editor_stroke_selection_modal"),
+                    fixed_height: None,
+                    auto_fit_height: true,
+                    transparent_backdrop: true,
+                },
+                |ui| {
+                    setting_row(ui, "Width", |ui, w| {
+                        ui.set_width(w);
+                        labeled_scrubber(
+                            ui,
+                            &mut self.stroke_sel_width_px,
+                            &ScrubberSpec {
+                                id_salt: "stroke_sel_width",
+                                label: "",
+                                min: 1.0,
+                                max: 200.0,
+                                default_value: 2.0,
+                                step: 1.0,
+                                decimals: 0,
+                                suffix: " px",
+                            },
+                        );
+                    });
+                    let sources = [
+                        (0u8, "Foreground Color"),
+                        (1, "Background Color"),
+                        (2, "Black"),
+                        (3, "White"),
+                        (4, "Custom Color"),
+                    ];
+                    let cur_lbl = sources
+                        .iter()
+                        .find(|(k, _)| *k == self.stroke_sel_source)
+                        .map_or("Foreground Color", |(_, l)| *l);
+                    setting_row(ui, "Color", |ui, w| {
+                        egui::ComboBox::from_id_salt("stroke_sel_color")
+                            .width(w)
+                            .selected_text(cur_lbl)
+                            .show_ui(ui, |ui| {
+                                for &(k, lbl) in &sources {
+                                    ui.selectable_value(&mut self.stroke_sel_source, k, lbl);
+                                }
+                            });
+                    });
+                    if self.stroke_sel_source == 4 {
+                        setting_row(ui, "Custom", |ui, _w| {
+                            let mut c = egui::Color32::from_rgb(
+                                self.stroke_sel_custom_rgb[0],
+                                self.stroke_sel_custom_rgb[1],
+                                self.stroke_sel_custom_rgb[2],
+                            );
+                            if ui.color_edit_button_srgba(&mut c).changed() {
+                                self.stroke_sel_custom_rgb = [c.r(), c.g(), c.b()];
+                            }
+                        });
+                    }
+                    setting_row(ui, "Location", |ui, w| {
+                        let pos_idx = match self.stroke_sel_position {
+                            editor_protocol::SelectionStrokePosition::Inside => 0,
+                            editor_protocol::SelectionStrokePosition::Center => 1,
+                            editor_protocol::SelectionStrokePosition::Outside => 2,
+                        };
+                        let opts = [
+                            comp_egui_kit::SegmentOption {
+                                id: "stroke-loc-inside",
+                                label: "Inside",
+                                icon: None,
+                                tooltip: "",
+                            },
+                            comp_egui_kit::SegmentOption {
+                                id: "stroke-loc-center",
+                                label: "Center",
+                                icon: None,
+                                tooltip: "",
+                            },
+                            comp_egui_kit::SegmentOption {
+                                id: "stroke-loc-outside",
+                                label: "Outside",
+                                icon: None,
+                                tooltip: "",
+                            },
+                        ];
+                        let seg = comp_egui_kit::segmented_control_sized(
+                            ui,
+                            &opts,
+                            pos_idx,
+                            w,
+                            DesignTokens::CONTROL_HEIGHT,
+                        );
+                        if let Some(idx) = seg.clicked_index {
+                            self.stroke_sel_position = match idx {
+                                0 => editor_protocol::SelectionStrokePosition::Inside,
+                                2 => editor_protocol::SelectionStrokePosition::Outside,
+                                _ => editor_protocol::SelectionStrokePosition::Center,
+                            };
+                        }
+                    });
+                    setting_row(ui, "Opacity", |ui, w| {
+                        ui.set_width(w);
+                        labeled_scrubber(
+                            ui,
+                            &mut self.stroke_sel_opacity_pct,
+                            &ScrubberSpec {
+                                id_salt: "stroke_sel_opacity",
+                                label: "",
+                                min: 1.0,
+                                max: 100.0,
+                                default_value: 100.0,
+                                step: 1.0,
+                                decimals: 0,
+                                suffix: "%",
+                            },
+                        );
+                    });
+                },
+            );
+            match out.and_then(|o| o.action) {
+                Some(DialogAction::Ok) => {
+                    let rgb = match self.stroke_sel_source {
+                        0 => [state.fg_color[0], state.fg_color[1], state.fg_color[2]],
+                        1 => [state.bg_color[0], state.bg_color[1], state.bg_color[2]],
+                        2 => [0, 0, 0],
+                        3 => [255, 255, 255],
+                        _ => self.stroke_sel_custom_rgb,
+                    };
+                    let alpha =
+                        (self.stroke_sel_opacity_pct.clamp(1.0, 100.0) * 2.55).round() as u8;
+                    all_intents.push(EditorUiIntent::Command(EditorCommand::StrokeSelection {
+                        rgba: [rgb[0], rgb[1], rgb[2], alpha],
+                        width_px: self.stroke_sel_width_px.clamp(1.0, 200.0),
+                        position: self.stroke_sel_position,
+                    }));
+                    self.stroke_sel_modal_open = false;
+                }
+                Some(DialogAction::Cancel) => {
+                    self.stroke_sel_modal_open = false;
+                }
+                _ if !open => {
+                    self.stroke_sel_modal_open = false;
+                }
+                _ => {}
+            }
+        }
+
         if self.feather_modal_open {
             let mut open = true;
             let mut enter_confirm = false;
@@ -6369,10 +6647,52 @@ impl eframe::App for EditorEguiApp {
         }
 
         if let Some(doc) = state.active_document() {
-            if let Some(mut modal) = self.adjustment_modal.take()
-                && render_adjustment_modal(&ctx, doc, &mut modal, &mut all_intents)
-            {
-                self.adjustment_modal = Some(modal);
+            if let Some(mut modal) = self.adjustment_modal.take() {
+                if let Some(dropper) = modal.active_eyedropper {
+                    let ptr_pos = ctx.input(|i| i.pointer.hover_pos().or(i.pointer.interact_pos()));
+                    let over_dialog = modal
+                        .last_dialog_rect
+                        .is_some_and(|r| ptr_pos.is_some_and(|p| r.contains(p)));
+                    if !over_dialog && self.cursor_doc_px.is_some() {
+                        ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
+                    }
+                    if !over_dialog
+                        && ctx.input(|i| i.pointer.primary_clicked())
+                        && let Some((cx, cy)) = self.cursor_doc_px
+                    {
+                        // Sample 3×3 average from original document pixels
+                        let sx = (cx - 1).max(0);
+                        let sy = (cy - 1).max(0);
+                        let mut buf = [0u8; 3 * 3 * 4];
+                        if let Ok(store) = self.doc_store.read()
+                            && let Some(d) = store.get(doc.id)
+                        {
+                            d.composite_rect(sx, sy, 3, 3, &mut buf);
+                        }
+                        let mut sum = [0u32; 3];
+                        let mut cnt = 0u32;
+                        for px in buf.as_chunks::<4>().0 {
+                            if px[3] > 0 {
+                                sum[0] += u32::from(px[0]);
+                                sum[1] += u32::from(px[1]);
+                                sum[2] += u32::from(px[2]);
+                                cnt += 1;
+                            }
+                        }
+                        let rgb = [
+                            sum[0].checked_div(cnt).unwrap_or(u32::from(buf[16])) as u8,
+                            sum[1].checked_div(cnt).unwrap_or(u32::from(buf[17])) as u8,
+                            sum[2].checked_div(cnt).unwrap_or(u32::from(buf[18])) as u8,
+                        ];
+                        apply_tone_eyedropper(&mut modal.spec, dropper, rgb);
+                        if !ctx.input(|i| i.modifiers.shift) {
+                            modal.active_eyedropper = None;
+                        }
+                    }
+                }
+                if render_adjustment_modal(&ctx, doc, &mut modal, &mut all_intents) {
+                    self.adjustment_modal = Some(modal);
+                }
             }
             if let Some(mut modal) = self.filter_modal.take()
                 && render_filter_modal(&ctx, doc, &mut modal, &mut all_intents)
@@ -7932,6 +8252,16 @@ fn main() -> ExitCode {
                 new_guide_unit_percent: true,
                 new_guide_position_input: "50".to_owned(),
                 feather_modal_open: false,
+                fill_sel_modal_open: false,
+                fill_sel_source: 0,
+                fill_sel_custom_rgb: [255, 255, 255],
+                fill_sel_opacity_pct: 100.0,
+                stroke_sel_modal_open: false,
+                stroke_sel_width_px: 2.0,
+                stroke_sel_position: editor_protocol::SelectionStrokePosition::Center,
+                stroke_sel_source: 0,
+                stroke_sel_custom_rgb: [0, 0, 0],
+                stroke_sel_opacity_pct: 100.0,
                 feather_radius_input: "5".to_owned(),
                 expand_modal_open: false,
                 expand_radius_input: "5".to_owned(),

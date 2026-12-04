@@ -3074,6 +3074,110 @@ impl EditorDocument {
                     move |_, _, old| source_over(old, c),
                 )?;
             }
+            EditorCommand::StrokeSelection {
+                rgba,
+                width_px,
+                position,
+            } => {
+                let c = *rgba;
+                let sel = self.require_selection()?.clone();
+                let width = width_px.round().clamp(1.0, 200.0) as u32;
+                let (outer_opt, inner_opt) = match position {
+                    editor_protocol::SelectionStrokePosition::Inside => {
+                        (Some(sel.clone()), sel.contract(width, w, h))
+                    }
+                    editor_protocol::SelectionStrokePosition::Outside => {
+                        (sel.expand(width, w, h), Some(sel))
+                    }
+                    editor_protocol::SelectionStrokePosition::Center => {
+                        let out_r = width.div_ceil(2);
+                        let in_r = width / 2;
+                        let outer = if out_r > 0 {
+                            sel.expand(out_r, w, h)
+                        } else {
+                            Some(sel.clone())
+                        };
+                        let inner = if in_r > 0 {
+                            sel.contract(in_r, w, h)
+                        } else {
+                            Some(sel)
+                        };
+                        (outer, inner)
+                    }
+                };
+                let Some(outer) = outer_opt else {
+                    return Ok(());
+                };
+                let Some([bx0, by0, bx1, by1]) = outer.bounds_px() else {
+                    return Ok(());
+                };
+                let mut ring = TiledMask::hide_all();
+                for py in by0..by1 {
+                    for px in bx0..bx1 {
+                        let oa = outer.alpha_at(px, py);
+                        if oa == 0 {
+                            continue;
+                        }
+                        let ia = inner_opt.as_ref().map_or(0, |m| m.alpha_at(px, py));
+                        let ra = oa.saturating_sub(ia);
+                        if ra > 0 {
+                            ring.set_alpha(i64::from(px), i64::from(py), ra);
+                        }
+                    }
+                }
+                let Some(ring_mask) = SelectionMask::from_tiled_mask(ring, w, h) else {
+                    return Ok(());
+                };
+                if self.active_edit_target == LayerEditTarget::Mask {
+                    let idx = self.active_layer_index()?;
+                    if !self.layers[idx].meta.locked
+                        && let Some(old_mask) = self.layers[idx].mask.clone()
+                    {
+                        let val = ((0.299 * f32::from(c[0])
+                            + 0.587 * f32::from(c[1])
+                            + 0.114 * f32::from(c[2]))
+                        .round()
+                        .clamp(0.0, 255.0)) as u8;
+                        let (mox, moy) = (
+                            self.layers[idx].meta.mask_offset_x,
+                            self.layers[idx].meta.mask_offset_y,
+                        );
+                        let (new_mask, changed) =
+                            paint_value_into_mask(&old_mask, mox, moy, w, h, Some(&ring_mask), val);
+                        if changed {
+                            let layer_id = self.layers[idx].meta.id;
+                            let enabled = self.layers[idx].meta.mask_enabled;
+                            let op = HistoryOp::SetLayerMask {
+                                layer_id,
+                                old_mask: Some(old_mask),
+                                new_mask: Some(new_mask),
+                                old_enabled: enabled,
+                                new_enabled: enabled,
+                            };
+                            self.apply_history_op(&op, true);
+                            self.push_history(HistoryRecord::new(
+                                format!("Stroke Mask ({width} px)"),
+                                op,
+                                None,
+                            ));
+                        }
+                        return Ok(());
+                    }
+                }
+                let idx = self.writable_active_layer_index()?;
+                let canvas = canvas_rect(self.canvas_width, self.canvas_height);
+                let op = MaskedPixelWriter::new(&self.layers[idx], Some(&ring_mask), canvas)
+                    .apply(move |_, _, old| source_over(old, c))
+                    .map_err(|_| ("unsupported_layer_kind", "not a raster layer".to_owned()))?;
+                if let Some(op) = op {
+                    self.apply_history_op(&op, true);
+                    self.push_history(HistoryRecord::new(
+                        format!("Stroke Selection ({width} px)"),
+                        op,
+                        None,
+                    ));
+                }
+            }
             EditorCommand::LayerViaCopy => self.layer_via(new_layer_id, false)?,
             EditorCommand::LayerViaCut => self.layer_via(new_layer_id, true)?,
             EditorCommand::CropToSelection => self.crop_to_selection()?,

@@ -1089,6 +1089,8 @@ pub fn read_ora_document_full(
                 mask_offset_x: spec.mask_x,
                 mask_offset_y: spec.mask_y,
                 properties: None,
+                parent_id: None,
+                group_expanded: true,
             },
             content,
             mask,

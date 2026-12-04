@@ -1,6 +1,6 @@
 # Kế hoạch Phân tầng & Kiểu Layer cho Photon Editor (`Paint` / `Vector` / `Adjustment` / `Group`)
 
-- **Trạng thái**: 🟡 Paint, Vector, Text, Adjustment Layer & `LayerProperties` (`fill_opacity`, `color_tag`, `blend_if`) đã hoàn tất (`0.1.9-dev`); còn `LayerKind::Group` (cây lồng nhau + Pass-Through) và Layer Styles.
+- **Trạng thái**: ✅ Đã triển khai hoàn tất (`0.1.9-dev` — Paint, Vector, Text, Adjustment Layer, `LayerKind::Group` với cây lồng nhau + kế thừa visibility + `Ctrl+G`, và `LayerProperties` gồm `fill_opacity`, `color_tag`, `blend_if`).
 - **Ngày lập**: 2026-12-03
 - **Phạm vi**: `crates/apps/image-editor/{protocol,core,cli,gui}` (`L3`) & `crates/components/comp-image` (`L2`)
 - **Mục tiêu cốt lõi**: Hiện thực hoá hệ thống **phân tầng layer đa loại** (`Paint/Raster`, `Vector`, `Adjustment`, `Group`) thay thế các placeholder hiện có trong `LayerContent`, tận dụng hạ tầng `256×256` sparse CoW, `TileMipCache`, `3-Tier Projection Cache`, bảo toàn `.ora` round-trip và `0` divergences trên `editor-headless`.

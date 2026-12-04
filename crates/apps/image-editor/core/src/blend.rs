@@ -661,6 +661,27 @@ pub fn composite_layers_range_onto(
         if !layer.meta.visible || layer.meta.effective_opacity() <= 1e-5 {
             continue;
         }
+        // Inherit ancestor Layer Group visibility (hiding a Group hides all descendants).
+        let mut ancestor_hidden = false;
+        let mut cur_parent = layer.meta.parent_id;
+        let mut depth = 0usize;
+        while let Some(pid) = cur_parent
+            && depth < 16
+        {
+            depth += 1;
+            if let Some(parent) = layers.iter().find(|l| l.meta.id == pid) {
+                if !parent.meta.visible || parent.meta.effective_opacity() <= 1e-5 {
+                    ancestor_hidden = true;
+                    break;
+                }
+                cur_parent = parent.meta.parent_id;
+            } else {
+                break;
+            }
+        }
+        if ancestor_hidden {
+            continue;
+        }
         let clip_base = if layer.meta.clipped_to_below {
             match find_clip_base_index(layers, idx) {
                 Some(base_idx) => Some(&layers[base_idx]),

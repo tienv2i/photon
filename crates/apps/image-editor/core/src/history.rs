@@ -68,6 +68,11 @@ pub enum HistoryOp {
         old: Option<editor_protocol::LayerProperties>,
         new: Option<editor_protocol::LayerProperties>,
     },
+    SetLayerParent {
+        layer_id: LayerId,
+        old_parent: Option<LayerId>,
+        new_parent: Option<LayerId>,
+    },
     SetBlendMode {
         layer_id: LayerId,
         old: BlendMode,

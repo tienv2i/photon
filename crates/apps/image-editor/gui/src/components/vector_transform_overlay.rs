@@ -788,6 +788,34 @@ fn hit_test_transform_handle(
     sess: &TransformSession,
     pointer: Pos2,
 ) -> Option<TransformHandle> {
+    if sess.mode == TransformMode::Warp {
+        for (i, pt) in sess.warp_grid.iter().enumerate() {
+            let sp = doc_to_screen(tf, pt[0] as f32, pt[1] as f32);
+            if pointer.distance(sp) <= 10.0 {
+                return Some(TransformHandle::WarpPoint(i));
+            }
+        }
+        let mut min_x = f64::INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        for pt in &sess.warp_grid {
+            min_x = min_x.min(pt[0]);
+            min_y = min_y.min(pt[1]);
+            max_x = max_x.max(pt[0]);
+            max_y = max_y.max(pt[1]);
+        }
+        let doc_p = screen_to_doc(tf, pointer);
+        if f64::from(doc_p[0]) >= min_x
+            && f64::from(doc_p[0]) <= max_x
+            && f64::from(doc_p[1]) >= min_y
+            && f64::from(doc_p[1]) <= max_y
+        {
+            return Some(TransformHandle::Move);
+        }
+        return None;
+    }
+
     let quad = sess.current_quad();
     let sc: [Pos2; 4] = [
         doc_to_screen(tf, quad[0][0] as f32, quad[0][1] as f32),
@@ -907,7 +935,9 @@ pub fn handle_vector_and_transform_input(
                 .active_handle
                 .or_else(|| hit_test_transform_handle(tf, sess, pos));
             let cursor = match h {
-                Some(TransformHandle::Move | TransformHandle::Pivot) => CursorIcon::Move,
+                Some(
+                    TransformHandle::Move | TransformHandle::Pivot | TransformHandle::WarpPoint(_),
+                ) => CursorIcon::Move,
                 Some(TransformHandle::Rotate) => CursorIcon::Alias,
                 Some(TransformHandle::Corner(0 | 2)) => CursorIcon::ResizeNwSe,
                 Some(TransformHandle::Corner(1 | 3)) => CursorIcon::ResizeNeSw,
@@ -927,6 +957,7 @@ pub fn handle_vector_and_transform_input(
                 sess.drag_start_angle_deg = sess.angle_deg;
                 sess.drag_start_skew_deg = sess.skew_deg;
                 sess.drag_start_quad = sess.current_quad();
+                sess.drag_start_warp_grid = sess.warp_grid;
                 sess.drag_start_pivot = sess.pivot;
                 sess.drag_start_affine = sess.compute_affine_matrix();
             }
@@ -991,7 +1022,25 @@ pub fn handle_vector_and_transform_input(
                     sess.translate = sess.drag_start_translate;
                     sess.set_world_pivot_preserving_quad(world_pivot);
                 }
+                TransformHandle::WarpPoint(idx) => {
+                    if idx < 16 {
+                        sess.warp_grid[idx] = [
+                            sess.drag_start_warp_grid[idx][0] + dx,
+                            sess.drag_start_warp_grid[idx][1] + dy,
+                        ];
+                        sess.warp_preset = "Custom".to_owned();
+                    }
+                }
                 TransformHandle::Move => {
+                    if sess.mode == TransformMode::Warp {
+                        for i in 0..16 {
+                            sess.warp_grid[i] = [
+                                sess.drag_start_warp_grid[i][0] + dx,
+                                sess.drag_start_warp_grid[i][1] + dy,
+                            ];
+                        }
+                        return true;
+                    }
                     let mut min_x = f32::INFINITY;
                     let mut min_y = f32::INFINITY;
                     let mut max_x = f32::NEG_INFINITY;
@@ -3176,6 +3225,66 @@ pub fn paint_vector_and_transform_overlays(
             accent.gamma_multiply(0.05),
             Stroke::NONE,
         ));
+
+        if sess.mode == TransformMode::Warp {
+            // Paint 4×4 Bicubic Bézier Warp mesh (4 horizontal + 4 vertical curved grid lines)
+            const SAMPLES: usize = 24;
+            for line_idx in 0..4 {
+                let t_fixed = line_idx as f64 / 3.0;
+                let is_border = line_idx == 0 || line_idx == 3;
+                let stroke = if is_border {
+                    Stroke::new(1.5, accent)
+                } else {
+                    Stroke::new(1.0, accent.gamma_multiply(0.55))
+                };
+                let h_pts: Vec<Pos2> = (0..=SAMPLES)
+                    .map(|k| {
+                        let u = k as f64 / SAMPLES as f64;
+                        let p = editor_core::eval_bicubic_mesh(&sess.warp_grid, u, t_fixed);
+                        doc_to_screen(tf, p[0] as f32, p[1] as f32)
+                    })
+                    .collect();
+                stage_painter.add(egui::Shape::line(h_pts, stroke));
+
+                let v_pts: Vec<Pos2> = (0..=SAMPLES)
+                    .map(|k| {
+                        let v = k as f64 / SAMPLES as f64;
+                        let p = editor_core::eval_bicubic_mesh(&sess.warp_grid, t_fixed, v);
+                        doc_to_screen(tf, p[0] as f32, p[1] as f32)
+                    })
+                    .collect();
+                stage_painter.add(egui::Shape::line(v_pts, stroke));
+            }
+            // Paint 16 draggable control handles (4 corner squares + 12 interior/edge circles)
+            for (i, pt) in sess.warp_grid.iter().enumerate() {
+                let sp = doc_to_screen(tf, pt[0] as f32, pt[1] as f32);
+                let active = sess.active_handle == Some(TransformHandle::WarpPoint(i));
+                let is_corner = matches!(i, 0 | 3 | 12 | 15);
+                if is_corner {
+                    let r = Rect::from_center_size(sp, Vec2::splat(if active { 9.0 } else { 8.0 }));
+                    stage_painter.rect_filled(
+                        r,
+                        CornerRadius::same(1),
+                        if active { accent } else { Color32::WHITE },
+                    );
+                    stage_painter.rect_stroke(
+                        r,
+                        CornerRadius::same(1),
+                        Stroke::new(1.5, accent),
+                        egui::StrokeKind::Middle,
+                    );
+                } else {
+                    let rad = if active { 4.5 } else { 3.5 };
+                    stage_painter.circle_filled(
+                        sp,
+                        rad,
+                        if active { accent } else { Color32::WHITE },
+                    );
+                    stage_painter.circle_stroke(sp, rad, Stroke::new(1.3, accent));
+                }
+            }
+            return;
+        }
 
         // Diagonal crossbars + outer quad border
         stage_painter.line_segment(

@@ -2106,6 +2106,78 @@ fn render_transform_skew_rows(ui: &mut Ui, sess: &mut TransformSession) {
     }
 }
 
+fn render_transform_warp_rows(ui: &mut Ui, sess: &mut TransformSession, row_w: f32, gap: f32) {
+    let pal = active_palette(ui.ctx());
+    let label_w = 52.0_f32;
+    let ctrl_w = (row_w - label_w - gap).max(110.0);
+    const WARP_PRESETS: [&str; 7] = ["Custom", "Arc", "Arch", "Bulge", "Flag", "Wave", "Fish"];
+
+    ui.horizontal(|ui| {
+        ui.set_min_width(row_w);
+        ui.set_max_width(row_w);
+        ui.spacing_mut().item_spacing.x = gap;
+        ui.add_sized(
+            Vec2::new(label_w, DesignTokens::CONTROL_HEIGHT),
+            egui::Label::new(
+                egui::RichText::new("Warp")
+                    .small()
+                    .color(pal.text_secondary),
+            ),
+        );
+        ComboBox::from_id_salt("xform_warp_preset_combo")
+            .width(ctrl_w)
+            .selected_text(sess.warp_preset.as_str())
+            .show_ui(ui, |ui| {
+                for preset in WARP_PRESETS {
+                    if ui
+                        .selectable_label(sess.warp_preset == preset, preset)
+                        .clicked()
+                    {
+                        sess.warp_preset = preset.to_owned();
+                        if preset != "Custom" {
+                            if sess.warp_bend.abs() < 0.01 {
+                                sess.warp_bend = 0.35;
+                            }
+                            sess.warp_grid = editor_core::warp_preset_grid(
+                                sess.src_rect,
+                                preset,
+                                f64::from(sess.warp_bend),
+                            );
+                        }
+                    }
+                }
+            });
+    });
+
+    let mut bend_pct = sess.warp_bend * 100.0;
+    if labeled_scrubber(
+        ui,
+        &mut bend_pct,
+        &ScrubberSpec {
+            id_salt: "xform_warp_bend",
+            label: "Bend",
+            min: -100.0,
+            max: 100.0,
+            default_value: 35.0,
+            step: 1.0,
+            decimals: 0,
+            suffix: "%",
+        },
+    )
+    .changed()
+    {
+        sess.warp_bend = (bend_pct / 100.0).clamp(-1.0, 1.0);
+        if sess.warp_preset == "Custom" {
+            sess.warp_preset = "Arc".to_owned();
+        }
+        sess.warp_grid = editor_core::warp_preset_grid(
+            sess.src_rect,
+            &sess.warp_preset,
+            f64::from(sess.warp_bend),
+        );
+    }
+}
+
 fn render_transform_quad_rows(ui: &mut Ui, sess: &mut TransformSession, row_w: f32, gap: f32) {
     let pal = active_palette(ui.ctx());
     let label_w = 56.0_f32;
@@ -2178,6 +2250,9 @@ fn render_transform_options(
         }
         TransformMode::Distort | TransformMode::Perspective => {
             render_transform_quad_rows(ui, sess, row_w, gap);
+        }
+        TransformMode::Warp => {
+            render_transform_warp_rows(ui, sess, row_w, gap);
         }
         TransformMode::Free => {
             if sess.use_homography {
@@ -3471,6 +3546,27 @@ fn render_layers_body(
             ui.spacing_mut().item_spacing.y = 3.0;
             let total_layers = doc.layers.len();
             for (rev_idx, layer) in doc.layers.iter().rev().enumerate() {
+                // Skip descendants of collapsed Layer Groups and compute tree indent depth
+                let mut group_depth = 0usize;
+                let mut collapsed_ancestor = false;
+                let mut cur_parent = layer.parent_id;
+                while let Some(pid) = cur_parent
+                    && group_depth < 12
+                {
+                    group_depth += 1;
+                    if let Some(p) = doc.layers.iter().find(|l| l.id == pid) {
+                        if !p.group_expanded {
+                            collapsed_ancestor = true;
+                            break;
+                        }
+                        cur_parent = p.parent_id;
+                    } else {
+                        break;
+                    }
+                }
+                if collapsed_ancestor {
+                    continue;
+                }
                 let bottom_idx = total_layers - 1 - rev_idx;
                 let is_active = doc.active_layer_id == Some(layer.id);
                 let is_selected = doc.selected_layer_ids.contains(&layer.id);
@@ -3505,8 +3601,34 @@ fn render_layers_body(
                         ui.set_min_width(ui.available_width());
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 5.0;
+                            if group_depth > 0 {
+                                ui.add_space(group_depth as f32 * 14.0);
+                            }
 
-                            if layer.kind == LayerKind::Vector {
+                            if layer.kind == LayerKind::Group {
+                                let expanded = layer.group_expanded;
+                                let (chev_r, chev_resp) =
+                                    ui.allocate_exact_size(Vec2::splat(12.0), Sense::click());
+                                paint_icon(
+                                    ui.painter(),
+                                    chev_r,
+                                    if expanded {
+                                        Icon::ChevronDown
+                                    } else {
+                                        Icon::ChevronRight
+                                    },
+                                    pal.text_muted,
+                                );
+                                if chev_resp.clicked() {
+                                    child_primary_handled = true;
+                                    intents.push(EditorUiIntent::Command(
+                                        EditorCommand::SetGroupExpanded {
+                                            layer_id: layer.id,
+                                            expanded: !expanded,
+                                        },
+                                    ));
+                                }
+                            } else if layer.kind == LayerKind::Vector {
                                 let expanded =
                                     layers_ui.expanded_vector_layers.contains(&layer.id);
                                 let (chev_r, chev_resp) =
@@ -4550,6 +4672,15 @@ fn render_layers_body(
                 active: false,
                 danger: false,
             }),
+            PopupMenuEntry::Item(PopupMenuItem {
+                id: "nl-group",
+                label: "Layer Group",
+                shortcut: "Ctrl+G",
+                icon: Some(Icon::FolderOpen),
+                enabled: true,
+                active: false,
+                danger: false,
+            }),
             PopupMenuEntry::Separator,
             PopupMenuEntry::Submenu {
                 id: "nl-adj-sub",
@@ -4591,6 +4722,12 @@ fn render_layers_body(
                         ..Default::default()
                     };
                     intents.push(EditorUiIntent::AddTextLayer { name: None, spec });
+                }
+                "nl-group" => {
+                    intents.push(EditorUiIntent::Command(EditorCommand::AddLayerGroup {
+                        name: None,
+                        member_ids: doc.selected_layer_ids.clone(),
+                    }));
                 }
                 "nl-adj-all" | "nl-adj-bc" => {
                     intents.push(EditorUiIntent::OpenNewAdjustmentLayerDialog(

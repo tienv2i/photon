@@ -2687,6 +2687,13 @@ impl EditorEguiApp {
                         preserve_luminosity: true,
                     },
                 ));
+            } else if ctrl && !shift && !alt && i.key_pressed(Key::G) {
+                if let Some(doc) = state.active_document() {
+                    intents.push(EditorUiIntent::Command(EditorCommand::AddLayerGroup {
+                        name: None,
+                        member_ids: doc.selected_layer_ids.clone(),
+                    }));
+                }
             } else if ctrl && !shift && !alt && i.key_pressed(Key::F) {
                 intents.push(EditorUiIntent::RepeatLastFilter);
             } else if ctrl && shift && !alt && i.key_pressed(Key::L) {

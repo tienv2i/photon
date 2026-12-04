@@ -40,6 +40,8 @@ pub struct LayerMetadata {
     pub mask_offset_x: i32,
     pub mask_offset_y: i32,
     pub properties: Option<editor_protocol::LayerProperties>,
+    pub parent_id: Option<LayerId>,
+    pub group_expanded: bool,
 }
 
 impl LayerMetadata {
@@ -122,6 +124,8 @@ impl Layer {
                 mask_offset_x: 0,
                 mask_offset_y: 0,
                 properties: None,
+                parent_id: None,
+                group_expanded: true,
             },
             content: LayerContent::Raster(TiledSurface::new()),
             mask: None,
@@ -276,6 +280,8 @@ impl Layer {
             adjustment_label: self.adjustment_spec().map(|a| a.label().to_owned()),
             bounds_px: self.canvas_bounds_px(),
             properties: self.meta.properties.clone(),
+            parent_id: self.meta.parent_id,
+            group_expanded: self.meta.group_expanded,
             thumb_revision: self.thumb_revision,
         }
     }
@@ -754,6 +760,18 @@ impl EditorDocument {
                 if let Some(pos) = self.layers.iter().position(|l| l.meta.id == *layer_id) {
                     self.layers[pos].meta.properties =
                         if forward { new.clone() } else { old.clone() };
+                    self.invalidate_layer_region(pos, None);
+                }
+            }
+            HistoryOp::SetLayerParent {
+                layer_id,
+                old_parent,
+                new_parent,
+            } => {
+                if let Some(pos) = self.layers.iter().position(|l| l.meta.id == *layer_id) {
+                    self.layers[pos].meta.parent_id =
+                        if forward { *new_parent } else { *old_parent };
+                    self.structural_generation = self.structural_generation.saturating_add(1);
                     self.invalidate_layer_region(pos, None);
                 }
             }

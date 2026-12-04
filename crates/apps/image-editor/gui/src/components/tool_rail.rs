@@ -580,6 +580,7 @@ pub fn render_tool_rail(
                         "Perspective",
                         TransformMode::Perspective,
                     ),
+                    ("transform-warp", "Warp (Mesh)", TransformMode::Warp),
                 ]
                 .into_iter()
                 .map(|(id, label, mode)| {
@@ -650,6 +651,7 @@ pub fn render_tool_rail(
                 "transform-skew" => Some(TransformMode::Skew),
                 "transform-distort" => Some(TransformMode::Distort),
                 "transform-perspective" => Some(TransformMode::Perspective),
+                "transform-warp" => Some(TransformMode::Warp),
                 _ => None,
             };
             if let Some(mode) = transform_mode {

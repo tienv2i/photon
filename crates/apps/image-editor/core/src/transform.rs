@@ -344,10 +344,170 @@ pub fn build_homography_pair(
     Ok((fwd, inv))
 }
 
-#[derive(Debug, Clone, Copy)]
+/// Builds an identity 4×4 bicubic Bézier control grid covering `src_rect = [x0, y0, x1, y1]`.
+pub fn identity_warp_grid(src_rect: [f64; 4]) -> [[f64; 2]; 16] {
+    let [x0, y0, x1, y1] = src_rect;
+    let mut grid = [[0.0f64; 2]; 16];
+    for row in 0..4 {
+        let v = row as f64 / 3.0;
+        let y = y0 + (y1 - y0) * v;
+        for col in 0..4 {
+            let u = col as f64 / 3.0;
+            let x = x0 + (x1 - x0) * u;
+            grid[row * 4 + col] = [x, y];
+        }
+    }
+    grid
+}
+
+/// Evaluates a 4×4 bicubic Bézier warp mesh at `(u, v) in [0, 1]^2`.
+#[inline]
+pub fn eval_bicubic_mesh(grid: &[[f64; 2]; 16], u: f64, v: f64) -> [f64; 2] {
+    let bu = bernstein3(u);
+    let bv = bernstein3(v);
+    let mut rx = 0.0;
+    let mut ry = 0.0;
+    for (row, &wv) in bv.iter().enumerate() {
+        let base = row * 4;
+        for (col, &wu) in bu.iter().enumerate() {
+            let w = wv * wu;
+            rx += w * grid[base + col][0];
+            ry += w * grid[base + col][1];
+        }
+    }
+    [rx, ry]
+}
+
+#[inline]
+fn bernstein3(t: f64) -> [f64; 4] {
+    let s = 1.0 - t;
+    let s2 = s * s;
+    let t2 = t * t;
+    [s2 * s, 3.0 * s2 * t, 3.0 * s * t2, t2 * t]
+}
+
+#[inline]
+fn bernstein3_deriv(t: f64) -> [f64; 4] {
+    let s = 1.0 - t;
+    [
+        -3.0 * s * s,
+        3.0 * s * (s - 2.0 * t),
+        3.0 * t * (2.0 * s - t),
+        3.0 * t * t,
+    ]
+}
+
+#[inline]
+fn eval_bicubic_mesh_deriv(
+    grid: &[[f64; 2]; 16],
+    u: f64,
+    v: f64,
+) -> ([f64; 2], [f64; 2], [f64; 2]) {
+    let bu = bernstein3(u);
+    let bv = bernstein3(v);
+    let dbu = bernstein3_deriv(u);
+    let dbv = bernstein3_deriv(v);
+    let mut p = [0.0, 0.0];
+    let mut du = [0.0, 0.0];
+    let mut dv = [0.0, 0.0];
+    for row in 0..4 {
+        let base = row * 4;
+        for col in 0..4 {
+            let pt = grid[base + col];
+            let w = bv[row] * bu[col];
+            let wu = bv[row] * dbu[col];
+            let wv = dbv[row] * bu[col];
+            p[0] += w * pt[0];
+            p[1] += w * pt[1];
+            du[0] += wu * pt[0];
+            du[1] += wu * pt[1];
+            dv[0] += wv * pt[0];
+            dv[1] += wv * pt[1];
+        }
+    }
+    (p, du, dv)
+}
+
+/// Generates a deterministic 4×4 bicubic Bézier warp grid for classic presets (`Arc`, `Arch`,
+/// `Bulge`, `Flag`, `Wave`, `Fish`) with `bend` in `-1.0..=1.0`.
+pub fn warp_preset_grid(src_rect: [f64; 4], preset: &str, bend: f64) -> [[f64; 2]; 16] {
+    let mut grid = identity_warp_grid(src_rect);
+    let w = (src_rect[2] - src_rect[0]).max(1.0);
+    let h = (src_rect[3] - src_rect[1]).max(1.0);
+    let b = bend.clamp(-1.0, 1.0);
+    match preset {
+        "Arc" => {
+            for row in 0..4 {
+                let v = row as f64 / 3.0;
+                let dy = -b * h * 0.45 * (1.0 - 0.25 * v);
+                grid[row * 4 + 1][1] += dy;
+                grid[row * 4 + 2][1] += dy;
+            }
+        }
+        "Arch" => {
+            let dy = -b * h * 0.5;
+            for row in 0..4 {
+                grid[row * 4 + 1][1] += dy;
+                grid[row * 4 + 2][1] += dy;
+            }
+        }
+        "Bulge" => {
+            let dy = b * h * 0.4;
+            let dx = b * w * 0.25;
+            grid[1][1] -= dy;
+            grid[2][1] -= dy;
+            grid[13][1] += dy;
+            grid[14][1] += dy;
+            grid[4][0] -= dx;
+            grid[8][0] -= dx;
+            grid[7][0] += dx;
+            grid[11][0] += dx;
+        }
+        "Flag" => {
+            let dy = b * h * 0.45;
+            for row in 0..4 {
+                grid[row * 4 + 1][1] -= dy;
+                grid[row * 4 + 2][1] += dy;
+            }
+        }
+        "Wave" => {
+            let dy = b * h * 0.35;
+            let dx = b * w * 0.15;
+            for row in 0..4 {
+                grid[row * 4 + 1][1] -= dy;
+                grid[row * 4 + 2][1] += dy;
+                grid[row * 4 + 1][0] += dx;
+                grid[row * 4 + 2][0] -= dx;
+            }
+        }
+        "Fish" => {
+            let dy = b * h * 0.45;
+            grid[1][1] -= dy;
+            grid[13][1] += dy;
+            grid[2][1] += dy * 0.6;
+            grid[14][1] -= dy * 0.6;
+        }
+        _ => {}
+    }
+    grid
+}
+
+#[derive(Debug, Clone)]
 pub enum CompiledTransform {
-    Affine { fwd: [f64; 6], inv: [f64; 6] },
-    Homography { fwd: [f64; 9], inv: [f64; 9] },
+    Affine {
+        fwd: [f64; 6],
+        inv: [f64; 6],
+    },
+    Homography {
+        fwd: [f64; 9],
+        inv: [f64; 9],
+    },
+    MeshWarp {
+        src_rect: [f64; 4],
+        grid: [[f64; 2]; 16],
+        /// Coarse 9×9 forward lookup samples `(u, v) in {0/8..8/8}^2` for fast Newton-Raphson seeding.
+        seeds: Box<[[f64; 2]; 81]>,
+    },
 }
 
 impl CompiledTransform {
@@ -361,12 +521,32 @@ impl CompiledTransform {
                 let (fwd, inv) = build_homography_pair(src_rect, dst_quad)?;
                 Ok(Self::Homography { fwd, inv })
             }
+            TransformSpec::MeshWarp { src_rect, grid } => {
+                if (src_rect[2] - src_rect[0]).abs() < 1e-6
+                    || (src_rect[3] - src_rect[1]).abs() < 1e-6
+                {
+                    return Err("degenerate warp src_rect");
+                }
+                let mut seeds = Box::new([[0.0f64; 2]; 81]);
+                for j in 0..9 {
+                    let v = j as f64 / 8.0;
+                    for i in 0..9 {
+                        let u = i as f64 / 8.0;
+                        seeds[j * 9 + i] = eval_bicubic_mesh(&grid, u, v);
+                    }
+                }
+                Ok(Self::MeshWarp {
+                    src_rect,
+                    grid,
+                    seeds,
+                })
+            }
         }
     }
 
     #[inline]
     pub fn forward(&self, x: f64, y: f64) -> Option<[f64; 2]> {
-        match *self {
+        match self {
             Self::Affine { fwd, .. } => Some([
                 fwd[0] * x + fwd[2] * y + fwd[4],
                 fwd[1] * x + fwd[3] * y + fwd[5],
@@ -381,12 +561,17 @@ impl CompiledTransform {
                     (fwd[3] * x + fwd[4] * y + fwd[5]) / w,
                 ])
             }
+            Self::MeshWarp { src_rect, grid, .. } => {
+                let u = (x - src_rect[0]) / (src_rect[2] - src_rect[0]);
+                let v = (y - src_rect[1]) / (src_rect[3] - src_rect[1]);
+                Some(eval_bicubic_mesh(grid, u, v))
+            }
         }
     }
 
     #[inline]
     pub fn inverse(&self, dx: f64, dy: f64) -> Option<[f64; 2]> {
-        match *self {
+        match self {
             Self::Affine { inv, .. } => Some([
                 inv[0] * dx + inv[2] * dy + inv[4],
                 inv[1] * dx + inv[3] * dy + inv[5],
@@ -401,30 +586,91 @@ impl CompiledTransform {
                     (inv[3] * dx + inv[4] * dy + inv[5]) / w,
                 ])
             }
+            Self::MeshWarp {
+                src_rect,
+                grid,
+                seeds,
+            } => {
+                // Find closest 9×9 seed
+                let mut best_idx = 0usize;
+                let mut best_d2 = f64::INFINITY;
+                for (idx, s) in seeds.iter().enumerate() {
+                    let ex = s[0] - dx;
+                    let ey = s[1] - dy;
+                    let d2 = ex * ex + ey * ey;
+                    if d2 < best_d2 {
+                        best_d2 = d2;
+                        best_idx = idx;
+                    }
+                }
+                let mut u = (best_idx % 9) as f64 / 8.0;
+                let mut v = (best_idx / 9) as f64 / 8.0;
+                for _ in 0..6 {
+                    let (p, du, dv) = eval_bicubic_mesh_deriv(grid, u, v);
+                    let fx = p[0] - dx;
+                    let fy = p[1] - dy;
+                    if fx * fx + fy * fy < 1e-8 {
+                        break;
+                    }
+                    let det = du[0] * dv[1] - du[1] * dv[0];
+                    if det.abs() < 1e-10 {
+                        break;
+                    }
+                    let step_u = (fx * dv[1] - fy * dv[0]) / det;
+                    let step_v = (du[0] * fy - du[1] * fx) / det;
+                    u = (u - step_u).clamp(-0.05, 1.05);
+                    v = (v - step_v).clamp(-0.05, 1.05);
+                }
+                if !(-0.002..=1.002).contains(&u) || !(-0.002..=1.002).contains(&v) {
+                    return None;
+                }
+                let (p, _, _) = eval_bicubic_mesh_deriv(grid, u.clamp(0.0, 1.0), v.clamp(0.0, 1.0));
+                let err2 = (p[0] - dx) * (p[0] - dx) + (p[1] - dy) * (p[1] - dy);
+                if err2 > 2.25 {
+                    return None;
+                }
+                Some([
+                    src_rect[0] + u.clamp(0.0, 1.0) * (src_rect[2] - src_rect[0]),
+                    src_rect[1] + v.clamp(0.0, 1.0) * (src_rect[3] - src_rect[1]),
+                ])
+            }
         }
     }
 
     /// Projects source integer bounds `[x0, y0, x1, y1]` to destination integer AABB `[dx0, dy0, dx1, dy1]`.
     pub fn project_bounds(&self, src_bounds: [i32; 4]) -> Option<[i32; 4]> {
-        let corners = [
-            [f64::from(src_bounds[0]), f64::from(src_bounds[1])],
-            [f64::from(src_bounds[2]), f64::from(src_bounds[1])],
-            [f64::from(src_bounds[2]), f64::from(src_bounds[3])],
-            [f64::from(src_bounds[0]), f64::from(src_bounds[3])],
-        ];
         let mut min_x = f64::INFINITY;
         let mut min_y = f64::INFINITY;
         let mut max_x = f64::NEG_INFINITY;
         let mut max_y = f64::NEG_INFINITY;
-        for c in corners {
-            let p = self.forward(c[0], c[1])?;
-            if !p[0].is_finite() || !p[1].is_finite() {
-                return None;
+        if let Self::MeshWarp { grid, .. } = self {
+            // Convex hull property of bicubic Bézier surfaces guarantees the mesh lies inside its 16 control points.
+            for p in grid {
+                if !p[0].is_finite() || !p[1].is_finite() {
+                    return None;
+                }
+                min_x = min_x.min(p[0]);
+                min_y = min_y.min(p[1]);
+                max_x = max_x.max(p[0]);
+                max_y = max_y.max(p[1]);
             }
-            min_x = min_x.min(p[0]);
-            min_y = min_y.min(p[1]);
-            max_x = max_x.max(p[0]);
-            max_y = max_y.max(p[1]);
+        } else {
+            let corners = [
+                [f64::from(src_bounds[0]), f64::from(src_bounds[1])],
+                [f64::from(src_bounds[2]), f64::from(src_bounds[1])],
+                [f64::from(src_bounds[2]), f64::from(src_bounds[3])],
+                [f64::from(src_bounds[0]), f64::from(src_bounds[3])],
+            ];
+            for c in corners {
+                let p = self.forward(c[0], c[1])?;
+                if !p[0].is_finite() || !p[1].is_finite() {
+                    return None;
+                }
+                min_x = min_x.min(p[0]);
+                min_y = min_y.min(p[1]);
+                max_x = max_x.max(p[0]);
+                max_y = max_y.max(p[1]);
+            }
         }
         let dx0 = (min_x.floor() as i32 - 2).clamp(-MAX_TRANSFORM_COORD, MAX_TRANSFORM_COORD);
         let dy0 = (min_y.floor() as i32 - 2).clamp(-MAX_TRANSFORM_COORD, MAX_TRANSFORM_COORD);

@@ -124,6 +124,7 @@ fn hash_layer_range(layers: &[Layer], range: Range<usize>, canvas_bg: Option<[u8
         layer.meta.visible.hash(&mut h);
         layer.meta.effective_opacity().to_bits().hash(&mut h);
         layer.meta.blend_if_ranges().hash(&mut h);
+        layer.meta.parent_id.hash(&mut h);
         (layer.meta.blend_mode as u8).hash(&mut h);
         layer.meta.offset_x.hash(&mut h);
         layer.meta.offset_y.hash(&mut h);

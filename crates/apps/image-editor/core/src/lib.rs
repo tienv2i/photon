@@ -83,8 +83,8 @@ pub use tile::{
     TileCoord, TileEntry, TiledMask, TiledSurface, pixel_to_tile,
 };
 pub use transform::{
-    CompiledTransform, build_homography_pair, invert_affine_2d, is_convex_quad,
-    rigid_affine_matrix, rigid_new_origin,
+    CompiledTransform, build_homography_pair, eval_bicubic_mesh, identity_warp_grid,
+    invert_affine_2d, is_convex_quad, rigid_affine_matrix, rigid_new_origin, warp_preset_grid,
 };
 pub use vector::{
     FlattenedSubpath, VectorLayerData, apply_affine_point, flatten_path_commands,
@@ -2965,6 +2965,131 @@ impl EditorCore {
                     Err((c, m)) => self.err_response(&env, c, m),
                 }
             }
+            EditorCommand::AddLayerGroup { name, member_ids } => {
+                let group_id = self.alloc_layer_id();
+                let res = self.with_active_doc_mut(|doc| {
+                    let label = name
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| format!("Group {}", group_id.0));
+                    let mut group_layer = Layer::new_empty_raster(group_id, label);
+                    group_layer.content = LayerContent::GroupPlaceholder;
+
+                    let insert_idx = member_ids
+                        .iter()
+                        .filter_map(|mid| doc.layers.iter().position(|l| l.meta.id == *mid))
+                        .max()
+                        .map(|m| m + 1)
+                        .unwrap_or(doc.layers.len());
+                    let prev_active = doc.active_layer_id;
+                    let prev_selected = doc.selected_layer_ids.clone();
+
+                    let mut ops = vec![HistoryOp::AddLayer {
+                        index: insert_idx,
+                        layer: group_layer,
+                        prev_active,
+                        prev_selected,
+                    }];
+                    for &mid in &member_ids {
+                        if let Some(l) = doc.layers.iter().find(|l| l.meta.id == mid)
+                            && mid != group_id
+                        {
+                            ops.push(HistoryOp::SetLayerParent {
+                                layer_id: mid,
+                                old_parent: l.meta.parent_id,
+                                new_parent: Some(group_id),
+                            });
+                        }
+                    }
+                    let hist_op = if ops.len() == 1 {
+                        ops.pop().unwrap()
+                    } else {
+                        HistoryOp::Batch(ops)
+                    };
+                    doc.apply_history_op(&hist_op, true);
+                    doc.push_history(HistoryRecord::new("New Layer Group", hist_op, None));
+                    Ok(())
+                });
+                match res {
+                    Ok(()) => self.ok_response(&env),
+                    Err((c, m)) => self.err_response(&env, c, m),
+                }
+            }
+            EditorCommand::SetLayerParent {
+                layer_id,
+                parent_id,
+            } => {
+                let res = self.with_active_doc_mut(|doc| {
+                    let Some(pos) = doc.layers.iter().position(|l| l.meta.id == layer_id) else {
+                        return Err(("layer_not_found", "layer not found".to_owned()));
+                    };
+                    if let Some(pid) = parent_id {
+                        if pid == layer_id {
+                            return Err((
+                                "invalid_parent",
+                                "cannot parent a layer to itself".to_owned(),
+                            ));
+                        }
+                        let Some(parent) = doc.layers.iter().find(|l| l.meta.id == pid) else {
+                            return Err(("parent_not_found", "target group not found".to_owned()));
+                        };
+                        if parent.content.kind() != editor_protocol::LayerKind::Group {
+                            return Err((
+                                "parent_not_group",
+                                "parent must be a Layer Group".to_owned(),
+                            ));
+                        }
+                        // Reject ancestor cycle
+                        let mut cur = parent.meta.parent_id;
+                        let mut depth = 0usize;
+                        while let Some(anc) = cur
+                            && depth < 16
+                        {
+                            if anc == layer_id {
+                                return Err((
+                                    "cycle_detected",
+                                    "cyclic group hierarchy".to_owned(),
+                                ));
+                            }
+                            cur = doc
+                                .layers
+                                .iter()
+                                .find(|l| l.meta.id == anc)
+                                .and_then(|l| l.meta.parent_id);
+                            depth += 1;
+                        }
+                    }
+                    let old_parent = doc.layers[pos].meta.parent_id;
+                    if old_parent == parent_id {
+                        return Ok(());
+                    }
+                    let op = HistoryOp::SetLayerParent {
+                        layer_id,
+                        old_parent,
+                        new_parent: parent_id,
+                    };
+                    doc.apply_history_op(&op, true);
+                    doc.push_history(HistoryRecord::new("Move Layer in Group", op, None));
+                    Ok(())
+                });
+                match res {
+                    Ok(()) => self.ok_response(&env),
+                    Err((c, m)) => self.err_response(&env, c, m),
+                }
+            }
+            EditorCommand::SetGroupExpanded { layer_id, expanded } => {
+                let res = self.with_active_doc_mut(|doc| {
+                    let Some(layer) = doc.layers.iter_mut().find(|l| l.meta.id == layer_id) else {
+                        return Err(("layer_not_found", "layer not found".to_owned()));
+                    };
+                    layer.meta.group_expanded = expanded;
+                    Ok(())
+                });
+                match res {
+                    Ok(()) => self.ok_response(&env),
+                    Err((c, m)) => self.err_response(&env, c, m),
+                }
+            }
             EditorCommand::SetLayerProperties {
                 layer_id,
                 properties,
@@ -5752,7 +5877,7 @@ fn commit_transform_doc(
                         new_offset_y: 0,
                     });
                 }
-                TransformSpec::Homography { .. } => {
+                TransformSpec::Homography { .. } | TransformSpec::MeshWarp { .. } => {
                     // Projective homography rasterizes vector layer cleanly
                     let (new_surf, nox, noy) = transform::transform_surface(
                         &vdata.cached_surface,

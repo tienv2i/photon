@@ -770,6 +770,7 @@ pub enum TransformMode {
     Skew,
     Distort,
     Perspective,
+    Warp,
 }
 
 impl TransformMode {
@@ -781,6 +782,7 @@ impl TransformMode {
             Self::Skew => "Skew",
             Self::Distort => "Distort",
             Self::Perspective => "Perspective",
+            Self::Warp => "Warp",
         }
     }
 }
@@ -792,6 +794,7 @@ pub enum TransformHandle {
     Pivot,
     Corner(usize), // 0=TL, 1=TR, 2=BR, 3=BL
     Edge(usize),   // 0=Top, 1=Right, 2=Bottom, 3=Left
+    WarpPoint(usize),
 }
 
 /// Interactive Transform session state (zero core mutations until `Enter`).
@@ -814,6 +817,11 @@ pub struct TransformSession {
     /// Destination quad `[TL, TR, BR, BL]` used when `use_homography == true` (Distort/Perspective).
     pub dst_quad: [[f64; 2]; 4],
     pub use_homography: bool,
+    /// 4×4 row-major Bicubic Bézier control points used when `mode == TransformMode::Warp`.
+    pub warp_grid: [[f64; 2]; 16],
+    pub warp_preset: String,
+    pub warp_bend: f32,
+    pub drag_start_warp_grid: [[f64; 2]; 16],
     pub resample: EditorResample,
     pub active_handle: Option<TransformHandle>,
     /// Locked axis during a Perspective corner drag (`Some(true)` = horizontal, `Some(false)` = vertical).
@@ -843,6 +851,7 @@ impl TransformSession {
         ];
         let pivot = [(r[0] + r[2]) * 0.5, (r[1] + r[3]) * 0.5];
         let quad = [[r[0], r[1]], [r[2], r[1]], [r[2], r[3]], [r[0], r[3]]];
+        let warp_grid = editor_core::identity_warp_grid(r);
         let src_w = (r[2] - r[0]).abs().round().max(1.0) as u32;
         let src_h = (r[3] - r[1]).abs().round().max(1.0) as u32;
         Self {
@@ -859,6 +868,10 @@ impl TransformSession {
             skew_deg: [0.0, 0.0],
             dst_quad: quad,
             use_homography: matches!(mode, TransformMode::Distort | TransformMode::Perspective),
+            warp_grid,
+            warp_preset: "Custom".to_owned(),
+            warp_bend: 0.35,
+            drag_start_warp_grid: warp_grid,
             resample: EditorResample::Bicubic,
             active_handle: None,
             perspective_axis: None,
@@ -896,6 +909,9 @@ impl TransformSession {
         self.angle_deg = 0.0;
         self.skew_deg = [0.0, 0.0];
         self.dst_quad = [[r[0], r[1]], [r[2], r[1]], [r[2], r[3]], [r[0], r[3]]];
+        self.warp_grid = editor_core::identity_warp_grid(r);
+        self.warp_preset = "Custom".to_owned();
+        self.warp_bend = 0.0;
         self.use_homography = matches!(
             self.mode,
             TransformMode::Distort | TransformMode::Perspective
@@ -984,7 +1000,12 @@ impl TransformSession {
     }
 
     pub fn to_transform_spec(&self) -> TransformSpec {
-        if self.use_homography {
+        if self.mode == TransformMode::Warp {
+            TransformSpec::MeshWarp {
+                src_rect: self.src_rect,
+                grid: self.warp_grid,
+            }
+        } else if self.use_homography {
             TransformSpec::Homography {
                 src_rect: self.src_rect,
                 dst_quad: self.dst_quad,

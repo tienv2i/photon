@@ -1,6 +1,6 @@
 # Kế hoạch Thiết kế & Triển khai Hệ thống Transform cho Photon Editor
 
-- **Trạng thái**: 🟡 Pha 1 & Pha 2 đã hoàn tất (`0.1.9-dev` — Rigid Flip/Rotate, Affine Free/Scale/Rotate/Skew, Projective Distort/Perspective, Selection Cutout, Snap/Distance Guides, Crop-style X/Y/W/H/Ratio); còn Pha 3 (`Warp` 3×3 Bicubic Bézier Mesh).
+- **Trạng thái**: ✅ Đã triển khai hoàn tất Pha 1 + Pha 2 + Pha 3 (`0.1.9-dev` — Rigid Flip/Rotate, Affine Free/Scale/Rotate/Skew, Projective Distort/Perspective, Non-linear 3×3 Bicubic Bézier Mesh `Warp` + 7 presets, Selection Cutout, Snap/Distance Guides, Crop-style X/Y/W/H/Ratio).
 - **Ngày lập**: 2026-12-03
 - **Phạm vi**: `crates/apps/image-editor/{protocol,core,cli,gui}` (`L3`) · tham chiếu L2 `comp-image` / `comp-egui-kit` / `comp-egui-viewport`
 - **Mục tiêu cốt lõi**: Xây dựng hệ thống **Transform** chuẩn Photoshop (Rigid Flip/Rotate, Free Transform `Ctrl+T`, Affine Scale/Rotate/Skew, Projective Distort/Perspective, Warp, Transform Selection, Image Rotation) trên kiến trúc **Sparse `256×256` CoW `TiledSurface`/`TiledMask`**, bảo toàn **6-crate isolation**, **`0` idle GPU uploads**, **live preview mượt**, và **`0` divergences** khi replay trên `editor-headless`.

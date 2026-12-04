@@ -1018,7 +1018,11 @@ pub fn render_canvas_stage(
             }
         }
         if let Ok(compiled) = CompiledTransform::compile(&sess.to_transform_spec()) {
-            let grid_n: usize = if sess.use_homography { 12 } else { 1 };
+            let grid_n: usize = if sess.use_homography || sess.mode == super::TransformMode::Warp {
+                12
+            } else {
+                1
+            };
             let stride = grid_n + 1;
             let [x0, y0, x1, y1] = sess.src_rect;
             let w = x1 - x0;
@@ -6368,6 +6372,8 @@ mod tests {
             adjustment_label: None,
             bounds_px: Some(bounds),
             properties: None,
+            parent_id: None,
+            group_expanded: true,
             thumb_revision: 1,
         };
 

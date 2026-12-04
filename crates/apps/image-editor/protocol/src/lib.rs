@@ -771,6 +771,11 @@ pub enum TransformSpec {
         src_rect: [f64; 4],
         dst_quad: [[f64; 2]; 4],
     },
+    /// Non-linear 3×3 Bicubic Bézier Mesh Warp (`4×4 = 16` row-major control points in canvas space).
+    MeshWarp {
+        src_rect: [f64; 4],
+        grid: [[f64; 2]; 16],
+    },
 }
 
 /// Brush tool kind for [`BrushStrokeParams`].
@@ -1486,6 +1491,10 @@ pub struct LayerSummary {
     pub bounds_px: Option<[i32; 4]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub properties: Option<LayerProperties>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<LayerId>,
+    #[serde(default = "default_true")]
+    pub group_expanded: bool,
     pub thumb_revision: u64,
 }
 
@@ -2362,6 +2371,23 @@ pub enum EditorCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         gesture_id: Option<String>,
     },
+    /// Create a Layer Group (`LayerKind::Group`) and optionally parent `member_ids` into it.
+    AddLayerGroup {
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        member_ids: Vec<LayerId>,
+    },
+    /// Move a layer into a Layer Group (`Some(group_id)`) or back to root (`None`).
+    SetLayerParent {
+        layer_id: LayerId,
+        parent_id: Option<LayerId>,
+    },
+    /// Toggle a Layer Group's expanded/collapsed state in the Layers tree.
+    SetGroupExpanded {
+        layer_id: LayerId,
+        expanded: bool,
+    },
     /// Updates optional per-layer [`LayerProperties`] (coalesced via `gesture_id`).
     SetLayerProperties {
         layer_id: LayerId,
@@ -2559,6 +2585,9 @@ impl ProtocolCommand for EditorCommand {
             Self::UpdateTextLayer { .. } => "update_text_layer",
             Self::AddAdjustmentLayer { .. } => "add_adjustment_layer",
             Self::UpdateAdjustmentLayer { .. } => "update_adjustment_layer",
+            Self::AddLayerGroup { .. } => "add_layer_group",
+            Self::SetLayerParent { .. } => "set_layer_parent",
+            Self::SetGroupExpanded { .. } => "set_group_expanded",
             Self::SetLayerProperties { .. } => "set_layer_properties",
             Self::ApplyAutoAdjustment { .. } => "apply_auto_adjustment",
             Self::ApplyColorAdjustment { .. } => "apply_color_adjustment",

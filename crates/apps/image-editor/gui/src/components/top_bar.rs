@@ -807,6 +807,15 @@ fn render_desktop_menu(
             danger: false,
         }),
         PopupMenuEntry::Item(PopupMenuItem {
+            id: "add-layer-group",
+            label: "Layer Group",
+            shortcut: "Ctrl+G",
+            icon: Some(Icon::FolderOpen),
+            enabled: has_doc,
+            active: false,
+            danger: false,
+        }),
+        PopupMenuEntry::Item(PopupMenuItem {
             id: "layer-via-cut",
             label: "Layer via Cut",
             shortcut: "Ctrl+Shift+J",
@@ -1297,6 +1306,15 @@ fn render_desktop_menu(
             label: "Perspective",
             shortcut: "",
             icon: Some(Icon::Shape),
+            enabled: can_transform_layer,
+            active: false,
+            danger: false,
+        }),
+        PopupMenuEntry::Item(PopupMenuItem {
+            id: "xform-warp",
+            label: "Warp (Mesh)",
+            shortcut: "",
+            icon: Some(Icon::Grid),
             enabled: can_transform_layer,
             active: false,
             danger: false,
@@ -2941,6 +2959,14 @@ fn render_desktop_menu(
                     name: None,
                 }))
             }
+            "add-layer-group" => {
+                intents.push(EditorUiIntent::Command(EditorCommand::AddLayerGroup {
+                    name: None,
+                    member_ids: doc
+                        .map(|d| d.selected_layer_ids.clone())
+                        .unwrap_or_default(),
+                }))
+            }
             "rasterize-vector-layer" => {
                 if let Some(l) = active_layer {
                     intents.push(EditorUiIntent::Command(EditorCommand::RasterizeLayer {
@@ -2971,6 +2997,10 @@ fn render_desktop_menu(
             }),
             "xform-perspective" => intents.push(EditorUiIntent::BeginFreeTransform {
                 mode: TransformMode::Perspective,
+                target: TransformTargetKind::ActiveLayerOrSelection,
+            }),
+            "xform-warp" => intents.push(EditorUiIntent::BeginFreeTransform {
+                mode: TransformMode::Warp,
                 target: TransformTargetKind::ActiveLayerOrSelection,
             }),
             "xform-rot-180" => intents.push(EditorUiIntent::Command(

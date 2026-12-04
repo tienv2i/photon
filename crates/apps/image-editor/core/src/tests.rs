@@ -9381,3 +9381,134 @@ fn layer_properties_blend_if_gates_pixels_by_luminance() {
     );
     assert_eq!(sample_center(&core), [255, 255, 255, 255]);
 }
+
+#[test]
+fn mesh_warp_transform_and_layer_group_hierarchy_undo_redo() {
+    use editor_protocol::{EditorResample, TransformSpec, TransformTargetKind};
+
+    let mut core = EditorCore::new(EditorConfig::default());
+    let _ = core.dispatch_inner(env(
+        "1",
+        EditorCommand::NewDocument {
+            title: Some("WarpGroupDoc".into()),
+            width: 64,
+            height: 64,
+        },
+    ));
+    let base_id = core
+        .state()
+        .active_document()
+        .unwrap()
+        .active_layer_id
+        .unwrap();
+    assert!(
+        core.dispatch_inner(env(
+            "2",
+            EditorCommand::FillSelection {
+                rgba: [40, 180, 90, 255],
+            },
+        ))
+        .ok
+    );
+
+    // 1. MeshWarp (Arc preset) transforms pixels cleanly and supports Undo
+    let src_rect = [0.0, 0.0, 64.0, 64.0];
+    let grid = crate::warp_preset_grid(src_rect, "Arc", 0.35);
+    assert!(
+        core.dispatch_inner(env(
+            "3",
+            EditorCommand::CommitTransform {
+                spec: TransformSpec::MeshWarp { src_rect, grid },
+                target: TransformTargetKind::ActiveLayerOrSelection,
+                resample: EditorResample::Bilinear,
+            },
+        ))
+        .ok
+    );
+    assert!(core.dispatch_inner(env("4", EditorCommand::Undo)).ok);
+
+    // 2. AddLayerGroup parents selected layer, hiding Group hides child in compositing, Undo removes Group
+    assert!(
+        core.dispatch_inner(env(
+            "5",
+            EditorCommand::AddLayerGroup {
+                name: Some("Folder A".into()),
+                member_ids: vec![base_id],
+            },
+        ))
+        .ok
+    );
+    let doc_id = core.state().active_document().unwrap().id;
+    let group_id = core
+        .state()
+        .active_document()
+        .unwrap()
+        .layers
+        .iter()
+        .find(|l| l.kind == editor_protocol::LayerKind::Group)
+        .unwrap()
+        .id;
+    assert_eq!(
+        core.state()
+            .active_document()
+            .unwrap()
+            .layers
+            .iter()
+            .find(|l| l.id == base_id)
+            .unwrap()
+            .parent_id,
+        Some(group_id)
+    );
+
+    // Hiding the Group hides its child pixel on canvas
+    assert!(
+        core.dispatch_inner(env(
+            "6",
+            EditorCommand::SetLayerVisibility {
+                layer_id: group_id,
+                visible: false,
+            },
+        ))
+        .ok
+    );
+    let (_, _, _, rgba) = render_document_preview_rgba(core.doc_store(), doc_id, 64).unwrap();
+    assert_eq!(rgba[(32 * 64 + 32) * 4 + 3], 0, "hidden group hides child");
+
+    // Collapse/expand toggle works
+    assert!(
+        core.dispatch_inner(env(
+            "7",
+            EditorCommand::SetGroupExpanded {
+                layer_id: group_id,
+                expanded: false,
+            },
+        ))
+        .ok
+    );
+    assert!(
+        !core
+            .state()
+            .active_document()
+            .unwrap()
+            .layers
+            .iter()
+            .find(|l| l.id == group_id)
+            .unwrap()
+            .group_expanded
+    );
+
+    // Undo visibility + Undo AddLayerGroup restores unparented base layer
+    assert!(core.dispatch_inner(env("8", EditorCommand::Undo)).ok);
+    assert!(core.dispatch_inner(env("9", EditorCommand::Undo)).ok);
+    assert!(
+        core.state()
+            .active_document()
+            .unwrap()
+            .layers
+            .iter()
+            .find(|l| l.id == base_id)
+            .unwrap()
+            .parent_id
+            .is_none()
+    );
+}

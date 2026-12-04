@@ -714,263 +714,392 @@ pub fn handle_vector_and_transform_input(
         return true;
     }
 
-    // 4. Move Tool (`V`) double-click on a Vector Layer -> jump straight into PathSelect (`A`)
-    if state.active_tool == EditorTool::Move
-        && resp.double_clicked()
-        && let Some(pos) = hover_pos
-        && canvas_area.contains(pos)
-        && let Some(layer_sum) = doc
-            .active_layer_id
-            .and_then(|aid| doc.layers.iter().find(|l| l.id == aid))
-            .filter(|l| l.kind == LayerKind::Vector && !l.locked)
+    // 4. Vector item editing: `Move (V)` = object/whole-shape, `PathSelect (A)` = nodes.
+    if matches!(state.active_tool, EditorTool::Move | EditorTool::PathSelect) {
+        let mode = if state.active_tool == EditorTool::Move {
+            VectorEditMode::Object
+        } else {
+            VectorEditMode::Node
+        };
+        return handle_vector_item_edit(
+            ui,
+            resp,
+            canvas_area,
+            doc,
+            doc_store,
+            tf,
+            ctrl_down,
+            shift_down,
+            alt_down,
+            has_modal,
+            guide_dragging,
+            vector_canvas,
+            next_gesture_seq,
+            intents,
+            mode,
+        );
+    }
+
+    false
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VectorEditMode {
+    Object,
+    Node,
+}
+
+struct ActiveVectorItems {
+    layer_id: LayerId,
+    off_x: f32,
+    off_y: f32,
+    items: Vec<VectorItem>,
+}
+
+fn active_vector_layer_items(
+    doc: &DocumentSummary,
+    doc_store: &SharedDocumentStore,
+) -> Option<ActiveVectorItems> {
+    let layer_sum = doc
+        .active_layer_id
+        .and_then(|aid| doc.layers.iter().find(|l| l.id == aid))
+        .filter(|l| l.kind == LayerKind::Vector && !l.locked)?;
+    let items = doc_store
+        .read()
+        .ok()?
+        .get(doc.id)
+        .and_then(|d| d.layers.iter().find(|l| l.meta.id == layer_sum.id))
+        .and_then(|l| l.vector_data())
+        .map(|v| v.items.clone())
+        .unwrap_or_default();
+    Some(ActiveVectorItems {
+        layer_id: layer_sum.id,
+        off_x: layer_sum.offset_x as f32,
+        off_y: layer_sum.offset_y as f32,
+        items,
+    })
+}
+
+fn selected_vector_item<'a>(items: &'a [VectorItem], ui: &Ui) -> Option<&'a VectorItem> {
+    let id: Option<VectorItemId> = ui.ctx().data(|d| d.get_temp(selected_vector_item_id_key()));
+    id.and_then(|id| items.iter().find(|it| it.id == id))
+        .or_else(|| items.last())
+}
+
+fn hit_test_item_body(item: &VectorItem, off_x: f32, off_y: f32, doc_p: [f32; 2]) -> bool {
+    vector_item_bounds(item).is_some_and(|[x0, y0, x1, y1]| {
+        let lx = doc_p[0] - off_x;
+        let ly = doc_p[1] - off_y;
+        lx >= x0 - 6.0 && lx <= x1 + 6.0 && ly >= y0 - 6.0 && ly <= y1 + 6.0
+    })
+}
+
+fn drag_cursor(kind: &PathDragKind) -> CursorIcon {
+    match kind {
+        PathDragKind::ResizeHandle { handle_idx, .. } => match handle_idx {
+            0 | 2 => CursorIcon::ResizeNwSe,
+            1 | 3 => CursorIcon::ResizeNeSw,
+            4 | 6 => CursorIcon::ResizeVertical,
+            _ => CursorIcon::ResizeHorizontal,
+        },
+        PathDragKind::LineEndpoint { .. }
+        | PathDragKind::RectCornerRadius
+        | PathDragKind::StarInnerRatio
+        | PathDragKind::PolygonRadiusRotate
+        | PathDragKind::PathControlPoint { .. } => CursorIcon::Grab,
+        PathDragKind::TranslateItem { .. } => CursorIcon::Move,
+    }
+}
+
+/// Hit-test used by the canvas Move layer-drag gate. Returns `true` when the pointer is over an
+/// existing vector item (body or smart/resize handle) so object-select can take precedence.
+pub fn vector_object_hit_test(
+    ui: &Ui,
+    state: &EditorState,
+    doc: &DocumentSummary,
+    doc_store: &SharedDocumentStore,
+    tf: &ViewportTransform,
+    pos: Pos2,
+) -> bool {
+    if state.active_tool != EditorTool::Move {
+        return false;
+    }
+    let Some(active) = active_vector_layer_items(doc, doc_store) else {
+        return false;
+    };
+    let doc_p = screen_to_doc(tf, pos);
+    let smart_handle = selected_vector_item(&active.items, ui).is_some_and(|sel| {
+        hit_test_parametric_handles(sel, active.off_x, active.off_y, tf, pos).is_some()
+    });
+    smart_handle
+        || active
+            .items
+            .iter()
+            .rev()
+            .any(|item| hit_test_item_body(item, active.off_x, active.off_y, doc_p))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_vector_item_edit(
+    ui: &Ui,
+    resp: &egui::Response,
+    canvas_area: Rect,
+    doc: &DocumentSummary,
+    doc_store: &SharedDocumentStore,
+    tf: &ViewportTransform,
+    ctrl_down: bool,
+    shift_down: bool,
+    alt_down: bool,
+    has_modal: bool,
+    guide_dragging: bool,
+    vector_canvas: &mut VectorCanvasState,
+    next_gesture_seq: &mut u64,
+    intents: &mut Vec<EditorUiIntent>,
+    mode: VectorEditMode,
+) -> bool {
+    if has_modal || guide_dragging {
+        return false;
+    }
+    let Some(active) = active_vector_layer_items(doc, doc_store) else {
+        vector_canvas.path_drag = None;
+        return false;
+    };
+    let sel_key = selected_vector_item_id_key();
+    let selected_item = selected_vector_item(&active.items, ui).cloned();
+
+    if !ui.ctx().egui_wants_keyboard_input()
+        && mode == VectorEditMode::Node
+        && ui.input(|i| i.key_pressed(Key::Escape))
     {
+        intents.push(EditorUiIntent::Command(EditorCommand::SetActiveTool {
+            tool: EditorTool::Move,
+        }));
+        return true;
+    }
+
+    if !ui.ctx().egui_wants_keyboard_input()
+        && let Some(sel) = selected_item.as_ref()
+    {
+        if ui.input(|i| i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace)) {
+            intents.push(EditorUiIntent::Command(EditorCommand::DeleteVectorItem {
+                layer_id: active.layer_id,
+                item_id: sel.id,
+            }));
+            return true;
+        }
+        if let VectorGeometry::Polygon { sides, .. } = sel.geometry {
+            let delta = if ui.input(|i| i.key_pressed(Key::ArrowUp)) {
+                1i32
+            } else if ui.input(|i| i.key_pressed(Key::ArrowDown)) {
+                -1i32
+            } else {
+                0
+            };
+            if delta != 0 {
+                let mut updated = sel.clone();
+                if let VectorGeometry::Polygon {
+                    sides: ref mut s, ..
+                } = updated.geometry
+                {
+                    *s = (sides as i32 + delta).clamp(3, 24) as u32;
+                }
+                intents.push(EditorUiIntent::Command(EditorCommand::UpdateVectorItem {
+                    layer_id: active.layer_id,
+                    item: updated,
+                    gesture_id: Some(format!("vec-sides-{}", sel.id.0)),
+                }));
+                return true;
+            }
+        }
+    }
+
+    let hover_pos = ui.input(|i| {
+        i.pointer
+            .interact_pos()
+            .or_else(|| i.pointer.hover_pos())
+            .or_else(|| i.pointer.latest_pos())
+    });
+    let canvas_pointer_active = resp.hovered() || resp.is_pointer_button_down_on();
+    let primary_pressed = ui.input(|i| i.pointer.primary_pressed());
+    let primary_down = ui.input(|i| i.pointer.primary_down());
+    let primary_released = ui.input(|i| i.pointer.primary_released());
+
+    if let Some(pos) = hover_pos
+        && canvas_area.contains(pos)
+        && canvas_pointer_active
+    {
+        ui.ctx().set_cursor_icon(CursorIcon::Default);
         let doc_p = screen_to_doc(tf, pos);
-        let lx = doc_p[0] - layer_sum.offset_x as f32;
-        let ly = doc_p[1] - layer_sum.offset_y as f32;
-        let hit_id = doc_store.read().ok().and_then(|s| {
-            s.get(doc.id)
-                .and_then(|d| d.layers.iter().find(|l| l.meta.id == layer_sum.id))
-                .and_then(|l| l.vector_data())
-                .and_then(|v| {
-                    v.items.iter().rev().find_map(|it| {
-                        let [x0, y0, x1, y1] = vector_item_bounds(it)?;
-                        (lx >= x0 - 6.0 && lx <= x1 + 6.0 && ly >= y0 - 6.0 && ly <= y1 + 6.0)
-                            .then_some(it.id)
-                    })
-                })
-        });
-        if let Some(item_id) = hit_id {
-            ui.ctx()
-                .data_mut(|d| d.insert_temp(selected_vector_item_id_key(), item_id));
+
+        // Double-click on an object selects it and jumps into node editing.
+        if mode == VectorEditMode::Object
+            && resp.double_clicked()
+            && let Some(hit) = active
+                .items
+                .iter()
+                .rev()
+                .find(|item| hit_test_item_body(item, active.off_x, active.off_y, doc_p))
+        {
+            ui.ctx().data_mut(|d| d.insert_temp(sel_key, hit.id));
             intents.push(EditorUiIntent::Command(EditorCommand::SetActiveTool {
                 tool: EditorTool::PathSelect,
             }));
             return true;
         }
-    }
 
-    // 5. Path / Direct Select Tool (`A`) — Full Parametric & Bézier Node Editing
-    if state.active_tool == EditorTool::PathSelect {
-        let active_vector_layer = doc
-            .active_layer_id
-            .and_then(|aid| doc.layers.iter().find(|l| l.id == aid))
-            .filter(|l| l.kind == LayerKind::Vector && !l.locked);
+        if primary_pressed {
+            let mut hit: Option<(VectorItem, PathDragKind)> = None;
 
-        if let Some(layer_sum) = active_vector_layer {
-            let lid = layer_sum.id;
-            let off_x = layer_sum.offset_x as f32;
-            let off_y = layer_sum.offset_y as f32;
-            let items: Vec<VectorItem> = doc_store
-                .read()
-                .ok()
-                .map(|s| {
-                    s.get(doc.id)
-                        .and_then(|d| d.layers.iter().find(|l| l.meta.id == lid))
-                        .and_then(|l| l.vector_data())
-                        .map(|v| v.items.clone())
-                        .unwrap_or_default()
-                })
-                .unwrap_or_default();
-
-            let sel_key = selected_vector_item_id_key();
-            let selected_item_id: Option<VectorItemId> = ui.ctx().data(|d| d.get_temp(sel_key));
-            let selected_item = selected_item_id
-                .and_then(|id| items.iter().find(|it| it.id == id))
-                .or_else(|| items.last());
-
-            // Keyboard shortcuts on selected VectorItem (Delete to remove, Up/Down to adjust Polygon sides)
-            if !ui.ctx().egui_wants_keyboard_input()
-                && let Some(sel) = selected_item
-            {
-                if ui.input(|i| i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace)) {
-                    intents.push(EditorUiIntent::Command(EditorCommand::DeleteVectorItem {
-                        layer_id: lid,
-                        item_id: sel.id,
-                    }));
-                    return true;
+            if mode == VectorEditMode::Object {
+                // Object Select: smart handles and 8 bbox handles first, then whole item body.
+                if let Some(sel) = selected_item.as_ref() {
+                    hit = hit_test_parametric_handles(sel, active.off_x, active.off_y, tf, pos);
                 }
-                if let VectorGeometry::Polygon { sides, .. } = sel.geometry {
-                    let delta = if ui.input(|i| i.key_pressed(Key::ArrowUp)) {
-                        1i32
-                    } else if ui.input(|i| i.key_pressed(Key::ArrowDown)) {
-                        -1i32
-                    } else {
-                        0
-                    };
-                    if delta != 0 {
-                        let mut updated = sel.clone();
-                        if let VectorGeometry::Polygon {
-                            sides: ref mut s, ..
-                        } = updated.geometry
-                        {
-                            *s = (sides as i32 + delta).clamp(3, 24) as u32;
+                if hit.is_none() {
+                    for item in active.items.iter().rev() {
+                        if hit_test_item_body(item, active.off_x, active.off_y, doc_p) {
+                            hit = Some((
+                                item.clone(),
+                                PathDragKind::TranslateItem {
+                                    orig_tx: item.transform[4],
+                                    orig_ty: item.transform[5],
+                                },
+                            ));
+                            break;
                         }
-                        intents.push(EditorUiIntent::Command(EditorCommand::UpdateVectorItem {
-                            layer_id: lid,
-                            item: updated,
-                            gesture_id: Some(format!("vec-sides-{}", sel.id.0)),
-                        }));
-                        return true;
                     }
                 }
-            }
-
-            if let Some(pos) = hover_pos
-                && canvas_area.contains(pos)
-            {
-                ui.ctx().set_cursor_icon(CursorIcon::Default);
-                if primary_pressed && canvas_pointer_active {
-                    let doc_p = screen_to_doc(tf, pos);
-                    let mut hit: Option<(VectorItem, PathDragKind)> = None;
-
-                    // Priority 1: On-canvas parametric handles of the currently selected item
-                    if let Some(sel) = selected_item {
-                        hit = hit_test_parametric_handles(sel, off_x, off_y, tf, pos);
-                    }
-
-                    // Priority 2: Path Bézier anchors & tangent handles (supports Alt+Click Corner<->Smooth)
-                    if hit.is_none() {
-                        'outer: for item in items.iter().rev() {
-                            if let VectorGeometry::Path { commands, .. } = &item.geometry {
-                                for (ci, cmd) in commands.iter().enumerate() {
-                                    let pts: Vec<(u8, [f32; 2])> = match *cmd {
-                                        VectorPathCommand::MoveTo { x, y }
-                                        | VectorPathCommand::LineTo { x, y } => vec![(0, [x, y])],
-                                        VectorPathCommand::CubicTo {
-                                            cx1,
-                                            cy1,
-                                            cx2,
-                                            cy2,
-                                            x,
-                                            y,
-                                        } => vec![(0, [x, y]), (1, [cx1, cy1]), (2, [cx2, cy2])],
-                                        VectorPathCommand::Close => Vec::new(),
-                                    };
-                                    for (slot, lp) in pts {
-                                        let tp = editor_core::apply_affine_point(
-                                            item.transform,
-                                            [f64::from(lp[0]), f64::from(lp[1])],
-                                        );
-                                        let sp = doc_to_screen(
-                                            tf,
-                                            tp[0] as f32 + off_x,
-                                            tp[1] as f32 + off_y,
-                                        );
-                                        if pos.distance(sp) <= 9.0 {
-                                            // Alt+Click on a Path anchor toggles Corner (LineTo) <-> Smooth (CubicTo)
-                                            if alt_down && slot == 0 && ci > 0 {
-                                                let mut toggled = item.clone();
-                                                if toggle_path_anchor_smooth(&mut toggled, ci) {
-                                                    ui.ctx().data_mut(|d| {
-                                                        d.insert_temp(sel_key, toggled.id);
-                                                    });
-                                                    intents.push(EditorUiIntent::Command(
-                                                        EditorCommand::UpdateVectorItem {
-                                                            layer_id: lid,
-                                                            item: toggled,
-                                                            gesture_id: None,
-                                                        },
-                                                    ));
-                                                    return true;
-                                                }
-                                            }
-                                            hit = Some((
-                                                item.clone(),
-                                                PathDragKind::PathControlPoint {
-                                                    cmd_idx: ci,
-                                                    slot,
+            } else {
+                // Node Select: Bézier controls first; Shift+Click inserts anchors. Parametric
+                // shape bodies can be focused but are not dragged here (use Object Select).
+                'outer: for item in active.items.iter().rev() {
+                    if let VectorGeometry::Path { commands, .. } = &item.geometry {
+                        for (ci, cmd) in commands.iter().enumerate() {
+                            let pts: Vec<(u8, [f32; 2])> = match *cmd {
+                                VectorPathCommand::MoveTo { x, y }
+                                | VectorPathCommand::LineTo { x, y } => vec![(0, [x, y])],
+                                VectorPathCommand::CubicTo {
+                                    cx1,
+                                    cy1,
+                                    cx2,
+                                    cy2,
+                                    x,
+                                    y,
+                                } => vec![(0, [x, y]), (1, [cx1, cy1]), (2, [cx2, cy2])],
+                                VectorPathCommand::Close => Vec::new(),
+                            };
+                            for (slot, lp) in pts {
+                                let tp = editor_core::apply_affine_point(
+                                    item.transform,
+                                    [f64::from(lp[0]), f64::from(lp[1])],
+                                );
+                                let sp = doc_to_screen(
+                                    tf,
+                                    tp[0] as f32 + active.off_x,
+                                    tp[1] as f32 + active.off_y,
+                                );
+                                if pos.distance(sp) <= 9.0 {
+                                    if alt_down && slot == 0 && ci > 0 {
+                                        let mut toggled = item.clone();
+                                        if toggle_path_anchor_smooth(&mut toggled, ci) {
+                                            ui.ctx().data_mut(|d| {
+                                                d.insert_temp(sel_key, toggled.id);
+                                            });
+                                            intents.push(EditorUiIntent::Command(
+                                                EditorCommand::UpdateVectorItem {
+                                                    layer_id: active.layer_id,
+                                                    item: toggled,
+                                                    gesture_id: None,
                                                 },
                                             ));
-                                            break 'outer;
+                                            return true;
                                         }
                                     }
-                                }
-                            }
-                        }
-                    }
-
-                    // Priority 3: Shift+Click on a Path segment -> insert a new anchor point
-                    if hit.is_none() && shift_down {
-                        for item in items.iter().rev() {
-                            if let Some(inserted) =
-                                try_insert_path_anchor_at(item, off_x, off_y, tf, pos)
-                            {
-                                ui.ctx().data_mut(|d| d.insert_temp(sel_key, inserted.id));
-                                intents.push(EditorUiIntent::Command(
-                                    EditorCommand::UpdateVectorItem {
-                                        layer_id: lid,
-                                        item: inserted,
-                                        gesture_id: None,
-                                    },
-                                ));
-                                return true;
-                            }
-                        }
-                    }
-
-                    // Priority 4: Bounding-box hit -> select & translate item
-                    if hit.is_none() {
-                        for item in items.iter().rev() {
-                            if let Some([bx0, by0, bx1, by1]) = vector_item_bounds(item) {
-                                let lx = doc_p[0] - off_x;
-                                let ly = doc_p[1] - off_y;
-                                if lx >= bx0 - 6.0
-                                    && lx <= bx1 + 6.0
-                                    && ly >= by0 - 6.0
-                                    && ly <= by1 + 6.0
-                                {
                                     hit = Some((
                                         item.clone(),
-                                        PathDragKind::TranslateItem {
-                                            orig_tx: item.transform[4],
-                                            orig_ty: item.transform[5],
-                                        },
+                                        PathDragKind::PathControlPoint { cmd_idx: ci, slot },
                                     ));
-                                    break;
+                                    break 'outer;
                                 }
                             }
                         }
                     }
-
-                    if let Some((base_item, kind)) = hit {
-                        ui.ctx().data_mut(|d| d.insert_temp(sel_key, base_item.id));
-                        *next_gesture_seq = next_gesture_seq.saturating_add(1);
-                        vector_canvas.path_drag = Some(PathSelectDragState {
-                            layer_id: lid,
-                            base_item,
-                            kind,
-                            start_px: doc_p,
-                            gesture_id: format!("vec-edit-{}", *next_gesture_seq),
-                        });
+                }
+                if hit.is_none() && shift_down {
+                    for item in active.items.iter().rev() {
+                        if let Some(inserted) =
+                            try_insert_path_anchor_at(item, active.off_x, active.off_y, tf, pos)
+                        {
+                            ui.ctx().data_mut(|d| d.insert_temp(sel_key, inserted.id));
+                            intents.push(EditorUiIntent::Command(
+                                EditorCommand::UpdateVectorItem {
+                                    layer_id: active.layer_id,
+                                    item: inserted,
+                                    gesture_id: None,
+                                },
+                            ));
+                            return true;
+                        }
+                    }
+                }
+                if hit.is_none() {
+                    for item in active.items.iter().rev() {
+                        if hit_test_item_body(item, active.off_x, active.off_y, doc_p) {
+                            ui.ctx().data_mut(|d| d.insert_temp(sel_key, item.id));
+                            break;
+                        }
                     }
                 }
             }
 
-            if primary_down
-                && let Some(drag) = vector_canvas.path_drag.as_ref()
-                && let Some(pos) = hover_pos
+            if let Some((base_item, kind)) = hit {
+                ui.ctx().set_cursor_icon(drag_cursor(&kind));
+                ui.ctx().data_mut(|d| d.insert_temp(sel_key, base_item.id));
+                *next_gesture_seq = next_gesture_seq.saturating_add(1);
+                vector_canvas.path_drag = Some(PathSelectDragState {
+                    layer_id: active.layer_id,
+                    base_item,
+                    kind,
+                    start_px: doc_p,
+                    gesture_id: format!("vec-edit-{}", *next_gesture_seq),
+                });
+            }
+        } else if let Some(sel) = selected_item.as_ref() {
+            if mode == VectorEditMode::Object
+                && let Some(kind) =
+                    hit_test_parametric_handles(sel, active.off_x, active.off_y, tf, pos)
             {
-                let doc_p = screen_to_doc(tf, pos);
-                let updated =
-                    apply_path_select_drag(drag, doc_p, off_x, off_y, shift_down, alt_down);
-                intents.push(EditorUiIntent::Command(EditorCommand::UpdateVectorItem {
-                    layer_id: drag.layer_id,
-                    item: updated,
-                    gesture_id: Some(drag.gesture_id.clone()),
-                }));
+                ui.ctx().set_cursor_icon(drag_cursor(&kind.1));
+            } else if hit_test_item_body(sel, active.off_x, active.off_y, doc_p) {
+                ui.ctx().set_cursor_icon(CursorIcon::Move);
             }
-            if primary_released || !primary_down {
-                vector_canvas.path_drag = None;
-            }
-        } else {
-            vector_canvas.path_drag = None;
         }
-        return true;
-    } else {
-        vector_canvas.path_drag = None;
     }
 
-    false
+    if primary_down
+        && let Some(drag) = vector_canvas.path_drag.as_ref()
+        && let Some(pos) = hover_pos
+    {
+        let doc_p = screen_to_doc(tf, pos);
+        let updated = apply_path_select_drag(
+            drag,
+            doc_p,
+            active.off_x,
+            active.off_y,
+            shift_down,
+            alt_down,
+        );
+        let _ = ctrl_down;
+        intents.push(EditorUiIntent::Command(EditorCommand::UpdateVectorItem {
+            layer_id: drag.layer_id,
+            item: updated,
+            gesture_id: Some(drag.gesture_id.clone()),
+        }));
+    }
+    if primary_released || !primary_down {
+        vector_canvas.path_drag = None;
+    }
+    true
 }
 
 /// Paints crisp `egui::Painter` overlays for Shape preview, Pen/Bézier path, PathSelect nodes,
@@ -1116,8 +1245,8 @@ pub fn paint_vector_and_transform_overlays(
         }
     }
 
-    // 3. PathSelect (`A`) overlay on active Vector Layer
-    if state.active_tool == EditorTool::PathSelect
+    // 3. Object (`V`) / Node (`A`) overlays on active Vector Layer
+    if matches!(state.active_tool, EditorTool::Move | EditorTool::PathSelect)
         && let Some(layer_sum) = doc
             .active_layer_id
             .and_then(|aid| doc.layers.iter().find(|l| l.id == aid))
@@ -1163,10 +1292,12 @@ pub fn paint_vector_and_transform_overlays(
                     stage_painter.add(egui::Shape::line(pts, Stroke::new(1.2, outline_col)));
                 }
             }
-            if is_selected {
+            if is_selected && state.active_tool == EditorTool::Move {
                 paint_parametric_handles(stage_painter, item, off_x, off_y, tf, accent);
             }
-            if let VectorGeometry::Path { commands, .. } = &item.geometry {
+            if state.active_tool == EditorTool::PathSelect
+                && let VectorGeometry::Path { commands, .. } = &item.geometry
+            {
                 for cmd in commands {
                     match *cmd {
                         VectorPathCommand::MoveTo { x, y } | VectorPathCommand::LineTo { x, y } => {

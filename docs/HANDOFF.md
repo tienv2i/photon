@@ -22,6 +22,8 @@
 
 ## 2. Việc đã hoàn thành (mốc gần nhất — 2026-12-04, `0.1.9-dev`)
 
+- **Object-First Select / Vector child layers**: tool `Select (V)` là default và nút đầu tiên; Move tool bị loại khỏi rail (giữ legacy alias). Selection cross-layer qua `EditorObjectRef`, drag/nudge/align/delete theo target, vector child rows trong Layers panel, raster/text alpha hit-test, Adjustment panel-only. Shape/Pen commit resolve theo target layer với atomic undo. Transform group có live preview image-follows-quad. Ghi chú phase kế tiếp tại `docs/plans/editor-next-phase-notes.md`.
+
 - **Object Select, multi-object selection & object align/distribute**: tool `A` chung flyout với `Path Select (Shift+A)`, `Move (V)` thuần layer; selection ephemeral scope doc/layer, Shift/Ctrl/Alt click + marquee + group bbox; lệnh core object-level 1 undo; Tool Options/Menu Select/Properties cập nhật; CLI `add-vector-item`, `object-align`, `object-distribute`.
 - Kiểm chứng: `just check` PASS, build editor PASS, `verify_phase9_editor.py` PASS, `verify_editor_object_select.py` PASS (screenshot + pixel-diff + OCR). `[manual]` marquee/resize group bằng chuột thật trên WM.
 

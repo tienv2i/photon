@@ -59,7 +59,7 @@ fn sparse_empty_layer_allocates_zero_tiles_on_16k_canvas() {
         },
     ));
     assert!(!bad.ok);
-    assert_eq!(core.state().active_tool, EditorTool::Move);
+    assert_eq!(core.state().active_tool, EditorTool::ObjectSelect);
 }
 
 #[test]
@@ -6718,6 +6718,9 @@ fn vector_layer_shapes_bezier_rasterize_resize_and_ora_roundtrip() {
 
     let star_item = VectorItem {
         id: VectorItemId(0),
+        name: None,
+        visible: true,
+        locked: false,
         geometry: VectorGeometry::Polygon {
             cx: 128.0,
             cy: 128.0,
@@ -6750,6 +6753,9 @@ fn vector_layer_shapes_bezier_rasterize_resize_and_ora_roundtrip() {
 
     let bezier_item = VectorItem {
         id: VectorItemId(0),
+        name: None,
+        visible: true,
+        locked: false,
         geometry: VectorGeometry::Path {
             commands: vec![
                 VectorPathCommand::MoveTo { x: 20.0, y: 20.0 },
@@ -7772,6 +7778,9 @@ fn shape_auto_naming_and_force_new_layer_mode() {
     );
     let rect_item = VectorItem {
         id: VectorItemId(0),
+        name: None,
+        visible: true,
+        locked: false,
         geometry: VectorGeometry::Rect {
             x: 10.0,
             y: 10.0,
@@ -7808,6 +7817,9 @@ fn shape_auto_naming_and_force_new_layer_mode() {
     // Drawing on Vector layer with force_new_layer=false appends to "Rectangle 1"
     let ellipse_item = VectorItem {
         id: VectorItemId(0),
+        name: None,
+        visible: true,
+        locked: false,
         geometry: VectorGeometry::Ellipse {
             cx: 120.0,
             cy: 120.0,
@@ -7842,6 +7854,9 @@ fn shape_auto_naming_and_force_new_layer_mode() {
     // Drawing Star with force_new_layer=true creates new layer "Star 1"
     let star_item = VectorItem {
         id: VectorItemId(0),
+        name: None,
+        visible: true,
+        locked: false,
         geometry: VectorGeometry::Polygon {
             cx: 180.0,
             cy: 180.0,
@@ -7941,6 +7956,9 @@ fn object_align_distribute_transform_and_delete_use_one_undo_each() {
                     layer_id: Some(layer_id),
                     item: VectorItem {
                         id: VectorItemId(0),
+                        name: None,
+                        visible: true,
+                        locked: false,
                         geometry: VectorGeometry::Rect {
                             x: 0.0,
                             y: 0.0,
@@ -8053,4 +8071,224 @@ fn object_align_distribute_transform_and_delete_use_one_undo_each() {
         .unwrap();
     let layer = doc.layers.iter().find(|l| l.meta.id == layer_id).unwrap();
     assert_eq!(layer.vector_data().unwrap().items.len(), 1);
+}
+
+#[test]
+fn cross_layer_object_transform_and_child_metadata_use_one_undo_each() {
+    use editor_protocol::{
+        IDENTITY_AFFINE_2D, ObjectTransformTarget, VectorFillRule, VectorGeometry, VectorItem,
+        VectorItemId,
+    };
+
+    let mut core = EditorCore::new(EditorConfig::default());
+    assert!(
+        core.dispatch_inner(env(
+            "new",
+            EditorCommand::NewDocument {
+                title: Some("Object First".to_owned()),
+                width: 320,
+                height: 240,
+            }
+        ))
+        .ok
+    );
+    assert!(
+        core.dispatch_inner(env("vec1", EditorCommand::AddVectorLayer { name: None }))
+            .ok
+    );
+    let layer1 = core
+        .state()
+        .active_document()
+        .unwrap()
+        .active_layer_id
+        .unwrap();
+    assert!(
+        core.dispatch_inner(env("vec2", EditorCommand::AddVectorLayer { name: None }))
+            .ok
+    );
+    let layer2 = core
+        .state()
+        .active_document()
+        .unwrap()
+        .active_layer_id
+        .unwrap();
+
+    for (tag, layer_id) in [("item1", layer1), ("item2", layer2)] {
+        assert!(
+            core.dispatch_inner(env(
+                tag,
+                EditorCommand::AddVectorItem {
+                    layer_id: Some(layer_id),
+                    item: VectorItem {
+                        id: VectorItemId(1),
+                        name: None,
+                        visible: true,
+                        locked: false,
+                        geometry: VectorGeometry::Rect {
+                            x: 0.0,
+                            y: 0.0,
+                            width: 20.0,
+                            height: 20.0,
+                            corner_radius: 0.0,
+                        },
+                        fill_rgba: Some([255, 0, 0, 255]),
+                        fill_rule: VectorFillRule::NonZero,
+                        stroke: None,
+                        transform: IDENTITY_AFFINE_2D,
+                    },
+                    force_new_layer: false,
+                },
+            ))
+            .ok
+        );
+    }
+
+    let mut t = IDENTITY_AFFINE_2D;
+    t[4] = 12.0;
+    let hist = core.state().active_document().unwrap().history.len();
+    assert!(
+        core.dispatch_inner(env(
+            "xform",
+            EditorCommand::TransformObjects {
+                targets: vec![
+                    ObjectTransformTarget::Layer {
+                        layer_id: layer1,
+                        offset_x: 8,
+                        offset_y: 4,
+                    },
+                    ObjectTransformTarget::VectorItem {
+                        layer_id: layer1,
+                        item_id: VectorItemId(1),
+                        transform: t,
+                    },
+                    ObjectTransformTarget::VectorItem {
+                        layer_id: layer2,
+                        item_id: VectorItemId(1),
+                        transform: t,
+                    },
+                ],
+                gesture_id: None,
+            },
+        ))
+        .ok
+    );
+    assert_eq!(
+        core.state().active_document().unwrap().history.len(),
+        hist + 1
+    );
+    {
+        let guard = core.doc_store().read().unwrap();
+        let doc = guard
+            .get(core.state().active_document().unwrap().id)
+            .unwrap();
+        let l1 = doc.layers.iter().find(|l| l.meta.id == layer1).unwrap();
+        let l2 = doc.layers.iter().find(|l| l.meta.id == layer2).unwrap();
+        assert_eq!((l1.meta.offset_x, l1.meta.offset_y), (8, 4));
+        assert_eq!(l1.vector_data().unwrap().items[0].transform, t);
+        assert_eq!(l2.vector_data().unwrap().items[0].transform, t);
+    }
+    assert!(core.dispatch_inner(env("undo", EditorCommand::Undo)).ok);
+    {
+        let guard = core.doc_store().read().unwrap();
+        let doc = guard
+            .get(core.state().active_document().unwrap().id)
+            .unwrap();
+        let l1 = doc.layers.iter().find(|l| l.meta.id == layer1).unwrap();
+        let l2 = doc.layers.iter().find(|l| l.meta.id == layer2).unwrap();
+        assert_eq!((l1.meta.offset_x, l1.meta.offset_y), (0, 0));
+        assert_eq!(
+            l1.vector_data().unwrap().items[0].transform,
+            IDENTITY_AFFINE_2D
+        );
+        assert_eq!(
+            l2.vector_data().unwrap().items[0].transform,
+            IDENTITY_AFFINE_2D
+        );
+    }
+
+    let hist = core.state().active_document().unwrap().history.len();
+    assert!(
+        core.dispatch_inner(env(
+            "rename",
+            EditorCommand::RenameVectorItem {
+                layer_id: layer2,
+                item_id: VectorItemId(1),
+                name: "Hero Path".to_owned(),
+            },
+        ))
+        .ok
+    );
+    // Editing after Undo branches history: the undone Transform entry is replaced by Rename,
+    // so the summary length stays the same while the new label becomes current.
+    assert_eq!(core.state().active_document().unwrap().history.len(), hist);
+    let guard = core.doc_store().read().unwrap();
+    let doc = guard
+        .get(core.state().active_document().unwrap().id)
+        .unwrap();
+    let l2 = doc.layers.iter().find(|l| l.meta.id == layer2).unwrap();
+    assert_eq!(
+        l2.vector_data().unwrap().items[0].name.as_deref(),
+        Some("Hero Path")
+    );
+}
+
+#[test]
+fn rasterize_shape_to_new_layer_is_one_undo_step() {
+    use editor_protocol::{
+        IDENTITY_AFFINE_2D, VectorFillRule, VectorGeometry, VectorItem, VectorItemId,
+    };
+
+    let mut core = EditorCore::new(EditorConfig::default());
+    assert!(
+        core.dispatch_inner(env(
+            "new",
+            EditorCommand::NewDocument {
+                title: Some("Raster Shape".to_owned()),
+                width: 200,
+                height: 160,
+            }
+        ))
+        .ok
+    );
+    let before_layers = core.state().active_document().unwrap().layers.len();
+    let hist = core.state().active_document().unwrap().history.len();
+    assert!(
+        core.dispatch_inner(env(
+            "shape",
+            EditorCommand::RasterizeShapeToNewLayer {
+                item: VectorItem {
+                    id: VectorItemId(0),
+                    name: None,
+                    visible: true,
+                    locked: false,
+                    geometry: VectorGeometry::Rect {
+                        x: 20.0,
+                        y: 20.0,
+                        width: 80.0,
+                        height: 60.0,
+                        corner_radius: 0.0,
+                    },
+                    fill_rgba: Some([30, 210, 120, 255]),
+                    fill_rule: VectorFillRule::NonZero,
+                    stroke: None,
+                    transform: IDENTITY_AFFINE_2D,
+                },
+                name: None,
+            },
+        ))
+        .ok
+    );
+    assert_eq!(
+        core.state().active_document().unwrap().history.len(),
+        hist + 1
+    );
+    assert_eq!(
+        core.state().active_document().unwrap().layers.len(),
+        before_layers + 1
+    );
+    assert!(core.dispatch_inner(env("undo", EditorCommand::Undo)).ok);
+    assert_eq!(
+        core.state().active_document().unwrap().layers.len(),
+        before_layers
+    );
 }

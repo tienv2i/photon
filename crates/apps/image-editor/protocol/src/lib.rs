@@ -127,8 +127,8 @@ pub enum LayerKind {
 #[serde(rename_all = "snake_case")]
 pub enum EditorTool {
     #[default]
-    Move,
     ObjectSelect,
+    Move,
     Hand,
     Zoom,
     SelectRect,
@@ -175,8 +175,8 @@ impl EditorTool {
 
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Move => "Move (V)",
-            Self::ObjectSelect => "Object Select (A)",
+            Self::Move => "Move (Shift+V)",
+            Self::ObjectSelect => "Select (V)",
             Self::Hand => "Hand / Pan (H)",
             Self::Zoom => "Zoom (Z)",
             Self::SelectRect => "Rectangular Marquee (M)",
@@ -193,14 +193,14 @@ impl EditorTool {
             Self::Text => "Text (T)",
             Self::Shape => "Shape (U)",
             Self::Pen => "Pen / Bézier (P)",
-            Self::PathSelect => "Path / Direct Select (A)",
+            Self::PathSelect => "Path / Node Select (P)",
         }
     }
 
     pub const fn short_name(self) -> &'static str {
         match self {
             Self::Move => "Move",
-            Self::ObjectSelect => "Object Select",
+            Self::ObjectSelect => "Select",
             Self::Hand => "Hand",
             Self::Zoom => "Zoom",
             Self::SelectRect => "Marquee",
@@ -235,6 +235,45 @@ pub struct VectorItemTransform {
     pub id: VectorItemId,
     #[serde(default)]
     pub transform: [f64; 6],
+}
+
+/// Stable identity for an editor object. `VectorItemId` is only unique inside one layer,
+/// so all object selections carry both the owning layer and the item id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum EditorObjectRef {
+    Layer {
+        layer_id: LayerId,
+    },
+    VectorItem {
+        layer_id: LayerId,
+        item_id: VectorItemId,
+    },
+}
+
+impl EditorObjectRef {
+    pub const fn layer_id(self) -> LayerId {
+        match self {
+            Self::Layer { layer_id } | Self::VectorItem { layer_id, .. } => layer_id,
+        }
+    }
+}
+
+/// One target of an object-level move/transform. Layer targets use canvas offsets;
+/// vector item targets use the full local affine matrix.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ObjectTransformTarget {
+    Layer {
+        layer_id: LayerId,
+        offset_x: i32,
+        offset_y: i32,
+    },
+    VectorItem {
+        layer_id: LayerId,
+        item_id: VectorItemId,
+        transform: [f64; 6],
+    },
 }
 
 /// Winding rule used when filling vector paths.
@@ -389,6 +428,15 @@ fn default_identity_affine_2d() -> [f64; 6] {
 pub struct VectorItem {
     #[serde(default = "default_vector_item_id")]
     pub id: VectorItemId,
+    /// Optional name shown as a virtual child row in the Layers panel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Hidden vector items are not rasterized and cannot be selected on canvas.
+    #[serde(default = "default_true")]
+    pub visible: bool,
+    /// Locked vector items stay visible but cannot be edited or canvas-selected.
+    #[serde(default)]
+    pub locked: bool,
     pub geometry: VectorGeometry,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fill_rgba: Option<[u8; 4]>,
@@ -403,6 +451,25 @@ pub struct VectorItem {
 
 fn default_vector_item_id() -> VectorItemId {
     VectorItemId(0)
+}
+
+impl Default for VectorItem {
+    fn default() -> Self {
+        Self {
+            id: VectorItemId(0),
+            name: None,
+            visible: true,
+            locked: false,
+            geometry: VectorGeometry::Path {
+                commands: Vec::new(),
+                closed: false,
+            },
+            fill_rgba: None,
+            fill_rule: VectorFillRule::NonZero,
+            stroke: None,
+            transform: IDENTITY_AFFINE_2D,
+        }
+    }
 }
 
 /// Lossless rigid transform operation (exact pixel permutation, zero resampling blur).
@@ -1028,6 +1095,16 @@ pub enum LayerEditTarget {
     Mask,
 }
 
+/// Lightweight description of one virtual child object inside a Vector Layer.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct VectorItemSummary {
+    pub id: VectorItemId,
+    pub name: String,
+    pub kind: String,
+    pub visible: bool,
+    pub locked: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct LayerSummary {
     pub id: LayerId,
@@ -1054,6 +1131,8 @@ pub struct LayerSummary {
     pub pixel_tile_count: usize,
     #[serde(default)]
     pub vector_item_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vector_items: Vec<VectorItemSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text_preview: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1229,7 +1308,7 @@ impl Default for EditorState {
             revision: 0,
             active_doc_id: None,
             documents: Vec::new(),
-            active_tool: EditorTool::Move,
+            active_tool: EditorTool::ObjectSelect,
             fg_color: [255, 255, 255, 255],
             bg_color: [0, 0, 0, 255],
             show_rulers: true,
@@ -1747,6 +1826,42 @@ pub enum EditorCommand {
         #[serde(default)]
         item_ids: Vec<VectorItemId>,
     },
+    /// Renames a virtual child object in the Layers panel (1 Undo step).
+    RenameVectorItem {
+        layer_id: LayerId,
+        item_id: VectorItemId,
+        name: String,
+    },
+    /// Toggles visibility of one vector child object (1 Undo step).
+    SetVectorItemVisible {
+        layer_id: LayerId,
+        item_id: VectorItemId,
+        visible: bool,
+    },
+    /// Toggles lock state of one vector child object (1 Undo step).
+    SetVectorItemLocked {
+        layer_id: LayerId,
+        item_id: VectorItemId,
+        locked: bool,
+    },
+    /// Moves one vector child object to a new z-order index (1 Undo step).
+    ReorderVectorItem {
+        layer_id: LayerId,
+        item_id: VectorItemId,
+        new_index: usize,
+    },
+    /// Moves/transforms a cross-layer object selection in 1 Undo step.
+    TransformObjects {
+        #[serde(default)]
+        targets: Vec<ObjectTransformTarget>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gesture_id: Option<String>,
+    },
+    /// Deletes a cross-layer object selection in 1 Undo step.
+    DeleteObjects {
+        #[serde(default)]
+        objects: Vec<EditorObjectRef>,
+    },
     /// Converts a `LayerKind::Vector` layer into a `LayerKind::Raster` layer in 1 Undo step.
     RasterizeLayer {
         layer_id: LayerId,
@@ -1754,6 +1869,12 @@ pub enum EditorCommand {
     /// Rasterizes a [`VectorItem`] directly onto the active raster layer (for Shape/Pen `Pixels` mode).
     RasterizeShapeToLayer {
         item: VectorItem,
+    },
+    /// Rasterizes a [`VectorItem`] into a new Paint Layer atomically (1 Undo step).
+    RasterizeShapeToNewLayer {
+        item: VectorItem,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
     },
     /// Converts a Cubic Bézier path into a `SelectionMask` (with feather & anti-alias).
     ConvertPathToSelection {
@@ -1979,8 +2100,15 @@ impl ProtocolCommand for EditorCommand {
             Self::DistributeVectorItems { .. } => "distribute_vector_items",
             Self::DistributeVectorItemSpacing { .. } => "distribute_vector_item_spacing",
             Self::DeleteVectorItems { .. } => "delete_vector_items",
+            Self::RenameVectorItem { .. } => "rename_vector_item",
+            Self::SetVectorItemVisible { .. } => "set_vector_item_visible",
+            Self::SetVectorItemLocked { .. } => "set_vector_item_locked",
+            Self::ReorderVectorItem { .. } => "reorder_vector_item",
+            Self::TransformObjects { .. } => "transform_objects",
+            Self::DeleteObjects { .. } => "delete_objects",
             Self::RasterizeLayer { .. } => "rasterize_layer",
             Self::RasterizeShapeToLayer { .. } => "rasterize_shape_to_layer",
+            Self::RasterizeShapeToNewLayer { .. } => "rasterize_shape_to_new_layer",
             Self::ConvertPathToSelection { .. } => "convert_path_to_selection",
             Self::StrokePathWithBrush { .. } => "stroke_path_with_brush",
             Self::QuickTransformLayer { .. } => "quick_transform_layer",

@@ -375,6 +375,7 @@ pub fn rasterize_text_spec(spec: &TextLayerSpec) -> TiledSurface {
             fill_rule: VectorFillRule::NonZero,
             stroke: fake_stroke,
             transform: IDENTITY_AFFINE_2D,
+            ..Default::default()
         };
         let mut surface = TiledSurface::new();
         let touched = rasterize_vector_item_onto(&mut surface, &item, None, 0, 0);
@@ -431,6 +432,7 @@ fn rasterize_fallback_text(spec: &TextLayerSpec, font_size: f32, line_step: f32)
         fill_rule: VectorFillRule::NonZero,
         stroke: None,
         transform: IDENTITY_AFFINE_2D,
+        ..Default::default()
     };
     let mut surface = TiledSurface::new();
     let touched = rasterize_vector_item_onto(&mut surface, &item, None, 0, 0);

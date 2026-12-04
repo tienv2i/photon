@@ -19,9 +19,9 @@ use comp_egui_viewport::SemanticCollector;
 use editor_core::{SharedDocumentStore, fetch_layer_mask_thumbnail, fetch_layer_thumbnail};
 use editor_protocol::{
     AdjustmentSpec, AlignAxis, AlignKind, AlignReference, BlendMode, DocumentId, DocumentSummary,
-    EditorCommand, EditorResample, EditorState, EditorTool, LayerEditTarget, LayerId, LayerKind,
-    LayerMaskMode, LayerSummary, SelectionMode, TextAlign, TextLayerSpec, VectorGeometry,
-    VectorItem, VectorItemId, VectorStrokeAlign, VectorStrokeStyle,
+    EditorCommand, EditorObjectRef, EditorResample, EditorState, EditorTool, LayerEditTarget,
+    LayerId, LayerKind, LayerMaskMode, LayerSummary, SelectionMode, TextAlign, TextLayerSpec,
+    VectorGeometry, VectorItem, VectorItemId, VectorStrokeAlign, VectorStrokeStyle,
 };
 use egui::{
     Color32, ColorImage, ComboBox, CornerRadius, Frame, Margin, Pos2, Rect, Sense, Stroke,
@@ -29,7 +29,9 @@ use egui::{
 };
 
 use super::vector_transform_overlay::{
-    VectorCanvasState, clear_vector_selection, selected_vector_items, set_selected_vector_items,
+    VectorCanvasState, align_selected_objects, clear_vector_selection,
+    distribute_selected_objects_spacing, primary_selected_object, selected_vector_items,
+    selected_vector_refs, set_selected_layer_objects, set_selected_vector_items,
 };
 use super::{
     AlignToolOptions, CropAnchor, CropToolState, EditorUiIntent, LayerContextTarget, MaskViewMode,
@@ -47,6 +49,9 @@ pub struct LayersPanelUiState<'a> {
     pub mask_thumbs: &'a mut LayerThumbTextureMap,
     pub drag_reorder_layer: &'a mut Option<LayerId>,
     pub drag_mask_layer: &'a mut Option<LayerId>,
+    pub drag_reorder_item: &'a mut Option<(LayerId, editor_protocol::VectorItemId)>,
+    pub expanded_vector_layers: &'a mut std::collections::HashSet<LayerId>,
+    pub rename_vector_item: &'a mut Option<(LayerId, editor_protocol::VectorItemId, String)>,
     pub opacity_gesture_id: &'a mut Option<String>,
     pub next_gesture_seq: &'a mut u64,
 }
@@ -130,6 +135,8 @@ pub fn render_right_panels(
     let mut intents = Vec::new();
     let tool_tab_label = if transform_session.is_some() {
         "Transform".to_owned()
+    } else if state.active_tool == EditorTool::Move {
+        "Align / Distribute".to_owned()
     } else if state.active_tool == EditorTool::Shape {
         format!("{} Options", shape_opts.kind.label())
     } else {
@@ -714,7 +721,7 @@ fn render_dock_tab_body(
             sidebar_spring(ui);
         }
         "history" => render_history_body(ui, state, intents, semantics),
-        "layers" => render_layers_body(ui, state, layers_ui, intents, semantics),
+        "layers" => render_layers_body(ui, state, layers_ui, vector_canvas, intents, semantics),
         _ => {
             ui.label(
                 egui::RichText::new("Unknown panel").color(active_palette(ui.ctx()).text_muted),
@@ -2554,10 +2561,192 @@ fn layer_controls_reserve(ui: &Ui) -> f32 {
     34.0 + 10.0 + 6.0 + 6.0 + 4.0 + 4.0 + 4.0 * ui.spacing().item_spacing.y + TOOLBAR_BTN_SIZE
 }
 
+#[allow(clippy::too_many_arguments)]
+fn render_vector_child_rows(
+    ui: &mut Ui,
+    doc: &DocumentSummary,
+    layer: &LayerSummary,
+    vector_canvas: &mut VectorCanvasState,
+    layers_ui: &mut LayersPanelUiState<'_>,
+    intents: &mut Vec<EditorUiIntent>,
+    semantics: &mut SemanticCollector,
+) {
+    let pal = active_palette(ui.ctx());
+    let items = &layer.vector_items;
+    if items.is_empty() {
+        return;
+    }
+    for (display_idx, item) in items.iter().enumerate().rev() {
+        let original_idx = items.len() - 1 - display_idx;
+        let is_selected = vector_canvas
+            .selected_objects
+            .contains(&EditorObjectRef::VectorItem {
+                layer_id: layer.id,
+                item_id: item.id,
+            });
+        let bg = if is_selected {
+            pal.bg_selected
+        } else {
+            pal.bg_hover
+        };
+        let stroke = if is_selected {
+            Stroke::new(1.0, pal.accent)
+        } else {
+            Stroke::NONE
+        };
+        let is_renaming = layers_ui
+            .rename_vector_item
+            .as_ref()
+            .is_some_and(|(lid, iid, _)| *lid == layer.id && *iid == item.id);
+        let mut text = layers_ui
+            .rename_vector_item
+            .as_ref()
+            .filter(|(lid, iid, _)| *lid == layer.id && *iid == item.id)
+            .map(|(_, _, value)| value.clone())
+            .unwrap_or_else(|| item.name.clone());
+        let row_rect = Frame::new()
+            .fill(bg)
+            .stroke(stroke)
+            .corner_radius(CornerRadius::same(3))
+            .inner_margin(Margin::symmetric(4, 2))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.add_space(16.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    let (eye_r, eye_resp) =
+                        ui.allocate_exact_size(Vec2::splat(14.0), Sense::click());
+                    paint_icon(
+                        ui.painter(),
+                        eye_r,
+                        if item.visible {
+                            Icon::Eye
+                        } else {
+                            Icon::EyeOff
+                        },
+                        if item.visible {
+                            pal.text_primary
+                        } else {
+                            pal.text_muted
+                        },
+                    );
+                    if eye_resp.clicked() {
+                        intents.push(EditorUiIntent::Command(
+                            EditorCommand::SetVectorItemVisible {
+                                layer_id: layer.id,
+                                item_id: item.id,
+                                visible: !item.visible,
+                            },
+                        ));
+                    }
+                    let (lock_r, lock_resp) =
+                        ui.allocate_exact_size(Vec2::splat(14.0), Sense::click());
+                    paint_icon(
+                        ui.painter(),
+                        lock_r,
+                        if item.locked {
+                            Icon::Lock
+                        } else {
+                            Icon::Unlock
+                        },
+                        if item.locked {
+                            pal.text_primary
+                        } else {
+                            pal.text_muted
+                        },
+                    );
+                    if lock_resp.clicked() {
+                        intents.push(EditorUiIntent::Command(
+                            EditorCommand::SetVectorItemLocked {
+                                layer_id: layer.id,
+                                item_id: item.id,
+                                locked: !item.locked,
+                            },
+                        ));
+                    }
+                    if is_renaming {
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut text)
+                                .desired_width(ui.available_width().max(48.0))
+                                .font(egui::TextStyle::Body),
+                        );
+                        let submitted = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        if resp.lost_focus() || submitted {
+                            intents.push(EditorUiIntent::Command(
+                                EditorCommand::RenameVectorItem {
+                                    layer_id: layer.id,
+                                    item_id: item.id,
+                                    name: text,
+                                },
+                            ));
+                            *layers_ui.rename_vector_item = None;
+                        }
+                    } else {
+                        let (name_r, name_resp) = ui.allocate_exact_size(
+                            Vec2::new(ui.available_width().max(48.0), 20.0),
+                            Sense::click_and_drag(),
+                        );
+                        truncated_label(ui, item.name.clone(), name_r.width());
+                        ui.painter().text(
+                            name_r.left_center() + Vec2::new(6.0, 0.0),
+                            egui::Align2::LEFT_CENTER,
+                            format!("{} ({})", item.name, item.kind),
+                            egui::FontId::proportional(10.0),
+                            if item.visible {
+                                pal.text_primary
+                            } else {
+                                pal.text_muted
+                            },
+                        );
+                        if name_resp.drag_started() {
+                            *layers_ui.drag_reorder_item = Some((layer.id, item.id));
+                        } else if name_resp.clicked() {
+                            vector_canvas.selection_doc = Some(doc.id);
+                            vector_canvas.selection_layer = Some(layer.id);
+                            vector_canvas.selected_objects = vec![EditorObjectRef::VectorItem {
+                                layer_id: layer.id,
+                                item_id: item.id,
+                            }];
+                        } else if name_resp.double_clicked() {
+                            *layers_ui.rename_vector_item =
+                                Some((layer.id, item.id, item.name.clone()));
+                        }
+                    }
+                });
+            })
+            .response
+            .rect;
+        // Drop reorder for item rows.
+        if !ui.input(|i| i.pointer.primary_down())
+            && let Some((source_layer, source_item)) = layers_ui.drag_reorder_item.take()
+            && source_layer == layer.id
+            && source_item != item.id
+        {
+            intents.push(EditorUiIntent::Command(EditorCommand::ReorderVectorItem {
+                layer_id: layer.id,
+                item_id: source_item,
+                new_index: original_idx,
+            }));
+        }
+        if !ui.input(|i| i.pointer.primary_down()) {
+            *layers_ui.drag_reorder_item = None;
+        }
+        push_semantic(
+            semantics,
+            format!("vector-item-row-{}-{}", layer.id.0, item.id.0),
+            "listitem",
+            item.name.clone(),
+            row_rect,
+            is_selected,
+        );
+    }
+}
+
 fn render_layers_body(
     ui: &mut Ui,
     state: &EditorState,
     layers_ui: &mut LayersPanelUiState<'_>,
+    vector_canvas: &mut VectorCanvasState,
     intents: &mut Vec<EditorUiIntent>,
     semantics: &mut SemanticCollector,
 ) {
@@ -2680,6 +2869,33 @@ fn render_layers_body(
                         ui.set_min_width(ui.available_width());
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 5.0;
+
+                            if layer.kind == LayerKind::Vector {
+                                let expanded =
+                                    layers_ui.expanded_vector_layers.contains(&layer.id);
+                                let (chev_r, chev_resp) =
+                                    ui.allocate_exact_size(Vec2::splat(12.0), Sense::click());
+                                paint_icon(
+                                    ui.painter(),
+                                    chev_r,
+                                    if expanded {
+                                        Icon::ChevronDown
+                                    } else {
+                                        Icon::ChevronRight
+                                    },
+                                    pal.text_muted,
+                                );
+                                if chev_resp.clicked() {
+                                    child_primary_handled = true;
+                                    if expanded {
+                                        layers_ui.expanded_vector_layers.remove(&layer.id);
+                                    } else {
+                                        layers_ui
+                                            .expanded_vector_layers
+                                            .insert(layer.id);
+                                    }
+                                }
+                            }
 
                             let vis_icon = if layer.visible {
                                 Icon::Eye
@@ -3085,6 +3301,13 @@ fn render_layers_body(
                                     } else if lbl_resp.clicked() {
                                         child_primary_handled = true;
                                         select_layer_click(ui, doc, layer.id, intents);
+                                        if state.active_tool == EditorTool::ObjectSelect {
+                                            set_selected_layer_objects(
+                                                vector_canvas,
+                                                doc.id,
+                                                vec![layer.id],
+                                            );
+                                        }
                                         if layer.has_mask
                                             && doc.active_edit_target != LayerEditTarget::Pixels
                                         {
@@ -3102,6 +3325,20 @@ fn render_layers_body(
                     })
                     .response;
 
+                if layer.kind == LayerKind::Vector
+                    && layers_ui.expanded_vector_layers.contains(&layer.id)
+                {
+                    render_vector_child_rows(
+                        ui,
+                        doc,
+                        layer,
+                        vector_canvas,
+                        layers_ui,
+                        intents,
+                        semantics,
+                    );
+                }
+
                 // Row background click, right-click & Alt+Click seam clipping toggle.
                 // NOTE: Do NOT call `row_resp.interact(Sense::click())` after rendering children —
                 // in egui that registers a clickable widget on top of all child widgets and blocks
@@ -3111,6 +3348,9 @@ fn render_layers_body(
                     && ui.input(|i| !i.modifiers.alt && i.pointer.primary_clicked())
                 {
                     select_layer_click(ui, doc, layer.id, intents);
+                    if state.active_tool == EditorTool::ObjectSelect {
+                        set_selected_layer_objects(vector_canvas, doc.id, vec![layer.id]);
+                    }
                     if layer.has_mask && doc.active_edit_target != LayerEditTarget::Pixels {
                         intents.push(EditorUiIntent::Command(
                             EditorCommand::SetLayerEditTarget {
@@ -3968,10 +4208,12 @@ fn render_object_select_options(
         })
         .unwrap_or_default();
     let can_edit = layer.is_some_and(|l| l.kind == LayerKind::Vector && !l.locked);
-    let selected_count = items
-        .iter()
-        .filter(|it| canvas.selected_item_ids.contains(&it.id))
-        .count();
+    let selected_ids: Vec<editor_protocol::VectorItemId> = selected_vector_refs(canvas)
+        .into_iter()
+        .filter(|(lid, _)| layer.is_some_and(|l| *lid == l.id))
+        .map(|(_, item_id)| item_id)
+        .collect();
+    let selected_count = canvas.selected_objects.len();
 
     // Selection mode + quick actions.
     let mode_idx = match options.mode {
@@ -4044,7 +4286,7 @@ fn render_object_select_options(
                 items.iter().map(|it| it.id).collect(),
             );
         }
-        let can_clear = !canvas.selected_item_ids.is_empty();
+        let can_clear = !canvas.selected_objects.is_empty();
         let clear = button(
             ui,
             "Deselect",
@@ -4113,11 +4355,7 @@ fn render_object_select_options(
     if let editor_protocol::ObjectAlignReference::KeyObject { item_id } = &mut options.reference
         && selected_count >= 2
     {
-        let ids: Vec<VectorItemId> = items
-            .iter()
-            .filter(|it| canvas.selected_item_ids.contains(&it.id))
-            .map(|it| it.id)
-            .collect();
+        let ids: Vec<VectorItemId> = selected_ids.clone();
         let current = ids.iter().position(|id| id == item_id).unwrap_or(0);
         let names: Vec<String> = ids.iter().map(|id| format!("#{}", id.0)).collect();
         ComboBox::from_id_salt("object_key_item")
@@ -4186,12 +4424,13 @@ fn render_object_select_options(
                 can_align,
             );
             if resp.clicked() && can_align {
-                intents.push(EditorUiIntent::Command(EditorCommand::AlignVectorItems {
-                    layer_id: layer.unwrap().id,
-                    item_ids: canvas.selected_item_ids.clone(),
-                    kind,
-                    reference,
-                }));
+                let targets = align_selected_objects(doc, doc_store, canvas, kind, reference);
+                if !targets.is_empty() {
+                    intents.push(EditorUiIntent::Command(EditorCommand::TransformObjects {
+                        targets,
+                        gesture_id: Some(format!("align-{}", kind.label())),
+                    }));
+                }
             }
         }
     });
@@ -4228,14 +4467,19 @@ fn render_object_select_options(
                 enabled && can_dist,
             );
             if resp.clicked() && enabled && can_dist {
-                intents.push(EditorUiIntent::Command(
-                    EditorCommand::DistributeVectorItemSpacing {
-                        layer_id: layer.unwrap().id,
-                        item_ids: canvas.selected_item_ids.clone(),
-                        axis,
-                        gap_px: options.use_fixed_gap.then_some(options.gap_px),
-                    },
-                ));
+                let targets = distribute_selected_objects_spacing(
+                    doc,
+                    doc_store,
+                    canvas,
+                    axis,
+                    options.use_fixed_gap.then_some(options.gap_px),
+                );
+                if !targets.is_empty() {
+                    intents.push(EditorUiIntent::Command(EditorCommand::TransformObjects {
+                        targets,
+                        gesture_id: Some(format!("distribute-{:?}", axis)),
+                    }));
+                }
             }
         }
         ui.checkbox(&mut options.use_fixed_gap, "Gap");
@@ -4632,7 +4876,10 @@ fn render_properties_inspector(
     let Some(doc) = state.active_document() else {
         return;
     };
-    let Some(aid) = doc.active_layer_id else {
+    let Some(aid) = primary_selected_object(canvas)
+        .map(|object| object.layer_id())
+        .or(doc.active_layer_id)
+    else {
         return;
     };
     let Some(layer) = doc.layers.iter().find(|l| l.id == aid) else {
@@ -4640,7 +4887,7 @@ fn render_properties_inspector(
     };
     match layer.kind {
         LayerKind::Vector => {
-            render_vector_properties_inspector(ui, state, doc_store, canvas, intents)
+            render_vector_properties_inspector(ui, state, doc_store, canvas, intents, aid)
         }
         LayerKind::Text => {
             render_text_properties_inspector(ui, state, doc_store, layer, intents);
@@ -4854,11 +5101,9 @@ fn render_vector_properties_inspector(
     doc_store: &SharedDocumentStore,
     canvas: &VectorCanvasState,
     intents: &mut Vec<EditorUiIntent>,
+    aid: LayerId,
 ) {
     let Some(doc) = state.active_document() else {
-        return;
-    };
-    let Some(aid) = doc.active_layer_id else {
         return;
     };
     let Some(layer_sum) = doc.layers.iter().find(|l| l.id == aid) else {
@@ -4884,7 +5129,7 @@ fn render_vector_properties_inspector(
     }
 
     let pal = active_palette(ui.ctx());
-    let selected = selected_vector_items(&items, canvas);
+    let selected = selected_vector_items(&items, canvas, aid);
     if selected.len() >= 2 {
         ui.label(
             egui::RichText::new(format!("{} objects", selected.len()))

@@ -484,3 +484,12 @@ photon-image-viewerctl automation run scenarios/smoke.json
 photon-image-editorctl export /tmp/flat.png --confirm-flatten
 photon-image-editorctl debug ui-action --target editor-canvas-stage --action pan:110,-65
 ```
+
+## Editor object-first commands (0.1.9-dev)
+
+Các lệnh mới dùng chung `editorctl dispatch`/`run-scenario` (journal/replay tự động):
+
+- `transform_objects`: move/transform cross-layer object selection trong 1 undo (`targets` gồm `layer` hoặc `vector_item`).
+- `delete_objects`: xóa hỗn hợp layer-object/vector-item trong 1 undo.
+- `rename_vector_item`, `set_vector_item_visible`, `set_vector_item_locked`, `reorder_vector_item`: metadata child row.
+- `rasterize_shape_to_new_layer`: commit shape vào raster layer mới bằng `Batch(AddLayer + tile delta)`, 1 undo.

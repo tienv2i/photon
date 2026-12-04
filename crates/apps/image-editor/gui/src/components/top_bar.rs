@@ -2047,8 +2047,8 @@ fn render_desktop_menu(
             PopupMenuEntry::Separator,
             PopupMenuEntry::Item(PopupMenuItem {
                 id: "tool-object-select",
-                label: "Object Select",
-                shortcut: "A",
+                label: "Select",
+                shortcut: "V",
                 icon: Some(Icon::ObjectSelect),
                 enabled: has_doc,
                 active: state.active_tool == EditorTool::ObjectSelect,
@@ -2057,7 +2057,7 @@ fn render_desktop_menu(
             PopupMenuEntry::Item(PopupMenuItem {
                 id: "tool-path-select",
                 label: "Path / Node Select",
-                shortcut: "Shift+A",
+                shortcut: "P / Shift+P",
                 icon: Some(Icon::DirectSelect),
                 enabled: has_doc,
                 active: state.active_tool == EditorTool::PathSelect,

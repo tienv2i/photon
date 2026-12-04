@@ -1011,6 +1011,14 @@ impl Default for AlignToolOptions {
     }
 }
 
+/// What to select after a shape/pen commit resolves to a concrete target layer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ObjectCommitSelection {
+    VectorItem,
+    LayerObject,
+    Clear,
+}
+
 #[derive(Debug, Clone)]
 pub enum EditorUiIntent {
     Command(EditorCommand),
@@ -1059,6 +1067,7 @@ pub enum EditorUiIntent {
     ResetPanelLayout,
     SelectAllObjects,
     DeselectObjects,
+    ObjectSelectionAfterCommit(ObjectCommitSelection),
     ToggleFullscreen,
     ZoomIn,
     ZoomOut,

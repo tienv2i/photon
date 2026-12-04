@@ -6,18 +6,22 @@
 
 use comp_egui_viewport::ViewportTransform;
 use editor_core::{
-    SharedDocumentStore, flatten_path_commands, geometry_to_subpaths, vector_item_bounds,
+    SharedDocumentStore, flatten_path_commands, geometry_to_subpaths,
+    vector::geometry_to_bezier_path, vector_item_bounds,
 };
 use editor_protocol::{
-    DocumentSummary, EditorCommand, EditorState, EditorTool, IDENTITY_AFFINE_2D, LayerId,
-    LayerKind, VectorFillRule, VectorGeometry, VectorItem, VectorItemId, VectorPathCommand,
-    VectorStrokeStyle,
+    AlignAxis, AlignKind, DocumentId, DocumentSummary, EditorCommand, EditorObjectRef, EditorState,
+    EditorTool, IDENTITY_AFFINE_2D, LayerEditTarget, LayerId, LayerKind, ObjectAlignReference,
+    ObjectTransformTarget, VectorFillRule, VectorGeometry, VectorItem, VectorItemId,
+    VectorPathCommand, VectorStrokeStyle,
 };
-use egui::{Color32, CornerRadius, CursorIcon, Key, Pos2, Rect, Stroke, Ui, Vec2};
+use egui::{
+    Color32, CornerRadius, CursorIcon, Key, Mesh, Pos2, Rect, Stroke, TextureHandle, Ui, Vec2,
+};
 
 use super::{
-    EditorUiIntent, PenAnchor, PenDraftState, ShapeKind, ShapeOutputMode, ShapeToolOptions,
-    TransformHandle, TransformMode, TransformSession,
+    EditorUiIntent, ObjectCommitSelection, PenAnchor, PenDraftState, ShapeKind, ShapeOutputMode,
+    ShapeToolOptions, TransformHandle, TransformMode, TransformSession,
 };
 
 #[derive(Debug, Clone)]
@@ -47,11 +51,25 @@ pub enum PathDragKind {
     PathControlPoint { cmd_idx: usize, slot: u8 },
 }
 
+/// Base state for one object participating in a cross-layer drag.
+#[derive(Debug, Clone)]
+pub enum ObjectDragBase {
+    Layer {
+        layer_id: LayerId,
+        offset_x: i32,
+        offset_y: i32,
+    },
+    VectorItem {
+        layer_id: LayerId,
+        item_id: VectorItemId,
+        transform: [f64; 6],
+    },
+}
+
 /// Drag state for multi-object selection (move / group bbox resize).
 #[derive(Debug, Clone)]
 pub struct VectorDragState {
-    pub layer_id: LayerId,
-    pub base_items: Vec<VectorItem>,
+    pub bases: Vec<ObjectDragBase>,
     pub base_bounds: [f32; 4],
     pub kind: VectorDragKind,
     pub start_px: [f32; 2],
@@ -77,9 +95,11 @@ pub struct PathSelectDragState {
 pub struct VectorCanvasState {
     pub shape_drag: Option<ShapeDragState>,
     pub path_drag: Option<PathSelectDragState>,
-    /// Selected `VectorItemId`s on `selection_layer` (ephemeral, not persisted).
-    pub selected_item_ids: Vec<VectorItemId>,
-    pub selection_doc: Option<editor_protocol::DocumentId>,
+    /// Ephemeral object selection, scoped to one document. Items carry their owning layer so
+    /// equal `VectorItemId`s on different layers never collide.
+    pub selected_objects: Vec<EditorObjectRef>,
+    pub selection_doc: Option<DocumentId>,
+    /// Last active layer for the primary selection; used by Path Select.
     pub selection_layer: Option<LayerId>,
     pub object_drag: Option<VectorDragState>,
     pub marquee_rect: Option<Rect>,
@@ -87,55 +107,337 @@ pub struct VectorCanvasState {
     pub object_mode: super::ObjectSelectMode,
 }
 
-/// Items currently selected on the active Vector layer, in layer order.
-pub fn selected_vector_items<'a>(
-    items: &'a [VectorItem],
-    canvas: &VectorCanvasState,
-) -> Vec<&'a VectorItem> {
-    items
-        .iter()
-        .filter(|it| canvas.selected_item_ids.contains(&it.id))
-        .collect()
+pub fn set_selected_objects(
+    canvas: &mut VectorCanvasState,
+    doc_id: DocumentId,
+    objects: Vec<EditorObjectRef>,
+) {
+    canvas.selection_doc = Some(doc_id);
+    canvas.selection_layer = objects.last().map(|o| o.layer_id());
+    let mut unique = Vec::new();
+    for object in objects {
+        if !unique.contains(&object) {
+            unique.push(object);
+        }
+    }
+    canvas.selected_objects = unique;
 }
 
-/// Set the selection explicitly; callers must clear when the document or layer changes.
 pub fn set_selected_vector_items(
     canvas: &mut VectorCanvasState,
-    doc_id: editor_protocol::DocumentId,
+    doc_id: DocumentId,
     layer_id: LayerId,
     ids: Vec<VectorItemId>,
 ) {
-    canvas.selection_doc = Some(doc_id);
-    canvas.selection_layer = Some(layer_id);
-    canvas.selected_item_ids = ids.into_iter().fold(Vec::new(), |mut acc, id| {
-        if !acc.contains(&id) {
-            acc.push(id);
-        }
-        acc
-    });
+    set_selected_objects(
+        canvas,
+        doc_id,
+        ids.into_iter()
+            .map(|item_id| EditorObjectRef::VectorItem { layer_id, item_id })
+            .collect(),
+    );
 }
 
-pub fn select_vector_item(
+pub fn set_selected_layer_objects(
     canvas: &mut VectorCanvasState,
-    id: VectorItemId,
+    doc_id: DocumentId,
+    ids: Vec<LayerId>,
+) {
+    set_selected_objects(
+        canvas,
+        doc_id,
+        ids.into_iter()
+            .map(|layer_id| EditorObjectRef::Layer { layer_id })
+            .collect(),
+    );
+}
+
+pub fn selected_vector_refs(canvas: &VectorCanvasState) -> Vec<(LayerId, VectorItemId)> {
+    canvas
+        .selected_objects
+        .iter()
+        .filter_map(|object| match object {
+            EditorObjectRef::VectorItem { layer_id, item_id } => Some((*layer_id, *item_id)),
+            EditorObjectRef::Layer { .. } => None,
+        })
+        .collect()
+}
+
+pub fn selected_vector_items<'a>(
+    items: &'a [VectorItem],
+    canvas: &VectorCanvasState,
+    layer_id: LayerId,
+) -> Vec<&'a VectorItem> {
+    items
+        .iter()
+        .filter(|it| {
+            canvas
+                .selected_objects
+                .contains(&EditorObjectRef::VectorItem {
+                    layer_id,
+                    item_id: it.id,
+                })
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone)]
+struct CanvasObject {
+    reference: EditorObjectRef,
+    layer_id: LayerId,
+    off_x: f32,
+    off_y: f32,
+    bounds: [f32; 4],
+    item: Option<VectorItem>,
+}
+
+fn collect_canvas_objects(
+    doc: &DocumentSummary,
+    doc_store: &SharedDocumentStore,
+) -> Vec<CanvasObject> {
+    let guard = doc_store.read().ok();
+    let mut out = Vec::new();
+    for layer in doc.layers.iter().rev() {
+        if !layer.visible
+            || layer.locked
+            || matches!(layer.kind, LayerKind::Adjustment | LayerKind::Group)
+        {
+            continue;
+        }
+        let off_x = layer.offset_x as f32;
+        let off_y = layer.offset_y as f32;
+        match layer.kind {
+            LayerKind::Vector => {
+                let items = guard
+                    .as_ref()
+                    .and_then(|g| g.get(doc.id))
+                    .and_then(|d| d.layers.iter().find(|l| l.meta.id == layer.id))
+                    .and_then(|l| l.vector_data())
+                    .map(|v| v.items.clone())
+                    .unwrap_or_default();
+                for item in items.into_iter().rev() {
+                    if !item.visible || item.locked {
+                        continue;
+                    }
+                    let Some([x0, y0, x1, y1]) = vector_item_bounds(&item) else {
+                        continue;
+                    };
+                    out.push(CanvasObject {
+                        reference: EditorObjectRef::VectorItem {
+                            layer_id: layer.id,
+                            item_id: item.id,
+                        },
+                        layer_id: layer.id,
+                        off_x,
+                        off_y,
+                        bounds: [x0 + off_x, y0 + off_y, x1 + off_x, y1 + off_y],
+                        item: Some(item),
+                    });
+                }
+            }
+            LayerKind::Raster | LayerKind::Text => {
+                let Some([x0, y0, x1, y1]) = layer.bounds_px else {
+                    continue;
+                };
+                out.push(CanvasObject {
+                    reference: EditorObjectRef::Layer { layer_id: layer.id },
+                    layer_id: layer.id,
+                    off_x,
+                    off_y,
+                    bounds: [x0 as f32, y0 as f32, x1 as f32, y1 as f32],
+                    item: None,
+                });
+            }
+            LayerKind::Adjustment | LayerKind::Group => {}
+        }
+    }
+    out
+}
+
+fn layer_has_alpha_at(
+    doc: &DocumentSummary,
+    doc_store: &SharedDocumentStore,
+    layer_id: LayerId,
+    layer_offset: [f32; 2],
+    doc_p: [f32; 2],
+) -> bool {
+    let Ok(guard) = doc_store.read() else {
+        return false;
+    };
+    let Some(surface) = guard
+        .get(doc.id)
+        .and_then(|d| d.layers.iter().find(|l| l.meta.id == layer_id))
+        .and_then(|l| l.render_surface())
+    else {
+        return false;
+    };
+    let lx = (doc_p[0] - layer_offset[0]).round() as i64;
+    let ly = (doc_p[1] - layer_offset[1]).round() as i64;
+    surface.get_pixel(lx, ly)[3] > 0
+}
+
+fn hit_canvas_object(
+    doc: &DocumentSummary,
+    doc_store: &SharedDocumentStore,
+    doc_p: [f32; 2],
+) -> Option<CanvasObject> {
+    for object in collect_canvas_objects(doc, doc_store) {
+        let [x0, y0, x1, y1] = object.bounds;
+        let inside_bounds = doc_p[0] >= x0 - 6.0
+            && doc_p[0] <= x1 + 6.0
+            && doc_p[1] >= y0 - 6.0
+            && doc_p[1] <= y1 + 6.0;
+        if !inside_bounds {
+            continue;
+        }
+        if object.item.is_some()
+            || layer_has_alpha_at(
+                doc,
+                doc_store,
+                object.layer_id,
+                [object.off_x, object.off_y],
+                doc_p,
+            )
+        {
+            return Some(object);
+        }
+    }
+    None
+}
+
+fn selected_canvas_bases(
+    doc: &DocumentSummary,
+    doc_store: &SharedDocumentStore,
+    canvas: &VectorCanvasState,
+) -> (Vec<ObjectDragBase>, [f32; 4]) {
+    let mut bases = Vec::new();
+    let mut bounds = Vec::new();
+    for object in collect_canvas_objects(doc, doc_store) {
+        if !canvas.selected_objects.contains(&object.reference) {
+            continue;
+        }
+        bounds.push(object.bounds);
+        match (&object.reference, object.item.as_ref()) {
+            (EditorObjectRef::Layer { layer_id }, _) => {
+                let layer = doc.layers.iter().find(|l| l.id == *layer_id);
+                bases.push(ObjectDragBase::Layer {
+                    layer_id: *layer_id,
+                    offset_x: layer.map(|l| l.offset_x).unwrap_or(0),
+                    offset_y: layer.map(|l| l.offset_y).unwrap_or(0),
+                });
+            }
+            (EditorObjectRef::VectorItem { layer_id, item_id }, Some(item)) => {
+                bases.push(ObjectDragBase::VectorItem {
+                    layer_id: *layer_id,
+                    item_id: *item_id,
+                    transform: item.transform,
+                });
+            }
+            _ => {}
+        }
+    }
+    (
+        bases,
+        union_bounds_f32(&bounds).unwrap_or([0.0, 0.0, 1.0, 1.0]),
+    )
+}
+
+fn selected_object_transform_targets(
+    doc: &DocumentSummary,
+    doc_store: &SharedDocumentStore,
+    canvas: &VectorCanvasState,
+    dx: f64,
+    dy: f64,
+) -> Vec<ObjectTransformTarget> {
+    let mut targets = Vec::new();
+    for object in collect_canvas_objects(doc, doc_store) {
+        if !canvas.selected_objects.contains(&object.reference) {
+            continue;
+        }
+        match (&object.reference, object.item.as_ref()) {
+            (EditorObjectRef::Layer { layer_id }, _) => {
+                let layer = doc.layers.iter().find(|l| l.id == *layer_id);
+                if let Some(layer) = layer {
+                    targets.push(ObjectTransformTarget::Layer {
+                        layer_id: *layer_id,
+                        offset_x: layer.offset_x.saturating_add(dx.round() as i32),
+                        offset_y: layer.offset_y.saturating_add(dy.round() as i32),
+                    });
+                }
+            }
+            (EditorObjectRef::VectorItem { layer_id, item_id }, Some(item)) => {
+                let mut transform = item.transform;
+                transform[4] += dx;
+                transform[5] += dy;
+                targets.push(ObjectTransformTarget::VectorItem {
+                    layer_id: *layer_id,
+                    item_id: *item_id,
+                    transform,
+                });
+            }
+            _ => {}
+        }
+    }
+    targets
+}
+
+fn push_activate_layer_intent(intents: &mut Vec<EditorUiIntent>, layer_id: LayerId) {
+    intents.push(EditorUiIntent::Command(EditorCommand::SelectLayers {
+        layer_ids: vec![layer_id],
+        active_layer_id: Some(layer_id),
+    }));
+}
+
+fn primary_selected_item<'a>(
+    items: &'a [VectorItem],
+    canvas: &VectorCanvasState,
+    layer_id: LayerId,
+) -> Option<&'a VectorItem> {
+    canvas
+        .selected_objects
+        .iter()
+        .rev()
+        .find_map(|object| match object {
+            EditorObjectRef::VectorItem {
+                layer_id: lid,
+                item_id,
+            } if *lid == layer_id => items.iter().find(|it| it.id == *item_id),
+            _ => None,
+        })
+}
+
+pub fn primary_selected_object(canvas: &VectorCanvasState) -> Option<EditorObjectRef> {
+    canvas.selected_objects.last().copied()
+}
+
+pub fn select_object(
+    canvas: &mut VectorCanvasState,
+    doc_id: DocumentId,
+    object: EditorObjectRef,
     additive: bool,
     subtractive: bool,
 ) {
+    let mut objects = if additive {
+        canvas.selected_objects.clone()
+    } else {
+        Vec::new()
+    };
     if subtractive {
-        canvas.selected_item_ids.retain(|it| *it != id);
+        objects.retain(|it| *it != object);
     } else if additive {
-        if let Some(pos) = canvas.selected_item_ids.iter().position(|it| *it == id) {
-            canvas.selected_item_ids.remove(pos);
+        if let Some(pos) = objects.iter().position(|it| *it == object) {
+            objects.remove(pos);
         } else {
-            canvas.selected_item_ids.push(id);
+            objects.push(object);
         }
     } else {
-        canvas.selected_item_ids = vec![id];
+        objects = vec![object];
     }
+    set_selected_objects(canvas, doc_id, objects);
 }
 
 pub fn clear_vector_selection(canvas: &mut VectorCanvasState) {
-    canvas.selected_item_ids.clear();
+    canvas.selected_objects.clear();
     canvas.marquee_rect = None;
     canvas.object_drag = None;
 }
@@ -286,6 +588,7 @@ pub fn build_shape_vector_item(
         fill_rule: VectorFillRule::NonZero,
         stroke,
         transform: IDENTITY_AFFINE_2D,
+        ..Default::default()
     }
 }
 
@@ -325,7 +628,61 @@ pub fn build_pen_vector_item(
         fill_rule: VectorFillRule::NonZero,
         stroke,
         transform: IDENTITY_AFFINE_2D,
+        ..Default::default()
     }
+}
+
+/// Resolves a Shape/Pen commit against the active target layer instead of the tool kind.
+pub fn resolve_shape_output(
+    doc: &DocumentSummary,
+    mut item: VectorItem,
+    opts: &ShapeToolOptions,
+) -> (EditorCommand, ObjectCommitSelection) {
+    let active = doc
+        .active_layer_id
+        .and_then(|id| doc.layers.iter().find(|l| l.id == id));
+    let active_kind = active.map(|l| l.kind);
+    let editable = active.is_some_and(|l| !l.locked);
+
+    if opts.output_mode == ShapeOutputMode::Pixels {
+        if active_kind == Some(LayerKind::Raster) && editable {
+            return (
+                EditorCommand::RasterizeShapeToLayer { item },
+                ObjectCommitSelection::Clear,
+            );
+        }
+        return (
+            EditorCommand::RasterizeShapeToNewLayer { item, name: None },
+            ObjectCommitSelection::LayerObject,
+        );
+    }
+
+    if opts.output_mode == ShapeOutputMode::Path {
+        let (commands, closed) = geometry_to_bezier_path(&item.geometry);
+        item.geometry = VectorGeometry::Path { commands, closed };
+    }
+
+    if active_kind == Some(LayerKind::Vector) && editable {
+        return (
+            EditorCommand::AddVectorItem {
+                layer_id: active.map(|l| l.id),
+                item,
+                force_new_layer: opts.new_layer_per_shape,
+            },
+            ObjectCommitSelection::VectorItem,
+        );
+    }
+
+    // Raster/Text/Adjustment/Group (or locked target): never draw directly. Create a
+    // vector layer and commit the geometry/path there.
+    (
+        EditorCommand::AddVectorItem {
+            layer_id: None,
+            item,
+            force_new_layer: true,
+        },
+        ObjectCommitSelection::VectorItem,
+    )
 }
 
 fn point_in_quad(p: [f64; 2], q: [[f64; 2]; 4]) -> bool {
@@ -672,36 +1029,9 @@ pub fn handle_vector_and_transform_input(
                         shift_down,
                         alt_down,
                     );
-                    match shape_opts.output_mode {
-                        ShapeOutputMode::Shape => {
-                            intents.push(EditorUiIntent::Command(EditorCommand::AddVectorItem {
-                                layer_id: None,
-                                item,
-                                force_new_layer: shape_opts.new_layer_per_shape,
-                            }));
-                        }
-                        ShapeOutputMode::Pixels => {
-                            intents.push(EditorUiIntent::Command(
-                                EditorCommand::RasterizeShapeToLayer { item },
-                            ));
-                        }
-                        ShapeOutputMode::Path => {
-                            let sps = geometry_to_subpaths(&item.geometry, item.transform, 1.0);
-                            if let Some(sp) = sps.first() {
-                                pen_draft.clear();
-                                pen_draft.anchors = sp
-                                    .points
-                                    .iter()
-                                    .map(|&[x, y]| PenAnchor {
-                                        pos: [x as f32, y as f32],
-                                        handle_in: None,
-                                        handle_out: None,
-                                    })
-                                    .collect();
-                                pen_draft.closed = sp.closed;
-                            }
-                        }
-                    }
+                    let (command, selection) = resolve_shape_output(doc, item, shape_opts);
+                    intents.push(EditorUiIntent::Command(command));
+                    intents.push(EditorUiIntent::ObjectSelectionAfterCommit(selection));
                 }
             }
         }
@@ -853,24 +1183,6 @@ fn active_vector_layer_items(
     })
 }
 
-fn primary_selected_item<'a>(
-    items: &'a [VectorItem],
-    canvas: &VectorCanvasState,
-) -> Option<&'a VectorItem> {
-    canvas
-        .selected_item_ids
-        .last()
-        .and_then(|id| items.iter().find(|it| it.id == *id))
-}
-
-fn hit_test_item_body(item: &VectorItem, off_x: f32, off_y: f32, doc_p: [f32; 2]) -> bool {
-    vector_item_bounds(item).is_some_and(|[x0, y0, x1, y1]| {
-        let lx = doc_p[0] - off_x;
-        let ly = doc_p[1] - off_y;
-        lx >= x0 - 6.0 && lx <= x1 + 6.0 && ly >= y0 - 6.0 && ly <= y1 + 6.0
-    })
-}
-
 fn drag_cursor(kind: &PathDragKind) -> CursorIcon {
     match kind {
         PathDragKind::ResizeHandle { handle_idx, .. } => match handle_idx {
@@ -898,6 +1210,220 @@ fn union_bounds_f32(bounds: &[[f32; 4]]) -> Option<[f32; 4]> {
     out
 }
 
+fn selected_canvas_objects(
+    doc: &DocumentSummary,
+    doc_store: &SharedDocumentStore,
+    canvas: &VectorCanvasState,
+) -> Vec<CanvasObject> {
+    collect_canvas_objects(doc, doc_store)
+        .into_iter()
+        .filter(|object| canvas.selected_objects.contains(&object.reference))
+        .collect()
+}
+
+impl CanvasObject {
+    fn transform_target(&self, doc: &DocumentSummary, dx: f64, dy: f64) -> ObjectTransformTarget {
+        match (&self.reference, self.item.as_ref()) {
+            (EditorObjectRef::VectorItem { layer_id, item_id }, Some(item)) => {
+                let mut transform = item.transform;
+                transform[4] += dx;
+                transform[5] += dy;
+                ObjectTransformTarget::VectorItem {
+                    layer_id: *layer_id,
+                    item_id: *item_id,
+                    transform,
+                }
+            }
+            (EditorObjectRef::Layer { layer_id }, _) => {
+                let layer = doc.layers.iter().find(|l| l.id == *layer_id);
+                ObjectTransformTarget::Layer {
+                    layer_id: *layer_id,
+                    offset_x: layer
+                        .map(|l| l.offset_x)
+                        .unwrap_or(0)
+                        .saturating_add(dx.round() as i32),
+                    offset_y: layer
+                        .map(|l| l.offset_y)
+                        .unwrap_or(0)
+                        .saturating_add(dy.round() as i32),
+                }
+            }
+            _ => ObjectTransformTarget::Layer {
+                layer_id: self.layer_id,
+                offset_x: dx.round() as i32,
+                offset_y: dy.round() as i32,
+            },
+        }
+    }
+}
+
+/// Align selected objects across layers into one batch of transforms.
+pub fn align_selected_objects(
+    doc: &DocumentSummary,
+    doc_store: &SharedDocumentStore,
+    canvas: &VectorCanvasState,
+    kind: AlignKind,
+    reference: ObjectAlignReference,
+) -> Vec<ObjectTransformTarget> {
+    let selected = selected_canvas_objects(doc, doc_store, canvas);
+    if selected.is_empty() {
+        return Vec::new();
+    }
+    let all: Vec<[f32; 4]> = selected.iter().map(|object| object.bounds).collect();
+    let target = match reference {
+        ObjectAlignReference::Canvas => [0.0, 0.0, doc.width as f32, doc.height as f32],
+        ObjectAlignReference::Selection => doc
+            .selection
+            .as_ref()
+            .map(|s| {
+                [
+                    s.bounds_px[0] as f32,
+                    s.bounds_px[1] as f32,
+                    s.bounds_px[2] as f32,
+                    s.bounds_px[3] as f32,
+                ]
+            })
+            .unwrap_or([0.0, 0.0, doc.width as f32, doc.height as f32]),
+        ObjectAlignReference::Auto => {
+            if let Some(selection) = doc.selection.as_ref() {
+                [
+                    selection.bounds_px[0] as f32,
+                    selection.bounds_px[1] as f32,
+                    selection.bounds_px[2] as f32,
+                    selection.bounds_px[3] as f32,
+                ]
+            } else if all.len() >= 2 {
+                union_bounds_f32(&all).unwrap_or([0.0, 0.0, doc.width as f32, doc.height as f32])
+            } else {
+                [0.0, 0.0, doc.width as f32, doc.height as f32]
+            }
+        }
+        ObjectAlignReference::KeyObject { item_id } => selected
+            .iter()
+            .find(|object| {
+                matches!(object.reference, EditorObjectRef::VectorItem { item_id: id, .. } if id == item_id)
+            })
+            .map(|object| object.bounds)
+            .unwrap_or_else(|| union_bounds_f32(&all).unwrap_or(all[0])),
+    };
+
+    selected
+        .into_iter()
+        .filter_map(|object| {
+            let b = object.bounds;
+            if matches!(
+                (&object.reference, reference),
+                (
+                    EditorObjectRef::VectorItem { .. },
+                    ObjectAlignReference::KeyObject { item_id }
+                ) if matches!(object.reference, EditorObjectRef::VectorItem { item_id: id, .. } if id == item_id)
+            ) {
+                return None;
+            }
+            let (dx, dy) = match kind {
+                AlignKind::Left => (target[0] - b[0], 0.0),
+                AlignKind::CenterX => ((target[0] + target[2] - b[0] - b[2]) * 0.5, 0.0),
+                AlignKind::Right => (target[2] - b[2], 0.0),
+                AlignKind::Top => (0.0, target[1] - b[1]),
+                AlignKind::CenterY => (0.0, (target[1] + target[3] - b[1] - b[3]) * 0.5),
+                AlignKind::Bottom => (0.0, target[3] - b[3]),
+            };
+            if dx.abs() < 0.01 && dy.abs() < 0.01 {
+                None
+            } else {
+                Some(object.transform_target(doc, f64::from(dx), f64::from(dy)))
+            }
+        })
+        .collect()
+}
+
+/// Distribute selected objects across layers with equal edges/centers or fixed gaps.
+pub fn distribute_selected_objects_spacing(
+    doc: &DocumentSummary,
+    doc_store: &SharedDocumentStore,
+    canvas: &VectorCanvasState,
+    axis: AlignAxis,
+    gap_px: Option<i32>,
+) -> Vec<ObjectTransformTarget> {
+    let selected = selected_canvas_objects(doc, doc_store, canvas);
+    let min_count = if gap_px.is_some() { 2 } else { 3 };
+    if selected.len() < min_count {
+        return Vec::new();
+    }
+    let is_horiz = axis == AlignAxis::Horizontal;
+    let key = |b: [f32; 4]| -> f64 {
+        if is_horiz {
+            f64::from(b[0])
+        } else {
+            f64::from(b[1])
+        }
+    };
+    let mut sorted = selected;
+    sorted.sort_by(|a, b| key(a.bounds).total_cmp(&key(b.bounds)));
+    let first = key(sorted.first().unwrap().bounds);
+    let last = key(sorted.last().unwrap().bounds);
+    let mut targets = Vec::new();
+    if let Some(gap) = gap_px {
+        let mut cursor = if is_horiz {
+            sorted[0].bounds[2]
+        } else {
+            sorted[0].bounds[3]
+        };
+        for object in sorted.iter().skip(1) {
+            let b = object.bounds;
+            let desired = cursor + gap as f32;
+            let delta = desired - if is_horiz { b[0] } else { b[1] };
+            targets.push(object.transform_target(
+                doc,
+                if is_horiz { f64::from(delta) } else { 0.0 },
+                if is_horiz { 0.0 } else { f64::from(delta) },
+            ));
+            cursor = desired + if is_horiz { b[2] - b[0] } else { b[3] - b[1] };
+        }
+    } else {
+        let span = last - first;
+        let sum_sizes: f64 = sorted
+            .iter()
+            .map(|object| {
+                let b = object.bounds;
+                if is_horiz {
+                    f64::from(b[2] - b[0])
+                } else {
+                    f64::from(b[3] - b[1])
+                }
+            })
+            .sum();
+        let gap_f = (span - sum_sizes) / (sorted.len() - 1) as f64;
+        let mut cursor = if is_horiz {
+            f64::from(sorted[0].bounds[2])
+        } else {
+            f64::from(sorted[0].bounds[3])
+        };
+        for object in sorted.iter().skip(1).take(sorted.len().saturating_sub(2)) {
+            let b = object.bounds;
+            let desired = cursor + gap_f;
+            let delta = desired
+                - if is_horiz {
+                    f64::from(b[0])
+                } else {
+                    f64::from(b[1])
+                };
+            targets.push(object.transform_target(
+                doc,
+                if is_horiz { delta } else { 0.0 },
+                if is_horiz { 0.0 } else { delta },
+            ));
+            cursor = desired
+                + if is_horiz {
+                    f64::from(b[2] - b[0])
+                } else {
+                    f64::from(b[3] - b[1])
+                };
+        }
+    }
+    targets
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_vector_item_edit(
     ui: &Ui,
@@ -919,17 +1445,21 @@ fn handle_vector_item_edit(
     if has_modal || guide_dragging {
         return false;
     }
-    // Ephemeral selection is scoped to one document + one Vector layer.
-    if vector_canvas.selection_doc != Some(doc.id)
-        || vector_canvas.selection_layer != doc.active_layer_id
-    {
+    // Object selection is document-scoped, not layer-scoped.
+    if vector_canvas.selection_doc != Some(doc.id) {
         clear_vector_selection(vector_canvas);
     }
-    let Some(active) = active_vector_layer_items(doc, doc_store) else {
-        vector_canvas.path_drag = None;
+    let active = active_vector_layer_items(doc, doc_store);
+    if mode == VectorEditMode::Object
+        && active.is_none()
+        && (doc.selection.is_some() || doc.active_edit_target == LayerEditTarget::Mask)
+    {
         return false;
-    };
-    let selected_items = selected_vector_items(&active.items, vector_canvas);
+    }
+    let selected_items = active
+        .as_ref()
+        .map(|a| selected_vector_items(&a.items, vector_canvas, a.layer_id))
+        .unwrap_or_default();
 
     if !ui.ctx().egui_wants_keyboard_input() {
         if ui.input(|i| i.key_pressed(Key::Escape)) {
@@ -946,63 +1476,52 @@ fn handle_vector_item_edit(
                 }
             }
         }
-        if mode == VectorEditMode::Object && !selected_items.is_empty() {
-            if ui.input(|i| i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace)) {
-                intents.push(EditorUiIntent::Command(EditorCommand::DeleteVectorItems {
-                    layer_id: active.layer_id,
-                    item_ids: vector_canvas.selected_item_ids.clone(),
+        if mode == VectorEditMode::Object {
+            if !vector_canvas.selected_objects.is_empty()
+                && ui.input(|i| i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace))
+            {
+                intents.push(EditorUiIntent::Command(EditorCommand::DeleteObjects {
+                    objects: vector_canvas.selected_objects.clone(),
                 }));
                 clear_vector_selection(vector_canvas);
                 return true;
             }
-            // Ctrl+Shift+A selects all objects on the active Vector layer.
             if ctrl_down && shift_down && ui.input(|i| i.key_pressed(Key::A)) {
-                set_selected_vector_items(
-                    vector_canvas,
-                    doc.id,
-                    active.layer_id,
-                    active.items.iter().map(|it| it.id).collect(),
-                );
+                let objects = collect_canvas_objects(doc, doc_store)
+                    .into_iter()
+                    .map(|object| object.reference)
+                    .collect();
+                set_selected_objects(vector_canvas, doc.id, objects);
                 return true;
             }
             // Arrow key nudge of all selected objects (1 px / Shift = 10 px).
-            let step = if shift_down { 10 } else { 1 };
+            let step = if shift_down { 10.0 } else { 1.0 };
             let (dx, dy) = if ui.input(|i| i.key_pressed(Key::ArrowLeft)) {
-                (-step, 0)
+                (-step, 0.0)
             } else if ui.input(|i| i.key_pressed(Key::ArrowRight)) {
-                (step, 0)
+                (step, 0.0)
             } else if ui.input(|i| i.key_pressed(Key::ArrowUp)) {
-                (0, -step)
+                (0.0, -step)
             } else if ui.input(|i| i.key_pressed(Key::ArrowDown)) {
-                (0, step)
+                (0.0, step)
             } else {
-                (0, 0)
+                (0.0, 0.0)
             };
-            if (dx != 0 || dy != 0) && mode == VectorEditMode::Object {
-                let transforms = selected_items
-                    .iter()
-                    .map(|it| editor_protocol::VectorItemTransform {
-                        id: it.id,
-                        transform: {
-                            let mut t = it.transform;
-                            t[4] += f64::from(dx);
-                            t[5] += f64::from(dy);
-                            t
-                        },
-                    })
-                    .collect();
-                intents.push(EditorUiIntent::Command(
-                    EditorCommand::TransformVectorItems {
-                        layer_id: active.layer_id,
-                        transforms,
+            if (dx != 0.0 || dy != 0.0) && !vector_canvas.selected_objects.is_empty() {
+                let targets =
+                    selected_object_transform_targets(doc, doc_store, vector_canvas, dx, dy);
+                if !targets.is_empty() {
+                    intents.push(EditorUiIntent::Command(EditorCommand::TransformObjects {
+                        targets,
                         gesture_id: Some("object-nudge".to_owned()),
-                    },
-                ));
-                return true;
+                    }));
+                    return true;
+                }
             }
         }
-        // Polygon sides for the single selected Polygon object (existing behavior).
+        // Polygon sides for the single selected Polygon object.
         if mode == VectorEditMode::Object
+            && let Some(active) = active.as_ref()
             && selected_items.len() == 1
             && let VectorGeometry::Polygon { sides, .. } = selected_items[0].geometry
         {
@@ -1047,36 +1566,48 @@ fn handle_vector_item_edit(
         && canvas_pointer_active
     {
         let doc_p = screen_to_doc(tf, pos);
-        // Hit priority: selected item handles → selected item body → any item body → empty canvas.
-        let hit_handle = selected_items
-            .iter()
-            .rev()
-            .find_map(|sel| hit_test_parametric_handles(sel, active.off_x, active.off_y, tf, pos));
-        let hit_item: Option<&VectorItem> = selected_items
-            .iter()
-            .rev()
-            .find(|sel| hit_test_item_body(sel, active.off_x, active.off_y, doc_p))
-            .copied()
-            .or_else(|| {
-                active
-                    .items
-                    .iter()
-                    .rev()
-                    .find(|item| hit_test_item_body(item, active.off_x, active.off_y, doc_p))
-            });
-        let on_selected_body = selected_items
-            .iter()
-            .any(|sel| hit_test_item_body(sel, active.off_x, active.off_y, doc_p));
 
-        if primary_pressed {
-            if mode == VectorEditMode::Object {
+        if mode == VectorEditMode::Object {
+            let all_selected_are_items = !vector_canvas.selected_objects.is_empty()
+                && vector_canvas
+                    .selected_objects
+                    .iter()
+                    .all(|object| matches!(object, EditorObjectRef::VectorItem { .. }));
+            let hit_handle = if all_selected_are_items {
+                active.as_ref().and_then(|active| {
+                    selected_items.iter().rev().find_map(|sel| {
+                        hit_test_parametric_handles(sel, active.off_x, active.off_y, tf, pos)
+                    })
+                })
+            } else {
+                None
+            };
+            let selected_canvas = collect_canvas_objects(doc, doc_store)
+                .into_iter()
+                .filter(|object| vector_canvas.selected_objects.contains(&object.reference))
+                .collect::<Vec<_>>();
+            let hit_body = |object: &CanvasObject| {
+                let [x0, y0, x1, y1] = object.bounds;
+                doc_p[0] >= x0 - 6.0
+                    && doc_p[0] <= x1 + 6.0
+                    && doc_p[1] >= y0 - 6.0
+                    && doc_p[1] <= y1 + 6.0
+            };
+            let on_selected_layer_body = selected_canvas.iter().any(|object| {
+                matches!(object.reference, EditorObjectRef::Layer { .. }) && hit_body(object)
+            });
+            let on_selected_body = selected_canvas
+                .iter()
+                .any(|object| object.item.is_some() && hit_body(object))
+                || (vector_canvas.selected_objects.len() > 1 && on_selected_layer_body);
+
+            if primary_pressed {
+                if on_selected_layer_body && vector_canvas.selected_objects.len() == 1 {
+                    // Canvas stage owns single layer-object drags (MoveLayer).
+                    return true;
+                }
                 if hit_handle.is_some() || on_selected_body {
-                    // Keep the current multi-selection and start a group drag.
-                    let bounds: Vec<[f32; 4]> = selected_items
-                        .iter()
-                        .filter_map(|sel| vector_item_bounds(sel))
-                        .collect();
-                    let base_bounds = union_bounds_f32(&bounds).unwrap_or([0.0, 0.0, 1.0, 1.0]);
+                    let (bases, base_bounds) = selected_canvas_bases(doc, doc_store, vector_canvas);
                     let handle_idx = hit_handle
                         .and_then(|(_, kind)| match kind {
                             PathDragKind::ResizeHandle { handle_idx, .. } => Some(handle_idx),
@@ -1084,8 +1615,7 @@ fn handle_vector_item_edit(
                         })
                         .unwrap_or(255);
                     vector_canvas.object_drag = Some(VectorDragState {
-                        layer_id: active.layer_id,
-                        base_items: selected_items.iter().map(|sel| (*sel).clone()).collect(),
+                        bases,
                         base_bounds,
                         kind: if handle_idx != 255 {
                             VectorDragKind::Resize(handle_idx)
@@ -1096,63 +1626,58 @@ fn handle_vector_item_edit(
                         gesture_id: format!("object-drag-{}", *next_gesture_seq),
                     });
                     *next_gesture_seq = next_gesture_seq.saturating_add(1);
-                } else if let Some(item) = hit_item {
-                    // Clicking an unselected item replaces the selection (Shift toggles add/remove).
+                } else if let Some(hit) = hit_canvas_object(doc, doc_store, doc_p) {
                     let additive = vector_canvas.object_mode == super::ObjectSelectMode::Add
                         || shift_down
                         || ctrl_down;
                     let subtractive =
                         vector_canvas.object_mode == super::ObjectSelectMode::Subtract || alt_down;
-                    select_vector_item(vector_canvas, item.id, additive, subtractive);
+                    select_object(vector_canvas, doc.id, hit.reference, additive, subtractive);
+                    push_activate_layer_intent(intents, hit.layer_id);
+                    if let Some(item) = &hit.item {
+                        ui.ctx().data_mut(|d| {
+                            d.insert_temp(
+                                egui::Id::unique("editor_vector_inspector_item_id"),
+                                item.id,
+                            )
+                        });
+                    }
                 } else {
-                    // Empty canvas: click clears, drag starts a marquee.
                     let p = Pos2::new(doc_p[0], doc_p[1]);
                     vector_canvas.marquee_rect = Some(Rect::from_min_max(p, p));
                 }
                 return true;
             }
-            // Node Select path (Bézier anchors) is unchanged.
-            if let Some((base_item, kind)) =
-                hit_node_anchor(&active, pos, alt_down, intents, tf, shift_down)
-            {
-                ui.ctx().set_cursor_icon(drag_cursor(&kind));
-                ui.ctx().data_mut(|d| {
-                    d.insert_temp(
-                        egui::Id::unique("editor_vector_inspector_item_id"),
-                        base_item.id,
-                    )
-                });
-                *next_gesture_seq = next_gesture_seq.saturating_add(1);
-                vector_canvas.path_drag = Some(PathSelectDragState {
-                    layer_id: active.layer_id,
-                    base_item,
-                    kind,
-                    start_px: doc_p,
-                    gesture_id: format!("vec-edit-{}", *next_gesture_seq),
-                });
-                return true;
-            }
-            if let Some(item) = hit_item {
-                ui.ctx().data_mut(|d| {
-                    d.insert_temp(egui::Id::unique("editor_vector_inspector_item_id"), item.id)
-                });
-            }
-            return true;
-        }
-        if mode == VectorEditMode::Object {
+
             if let Some(drag) = vector_canvas.object_drag.as_ref() {
                 let delta = [doc_p[0] - drag.start_px[0], doc_p[1] - drag.start_px[1]];
-                let transforms = match drag.kind {
+                let targets: Vec<ObjectTransformTarget> = match drag.kind {
                     VectorDragKind::Move => drag
-                        .base_items
+                        .bases
                         .iter()
-                        .map(|base| {
-                            let mut t = base.transform;
-                            t[4] += f64::from(delta[0]);
-                            t[5] += f64::from(delta[1]);
-                            editor_protocol::VectorItemTransform {
-                                id: base.id,
-                                transform: t,
+                        .map(|base| match base {
+                            ObjectDragBase::Layer {
+                                layer_id,
+                                offset_x,
+                                offset_y,
+                            } => ObjectTransformTarget::Layer {
+                                layer_id: *layer_id,
+                                offset_x: offset_x.saturating_add(delta[0].round() as i32),
+                                offset_y: offset_y.saturating_add(delta[1].round() as i32),
+                            },
+                            ObjectDragBase::VectorItem {
+                                layer_id,
+                                item_id,
+                                transform,
+                            } => {
+                                let mut t = *transform;
+                                t[4] += f64::from(delta[0]);
+                                t[5] += f64::from(delta[1]);
+                                ObjectTransformTarget::VectorItem {
+                                    layer_id: *layer_id,
+                                    item_id: *item_id,
+                                    transform: t,
+                                }
                             }
                         })
                         .collect(),
@@ -1210,31 +1735,63 @@ fn handle_vector_item_edit(
                             f64::from(ax * (1.0 - sx as f32)),
                             f64::from(ay * (1.0 - sy as f32)),
                         ];
-                        drag.base_items
+                        drag.bases
                             .iter()
-                            .map(|base| {
-                                let t = editor_core::mul_affine_2d(matrix, base.transform);
-                                editor_protocol::VectorItemTransform {
-                                    id: base.id,
-                                    transform: t,
-                                }
+                            .filter_map(|base| match base {
+                                ObjectDragBase::VectorItem {
+                                    layer_id,
+                                    item_id,
+                                    transform,
+                                } => Some(ObjectTransformTarget::VectorItem {
+                                    layer_id: *layer_id,
+                                    item_id: *item_id,
+                                    transform: editor_core::mul_affine_2d(matrix, *transform),
+                                }),
+                                ObjectDragBase::Layer { .. } => None,
                             })
                             .collect()
                     }
                 };
-                intents.push(EditorUiIntent::Command(
-                    EditorCommand::TransformVectorItems {
-                        layer_id: drag.layer_id,
-                        transforms,
+                if !targets.is_empty() {
+                    intents.push(EditorUiIntent::Command(EditorCommand::TransformObjects {
+                        targets,
                         gesture_id: Some(drag.gesture_id.clone()),
-                    },
-                ));
+                    }));
+                }
             } else if let Some(marquee) = vector_canvas.marquee_rect.as_mut() {
                 *marquee = Rect::from_two_pos(
                     Pos2::new(marquee.min.x, marquee.min.y),
                     Pos2::new(doc_p[0], doc_p[1]),
                 );
             }
+        } else if let Some(active) = active.as_ref()
+            && primary_pressed
+        {
+            if let Some((base_item, kind)) =
+                hit_node_anchor(active, pos, alt_down, intents, tf, shift_down)
+            {
+                ui.ctx().set_cursor_icon(drag_cursor(&kind));
+                ui.ctx().data_mut(|d| {
+                    d.insert_temp(
+                        egui::Id::unique("editor_vector_inspector_item_id"),
+                        base_item.id,
+                    )
+                });
+                *next_gesture_seq = next_gesture_seq.saturating_add(1);
+                vector_canvas.path_drag = Some(PathSelectDragState {
+                    layer_id: active.layer_id,
+                    base_item,
+                    kind,
+                    start_px: doc_p,
+                    gesture_id: format!("vec-edit-{}", *next_gesture_seq),
+                });
+                return true;
+            }
+            if let Some(hit) = hit_canvas_object(doc, doc_store, doc_p) {
+                select_object(vector_canvas, doc.id, hit.reference, false, false);
+                push_activate_layer_intent(intents, hit.layer_id);
+            }
+            return true;
         }
     }
 
@@ -1243,14 +1800,11 @@ fn handle_vector_item_edit(
         && let Some(pos) = hover_pos
     {
         let doc_p = screen_to_doc(tf, pos);
-        let updated = apply_path_select_drag(
-            drag,
-            doc_p,
-            active.off_x,
-            active.off_y,
-            shift_down,
-            alt_down,
-        );
+        let (off_x, off_y) = active
+            .as_ref()
+            .map(|active| (active.off_x, active.off_y))
+            .unwrap_or((0.0, 0.0));
+        let updated = apply_path_select_drag(drag, doc_p, off_x, off_y, shift_down, alt_down);
         intents.push(EditorUiIntent::Command(EditorCommand::UpdateVectorItem {
             layer_id: drag.layer_id,
             item: updated,
@@ -1260,29 +1814,24 @@ fn handle_vector_item_edit(
 
     if primary_released {
         if let Some(marquee) = vector_canvas.marquee_rect.take() {
-            // Select all item bounds intersecting the marquee (Shift adds to current selection).
             let additive = vector_canvas.object_mode == super::ObjectSelectMode::Add || shift_down;
-            let mut ids: Vec<VectorItemId> = if additive {
-                vector_canvas.selected_item_ids.clone()
+            let mut objects: Vec<EditorObjectRef> = if additive {
+                vector_canvas.selected_objects.clone()
             } else {
                 Vec::new()
             };
-            for item in &active.items {
-                if let Some(b) = vector_item_bounds(item)
-                    && Rect::from_min_max(
-                        Pos2::new(b[0] + active.off_x, b[1] + active.off_y),
-                        Pos2::new(b[2] + active.off_x, b[3] + active.off_y),
-                    )
-                    .intersects(marquee)
-                    && !ids.contains(&item.id)
+            for object in collect_canvas_objects(doc, doc_store) {
+                let [x0, y0, x1, y1] = object.bounds;
+                if Rect::from_min_max(Pos2::new(x0, y0), Pos2::new(x1, y1)).intersects(marquee)
+                    && !objects.contains(&object.reference)
                 {
-                    ids.push(item.id);
+                    objects.push(object.reference);
                 }
             }
             if marquee.width() < 1.0 && marquee.height() < 1.0 && !additive {
                 clear_vector_selection(vector_canvas);
             } else {
-                set_selected_vector_items(vector_canvas, doc.id, active.layer_id, ids);
+                set_selected_objects(vector_canvas, doc.id, objects);
             }
         }
         vector_canvas.object_drag = None;
@@ -1393,6 +1942,7 @@ pub fn paint_vector_and_transform_overlays(
     pen_draft: &PenDraftState,
     transform_session: Option<&TransformSession>,
     vector_canvas: &VectorCanvasState,
+    transform_preview: Option<&TextureHandle>,
 ) {
     // 1. Shape drag live preview
     if state.active_tool == EditorTool::Shape
@@ -1544,7 +2094,7 @@ pub fn paint_vector_and_transform_overlays(
             .unwrap_or_default();
 
         let sel_id: Option<VectorItemId> =
-            primary_selected_item(&items, vector_canvas).map(|it| it.id);
+            primary_selected_item(&items, vector_canvas, layer_sum.id).map(|it| it.id);
         let active_item_id = sel_id.or_else(|| items.last().map(|it| it.id));
 
         for item in &items {
@@ -1639,7 +2189,7 @@ pub fn paint_vector_and_transform_overlays(
     }
 
     // Multi-object selection: union bbox + 8 handles, and marquee preview.
-    if state.active_tool == EditorTool::ObjectSelect && vector_canvas.selected_item_ids.len() >= 2 {
+    if state.active_tool == EditorTool::ObjectSelect && vector_canvas.selected_objects.len() >= 2 {
         let Some(layer_sum) = doc
             .active_layer_id
             .and_then(|aid| doc.layers.iter().find(|l| l.id == aid))
@@ -1662,7 +2212,14 @@ pub fn paint_vector_and_transform_overlays(
             .unwrap_or_default();
         let sel_bounds: Vec<[f32; 4]> = sel_items
             .iter()
-            .filter(|it| vector_canvas.selected_item_ids.contains(&it.id))
+            .filter(|it| {
+                vector_canvas
+                    .selected_objects
+                    .contains(&EditorObjectRef::VectorItem {
+                        layer_id: layer_sum.id,
+                        item_id: it.id,
+                    })
+            })
             .filter_map(vector_item_bounds)
             .collect();
         if let Some(b) = union_bounds_f32(&sel_bounds) {
@@ -1708,6 +2265,25 @@ pub fn paint_vector_and_transform_overlays(
             doc_to_screen(tf, quad[2][0] as f32, quad[2][1] as f32),
             doc_to_screen(tf, quad[3][0] as f32, quad[3][1] as f32),
         ];
+
+        // Live transform preview: map the source region through the current quad.
+        if let Some(texture) = transform_preview {
+            let mut mesh = Mesh::default();
+            for (screen_pos, uv) in sc
+                .iter()
+                .zip([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]])
+            {
+                mesh.vertices.push(egui::epaint::Vertex {
+                    pos: *screen_pos,
+                    uv: Pos2::new(uv[0], uv[1]),
+                    color: Color32::from_rgba_unmultiplied(255, 255, 255, 220),
+                });
+            }
+            mesh.add_triangle(0, 1, 2);
+            mesh.add_triangle(0, 2, 3);
+            mesh.texture_id = texture.id();
+            stage_painter.add(egui::Shape::mesh(mesh));
+        }
 
         // Subtle translucent tint inside quad
         stage_painter.add(egui::Shape::convex_polygon(
@@ -2402,6 +2978,7 @@ mod selection_tests {
             fill_rule: VectorFillRule::NonZero,
             stroke: None,
             transform: IDENTITY_AFFINE_2D,
+            ..Default::default()
         }
     }
 
@@ -2411,9 +2988,30 @@ mod selection_tests {
         let id = editor_protocol::DocumentId(1);
         let layer = LayerId(2);
         set_selected_vector_items(&mut canvas, id, layer, vec![VectorItemId(1)]);
-        select_vector_item(&mut canvas, VectorItemId(2), true, false);
-        select_vector_item(&mut canvas, VectorItemId(1), true, false);
-        assert_eq!(canvas.selected_item_ids, vec![VectorItemId(2)]);
+        select_object(
+            &mut canvas,
+            id,
+            EditorObjectRef::VectorItem {
+                layer_id: layer,
+                item_id: VectorItemId(2),
+            },
+            true,
+            false,
+        );
+        select_object(
+            &mut canvas,
+            id,
+            EditorObjectRef::VectorItem {
+                layer_id: layer,
+                item_id: VectorItemId(1),
+            },
+            true,
+            false,
+        );
+        assert_eq!(
+            selected_vector_refs(&canvas),
+            vec![(layer, VectorItemId(2))]
+        );
         set_selected_vector_items(
             &mut canvas,
             id,
@@ -2421,11 +3019,11 @@ mod selection_tests {
             vec![VectorItemId(1), VectorItemId(1), VectorItemId(2)],
         );
         assert_eq!(
-            canvas.selected_item_ids,
-            vec![VectorItemId(1), VectorItemId(2)]
+            selected_vector_refs(&canvas),
+            vec![(layer, VectorItemId(1)), (layer, VectorItemId(2))]
         );
         clear_vector_selection(&mut canvas);
-        assert!(canvas.selected_item_ids.is_empty());
+        assert!(canvas.selected_objects.is_empty());
     }
 
     #[test]

@@ -241,6 +241,10 @@ impl Layer {
             clipped_to_below: self.meta.clipped_to_below,
             pixel_tile_count: self.tile_count(),
             vector_item_count: self.vector_data().map(|v| v.items.len()).unwrap_or(0),
+            vector_items: self
+                .vector_data()
+                .map(|v| v.item_summaries())
+                .unwrap_or_default(),
             text_preview: self.text_data().map(|t| {
                 let single: String = t.spec.text.chars().take(32).collect();
                 single.replace('\n', " ")

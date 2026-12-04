@@ -10,11 +10,12 @@ use comp_egui_kit::{
     popup_menu_with_options, toolbar_icon_button,
 };
 use comp_egui_viewport::SemanticCollector;
-use editor_protocol::{EditorCommand, EditorState, EditorTool};
+use editor_protocol::{EditorCommand, EditorState, EditorTool, TransformTargetKind};
 use egui::{Color32, Context, CornerRadius, Frame, Margin, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 
 use super::{
-    ColorPickerTarget, EditorUiIntent, ShapeKind, ShapeToolOptions, TOOLBAR_BTN_SIZE, push_semantic,
+    ColorPickerTarget, EditorUiIntent, ShapeKind, ShapeToolOptions, TOOLBAR_BTN_SIZE,
+    TransformMode, push_semantic,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -26,9 +27,9 @@ struct ToolGroup {
 
 const TOOL_GROUPS: [ToolGroup; 12] = [
     ToolGroup {
-        id: "grp-move",
-        primary: EditorTool::Move,
-        members: &[EditorTool::Move],
+        id: "grp-select",
+        primary: EditorTool::ObjectSelect,
+        members: &[EditorTool::ObjectSelect],
     },
     ToolGroup {
         id: "grp-marquee",
@@ -65,14 +66,9 @@ const TOOL_GROUPS: [ToolGroup; 12] = [
         members: &[EditorTool::Eyedropper],
     },
     ToolGroup {
-        id: "grp-pen",
+        id: "grp-path",
         primary: EditorTool::Pen,
-        members: &[EditorTool::Pen],
-    },
-    ToolGroup {
-        id: "grp-select",
-        primary: EditorTool::ObjectSelect,
-        members: &[EditorTool::ObjectSelect, EditorTool::PathSelect],
+        members: &[EditorTool::Pen, EditorTool::PathSelect],
     },
     ToolGroup {
         id: "grp-text",
@@ -83,6 +79,11 @@ const TOOL_GROUPS: [ToolGroup; 12] = [
         id: "grp-shape",
         primary: EditorTool::Shape,
         members: &[EditorTool::Shape],
+    },
+    ToolGroup {
+        id: "grp-transform",
+        primary: EditorTool::Move,
+        members: &[],
     },
     ToolGroup {
         id: "grp-nav",
@@ -130,15 +131,14 @@ fn shape_kind_icon(kind: ShapeKind) -> Icon {
 /// Shortcut key per group for `Shift+<key>` cycling.
 fn group_key(id: &str) -> Option<egui::Key> {
     match id {
-        "grp-move" => Some(egui::Key::V),
+        "grp-select" => Some(egui::Key::V),
         "grp-marquee" => Some(egui::Key::M),
         "grp-lasso" => Some(egui::Key::L),
         "grp-wand" => Some(egui::Key::W),
         "grp-crop" => Some(egui::Key::C),
         "grp-paint" => Some(egui::Key::B),
         "grp-sample" => Some(egui::Key::I),
-        "grp-pen" => Some(egui::Key::P),
-        "grp-select" => Some(egui::Key::A),
+        "grp-path" => Some(egui::Key::P),
         "grp-text" => Some(egui::Key::T),
         "grp-shape" => Some(egui::Key::U),
         "grp-nav" => Some(egui::Key::H),
@@ -262,7 +262,9 @@ pub fn render_tool_rail(
                 }
 
                 let mut draw_group = |ui: &mut Ui, grp: ToolGroup| {
-                    let active_in_group = if grp.members.contains(&state.active_tool) {
+                    let active_in_group = if grp.id == "grp-transform" {
+                        EditorTool::Move
+                    } else if grp.members.contains(&state.active_tool) {
                         state.active_tool
                     } else {
                         last_tool_per_group
@@ -270,11 +272,23 @@ pub fn render_tool_rail(
                             .copied()
                             .unwrap_or(grp.primary)
                     };
-                    let is_selected = grp.members.contains(&state.active_tool);
-                    let any_implemented = grp.members.iter().any(|t| t.is_implemented_phase9());
-                    let has_flyout = grp.members.len() > 1 || grp.id == "grp-shape";
+                    let is_selected =
+                        grp.id != "grp-transform" && grp.members.contains(&state.active_tool);
+                    let any_implemented = grp.id == "grp-transform"
+                        || grp.members.iter().any(|t| t.is_implemented_phase9());
+                    let has_flyout =
+                        grp.members.len() > 1 || grp.id == "grp-shape" || grp.id == "grp-transform";
 
-                    let tooltip = if grp.id == "grp-shape" {
+                    let tooltip = if grp.id == "grp-transform" {
+                        "Transform (right-click or hold for transform modes)".to_owned()
+                    } else if grp.id == "grp-path" {
+                        format!(
+                            "{} (P; Right-click or hold for path tools)",
+                            active_in_group.short_name()
+                        )
+                    } else if grp.id == "grp-select" {
+                        "Select (V) — objects and layers".to_owned()
+                    } else if grp.id == "grp-shape" {
                         format!(
                             "{} Tool (U) — Right-click or hold for shapes",
                             shape_opts.kind.label()
@@ -290,6 +304,8 @@ pub fn render_tool_rail(
 
                     let rail_icon = if grp.id == "grp-shape" {
                         shape_kind_icon(shape_opts.kind)
+                    } else if grp.id == "grp-transform" {
+                        Icon::FreeTransform
                     } else {
                         tool_icon(active_in_group)
                     };
@@ -357,6 +373,11 @@ pub fn render_tool_rail(
                             ctx.data_mut(|d| d.get_temp::<bool>(hold_flag_id)) == Some(true);
                         if was_hold {
                             ctx.data_mut(|d| d.remove_temp::<bool>(hold_flag_id));
+                        } else if grp.id == "grp-transform" {
+                            intents.push(EditorUiIntent::BeginFreeTransform {
+                                mode: TransformMode::Free,
+                                target: TransformTargetKind::ActiveLayerOrSelection,
+                            });
                         } else if any_implemented && active_in_group.is_implemented_phase9() {
                             intents.push(EditorUiIntent::Command(EditorCommand::SetActiveTool {
                                 tool: active_in_group,
@@ -517,7 +538,43 @@ pub fn render_tool_rail(
     {
         let mut is_open = true;
         let mut shape_entries = Vec::new();
-        let entries: Vec<PopupMenuEntry<'_>> = if grp.id == "grp-shape" {
+        let mut transform_entries = Vec::new();
+        let entries: Vec<PopupMenuEntry<'_>> = if grp.id == "grp-transform" {
+            let has_doc = state.active_document().is_some();
+            transform_entries.extend(
+                [
+                    (
+                        "transform-free",
+                        "Free Transform (Ctrl+T)",
+                        Icon::FreeTransform,
+                        has_doc,
+                    ),
+                    ("transform-scale", "Scale", Icon::FreeTransform, has_doc),
+                    ("transform-rotate", "Rotate", Icon::FreeTransform, has_doc),
+                    ("transform-skew", "Skew", Icon::FreeTransform, has_doc),
+                    ("transform-distort", "Distort", Icon::FreeTransform, has_doc),
+                    (
+                        "transform-perspective",
+                        "Perspective",
+                        Icon::FreeTransform,
+                        has_doc,
+                    ),
+                ]
+                .into_iter()
+                .map(|(id, label, icon, enabled)| {
+                    PopupMenuEntry::Item(PopupMenuItem {
+                        id,
+                        label,
+                        shortcut: "",
+                        icon: Some(icon),
+                        enabled,
+                        active: false,
+                        danger: false,
+                    })
+                }),
+            );
+            transform_entries
+        } else if grp.id == "grp-shape" {
             shape_entries.extend(ShapeKind::ALL.iter().map(|&k| {
                 PopupMenuEntry::Item(PopupMenuItem {
                     id: match k {
@@ -565,6 +622,23 @@ pub fn render_tool_rail(
             },
         );
         if let Some(sel_name) = out.clicked_id.as_deref() {
+            let transform_mode = match sel_name {
+                "transform-free" => Some(TransformMode::Free),
+                "transform-scale" => Some(TransformMode::Scale),
+                "transform-rotate" => Some(TransformMode::Rotate),
+                "transform-skew" => Some(TransformMode::Skew),
+                "transform-distort" => Some(TransformMode::Distort),
+                "transform-perspective" => Some(TransformMode::Perspective),
+                _ => None,
+            };
+            if let Some(mode) = transform_mode {
+                intents.push(EditorUiIntent::BeginFreeTransform {
+                    mode,
+                    target: TransformTargetKind::ActiveLayerOrSelection,
+                });
+                *open_flyout_group = None;
+                return intents;
+            }
             let shape_kind = match sel_name {
                 "shape-rect" => Some(ShapeKind::Rect),
                 "shape-ellipse" => Some(ShapeKind::Ellipse),

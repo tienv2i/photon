@@ -6,8 +6,9 @@
 use std::collections::HashMap;
 
 use editor_protocol::{
-    IDENTITY_AFFINE_2D, VectorFillRule, VectorGeometry, VectorItem, VectorItemId, VectorLineCap,
-    VectorLineJoin, VectorPathCommand, VectorStrokeAlign, VectorStrokeStyle,
+    IDENTITY_AFFINE_2D, VectorFillRule, VectorGeometry, VectorItem, VectorItemId,
+    VectorItemSummary, VectorLineCap, VectorLineJoin, VectorPathCommand, VectorStrokeAlign,
+    VectorStrokeStyle,
 };
 use serde::{Deserialize, Serialize};
 
@@ -94,11 +95,87 @@ impl VectorLayerData {
         } else {
             self.next_item_id = self.next_item_id.max(item.id.0.saturating_add(1));
         }
+        if item
+            .name
+            .as_deref()
+            .map(str::trim)
+            .is_none_or(str::is_empty)
+        {
+            item.name = Some(auto_vector_item_name(&self.items, &item.geometry));
+        }
         let id = item.id;
         self.items.push(item);
         self.revision = self.revision.saturating_add(1);
         self.rebuild_cache();
         id
+    }
+
+    pub fn item_summaries(&self) -> Vec<VectorItemSummary> {
+        self.items
+            .iter()
+            .map(|item| VectorItemSummary {
+                id: item.id,
+                name: item
+                    .name
+                    .clone()
+                    .filter(|n| !n.trim().is_empty())
+                    .unwrap_or_else(|| auto_vector_item_name(&[], &item.geometry)),
+                kind: vector_item_kind_label(&item.geometry).to_owned(),
+                visible: item.visible,
+                locked: item.locked,
+            })
+            .collect()
+    }
+
+    pub fn rename_item(&mut self, item_id: VectorItemId, name: &str) -> bool {
+        let Some(item) = self.items.iter_mut().find(|item| item.id == item_id) else {
+            return false;
+        };
+        let name = name.trim();
+        item.name = if name.is_empty() {
+            None
+        } else {
+            Some(name.to_owned())
+        };
+        self.revision = self.revision.saturating_add(1);
+        true
+    }
+
+    pub fn set_item_visible(&mut self, item_id: VectorItemId, visible: bool) -> bool {
+        let Some(item) = self.items.iter_mut().find(|item| item.id == item_id) else {
+            return false;
+        };
+        if item.visible == visible {
+            return true;
+        }
+        item.visible = visible;
+        self.revision = self.revision.saturating_add(1);
+        self.rebuild_cache();
+        true
+    }
+
+    pub fn set_item_locked(&mut self, item_id: VectorItemId, locked: bool) -> bool {
+        let Some(item) = self.items.iter_mut().find(|item| item.id == item_id) else {
+            return false;
+        };
+        item.locked = locked;
+        self.revision = self.revision.saturating_add(1);
+        true
+    }
+
+    pub fn reorder_item(&mut self, item_id: VectorItemId, new_index: usize) -> bool {
+        let Some(old_index) = self.items.iter().position(|item| item.id == item_id) else {
+            return false;
+        };
+        let new_index = new_index.min(self.items.len().saturating_sub(1));
+        if old_index == new_index {
+            return true;
+        }
+        let item = self.items.remove(old_index);
+        self.items.insert(new_index, item);
+        self.revision = self.revision.saturating_add(1);
+        self.rebuild_cache();
+        true
     }
 
     pub fn update_item(&mut self, item: VectorItem) -> bool {
@@ -138,7 +215,9 @@ impl VectorLayerData {
         let mut surface = TiledSurface::new();
         let mut all_touched = Vec::new();
         for item in &self.items {
-            all_touched.extend(rasterize_vector_item_onto(&mut surface, item, None, 0, 0));
+            if item.visible {
+                all_touched.extend(rasterize_vector_item_onto(&mut surface, item, None, 0, 0));
+            }
         }
         surface.trim_transparent_tiles(all_touched);
         self.cached_surface = surface;
@@ -158,6 +237,32 @@ impl VectorLayerData {
         let mut data = Self::from_items(payload.items);
         data.next_item_id = data.next_item_id.max(payload.next_item_id);
         Ok(data)
+    }
+}
+
+pub fn vector_item_kind_label(geometry: &VectorGeometry) -> &'static str {
+    match geometry {
+        VectorGeometry::Rect { .. } => "Rectangle",
+        VectorGeometry::Ellipse { .. } => "Ellipse",
+        VectorGeometry::Polygon { star: true, .. } => "Star",
+        VectorGeometry::Polygon { star: false, .. } => "Polygon",
+        VectorGeometry::Line { .. } => "Line",
+        VectorGeometry::Path { .. } => "Path",
+    }
+}
+
+fn auto_vector_item_name(items: &[VectorItem], geometry: &VectorGeometry) -> String {
+    let base = vector_item_kind_label(geometry);
+    let mut n = 1usize;
+    loop {
+        let candidate = format!("{base} {n}");
+        if !items
+            .iter()
+            .any(|item| item.name.as_deref() == Some(candidate.as_str()))
+        {
+            return candidate;
+        }
+        n += 1;
     }
 }
 

@@ -97,14 +97,18 @@ def main() -> int:
         rc, tree = v.ctl(sb, "objsel", ["debug", "ui-tree"])
         assert rc == 0
         ids = {n["id"]: n for n in tree.get("nodes", [])}
-        assert "tool-grp-select" in ids, "missing Object Select tool node"
+        assert "tool-grp-select" in ids, "missing Select tool node"
+        assert ids["tool-grp-select"]["selected"], "Select must be the default tool"
+        assert "tool-grp-move" not in ids, "legacy Move must not have a rail node"
+        assert "tool-grp-path" in ids, "missing Path tool group"
+        assert "tool-grp-transform" in ids, "missing Transform tool group"
 
         rc, out = v.ctl(sb, "objsel", ["debug", "ui-action", "--target", "tool-grp-select", "--action", "click"])
         assert rc == 0, out
         time.sleep(0.3)
         rc, tree = v.ctl(sb, "objsel", ["debug", "ui-tree"])
         ids = {n["id"]: n for n in tree.get("nodes", [])}
-        assert ids["tool-grp-select"]["selected"], "Object Select tool was not activated"
+        assert ids["tool-grp-select"]["selected"], "Select tool was not activated"
         for req in ("btn-object-select-all", "btn-object-deselect", "btn-object-align-top",
                     "btn-object-distribute-Horizontal"):
             assert req in ids, f"missing semantic node {req}: {sorted(ids)[:50]}"

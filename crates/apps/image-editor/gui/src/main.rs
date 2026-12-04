@@ -90,14 +90,15 @@ use components::status_bar::render_status_bar;
 use components::tool_rail::render_tool_rail;
 use components::top_bar::render_top_bar;
 use components::vector_transform_overlay::{
-    VectorCanvasState, build_pen_vector_item, clear_vector_selection, set_selected_vector_items,
+    VectorCanvasState, build_pen_vector_item, clear_vector_selection, resolve_shape_output,
+    set_selected_layer_objects, set_selected_objects, set_selected_vector_items,
 };
 use components::{
     AlignToolOptions, CanvasResizePreview, CanvasSizeModalState, ColorPickerTarget, CropToolState,
     EditorMenuKind, EditorUiIntent, ImageSizeModalState, LayerContextTarget, MaskViewMode,
-    ObjectSelectOptions, PaintToolOptions, PasteOptionsState, PenDraftState,
-    ResizeBackgroundChoice, SelectionToolOptions, ShapeOutputMode, ShapeToolOptions,
-    TextToolOptions, TransformMode, TransformSession,
+    ObjectCommitSelection, ObjectSelectOptions, PaintToolOptions, PasteOptionsState, PenDraftState,
+    ResizeBackgroundChoice, SelectionToolOptions, ShapeToolOptions, TextToolOptions, TransformMode,
+    TransformSession,
 };
 use ui_prefs::{EditorUiPrefs, load_editor_ui_state, save_editor_ui_state};
 
@@ -270,6 +271,10 @@ struct EditorEguiApp {
     layer_thumbs: LayerThumbTextureMap,
     mask_thumbs: LayerThumbTextureMap,
     layer_drag_reorder: Option<LayerId>,
+    layer_item_drag_reorder: Option<(LayerId, editor_protocol::VectorItemId)>,
+    expanded_vector_layers: HashSet<LayerId>,
+    rename_vector_item: Option<(LayerId, editor_protocol::VectorItemId, String)>,
+    pending_object_selection: Option<ObjectCommitSelection>,
     drag_mask_layer: Option<LayerId>,
     mask_view: Option<(DocumentId, LayerId, MaskViewMode)>,
     layer_ctx_open: bool,
@@ -658,10 +663,15 @@ impl EditorEguiApp {
                     {
                         self.paste_options = None;
                     }
-                    // Object selection is scoped to the Object Select tool.
-                    if let EditorCommand::SetActiveTool { tool } = &cmd
-                        && *tool != EditorTool::ObjectSelect
-                        && state.active_tool == EditorTool::ObjectSelect
+                    // Object selection is document-scoped and survives tool changes (Path Select
+                    // needs the selected object). Clear it only when switching documents.
+                    if let EditorCommand::SelectDocument { doc_id } = &cmd
+                        && state.active_doc_id != Some(*doc_id)
+                    {
+                        clear_vector_selection(&mut self.vector_canvas);
+                    }
+                    if let EditorCommand::CloseDocument { doc_id } = &cmd
+                        && state.active_doc_id == Some(*doc_id)
                     {
                         clear_vector_selection(&mut self.vector_canvas);
                     }
@@ -916,29 +926,61 @@ impl EditorEguiApp {
                     self.prefs.show_settings_dialog = true;
                 }
                 EditorUiIntent::SelectAllObjects => {
-                    if let Some(doc) = state.active_document()
-                        && let Some(layer_id) = doc.active_layer_id
-                        && let Some(layer) = doc.layers.iter().find(|l| l.id == layer_id)
-                        && layer.kind == editor_protocol::LayerKind::Vector
-                        && !layer.locked
-                    {
-                        let ids: Vec<editor_protocol::VectorItemId> = self
-                            .doc_store
-                            .read()
-                            .ok()
-                            .and_then(|guard| {
-                                guard
-                                    .get(doc.id)
-                                    .and_then(|d| d.layers.iter().find(|l| l.meta.id == layer_id))
-                                    .and_then(|l| l.vector_data())
-                                    .map(|v| v.items.iter().map(|it| it.id).collect())
-                            })
-                            .unwrap_or_default();
-                        set_selected_vector_items(&mut self.vector_canvas, doc.id, layer_id, ids);
+                    if let Some(doc) = state.active_document() {
+                        let mut objects: Vec<editor_protocol::EditorObjectRef> = Vec::new();
+                        let guard = self.doc_store.read().ok();
+                        for layer in doc.layers.iter().rev() {
+                            if !layer.visible
+                                || layer.locked
+                                || matches!(
+                                    layer.kind,
+                                    editor_protocol::LayerKind::Adjustment
+                                        | editor_protocol::LayerKind::Group
+                                )
+                            {
+                                continue;
+                            }
+                            match layer.kind {
+                                editor_protocol::LayerKind::Vector => {
+                                    let items = guard
+                                        .as_ref()
+                                        .and_then(|g| g.get(doc.id))
+                                        .and_then(|d| {
+                                            d.layers.iter().find(|l| l.meta.id == layer.id)
+                                        })
+                                        .and_then(|l| l.vector_data())
+                                        .map(|v| v.items.clone())
+                                        .unwrap_or_default();
+                                    for item in items {
+                                        if item.visible && !item.locked {
+                                            objects.push(
+                                                editor_protocol::EditorObjectRef::VectorItem {
+                                                    layer_id: layer.id,
+                                                    item_id: item.id,
+                                                },
+                                            );
+                                        }
+                                    }
+                                }
+                                editor_protocol::LayerKind::Raster
+                                | editor_protocol::LayerKind::Text
+                                    if layer.bounds_px.is_some() =>
+                                {
+                                    objects.push(editor_protocol::EditorObjectRef::Layer {
+                                        layer_id: layer.id,
+                                    });
+                                }
+                                _ => {}
+                            }
+                        }
+                        set_selected_objects(&mut self.vector_canvas, doc.id, objects);
                     }
                 }
                 EditorUiIntent::DeselectObjects => {
                     clear_vector_selection(&mut self.vector_canvas);
+                }
+                EditorUiIntent::ObjectSelectionAfterCommit(kind) => {
+                    self.pending_object_selection = Some(kind);
                 }
                 EditorUiIntent::ResetPanelLayout => {
                     self.prefs.reset_layout();
@@ -1420,30 +1462,13 @@ impl EditorEguiApp {
                             state.fg_color,
                             state.bg_color,
                         );
-                        match self.shape_opts.output_mode {
-                            ShapeOutputMode::Shape => {
-                                self.dispatch_cmd(EditorCommand::AddVectorItem {
-                                    layer_id: None,
-                                    item,
-                                    force_new_layer: self.shape_opts.new_layer_per_shape,
-                                });
-                                self.pen_draft.clear();
-                            }
-                            ShapeOutputMode::Pixels => {
-                                self.dispatch_cmd(EditorCommand::RasterizeShapeToLayer { item });
-                                self.pen_draft.clear();
-                            }
-                            ShapeOutputMode::Path => {
-                                let cmds = self.pen_draft.to_path_commands();
-                                self.dispatch_cmd(EditorCommand::ConvertPathToSelection {
-                                    commands: cmds,
-                                    closed: self.pen_draft.closed,
-                                    mode: SelectionMode::Replace,
-                                    feather_px: 0.0,
-                                    anti_alias: true,
-                                });
-                            }
+                        if let Some(doc) = state.active_document() {
+                            let (command, selection) =
+                                resolve_shape_output(doc, item, &self.shape_opts);
+                            self.dispatch_cmd(command);
+                            self.pending_object_selection = Some(selection);
                         }
+                        self.pen_draft.clear();
                     }
                 }
                 EditorUiIntent::PenMakeSelectionRequested => {
@@ -2033,7 +2058,7 @@ impl EditorEguiApp {
             // ── Tools & Colors (Photoshop standard) ────────────────────────────
             else if no_mods && i.key_pressed(Key::V) {
                 intents.push(EditorUiIntent::Command(EditorCommand::SetActiveTool {
-                    tool: EditorTool::Move,
+                    tool: EditorTool::ObjectSelect,
                 }));
             } else if no_mods && i.key_pressed(Key::M) {
                 let tool = self
@@ -2129,17 +2154,17 @@ impl EditorEguiApp {
                     tool: EditorTool::Shape,
                 }));
             } else if no_mods && i.key_pressed(Key::P) {
-                intents.push(EditorUiIntent::Command(EditorCommand::SetActiveTool {
-                    tool: EditorTool::Pen,
-                }));
-            } else if no_mods && i.key_pressed(Key::A) {
                 let tool = self
                     .last_tool_per_group
-                    .get("grp-select")
+                    .get("grp-path")
                     .copied()
-                    .unwrap_or(EditorTool::ObjectSelect);
+                    .unwrap_or(EditorTool::Pen);
                 intents.push(EditorUiIntent::Command(EditorCommand::SetActiveTool {
                     tool,
+                }));
+            } else if no_mods && i.key_pressed(Key::A) {
+                intents.push(EditorUiIntent::Command(EditorCommand::SetActiveTool {
+                    tool: EditorTool::ObjectSelect,
                 }));
             } else if no_mods && i.key_pressed(Key::H) {
                 intents.push(EditorUiIntent::Command(EditorCommand::SetActiveTool {
@@ -2249,7 +2274,7 @@ impl EditorEguiApp {
                         intents.push(EditorUiIntent::ResetCropRequested);
                     } else {
                         intents.push(EditorUiIntent::Command(EditorCommand::SetActiveTool {
-                            tool: EditorTool::Move,
+                            tool: EditorTool::ObjectSelect,
                         }));
                     }
                 } else if !ctrl && !alt {
@@ -3673,6 +3698,51 @@ impl eframe::App for EditorEguiApp {
         }
         if state.revision != self.last_seen_state_rev {
             self.last_seen_state_rev = state.revision;
+            if let Some(kind) = self.pending_object_selection.take()
+                && let Some(doc) = state.active_document()
+            {
+                match kind {
+                    ObjectCommitSelection::VectorItem => {
+                        if let Some(layer) = doc.active_layer_id
+                            && let Some(summary) = doc.layers.iter().find(|l| l.id == layer)
+                            && summary.kind == editor_protocol::LayerKind::Vector
+                        {
+                            let ids: Vec<editor_protocol::VectorItemId> = self
+                                .doc_store
+                                .read()
+                                .ok()
+                                .map(|g| {
+                                    g.get(doc.id)
+                                        .and_then(|d| d.layers.iter().find(|l| l.meta.id == layer))
+                                        .and_then(|l| l.vector_data())
+                                        .map(|v| v.items.iter().map(|it| it.id).collect())
+                                        .unwrap_or_default()
+                                })
+                                .unwrap_or_default();
+                            if let Some(&id) = ids.last() {
+                                set_selected_vector_items(
+                                    &mut self.vector_canvas,
+                                    doc.id,
+                                    layer,
+                                    vec![id],
+                                );
+                            }
+                        }
+                    }
+                    ObjectCommitSelection::LayerObject => {
+                        if let Some(layer) = doc.active_layer_id {
+                            set_selected_layer_objects(
+                                &mut self.vector_canvas,
+                                doc.id,
+                                vec![layer],
+                            );
+                        }
+                    }
+                    ObjectCommitSelection::Clear => {
+                        clear_vector_selection(&mut self.vector_canvas);
+                    }
+                }
+            }
             if let Some(err) = &state.last_error {
                 if err.code == "flatten_confirmation_required" {
                     let pending = self.pending_io_path.take();
@@ -4019,6 +4089,9 @@ impl eframe::App for EditorEguiApp {
                 mask_thumbs: &mut self.mask_thumbs,
                 drag_reorder_layer: &mut self.layer_drag_reorder,
                 drag_mask_layer: &mut self.drag_mask_layer,
+                drag_reorder_item: &mut self.layer_item_drag_reorder,
+                expanded_vector_layers: &mut self.expanded_vector_layers,
+                rename_vector_item: &mut self.rename_vector_item,
                 opacity_gesture_id: &mut self.opacity_gesture_id,
                 next_gesture_seq: &mut self.next_gesture_seq,
             };
@@ -7012,6 +7085,10 @@ fn main() -> ExitCode {
                 layer_thumbs: HashMap::new(),
                 mask_thumbs: HashMap::new(),
                 layer_drag_reorder: None,
+                layer_item_drag_reorder: None,
+                expanded_vector_layers: HashSet::new(),
+                rename_vector_item: None,
+                pending_object_selection: None,
                 drag_mask_layer: None,
                 mask_view: None,
                 layer_ctx_open: false,

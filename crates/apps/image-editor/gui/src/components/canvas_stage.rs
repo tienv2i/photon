@@ -268,6 +268,14 @@ pub struct CanvasInteractionOutput {
 type ResizePreviewKey = (DocumentId, u64, u32, u32, EditorResample, Option<[u8; 4]>);
 
 /// Long-lived per-window canvas rendering & async compositor state owned by `EditorEguiApp`.
+type TransformPreviewCache = (
+    DocumentId,
+    u64,
+    Option<LayerId>,
+    Option<u64>,
+    egui::TextureHandle,
+);
+
 pub struct CanvasPipelineState {
     gpu_pool: TiledViewportPool,
     worker: CompositorWorker,
@@ -296,6 +304,7 @@ pub struct CanvasPipelineState {
     src_preview_cache: Option<(DocumentId, u64, u32, u32, Vec<u8>)>,
     resize_preview_key: Option<ResizePreviewKey>,
     resize_preview_tex: Option<egui::TextureHandle>,
+    transform_preview: Option<TransformPreviewCache>,
 }
 
 impl CanvasPipelineState {
@@ -330,6 +339,7 @@ impl CanvasPipelineState {
             src_preview_cache: None,
             resize_preview_key: None,
             resize_preview_tex: None,
+            transform_preview: None,
         }
     }
 
@@ -467,6 +477,72 @@ pub fn editor_viewport_transform(
         false,
         ppp,
     )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ensure_transform_preview_texture(
+    ctx: &egui::Context,
+    pipeline: &mut CanvasPipelineState,
+    doc: &DocumentSummary,
+    doc_store: &SharedDocumentStore,
+    session: &TransformSession,
+) -> Option<egui::TextureHandle> {
+    let selection_revision = doc.selection.as_ref().map(|selection| selection.revision);
+    let key = (
+        session.doc_id,
+        doc.doc_revision,
+        doc.active_layer_id,
+        selection_revision,
+    );
+    if let Some((_, revision, layer_id, sel_rev, tex)) = &pipeline.transform_preview
+        && (session.doc_id, *revision, *layer_id, *sel_rev) == key
+    {
+        return Some(tex.clone());
+    }
+    let target_layer_id = doc.active_layer_id;
+    let Ok(guard) = doc_store.read() else {
+        return None;
+    };
+    let document = guard.get(session.doc_id)?;
+    let layer = document
+        .layers
+        .iter()
+        .find(|layer| Some(layer.meta.id) == target_layer_id);
+    let surface = layer.and_then(|layer| layer.render_surface());
+    let src = session.src_rect;
+    let src_w = (src[2] - src[0]).max(1.0);
+    let src_h = (src[3] - src[1]).max(1.0);
+    let scale = (src_w.max(src_h) / 1024.0).max(1.0);
+    let pw = (src_w / scale).round().max(1.0) as usize;
+    let ph = (src_h / scale).round().max(1.0) as usize;
+    let mut rgba = vec![0u8; pw * ph * 4];
+    for py in 0..ph {
+        for px in 0..pw {
+            let dx = src[0] + (px as f64 + 0.5) * (src_w / pw as f64);
+            let dy = src[1] + (py as f64 + 0.5) * (src_h / ph as f64);
+            let mut sample = [0u8, 0, 0, 0];
+            if let Some(surface) = surface {
+                let lx = (dx - f64::from(layer.unwrap().meta.offset_x)).round() as i64;
+                let ly = (dy - f64::from(layer.unwrap().meta.offset_y)).round() as i64;
+                sample = surface.get_pixel(lx, ly);
+            }
+            if let Some(selection) = document.selection() {
+                sample[3] = ((u16::from(sample[3])
+                    * u16::from(selection.alpha_at(dx.round() as i32, dy.round() as i32)))
+                    / 255) as u8;
+            }
+            let dst = (py * pw + px) * 4;
+            rgba[dst..dst + 4].copy_from_slice(&sample);
+        }
+    }
+    let image = egui::ColorImage::from_rgba_unmultiplied([pw, ph], &rgba);
+    let tex = ctx.load_texture(
+        format!("photon-transform-preview-{}-{}", session.doc_id.0, key.1),
+        image,
+        egui::TextureOptions::LINEAR,
+    );
+    pipeline.transform_preview = Some((session.doc_id, key.1, key.2, key.3, tex.clone()));
+    Some(tex)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -741,6 +817,9 @@ pub fn render_canvas_stage(
     {
         let shift_down = ui.input(|i| i.modifiers.shift);
         let alt_down = ui.input(|i| i.modifiers.alt);
+        let transform_preview = transform_session.as_ref().and_then(|session| {
+            ensure_transform_preview_texture(ui.ctx(), pipeline, doc, doc_store, session)
+        });
         paint_vector_and_transform_overlays(
             &stage_painter,
             state,
@@ -754,6 +833,7 @@ pub fn render_canvas_stage(
             pen_draft,
             transform_session.as_ref(),
             vector_canvas,
+            transform_preview.as_ref(),
         );
     }
 
@@ -1298,8 +1378,32 @@ fn handle_canvas_input(
         }
     }
 
-    // Move tool interactive layer / floating-selection drag (coalesced into 1 Undo entry via gesture_id, with snapping)
-    if state.active_tool == EditorTool::Move && !space_down && guide_drag.is_none() {
+    // Select absorbs the legacy Move behavior: dragging a selected layer-object, selected
+    // pixels, or an unlinked mask moves that target. Vector child objects are handled by the
+    // vector overlay through TransformObjects.
+    let active_layer_for_move = doc
+        .active_layer_id
+        .and_then(|aid| doc.layers.iter().find(|l| l.id == aid));
+    let object_select_layer_drag = state.active_tool == EditorTool::ObjectSelect
+        && active_layer_for_move.is_some_and(|layer| {
+            let moving_unlinked_mask = doc.active_edit_target == LayerEditTarget::Mask
+                && layer.has_mask
+                && !layer.mask_linked;
+            let has_sel = doc.selection.is_some();
+            let single_layer_selected = vector_canvas.selected_objects.len() == 1
+                && matches!(
+                    vector_canvas.selected_objects.first(),
+                    Some(editor_protocol::EditorObjectRef::Layer { layer_id }) if *layer_id == layer.id
+                );
+            !layer.locked
+                && (moving_unlinked_mask
+                    || (has_sel && layer.kind == editor_protocol::LayerKind::Raster)
+                    || single_layer_selected)
+        });
+    if (state.active_tool == EditorTool::Move || object_select_layer_drag)
+        && !space_down
+        && guide_drag.is_none()
+    {
         let layer_drag_origin = ui
             .input(|i| i.pointer.press_origin())
             .or_else(|| resp.interact_pointer_pos());
@@ -2967,9 +3071,17 @@ fn paint_canvas_overlays(
 
     // Crisp 1px screen-space Marching Ants for active selection + live selection drag preview
     // (Hidden while Quick Mask Mode or Crop Tool is active, without touching doc.selection)
+    let vector_target_active = matches!(
+        state.active_tool,
+        EditorTool::ObjectSelect | EditorTool::PathSelect
+    ) && doc
+        .active_layer_id
+        .and_then(|id| doc.layers.iter().find(|l| l.id == id))
+        .is_some_and(|layer| layer.kind == editor_protocol::LayerKind::Vector);
     if !state.quick_mask_mode
         && state.show_selection_edges
         && state.active_tool != EditorTool::Crop
+        && !vector_target_active
         && (doc.selection.is_some() || selection_drag.is_some())
     {
         paint_selection_marching_ants(
@@ -5179,6 +5291,7 @@ mod tests {
             clipped_to_below: false,
             pixel_tile_count: 1,
             vector_item_count: 0,
+            vector_items: Vec::new(),
             text_preview: None,
             adjustment_label: None,
             bounds_px: Some(bounds),

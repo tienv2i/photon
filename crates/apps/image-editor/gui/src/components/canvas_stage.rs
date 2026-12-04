@@ -3447,6 +3447,7 @@ fn handle_canvas_input(
     if !has_modal
         && !space_down
         && guide_drag.is_none()
+        && transform_session.is_none()
         && state.active_tool == EditorTool::PaintBucket
     {
         if resp.hovered() {
@@ -3474,6 +3475,7 @@ fn handle_canvas_input(
     if !has_modal
         && !space_down
         && guide_drag.is_none()
+        && transform_session.is_none()
         && state.active_tool == EditorTool::Gradient
     {
         let _ = gradient_opts;
@@ -3599,7 +3601,11 @@ fn handle_canvas_input(
     }
 
     // Liquify Tool (`Shift+X`): live warp strokes coalesced into 1 Undo step via gesture_id
-    if !has_modal && !space_down && guide_drag.is_none() && state.active_tool == EditorTool::Liquify
+    if !has_modal
+        && !space_down
+        && guide_drag.is_none()
+        && transform_session.is_none()
+        && state.active_tool == EditorTool::Liquify
     {
         let primary_pressed = ui.input(|i| i.pointer.primary_pressed());
         let primary_down = ui.input(|i| i.pointer.primary_down());

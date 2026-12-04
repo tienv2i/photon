@@ -2449,6 +2449,8 @@ impl EditorEguiApp {
                 }
             } else if no_mods
                 && state.active_tool != EditorTool::PathSelect
+                && !(state.active_tool == EditorTool::Pen && self.pen_draft.is_active())
+                && self.transform_session.is_none()
                 && self.selection_drag.is_none()
                 && (i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace))
             {

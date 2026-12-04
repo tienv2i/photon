@@ -70,9 +70,9 @@ const TOOL_GROUPS: [ToolGroup; 12] = [
         members: &[EditorTool::Pen],
     },
     ToolGroup {
-        id: "grp-path-select",
-        primary: EditorTool::PathSelect,
-        members: &[EditorTool::PathSelect],
+        id: "grp-select",
+        primary: EditorTool::ObjectSelect,
+        members: &[EditorTool::ObjectSelect, EditorTool::PathSelect],
     },
     ToolGroup {
         id: "grp-text",
@@ -94,6 +94,7 @@ const TOOL_GROUPS: [ToolGroup; 12] = [
 pub fn tool_icon(tool: EditorTool) -> Icon {
     match tool {
         EditorTool::Move => Icon::Move,
+        EditorTool::ObjectSelect => Icon::ObjectSelect,
         EditorTool::Hand => Icon::Hand,
         EditorTool::Zoom => Icon::ZoomIn,
         EditorTool::SelectRect => Icon::SelectRect,
@@ -137,7 +138,7 @@ fn group_key(id: &str) -> Option<egui::Key> {
         "grp-paint" => Some(egui::Key::B),
         "grp-sample" => Some(egui::Key::I),
         "grp-pen" => Some(egui::Key::P),
-        "grp-path-select" => Some(egui::Key::A),
+        "grp-select" => Some(egui::Key::A),
         "grp-text" => Some(egui::Key::T),
         "grp-shape" => Some(egui::Key::U),
         "grp-nav" => Some(egui::Key::H),

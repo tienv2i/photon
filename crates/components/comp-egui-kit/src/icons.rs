@@ -115,6 +115,7 @@ pub enum Icon {
     MagicWand,
     PenTool,
     DirectSelect,
+    ObjectSelect,
     FreeTransform,
     SunContrast,
     Exposure,
@@ -444,6 +445,9 @@ impl Icon {
             }
             Self::DirectSelect => {
                 r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 3l14 9-6.5 1.8L9.5 20 5 3Z"/></svg>"##
+            }
+            Self::ObjectSelect => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="#ffffff" stroke="#ffffff" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 3l14 9-6.5 1.8L9.5 20 5 3Z"/></svg>"##
             }
             Self::FreeTransform => {
                 r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="6" width="12" height="12" stroke-dasharray="2.5 2"/><rect x="3" y="3" width="4" height="4" rx="0.6" fill="#ffffff"/><rect x="17" y="3" width="4" height="4" rx="0.6" fill="#ffffff"/><rect x="3" y="17" width="4" height="4" rx="0.6" fill="#ffffff"/><rect x="17" y="17" width="4" height="4" rx="0.6" fill="#ffffff"/></svg>"##
@@ -2256,6 +2260,14 @@ pub fn paint_icon_painter(painter: &Painter, rect: Rect, icon: Icon, color: Colo
             ];
             painter.add(egui::Shape::closed_line(pts, stroke));
         }
+        Icon::ObjectSelect => {
+            let pts = vec![
+                Pos2::new(r.left() + side * 0.22, r.top() + side * 0.16),
+                Pos2::new(r.right() - side * 0.18, c.y + side * 0.02),
+                Pos2::new(c.x - side * 0.02, r.bottom() - side * 0.16),
+            ];
+            painter.add(egui::Shape::closed_line(pts, egui::Stroke::new(1.0, color)));
+        }
         Icon::FreeTransform => {
             painter.rect_stroke(r.shrink(side * 0.22), 1.0, stroke, egui::StrokeKind::Middle);
             for pt in [
@@ -2549,6 +2561,7 @@ mod tests {
             Icon::MagicWand,
             Icon::PenTool,
             Icon::DirectSelect,
+            Icon::ObjectSelect,
             Icon::FreeTransform,
             Icon::SunContrast,
             Icon::Exposure,

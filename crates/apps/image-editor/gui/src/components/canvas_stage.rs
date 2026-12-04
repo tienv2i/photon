@@ -36,7 +36,6 @@ use egui::{
 
 use super::vector_transform_overlay::{
     VectorCanvasState, handle_vector_and_transform_input, paint_vector_and_transform_overlays,
-    vector_object_hit_test,
 };
 use super::{
     BrushToolOptions, CanvasResizePreview, ColorPickerTarget, CropDragSession, CropHandle,
@@ -1306,8 +1305,6 @@ fn handle_canvas_input(
             .or_else(|| resp.interact_pointer_pos());
         if resp.drag_started_by(PointerButton::Primary)
             && layer_drag_origin.is_none_or(|p| canvas_area.contains(p))
-            && !layer_drag_origin
-                .is_some_and(|p| vector_object_hit_test(ui, state, doc, doc_store, &tf, p))
             && let Some(aid) = doc.active_layer_id
             && let Some(layer) = doc.layers.iter().find(|l| l.id == aid)
             && !layer.locked

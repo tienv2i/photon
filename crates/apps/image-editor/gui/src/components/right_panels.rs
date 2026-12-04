@@ -28,11 +28,14 @@ use egui::{
     TextureHandle, TextureOptions, Ui, Vec2,
 };
 
+use super::vector_transform_overlay::{
+    VectorCanvasState, clear_vector_selection, selected_vector_items, set_selected_vector_items,
+};
 use super::{
     AlignToolOptions, CropAnchor, CropToolState, EditorUiIntent, LayerContextTarget, MaskViewMode,
-    PaintToolOptions, PasteOptionsState, PenDraftState, SelectionToolOptions, ShapeKind,
-    ShapeOutputMode, ShapeToolOptions, TOOLBAR_BTN_SIZE, TextToolOptions, TransformMode,
-    TransformSession, push_semantic,
+    ObjectSelectMode, ObjectSelectOptions, PaintToolOptions, PasteOptionsState, PenDraftState,
+    SelectionToolOptions, ShapeKind, ShapeOutputMode, ShapeToolOptions, TOOLBAR_BTN_SIZE,
+    TextToolOptions, TransformMode, TransformSession, push_semantic,
 };
 use crate::ui_prefs::{EditorUiPrefs, RIGHT_DOCK_PANEL_IDS};
 
@@ -113,7 +116,9 @@ pub fn render_right_panels(
     pen_draft: &PenDraftState,
     text_opts: &mut TextToolOptions,
     align_opts: &mut AlignToolOptions,
+    object_opts: &mut ObjectSelectOptions,
     transform_session: &mut Option<TransformSession>,
+    vector_canvas: &mut VectorCanvasState,
     dock_tab_menu: &mut Option<DockTabMenuState>,
     dock_add_menu: &mut Option<(String, egui::Pos2)>,
     default_width: f32,
@@ -278,7 +283,9 @@ pub fn render_right_panels(
                                 pen_draft,
                                 text_opts,
                                 align_opts,
+                                object_opts,
                                 transform_session,
+                                vector_canvas,
                                 &mut intents,
                                 semantics,
                             );
@@ -445,7 +452,9 @@ pub fn render_right_panels(
                         pen_draft,
                         text_opts,
                         align_opts,
+                        object_opts,
                         transform_session,
+                        vector_canvas,
                         &mut intents,
                         semantics,
                     );
@@ -674,7 +683,9 @@ fn render_dock_tab_body(
     pen_draft: &PenDraftState,
     text_opts: &mut TextToolOptions,
     align_opts: &mut AlignToolOptions,
+    object_opts: &mut ObjectSelectOptions,
     transform_session: &mut Option<TransformSession>,
+    vector_canvas: &mut VectorCanvasState,
     intents: &mut Vec<EditorUiIntent>,
     semantics: &mut SemanticCollector,
 ) {
@@ -683,6 +694,7 @@ fn render_dock_tab_body(
             ui,
             state,
             zoom,
+            layers_ui.doc_store,
             paste_opts,
             selection_opts,
             paint_opts,
@@ -691,12 +703,14 @@ fn render_dock_tab_body(
             pen_draft,
             text_opts,
             align_opts,
+            object_opts,
             transform_session,
+            vector_canvas,
             intents,
             semantics,
         ),
         "properties" => {
-            render_properties_inspector(ui, state, layers_ui.doc_store, intents);
+            render_properties_inspector(ui, state, layers_ui.doc_store, vector_canvas, intents);
             sidebar_spring(ui);
         }
         "history" => render_history_body(ui, state, intents, semantics),
@@ -715,6 +729,7 @@ fn render_tool_options_body(
     ui: &mut Ui,
     state: &EditorState,
     zoom: f32,
+    doc_store: &SharedDocumentStore,
     paste_opts: &mut Option<PasteOptionsState>,
     selection_opts: &mut SelectionToolOptions,
     paint_opts: &mut PaintToolOptions,
@@ -723,7 +738,9 @@ fn render_tool_options_body(
     pen_draft: &PenDraftState,
     text_opts: &mut TextToolOptions,
     align_opts: &mut AlignToolOptions,
+    object_opts: &mut ObjectSelectOptions,
     transform_session: &mut Option<TransformSession>,
+    vector_canvas: &mut VectorCanvasState,
     intents: &mut Vec<EditorUiIntent>,
     semantics: &mut SemanticCollector,
 ) {
@@ -1379,6 +1396,17 @@ fn render_tool_options_body(
         }
         EditorTool::Pen => {
             render_pen_options(ui, shape_opts, pen_draft, intents, semantics);
+        }
+        EditorTool::ObjectSelect => {
+            render_object_select_options(
+                ui,
+                state,
+                doc_store,
+                object_opts,
+                vector_canvas,
+                intents,
+                semantics,
+            );
         }
         EditorTool::PathSelect => {
             render_path_select_options(ui, state, intents, semantics);
@@ -3905,6 +3933,321 @@ fn render_history_body(
     sidebar_spring(ui);
 }
 
+fn render_object_select_options(
+    ui: &mut Ui,
+    state: &EditorState,
+    doc_store: &SharedDocumentStore,
+    options: &mut ObjectSelectOptions,
+    canvas: &mut VectorCanvasState,
+    intents: &mut Vec<EditorUiIntent>,
+    semantics: &mut SemanticCollector,
+) {
+    let pal = active_palette(ui.ctx());
+    canvas.object_mode = options.mode;
+    let Some(doc) = state.active_document() else {
+        ui.label(
+            egui::RichText::new("No active document")
+                .size(DesignTokens::TEXT_CAPTION)
+                .color(pal.text_muted),
+        );
+        return;
+    };
+    let layer = doc
+        .active_layer_id
+        .and_then(|aid| doc.layers.iter().find(|l| l.id == aid));
+    let items: Vec<VectorItem> = layer
+        .filter(|l| l.kind == LayerKind::Vector)
+        .and_then(|layer| {
+            doc_store.read().ok().and_then(|guard| {
+                guard
+                    .get(doc.id)
+                    .and_then(|d| d.layers.iter().find(|l| l.meta.id == layer.id))
+                    .and_then(|l| l.vector_data())
+                    .map(|v| v.items.clone())
+            })
+        })
+        .unwrap_or_default();
+    let can_edit = layer.is_some_and(|l| l.kind == LayerKind::Vector && !l.locked);
+    let selected_count = items
+        .iter()
+        .filter(|it| canvas.selected_item_ids.contains(&it.id))
+        .count();
+
+    // Selection mode + quick actions.
+    let mode_idx = match options.mode {
+        ObjectSelectMode::Replace => 0,
+        ObjectSelectMode::Add => 1,
+        ObjectSelectMode::Subtract => 2,
+    };
+    let mode_out = segmented_control_sized(
+        ui,
+        &[
+            SegmentOption {
+                id: "obj-new",
+                label: "New",
+                icon: None,
+                tooltip: "Replace selection",
+            },
+            SegmentOption {
+                id: "obj-add",
+                label: "Add",
+                icon: None,
+                tooltip: "Add to selection (Shift)",
+            },
+            SegmentOption {
+                id: "obj-sub",
+                label: "Sub",
+                icon: None,
+                tooltip: "Subtract from selection (Alt)",
+            },
+        ],
+        mode_idx,
+        ui.available_width().max(120.0),
+        DesignTokens::CONTROL_HEIGHT,
+    );
+    if let Some(idx) = mode_out.clicked_index {
+        options.mode = match idx {
+            1 => ObjectSelectMode::Add,
+            2 => ObjectSelectMode::Subtract,
+            _ => ObjectSelectMode::Replace,
+        };
+        canvas.object_mode = options.mode;
+    }
+
+    ui.horizontal(|ui| {
+        ui.label(
+            egui::RichText::new(format!("{selected_count} selected"))
+                .size(DesignTokens::TEXT_CAPTION)
+                .color(pal.text_secondary),
+        );
+        let can_select_all = can_edit && !items.is_empty();
+        let all = button(
+            ui,
+            "Select All",
+            Some(Icon::SelectRect),
+            ButtonVariant::Secondary,
+            can_select_all,
+        );
+        push_semantic(
+            semantics,
+            "btn-object-select-all",
+            "button",
+            "Select All",
+            all.rect,
+            can_select_all,
+        );
+        if all.clicked() && can_select_all {
+            set_selected_vector_items(
+                canvas,
+                doc.id,
+                layer.unwrap().id,
+                items.iter().map(|it| it.id).collect(),
+            );
+        }
+        let can_clear = !canvas.selected_item_ids.is_empty();
+        let clear = button(
+            ui,
+            "Deselect",
+            Some(Icon::Close),
+            ButtonVariant::Secondary,
+            can_clear,
+        );
+        push_semantic(
+            semantics,
+            "btn-object-deselect",
+            "button",
+            "Deselect",
+            clear.rect,
+            can_clear,
+        );
+        if clear.clicked() {
+            clear_vector_selection(canvas);
+        }
+    });
+
+    // Align reference dropdown (object-level).
+    ui.horizontal(|ui| {
+        ui.label(
+            egui::RichText::new("Align To")
+                .size(DesignTokens::TEXT_CAPTION)
+                .color(pal.text_secondary),
+        );
+        let label = match options.reference {
+            editor_protocol::ObjectAlignReference::Auto => "Auto",
+            editor_protocol::ObjectAlignReference::Canvas => "Canvas",
+            editor_protocol::ObjectAlignReference::Selection => "Selection",
+            editor_protocol::ObjectAlignReference::KeyObject { .. } => "Key Object",
+        };
+        ComboBox::from_id_salt("object_align_ref")
+            .width(ui.available_width().max(90.0))
+            .selected_text(label)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(
+                    &mut options.reference,
+                    editor_protocol::ObjectAlignReference::Auto,
+                    "Auto",
+                );
+                ui.selectable_value(
+                    &mut options.reference,
+                    editor_protocol::ObjectAlignReference::Canvas,
+                    "Canvas",
+                );
+                ui.add_enabled_ui(doc.selection.is_some(), |ui| {
+                    ui.selectable_value(
+                        &mut options.reference,
+                        editor_protocol::ObjectAlignReference::Selection,
+                        "Selection",
+                    );
+                });
+                ui.add_enabled_ui(selected_count >= 2, |ui| {
+                    ui.selectable_value(
+                        &mut options.reference,
+                        editor_protocol::ObjectAlignReference::KeyObject {
+                            item_id: VectorItemId(0),
+                        },
+                        "Key Object",
+                    );
+                });
+            });
+    });
+    if let editor_protocol::ObjectAlignReference::KeyObject { item_id } = &mut options.reference
+        && selected_count >= 2
+    {
+        let ids: Vec<VectorItemId> = items
+            .iter()
+            .filter(|it| canvas.selected_item_ids.contains(&it.id))
+            .map(|it| it.id)
+            .collect();
+        let current = ids.iter().position(|id| id == item_id).unwrap_or(0);
+        let names: Vec<String> = ids.iter().map(|id| format!("#{}", id.0)).collect();
+        ComboBox::from_id_salt("object_key_item")
+            .width(ui.available_width().max(90.0))
+            .selected_text(
+                names
+                    .get(current)
+                    .cloned()
+                    .unwrap_or_else(|| "#0".to_owned()),
+            )
+            .show_ui(ui, |ui| {
+                for (idx, id) in ids.iter().enumerate() {
+                    if ui.selectable_label(idx == current, &names[idx]).clicked() {
+                        *item_id = *id;
+                    }
+                }
+            });
+    }
+    let reference = options.reference;
+
+    let can_align = can_edit
+        && selected_count >= 1
+        && (selected_count >= 2
+            || matches!(
+                reference,
+                editor_protocol::ObjectAlignReference::Canvas
+                    | editor_protocol::ObjectAlignReference::Selection
+            ));
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 3.0;
+        for (id, icon, tip, kind) in [
+            ("left", Icon::AlignLeft, "Align Left Edges", AlignKind::Left),
+            (
+                "center-x",
+                Icon::AlignCenterH,
+                "Align Horizontal Centers",
+                AlignKind::CenterX,
+            ),
+            (
+                "right",
+                Icon::AlignRight,
+                "Align Right Edges",
+                AlignKind::Right,
+            ),
+            ("top", Icon::AlignTop, "Align Top Edges", AlignKind::Top),
+            (
+                "center-y",
+                Icon::AlignCenterV,
+                "Align Vertical Centers",
+                AlignKind::CenterY,
+            ),
+            (
+                "bottom",
+                Icon::AlignBottom,
+                "Align Bottom Edges",
+                AlignKind::Bottom,
+            ),
+        ] {
+            let resp = toolbar_icon_button(ui, icon, false, can_align, tip, TOOLBAR_BTN_SIZE);
+            push_semantic(
+                semantics,
+                format!("btn-object-align-{id}"),
+                "button",
+                tip,
+                resp.rect,
+                can_align,
+            );
+            if resp.clicked() && can_align {
+                intents.push(EditorUiIntent::Command(EditorCommand::AlignVectorItems {
+                    layer_id: layer.unwrap().id,
+                    item_ids: canvas.selected_item_ids.clone(),
+                    kind,
+                    reference,
+                }));
+            }
+        }
+    });
+    let can_dist = can_edit
+        && if options.use_fixed_gap {
+            selected_count >= 2
+        } else {
+            selected_count >= 3
+        };
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        for (icon, tip, axis, enabled) in [
+            (
+                Icon::DistributeH,
+                "Distribute Horizontal Spacing",
+                AlignAxis::Horizontal,
+                can_dist,
+            ),
+            (
+                Icon::DistributeV,
+                "Distribute Vertical Spacing",
+                AlignAxis::Vertical,
+                can_dist,
+            ),
+        ] {
+            let resp =
+                toolbar_icon_button(ui, icon, false, enabled && can_dist, tip, TOOLBAR_BTN_SIZE);
+            push_semantic(
+                semantics,
+                format!("btn-object-distribute-{axis:?}"),
+                "button",
+                tip,
+                resp.rect,
+                enabled && can_dist,
+            );
+            if resp.clicked() && enabled && can_dist {
+                intents.push(EditorUiIntent::Command(
+                    EditorCommand::DistributeVectorItemSpacing {
+                        layer_id: layer.unwrap().id,
+                        item_ids: canvas.selected_item_ids.clone(),
+                        axis,
+                        gap_px: options.use_fixed_gap.then_some(options.gap_px),
+                    },
+                ));
+            }
+        }
+        ui.checkbox(&mut options.use_fixed_gap, "Gap");
+        ui.add_enabled(
+            options.use_fixed_gap,
+            egui::DragValue::new(&mut options.gap_px)
+                .range(-500..=2000)
+                .suffix(" px"),
+        );
+    });
+}
+
 fn render_move_align_options(
     ui: &mut Ui,
     state: &EditorState,
@@ -4283,6 +4626,7 @@ fn render_properties_inspector(
     ui: &mut Ui,
     state: &EditorState,
     doc_store: &SharedDocumentStore,
+    canvas: &VectorCanvasState,
     intents: &mut Vec<EditorUiIntent>,
 ) {
     let Some(doc) = state.active_document() else {
@@ -4295,7 +4639,9 @@ fn render_properties_inspector(
         return;
     };
     match layer.kind {
-        LayerKind::Vector => render_vector_properties_inspector(ui, state, doc_store, intents),
+        LayerKind::Vector => {
+            render_vector_properties_inspector(ui, state, doc_store, canvas, intents)
+        }
         LayerKind::Text => {
             render_text_properties_inspector(ui, state, doc_store, layer, intents);
         }
@@ -4506,6 +4852,7 @@ fn render_vector_properties_inspector(
     ui: &mut Ui,
     state: &EditorState,
     doc_store: &SharedDocumentStore,
+    canvas: &VectorCanvasState,
     intents: &mut Vec<EditorUiIntent>,
 ) {
     let Some(doc) = state.active_document() else {
@@ -4537,11 +4884,64 @@ fn render_vector_properties_inspector(
     }
 
     let pal = active_palette(ui.ctx());
+    let selected = selected_vector_items(&items, canvas);
+    if selected.len() >= 2 {
+        ui.label(
+            egui::RichText::new(format!("{} objects", selected.len()))
+                .size(DesignTokens::TEXT_CAPTION)
+                .strong()
+                .color(pal.text_primary),
+        );
+        let mut bounds: Option<[f32; 4]> = None;
+        for item in &selected {
+            if let Some(b) = editor_core::vector_item_bounds(item) {
+                bounds = Some(match bounds {
+                    Some([x0, y0, x1, y1]) => {
+                        [x0.min(b[0]), y0.min(b[1]), x1.max(b[2]), y1.max(b[3])]
+                    }
+                    None => b,
+                });
+            }
+        }
+        if let Some([x0, y0, x1, y1]) = bounds {
+            let off_x = layer_sum.offset_x as f32;
+            let off_y = layer_sum.offset_y as f32;
+            setting_row(ui, "Position", |ui, ctrl_w| {
+                ui.add_sized(
+                    [ctrl_w, DesignTokens::CONTROL_HEIGHT],
+                    egui::Label::new(
+                        egui::RichText::new(format!("{}, {}", x0 + off_x, y0 + off_y)).monospace(),
+                    )
+                    .truncate(),
+                );
+            });
+            setting_row(ui, "Bounds", |ui, ctrl_w| {
+                ui.add_sized(
+                    [ctrl_w, DesignTokens::CONTROL_HEIGHT],
+                    egui::Label::new(
+                        egui::RichText::new(format!("{} × {}", x1 - x0, y1 - y0)).monospace(),
+                    )
+                    .truncate(),
+                );
+            });
+        }
+        return;
+    }
+    if selected.is_empty() {
+        ui.label(
+            egui::RichText::new("No object selected")
+                .size(DesignTokens::TEXT_CAPTION)
+                .color(pal.text_muted),
+        );
+        return;
+    }
+
     let sel_id_key = egui::Id::unique("editor_vector_inspector_item_id");
-    let stored_id: Option<VectorItemId> = ui.ctx().data(|d| d.get_temp(sel_id_key));
-    let mut selected_idx = stored_id
-        .and_then(|id| items.iter().position(|it| it.id == id))
-        .unwrap_or_else(|| items.len() - 1);
+    let selected_id = selected[0].id;
+    let mut selected_idx = items
+        .iter()
+        .position(|it| it.id == selected_id)
+        .unwrap_or(0);
 
     ui.horizontal(|ui| {
         ui.label(

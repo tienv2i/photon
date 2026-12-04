@@ -89,13 +89,15 @@ use components::settings_dialog::{
 use components::status_bar::render_status_bar;
 use components::tool_rail::render_tool_rail;
 use components::top_bar::render_top_bar;
-use components::vector_transform_overlay::{VectorCanvasState, build_pen_vector_item};
+use components::vector_transform_overlay::{
+    VectorCanvasState, build_pen_vector_item, clear_vector_selection, set_selected_vector_items,
+};
 use components::{
     AlignToolOptions, CanvasResizePreview, CanvasSizeModalState, ColorPickerTarget, CropToolState,
     EditorMenuKind, EditorUiIntent, ImageSizeModalState, LayerContextTarget, MaskViewMode,
-    PaintToolOptions, PasteOptionsState, PenDraftState, ResizeBackgroundChoice,
-    SelectionToolOptions, ShapeOutputMode, ShapeToolOptions, TextToolOptions, TransformMode,
-    TransformSession,
+    ObjectSelectOptions, PaintToolOptions, PasteOptionsState, PenDraftState,
+    ResizeBackgroundChoice, SelectionToolOptions, ShapeOutputMode, ShapeToolOptions,
+    TextToolOptions, TransformMode, TransformSession,
 };
 use ui_prefs::{EditorUiPrefs, load_editor_ui_state, save_editor_ui_state};
 
@@ -285,6 +287,7 @@ struct EditorEguiApp {
     pen_draft: PenDraftState,
     text_opts: TextToolOptions,
     align_opts: AlignToolOptions,
+    object_opts: ObjectSelectOptions,
     adjustment_modal: Option<AdjustmentModalState>,
     filter_modal: Option<FilterModalState>,
     last_filter_spec: Option<FilterSpec>,
@@ -655,6 +658,13 @@ impl EditorEguiApp {
                     {
                         self.paste_options = None;
                     }
+                    // Object selection is scoped to the Object Select tool.
+                    if let EditorCommand::SetActiveTool { tool } = &cmd
+                        && *tool != EditorTool::ObjectSelect
+                        && state.active_tool == EditorTool::ObjectSelect
+                    {
+                        clear_vector_selection(&mut self.vector_canvas);
+                    }
                     // Persist workspace grid/guide/snap preferences when changed via menu/shortcuts
                     let mut save_cfg = false;
                     match &cmd {
@@ -904,6 +914,31 @@ impl EditorEguiApp {
                 }
                 EditorUiIntent::OpenSettingsDialog => {
                     self.prefs.show_settings_dialog = true;
+                }
+                EditorUiIntent::SelectAllObjects => {
+                    if let Some(doc) = state.active_document()
+                        && let Some(layer_id) = doc.active_layer_id
+                        && let Some(layer) = doc.layers.iter().find(|l| l.id == layer_id)
+                        && layer.kind == editor_protocol::LayerKind::Vector
+                        && !layer.locked
+                    {
+                        let ids: Vec<editor_protocol::VectorItemId> = self
+                            .doc_store
+                            .read()
+                            .ok()
+                            .and_then(|guard| {
+                                guard
+                                    .get(doc.id)
+                                    .and_then(|d| d.layers.iter().find(|l| l.meta.id == layer_id))
+                                    .and_then(|l| l.vector_data())
+                                    .map(|v| v.items.iter().map(|it| it.id).collect())
+                            })
+                            .unwrap_or_default();
+                        set_selected_vector_items(&mut self.vector_canvas, doc.id, layer_id, ids);
+                    }
+                }
+                EditorUiIntent::DeselectObjects => {
+                    clear_vector_selection(&mut self.vector_canvas);
                 }
                 EditorUiIntent::ResetPanelLayout => {
                     self.prefs.reset_layout();
@@ -1713,7 +1748,9 @@ impl EditorEguiApp {
                 intents.push(EditorUiIntent::OpenSettingsDialog);
             }
             // ── Layer & Selection shortcuts (Photoshop standard) ───────────────
-            else if ctrl && !shift && !alt && i.key_pressed(Key::A) {
+            else if ctrl && shift && !alt && i.key_pressed(Key::A) {
+                intents.push(EditorUiIntent::SelectAllObjects);
+            } else if ctrl && !shift && !alt && i.key_pressed(Key::A) {
                 intents.push(EditorUiIntent::Command(EditorCommand::SelectAll));
             } else if ctrl && shift && !alt && i.key_pressed(Key::D) {
                 intents.push(EditorUiIntent::Command(EditorCommand::Reselect));
@@ -2096,8 +2133,13 @@ impl EditorEguiApp {
                     tool: EditorTool::Pen,
                 }));
             } else if no_mods && i.key_pressed(Key::A) {
+                let tool = self
+                    .last_tool_per_group
+                    .get("grp-select")
+                    .copied()
+                    .unwrap_or(EditorTool::ObjectSelect);
                 intents.push(EditorUiIntent::Command(EditorCommand::SetActiveTool {
-                    tool: EditorTool::PathSelect,
+                    tool,
                 }));
             } else if no_mods && i.key_pressed(Key::H) {
                 intents.push(EditorUiIntent::Command(EditorCommand::SetActiveTool {
@@ -3993,7 +4035,9 @@ impl eframe::App for EditorEguiApp {
                 &self.pen_draft,
                 &mut self.text_opts,
                 &mut self.align_opts,
+                &mut self.object_opts,
                 &mut self.transform_session,
+                &mut self.vector_canvas,
                 &mut self.dock_tab_menu,
                 &mut self.dock_add_menu,
                 f32::from(self.config.workspace.right_sidebar_width),
@@ -6985,6 +7029,7 @@ fn main() -> ExitCode {
                 pen_draft: PenDraftState::default(),
                 text_opts: TextToolOptions::default(),
                 align_opts: AlignToolOptions::default(),
+                object_opts: ObjectSelectOptions::default(),
                 adjustment_modal: None,
                 filter_modal: None,
                 last_filter_spec: None,

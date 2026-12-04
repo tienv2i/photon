@@ -2046,6 +2046,43 @@ fn render_desktop_menu(
             }),
             PopupMenuEntry::Separator,
             PopupMenuEntry::Item(PopupMenuItem {
+                id: "tool-object-select",
+                label: "Object Select",
+                shortcut: "A",
+                icon: Some(Icon::ObjectSelect),
+                enabled: has_doc,
+                active: state.active_tool == EditorTool::ObjectSelect,
+                danger: false,
+            }),
+            PopupMenuEntry::Item(PopupMenuItem {
+                id: "tool-path-select",
+                label: "Path / Node Select",
+                shortcut: "Shift+A",
+                icon: Some(Icon::DirectSelect),
+                enabled: has_doc,
+                active: state.active_tool == EditorTool::PathSelect,
+                danger: false,
+            }),
+            PopupMenuEntry::Item(PopupMenuItem {
+                id: "obj-select-all",
+                label: "Select All Objects",
+                shortcut: "Ctrl+Shift+A",
+                icon: Some(Icon::SelectRect),
+                enabled: has_doc && state.active_tool == EditorTool::ObjectSelect,
+                active: false,
+                danger: false,
+            }),
+            PopupMenuEntry::Item(PopupMenuItem {
+                id: "obj-deselect",
+                label: "Deselect Objects",
+                shortcut: "Esc",
+                icon: Some(Icon::Close),
+                enabled: has_doc && state.active_tool == EditorTool::ObjectSelect,
+                active: false,
+                danger: false,
+            }),
+            PopupMenuEntry::Separator,
+            PopupMenuEntry::Item(PopupMenuItem {
                 id: "sel-feather",
                 label: "Feather…",
                 shortcut: "Shift+F6",
@@ -2871,6 +2908,18 @@ fn render_desktop_menu(
             }
             "panel-layers" => prefs.set_panel_open("layers", !prefs.is_panel_open("layers")),
             "panel-history" => prefs.set_panel_open("history", !prefs.is_panel_open("history")),
+            "tool-object-select" => {
+                intents.push(EditorUiIntent::Command(EditorCommand::SetActiveTool {
+                    tool: EditorTool::ObjectSelect,
+                }))
+            }
+            "tool-path-select" => {
+                intents.push(EditorUiIntent::Command(EditorCommand::SetActiveTool {
+                    tool: EditorTool::PathSelect,
+                }))
+            }
+            "obj-select-all" => intents.push(EditorUiIntent::SelectAllObjects),
+            "obj-deselect" => intents.push(EditorUiIntent::DeselectObjects),
             "tool-rail-columns" => prefs.tool_rail_two_columns = !prefs.tool_rail_two_columns,
             "reset-layout" => intents.push(EditorUiIntent::ResetPanelLayout),
             "about" => intents.push(EditorUiIntent::Notice(format!(

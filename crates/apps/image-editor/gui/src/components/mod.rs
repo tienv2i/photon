@@ -17,7 +17,8 @@ use comp_egui_viewport::SemanticCollector;
 use editor_protocol::{
     AdjustmentSpec, AlignAxis, AlignKind, AlignReference, AutoAdjustmentKind, DistributeKind,
     DocumentId, DocumentSummary, EditorCommand, EditorResample, EditorTool, FilterSpec, LayerId,
-    SelectionMode, TextAlign, TextLayerSpec, TransformSpec, TransformTargetKind, VectorPathCommand,
+    ObjectAlignReference, SelectionMode, TextAlign, TextLayerSpec, TransformSpec,
+    TransformTargetKind, VectorPathCommand,
 };
 use egui::{Pos2, Rect};
 
@@ -964,6 +965,34 @@ impl Default for TextToolOptions {
     }
 }
 
+/// Click behavior for the Object Select tool (pointer modifiers can override).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ObjectSelectMode {
+    #[default]
+    Replace,
+    Add,
+    Subtract,
+}
+
+#[derive(Debug, Clone)]
+pub struct ObjectSelectOptions {
+    pub mode: ObjectSelectMode,
+    pub reference: ObjectAlignReference,
+    pub use_fixed_gap: bool,
+    pub gap_px: i32,
+}
+
+impl Default for ObjectSelectOptions {
+    fn default() -> Self {
+        Self {
+            mode: ObjectSelectMode::Replace,
+            reference: ObjectAlignReference::Auto,
+            use_fixed_gap: true,
+            gap_px: 16,
+        }
+    }
+}
+
 /// Options for Align & Distribute in Move Tool Options.
 #[derive(Debug, Clone)]
 pub struct AlignToolOptions {
@@ -1028,6 +1057,8 @@ pub enum EditorUiIntent {
     },
     OpenSettingsDialog,
     ResetPanelLayout,
+    SelectAllObjects,
+    DeselectObjects,
     ToggleFullscreen,
     ZoomIn,
     ZoomOut,

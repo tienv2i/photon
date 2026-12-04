@@ -13,9 +13,16 @@ use editor_protocol::{ConfigAntiAliasingMode, ConfigFontChoice, ConfigThemeMode,
 use fw_storage::{load_json_or_recover, write_json_atomically};
 use serde::{Deserialize, Serialize};
 
-/// Panel ids hosted by the Editor right dock.
-pub const RIGHT_DOCK_PANEL_IDS: [&str; 5] =
-    ["tool_options", "properties", "align", "history", "layers"];
+/// Built-in panel ids hosted by the Editor right dock (dynamic plugin panels use `plugin:<plugin_id>:<panel_id>`).
+pub const RIGHT_DOCK_PANEL_IDS: [&str; 7] = [
+    "tool_options",
+    "properties",
+    "align",
+    "color",
+    "adjustments",
+    "history",
+    "layers",
+];
 
 fn default_right_dock_groups() -> TabbedSidebarDockState {
     TabbedSidebarDockState::new(&[

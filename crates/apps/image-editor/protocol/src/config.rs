@@ -133,6 +133,7 @@ pub enum EditorQuickActionId {
     Export,
     Undo,
     Redo,
+    ResetDocument,
     AddLayer,
     ZoomOut,
     ZoomIn,
@@ -146,7 +147,7 @@ pub enum EditorQuickActionId {
 }
 
 impl EditorQuickActionId {
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 19] = [
         Self::Separator,
         Self::Spring,
         Self::NewDocument,
@@ -155,6 +156,7 @@ impl EditorQuickActionId {
         Self::Export,
         Self::Undo,
         Self::Redo,
+        Self::ResetDocument,
         Self::AddLayer,
         Self::ZoomOut,
         Self::ZoomIn,
@@ -177,6 +179,7 @@ impl EditorQuickActionId {
             Self::Export => "Export (Ctrl+Shift+E)",
             Self::Undo => "Undo (Ctrl+Z)",
             Self::Redo => "Redo (Ctrl+Shift+Z)",
+            Self::ResetDocument => "Reset to Original",
             Self::AddLayer => "New Layer (Ctrl+Shift+N)",
             Self::ZoomOut => "Zoom Out (-)",
             Self::ZoomIn => "Zoom In (+)",
@@ -202,6 +205,7 @@ impl EditorQuickActionId {
             Self::Export => "Export",
             Self::Undo => "Undo",
             Self::Redo => "Redo",
+            Self::ResetDocument => "Reset",
             Self::AddLayer => "New Layer",
             Self::ZoomOut => "Zoom Out",
             Self::ZoomIn => "Zoom In",
@@ -224,6 +228,7 @@ fn default_editor_quick_order() -> Vec<EditorQuickActionId> {
         EditorQuickActionId::Separator,
         EditorQuickActionId::Undo,
         EditorQuickActionId::Redo,
+        EditorQuickActionId::ResetDocument,
         EditorQuickActionId::Separator,
         EditorQuickActionId::AddLayer,
         EditorQuickActionId::FitView,
@@ -242,6 +247,8 @@ fn default_editor_quick_pinned() -> Vec<EditorQuickActionId> {
         EditorQuickActionId::Save,
         EditorQuickActionId::Undo,
         EditorQuickActionId::Redo,
+        EditorQuickActionId::ResetDocument,
+        EditorQuickActionId::ToggleSnap,
     ]
 }
 

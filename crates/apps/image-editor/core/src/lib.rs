@@ -2824,6 +2824,19 @@ impl EditorCore {
                     Err((c, m)) => self.err_response(&env, c, m),
                 }
             }
+            EditorCommand::EditVectorPathNodes {
+                layer_id,
+                nodes,
+                node_op,
+            } => {
+                let res = self.with_active_doc_mut(|doc| {
+                    path_ops::edit_vector_path_nodes(doc, layer_id, &nodes, node_op)
+                });
+                match res {
+                    Ok(()) => self.ok_response(&env),
+                    Err((c, m)) => self.err_response(&env, c, m),
+                }
+            }
             EditorCommand::BooleanVectorPaths {
                 layer_id,
                 item_ids,
@@ -2946,6 +2959,34 @@ impl EditorCore {
             } => {
                 let res = self.with_active_doc_mut(|doc| {
                     update_adjustment_layer_doc(doc, layer_id, spec, gesture_id)
+                });
+                match res {
+                    Ok(()) => self.ok_response(&env),
+                    Err((c, m)) => self.err_response(&env, c, m),
+                }
+            }
+            EditorCommand::SetLayerProperties {
+                layer_id,
+                properties,
+                gesture_id,
+            } => {
+                let normalized = properties.filter(|p| !p.is_default());
+                let res = self.with_active_doc_mut(|doc| {
+                    let Some(layer) = doc.layers.iter().find(|l| l.meta.id == layer_id) else {
+                        return Err(("layer_not_found", "layer not found".to_owned()));
+                    };
+                    if layer.meta.properties == normalized {
+                        return Ok(());
+                    }
+                    let label = format!("Layer Properties '{}'", layer.meta.name);
+                    let op = HistoryOp::SetProperties {
+                        layer_id,
+                        old: layer.meta.properties.clone(),
+                        new: normalized,
+                    };
+                    doc.apply_history_op(&op, true);
+                    doc.push_history(HistoryRecord::new(label, op, gesture_id));
+                    Ok(())
                 });
                 match res {
                     Ok(()) => self.ok_response(&env),

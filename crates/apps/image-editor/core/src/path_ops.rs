@@ -8,8 +8,8 @@
 use std::collections::HashMap;
 
 use editor_protocol::{
-    IDENTITY_AFFINE_2D, LayerId, PathBooleanOp, VectorFillRule, VectorGeometry, VectorItem,
-    VectorItemId, VectorPathCommand, VectorStrokeStyle,
+    IDENTITY_AFFINE_2D, LayerId, PathBooleanOp, PathNodeOp, VectorFillRule, VectorGeometry,
+    VectorItem, VectorItemId, VectorPathCommand, VectorPathNodeRef, VectorStrokeStyle,
 };
 
 use crate::EditorDocument;
@@ -972,5 +972,671 @@ pub fn blend_vector_items_doc(
         hist_op,
         None,
     ));
+    Ok(())
+}
+
+fn cmd_anchor_pt(cmd: &VectorPathCommand) -> Option<[f32; 2]> {
+    match *cmd {
+        VectorPathCommand::MoveTo { x, y }
+        | VectorPathCommand::LineTo { x, y }
+        | VectorPathCommand::CubicTo { x, y, .. } => Some([x, y]),
+        VectorPathCommand::Close => None,
+    }
+}
+
+fn anchor_cmd_indices(cmds: &[VectorPathCommand]) -> Vec<usize> {
+    cmds.iter()
+        .enumerate()
+        .filter_map(|(i, c)| cmd_anchor_pt(c).map(|_| i))
+        .collect()
+}
+
+fn transform_path_cmds(cmds: &[VectorPathCommand], m: [f64; 6]) -> Vec<VectorPathCommand> {
+    let tf = |x: f32, y: f32| -> (f32, f32) {
+        let p = crate::apply_affine_point(m, [f64::from(x), f64::from(y)]);
+        (p[0] as f32, p[1] as f32)
+    };
+    cmds.iter()
+        .map(|c| match *c {
+            VectorPathCommand::MoveTo { x, y } => {
+                let (nx, ny) = tf(x, y);
+                VectorPathCommand::MoveTo { x: nx, y: ny }
+            }
+            VectorPathCommand::LineTo { x, y } => {
+                let (nx, ny) = tf(x, y);
+                VectorPathCommand::LineTo { x: nx, y: ny }
+            }
+            VectorPathCommand::CubicTo {
+                cx1,
+                cy1,
+                cx2,
+                cy2,
+                x,
+                y,
+            } => {
+                let (ncx1, ncy1) = tf(cx1, cy1);
+                let (ncx2, ncy2) = tf(cx2, cy2);
+                let (nx, ny) = tf(x, y);
+                VectorPathCommand::CubicTo {
+                    cx1: ncx1,
+                    cy1: ncy1,
+                    cx2: ncx2,
+                    cy2: ncy2,
+                    x: nx,
+                    y: ny,
+                }
+            }
+            VectorPathCommand::Close => VectorPathCommand::Close,
+        })
+        .collect()
+}
+
+fn reverse_single_subpath(cmds: &[VectorPathCommand]) -> Vec<VectorPathCommand> {
+    #[derive(Clone)]
+    enum Seg {
+        Line([f32; 2], [f32; 2]),
+        Cubic([f32; 2], [f32; 2], [f32; 2], [f32; 2]),
+    }
+    let mut segs = Vec::new();
+    let mut cur = [0.0f32, 0.0];
+    let mut has_cur = false;
+    for cmd in cmds {
+        match *cmd {
+            VectorPathCommand::MoveTo { x, y } => {
+                cur = [x, y];
+                has_cur = true;
+            }
+            VectorPathCommand::LineTo { x, y } if has_cur => {
+                segs.push(Seg::Line(cur, [x, y]));
+                cur = [x, y];
+            }
+            VectorPathCommand::CubicTo {
+                cx1,
+                cy1,
+                cx2,
+                cy2,
+                x,
+                y,
+            } if has_cur => {
+                segs.push(Seg::Cubic(cur, [cx1, cy1], [cx2, cy2], [x, y]));
+                cur = [x, y];
+            }
+            _ => {}
+        }
+    }
+    if segs.is_empty() {
+        return cmds.to_vec();
+    }
+    let mut out = Vec::with_capacity(segs.len() + 1);
+    let end = match segs.last().unwrap() {
+        Seg::Line(_, p1) | Seg::Cubic(_, _, _, p1) => *p1,
+    };
+    out.push(VectorPathCommand::MoveTo {
+        x: end[0],
+        y: end[1],
+    });
+    for seg in segs.into_iter().rev() {
+        match seg {
+            Seg::Line(p0, _) => out.push(VectorPathCommand::LineTo { x: p0[0], y: p0[1] }),
+            Seg::Cubic(p0, c1, c2, _) => out.push(VectorPathCommand::CubicTo {
+                cx1: c2[0],
+                cy1: c2[1],
+                cx2: c1[0],
+                cy2: c1[1],
+                x: p0[0],
+                y: p0[1],
+            }),
+        }
+    }
+    out
+}
+
+/// Applies a node-level Bézier path operation (`Delete`, `AddMidpoint`, `ToCorner`, `ToSmooth`,
+/// `RoundCorner`, `Join`, `Break`) across the selected `nodes` on `layer_id` as one atomic Undo step.
+pub fn edit_vector_path_nodes(
+    doc: &mut EditorDocument,
+    layer_id: LayerId,
+    nodes: &[VectorPathNodeRef],
+    node_op: PathNodeOp,
+) -> Result<(), (&'static str, String)> {
+    let Some(pos) = doc.layers.iter().position(|l| l.meta.id == layer_id) else {
+        return Err(("layer_not_found", "layer not found".to_owned()));
+    };
+    if doc.layers[pos].meta.locked {
+        return Err(("layer_locked", "cannot edit a locked layer".to_owned()));
+    }
+    let Some(vdata) = doc.layers[pos].vector_data() else {
+        return Err((
+            "not_vector_layer",
+            "active layer is not a vector layer".to_owned(),
+        ));
+    };
+    let layer_nodes: Vec<VectorPathNodeRef> = nodes
+        .iter()
+        .copied()
+        .filter(|n| n.layer_id == layer_id && n.slot == 0)
+        .collect();
+    if layer_nodes.is_empty() {
+        return Err((
+            "no_nodes_selected",
+            "select at least one path node".to_owned(),
+        ));
+    }
+
+    let mut new_vdata = vdata.clone();
+    let mut changed = false;
+
+    match node_op {
+        PathNodeOp::Join => {
+            if layer_nodes.len() < 2 {
+                return Err(("need_two_nodes", "select 2 path nodes to join".to_owned()));
+            }
+            let a = layer_nodes[0];
+            let b = layer_nodes[1];
+            if a.item_id == b.item_id {
+                if let Some(item) = new_vdata.items.iter_mut().find(|it| it.id == a.item_id) {
+                    let (mut cmds, closed) = geometry_to_bezier_path(&item.geometry);
+                    if !closed {
+                        if !matches!(cmds.last(), Some(VectorPathCommand::Close)) {
+                            cmds.push(VectorPathCommand::Close);
+                        }
+                        item.geometry = VectorGeometry::Path {
+                            commands: cmds,
+                            closed: true,
+                        };
+                        changed = true;
+                    }
+                }
+            } else {
+                let idx_a = new_vdata.items.iter().position(|it| it.id == a.item_id);
+                let idx_b = new_vdata.items.iter().position(|it| it.id == b.item_id);
+                if let (Some(ia), Some(ib)) = (idx_a, idx_b) {
+                    let item_a = new_vdata.items[ia].clone();
+                    let item_b = new_vdata.items[ib].clone();
+                    let (raw_a, _) = geometry_to_bezier_path(&item_a.geometry);
+                    let (raw_b, _) = geometry_to_bezier_path(&item_b.geometry);
+                    let mut cmds_a = transform_path_cmds(&raw_a, item_a.transform);
+                    let mut cmds_b = transform_path_cmds(&raw_b, item_b.transform);
+                    cmds_a.retain(|c| !matches!(c, VectorPathCommand::Close));
+                    cmds_b.retain(|c| !matches!(c, VectorPathCommand::Close));
+                    let anch_a = anchor_cmd_indices(&cmds_a);
+                    if anch_a.first().copied() == Some(a.cmd_idx) && anch_a.len() > 1 {
+                        cmds_a = reverse_single_subpath(&cmds_a);
+                    }
+                    let anch_b = anchor_cmd_indices(&cmds_b);
+                    if anch_b.last().copied() == Some(b.cmd_idx) && anch_b.len() > 1 {
+                        cmds_b = reverse_single_subpath(&cmds_b);
+                    }
+                    let end_a = cmds_a.iter().rev().find_map(cmd_anchor_pt);
+                    let start_b = cmds_b.iter().find_map(cmd_anchor_pt);
+                    let mut merged = cmds_a;
+                    for (bi, cmd) in cmds_b.into_iter().enumerate() {
+                        if bi == 0
+                            && let VectorPathCommand::MoveTo { x, y } = cmd
+                        {
+                            let coincident = end_a
+                                .is_some_and(|ea| (ea[0] - x).hypot(ea[1] - y) <= 0.5)
+                                && start_b.is_some();
+                            if !coincident {
+                                merged.push(VectorPathCommand::LineTo { x, y });
+                            }
+                        } else {
+                            merged.push(cmd);
+                        }
+                    }
+                    new_vdata.items[ia].geometry = VectorGeometry::Path {
+                        commands: merged,
+                        closed: false,
+                    };
+                    new_vdata.items[ia].transform = IDENTITY_AFFINE_2D;
+                    new_vdata.items.remove(ib);
+                    changed = true;
+                }
+            }
+        }
+        PathNodeOp::Break => {
+            let target = layer_nodes[0];
+            if let Some(idx) = new_vdata
+                .items
+                .iter()
+                .position(|it| it.id == target.item_id)
+            {
+                let item = new_vdata.items[idx].clone();
+                let (mut cmds, closed) = geometry_to_bezier_path(&item.geometry);
+                cmds.retain(|c| !matches!(c, VectorPathCommand::Close));
+                let anchors = anchor_cmd_indices(&cmds);
+                if let Some(ai_pos) = anchors.iter().position(|&ci| ci == target.cmd_idx) {
+                    if closed && anchors.len() >= 2 {
+                        let split_pt = cmd_anchor_pt(&cmds[target.cmd_idx]).unwrap_or([0.0, 0.0]);
+                        let mut reopened = Vec::with_capacity(cmds.len() + 1);
+                        reopened.push(VectorPathCommand::MoveTo {
+                            x: split_pt[0],
+                            y: split_pt[1],
+                        });
+                        for cmd in cmds.iter().skip(target.cmd_idx + 1) {
+                            reopened.push(*cmd);
+                        }
+                        if target.cmd_idx > 0 {
+                            if let Some(p0) = cmd_anchor_pt(&cmds[0]) {
+                                reopened.push(VectorPathCommand::LineTo { x: p0[0], y: p0[1] });
+                            }
+                            for cmd in cmds.iter().take(target.cmd_idx + 1).skip(1) {
+                                reopened.push(*cmd);
+                            }
+                        }
+                        new_vdata.items[idx].geometry = VectorGeometry::Path {
+                            commands: reopened,
+                            closed: false,
+                        };
+                        changed = true;
+                    } else if !closed && ai_pos > 0 && ai_pos + 1 < anchors.len() {
+                        let ci = target.cmd_idx;
+                        let split_pt = cmd_anchor_pt(&cmds[ci]).unwrap_or([0.0, 0.0]);
+                        let first_cmds = cmds[..=ci].to_vec();
+                        let mut second_cmds = Vec::with_capacity(cmds.len() - ci);
+                        second_cmds.push(VectorPathCommand::MoveTo {
+                            x: split_pt[0],
+                            y: split_pt[1],
+                        });
+                        second_cmds.extend_from_slice(&cmds[(ci + 1)..]);
+
+                        new_vdata.items[idx].geometry = VectorGeometry::Path {
+                            commands: first_cmds,
+                            closed: false,
+                        };
+                        let next_id = VectorItemId(new_vdata.next_item_id);
+                        new_vdata.next_item_id += 1;
+                        let mut second_item = item;
+                        second_item.id = next_id;
+                        second_item.name = second_item.name.map(|n| format!("{n} (Split)"));
+                        second_item.geometry = VectorGeometry::Path {
+                            commands: second_cmds,
+                            closed: false,
+                        };
+                        new_vdata.items.insert(idx + 1, second_item);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        PathNodeOp::Delete
+        | PathNodeOp::AddMidpoint
+        | PathNodeOp::ToCorner
+        | PathNodeOp::ToSmooth
+        | PathNodeOp::RoundCorner { .. } => {
+            let mut by_item: std::collections::BTreeMap<VectorItemId, Vec<usize>> =
+                std::collections::BTreeMap::new();
+            for n in &layer_nodes {
+                by_item.entry(n.item_id).or_default().push(n.cmd_idx);
+            }
+            for idxs in by_item.values_mut() {
+                idxs.sort_unstable();
+                idxs.dedup();
+            }
+
+            let mut remove_items = Vec::new();
+            for (item_id, sel_cis) in by_item {
+                let Some(idx) = new_vdata.items.iter().position(|it| it.id == item_id) else {
+                    continue;
+                };
+                let (mut cmds, mut closed) =
+                    geometry_to_bezier_path(&new_vdata.items[idx].geometry);
+                let had_close = matches!(cmds.last(), Some(VectorPathCommand::Close));
+                if had_close {
+                    cmds.pop();
+                }
+
+                match node_op {
+                    PathNodeOp::Delete => {
+                        let mut surviving = Vec::with_capacity(cmds.len());
+                        for (i, c) in cmds.into_iter().enumerate() {
+                            if !sel_cis.contains(&i) {
+                                surviving.push(c);
+                            }
+                        }
+                        if surviving.len() < 2 {
+                            remove_items.push(item_id);
+                            changed = true;
+                            continue;
+                        }
+                        if let Some(p0) = cmd_anchor_pt(&surviving[0]) {
+                            surviving[0] = VectorPathCommand::MoveTo { x: p0[0], y: p0[1] };
+                        }
+                        if surviving.len() < 3 {
+                            closed = false;
+                        }
+                        cmds = surviving;
+                        changed = true;
+                    }
+                    PathNodeOp::AddMidpoint => {
+                        let anchors = anchor_cmd_indices(&cmds);
+                        for &ci in sel_cis.iter().rev() {
+                            let Some(ap) = anchors.iter().position(|&a| a == ci) else {
+                                continue;
+                            };
+                            let Some(p0) = cmd_anchor_pt(&cmds[ci]) else {
+                                continue;
+                            };
+                            if ap + 1 < anchors.len() {
+                                let next_ci = anchors[ap + 1];
+                                match cmds[next_ci] {
+                                    VectorPathCommand::LineTo { x, y } => {
+                                        cmds.insert(
+                                            next_ci,
+                                            VectorPathCommand::LineTo {
+                                                x: (p0[0] + x) * 0.5,
+                                                y: (p0[1] + y) * 0.5,
+                                            },
+                                        );
+                                        changed = true;
+                                    }
+                                    VectorPathCommand::CubicTo {
+                                        cx1,
+                                        cy1,
+                                        cx2,
+                                        cy2,
+                                        x,
+                                        y,
+                                    } => {
+                                        let m01 = [(p0[0] + cx1) * 0.5, (p0[1] + cy1) * 0.5];
+                                        let m12 = [(cx1 + cx2) * 0.5, (cy1 + cy2) * 0.5];
+                                        let m23 = [(cx2 + x) * 0.5, (cy2 + y) * 0.5];
+                                        let q0 = [(m01[0] + m12[0]) * 0.5, (m01[1] + m12[1]) * 0.5];
+                                        let q1 = [(m12[0] + m23[0]) * 0.5, (m12[1] + m23[1]) * 0.5];
+                                        let mid = [(q0[0] + q1[0]) * 0.5, (q0[1] + q1[1]) * 0.5];
+                                        cmds[next_ci] = VectorPathCommand::CubicTo {
+                                            cx1: q1[0],
+                                            cy1: q1[1],
+                                            cx2: m23[0],
+                                            cy2: m23[1],
+                                            x,
+                                            y,
+                                        };
+                                        cmds.insert(
+                                            next_ci,
+                                            VectorPathCommand::CubicTo {
+                                                cx1: m01[0],
+                                                cy1: m01[1],
+                                                cx2: q0[0],
+                                                cy2: q0[1],
+                                                x: mid[0],
+                                                y: mid[1],
+                                            },
+                                        );
+                                        changed = true;
+                                    }
+                                    _ => {}
+                                }
+                            } else if closed && anchors.len() >= 2 {
+                                let p1 = cmd_anchor_pt(&cmds[anchors[0]]).unwrap_or(p0);
+                                cmds.push(VectorPathCommand::LineTo {
+                                    x: (p0[0] + p1[0]) * 0.5,
+                                    y: (p0[1] + p1[1]) * 0.5,
+                                });
+                                changed = true;
+                            }
+                        }
+                    }
+                    PathNodeOp::ToCorner => {
+                        let anchors = anchor_cmd_indices(&cmds);
+                        for &ci in &sel_cis {
+                            let Some(ap) = anchors.iter().position(|&a| a == ci) else {
+                                continue;
+                            };
+                            let Some(p) = cmd_anchor_pt(&cmds[ci]) else {
+                                continue;
+                            };
+                            if let VectorPathCommand::CubicTo {
+                                cx1,
+                                cy1,
+                                ref mut cx2,
+                                ref mut cy2,
+                                x,
+                                y,
+                            } = cmds[ci]
+                            {
+                                *cx2 = x;
+                                *cy2 = y;
+                                let prev_p = if ap > 0 {
+                                    cmd_anchor_pt(&cmds[anchors[ap - 1]]).unwrap_or(p)
+                                } else {
+                                    p
+                                };
+                                if (cx1 - prev_p[0]).hypot(cy1 - prev_p[1]) < 0.5 {
+                                    cmds[ci] = VectorPathCommand::LineTo { x, y };
+                                }
+                                changed = true;
+                            }
+                            if ap + 1 < anchors.len() {
+                                let next_ci = anchors[ap + 1];
+                                if let VectorPathCommand::CubicTo {
+                                    ref mut cx1,
+                                    ref mut cy1,
+                                    cx2,
+                                    cy2,
+                                    x,
+                                    y,
+                                } = cmds[next_ci]
+                                {
+                                    *cx1 = p[0];
+                                    *cy1 = p[1];
+                                    if (cx2 - x).hypot(cy2 - y) < 0.5 {
+                                        cmds[next_ci] = VectorPathCommand::LineTo { x, y };
+                                    }
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                    PathNodeOp::ToSmooth => {
+                        let anchors = anchor_cmd_indices(&cmds);
+                        let n_anch = anchors.len();
+                        if n_anch >= 3 {
+                            for &ci in &sel_cis {
+                                let Some(ap) = anchors.iter().position(|&a| a == ci) else {
+                                    continue;
+                                };
+                                let prev_idx = if ap > 0 {
+                                    Some(anchors[ap - 1])
+                                } else if closed {
+                                    Some(anchors[n_anch - 1])
+                                } else {
+                                    None
+                                };
+                                let next_idx = if ap + 1 < n_anch {
+                                    Some(anchors[ap + 1])
+                                } else if closed {
+                                    Some(anchors[0])
+                                } else {
+                                    None
+                                };
+                                let (Some(pi), Some(ni)) = (prev_idx, next_idx) else {
+                                    continue;
+                                };
+                                let p_prev = cmd_anchor_pt(&cmds[pi]).unwrap_or([0.0, 0.0]);
+                                let p = cmd_anchor_pt(&cmds[ci]).unwrap_or([0.0, 0.0]);
+                                let p_next = cmd_anchor_pt(&cmds[ni]).unwrap_or([0.0, 0.0]);
+                                let mut tx = (p_next[0] - p_prev[0]) * 0.2;
+                                let mut ty = (p_next[1] - p_prev[1]) * 0.2;
+                                let d1 = (p[0] - p_prev[0]).hypot(p[1] - p_prev[1]);
+                                let d2 = (p_next[0] - p[0]).hypot(p_next[1] - p[1]);
+                                let t_len = tx.hypot(ty);
+                                let max_len = 0.45 * d1.min(d2);
+                                if t_len > max_len && t_len > 1e-4 {
+                                    let s = max_len / t_len;
+                                    tx *= s;
+                                    ty *= s;
+                                }
+                                let h_in = [p[0] - tx, p[1] - ty];
+                                let h_out = [p[0] + tx, p[1] + ty];
+
+                                match cmds[ci] {
+                                    VectorPathCommand::LineTo { x, y } => {
+                                        cmds[ci] = VectorPathCommand::CubicTo {
+                                            cx1: p_prev[0] + (p[0] - p_prev[0]) / 3.0,
+                                            cy1: p_prev[1] + (p[1] - p_prev[1]) / 3.0,
+                                            cx2: h_in[0],
+                                            cy2: h_in[1],
+                                            x,
+                                            y,
+                                        };
+                                        changed = true;
+                                    }
+                                    VectorPathCommand::CubicTo {
+                                        ref mut cx2,
+                                        ref mut cy2,
+                                        ..
+                                    } => {
+                                        *cx2 = h_in[0];
+                                        *cy2 = h_in[1];
+                                        changed = true;
+                                    }
+                                    _ => {}
+                                }
+                                match cmds[ni] {
+                                    VectorPathCommand::LineTo { x, y } => {
+                                        cmds[ni] = VectorPathCommand::CubicTo {
+                                            cx1: h_out[0],
+                                            cy1: h_out[1],
+                                            cx2: p_next[0] - (p_next[0] - p[0]) / 3.0,
+                                            cy2: p_next[1] - (p_next[1] - p[1]) / 3.0,
+                                            x,
+                                            y,
+                                        };
+                                        changed = true;
+                                    }
+                                    VectorPathCommand::CubicTo {
+                                        ref mut cx1,
+                                        ref mut cy1,
+                                        ..
+                                    } => {
+                                        *cx1 = h_out[0];
+                                        *cy1 = h_out[1];
+                                        changed = true;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                    PathNodeOp::RoundCorner { radius_px } => {
+                        let r_req = radius_px.max(0.5);
+                        const KAPPA: f32 = 0.552_284_8;
+                        for &ci in sel_cis.iter().rev() {
+                            let anchors = anchor_cmd_indices(&cmds);
+                            let n_anch = anchors.len();
+                            if n_anch < 3 {
+                                break;
+                            }
+                            let Some(ap) = anchors.iter().position(|&a| a == ci) else {
+                                continue;
+                            };
+                            let prev_idx = if ap > 0 {
+                                Some(anchors[ap - 1])
+                            } else if closed {
+                                Some(anchors[n_anch - 1])
+                            } else {
+                                None
+                            };
+                            let next_idx = if ap + 1 < n_anch {
+                                Some(anchors[ap + 1])
+                            } else if closed {
+                                Some(anchors[0])
+                            } else {
+                                None
+                            };
+                            let (Some(pi), Some(ni)) = (prev_idx, next_idx) else {
+                                continue;
+                            };
+                            let p_prev = cmd_anchor_pt(&cmds[pi]).unwrap_or([0.0, 0.0]);
+                            let p = cmd_anchor_pt(&cmds[ci]).unwrap_or([0.0, 0.0]);
+                            let p_next = cmd_anchor_pt(&cmds[ni]).unwrap_or([0.0, 0.0]);
+                            let v1 = [p_prev[0] - p[0], p_prev[1] - p[1]];
+                            let v2 = [p_next[0] - p[0], p_next[1] - p[1]];
+                            let d1 = v1[0].hypot(v1[1]);
+                            let d2 = v2[0].hypot(v2[1]);
+                            if d1 < 1e-3 || d2 < 1e-3 {
+                                continue;
+                            }
+                            let r = r_req.min(0.45 * d1.min(d2));
+                            let p_start = [p[0] + v1[0] / d1 * r, p[1] + v1[1] / d1 * r];
+                            let p_end = [p[0] + v2[0] / d2 * r, p[1] + v2[1] / d2 * r];
+                            let c1 = [
+                                p_start[0] + (p[0] - p_start[0]) * KAPPA,
+                                p_start[1] + (p[1] - p_start[1]) * KAPPA,
+                            ];
+                            let c2 = [
+                                p_end[0] + (p[0] - p_end[0]) * KAPPA,
+                                p_end[1] + (p[1] - p_end[1]) * KAPPA,
+                            ];
+                            cmds[ci] = if ci == 0 {
+                                VectorPathCommand::MoveTo {
+                                    x: p_start[0],
+                                    y: p_start[1],
+                                }
+                            } else {
+                                VectorPathCommand::LineTo {
+                                    x: p_start[0],
+                                    y: p_start[1],
+                                }
+                            };
+                            cmds.insert(
+                                ci + 1,
+                                VectorPathCommand::CubicTo {
+                                    cx1: c1[0],
+                                    cy1: c1[1],
+                                    cx2: c2[0],
+                                    cy2: c2[1],
+                                    x: p_end[0],
+                                    y: p_end[1],
+                                },
+                            );
+                            changed = true;
+                        }
+                    }
+                    PathNodeOp::Join | PathNodeOp::Break => {}
+                }
+
+                if closed {
+                    cmds.push(VectorPathCommand::Close);
+                }
+                new_vdata.items[idx].geometry = VectorGeometry::Path {
+                    commands: cmds,
+                    closed,
+                };
+            }
+            if !remove_items.is_empty() {
+                new_vdata.items.retain(|it| !remove_items.contains(&it.id));
+            }
+        }
+    }
+
+    if !changed {
+        return Ok(());
+    }
+
+    new_vdata.rebuild_cache();
+    let old_ox = doc.layers[pos].meta.offset_x;
+    let old_oy = doc.layers[pos].meta.offset_y;
+    let label = match node_op {
+        PathNodeOp::Delete => "Delete Path Node",
+        PathNodeOp::AddMidpoint => "Add Path Node",
+        PathNodeOp::ToCorner => "Convert Node to Corner",
+        PathNodeOp::ToSmooth => "Convert Node to Smooth",
+        PathNodeOp::RoundCorner { .. } => "Round Path Corner",
+        PathNodeOp::Join => "Join Path Nodes",
+        PathNodeOp::Break => "Break Path at Node",
+    };
+    let hist_op = HistoryOp::ReplaceLayerContent {
+        layer_id,
+        old_content: doc.layers[pos].content.clone(),
+        old_offset_x: old_ox,
+        old_offset_y: old_oy,
+        new_content: LayerContent::Vector(new_vdata),
+        new_offset_x: old_ox,
+        new_offset_y: old_oy,
+    };
+    doc.apply_history_op(&hist_op, true);
+    doc.push_history(HistoryRecord::new(label, hist_op, None));
     Ok(())
 }

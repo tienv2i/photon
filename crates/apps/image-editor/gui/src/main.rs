@@ -88,7 +88,7 @@ use components::settings_dialog::{
 };
 use components::status_bar::render_status_bar;
 use components::tool_rail::render_tool_rail;
-use components::top_bar::render_top_bar;
+use components::top_bar::{PluginMenuPanelRef, render_top_bar};
 use components::vector_transform_overlay::{
     VectorCanvasState, build_pen_vector_item, clear_path_node_selection, clear_vector_selection,
     collect_path_anchor_refs, resolve_shape_output, set_selected_layer_objects,
@@ -938,6 +938,98 @@ impl EditorEguiApp {
                 EditorUiIntent::OpenSettingsDialog => {
                     self.prefs.show_settings_dialog = true;
                 }
+                EditorUiIntent::OpenPluginSettings => {
+                    self.prefs.settings_tab = 4;
+                    self.prefs.show_settings_dialog = true;
+                }
+                EditorUiIntent::TogglePluginPanel(uid) => {
+                    let is_open = self.prefs.is_panel_open(&uid);
+                    self.prefs.set_panel_open(&uid, !is_open);
+                }
+                EditorUiIntent::RunPluginPanelAction {
+                    plugin_id,
+                    action_id,
+                } => {
+                    if let Some(doc) = state.active_document() {
+                        match copy_active_layer_to_clipboard(
+                            &self.doc_store,
+                            &self.clipboard_slot,
+                            doc.id,
+                        ) {
+                            Ok((payload, layer_name)) => {
+                                match encode_png_rgba8(
+                                    payload.width,
+                                    payload.height,
+                                    &payload.rgba8,
+                                ) {
+                                    Ok(png_bytes) => {
+                                        let snap_path = std::env::temp_dir()
+                                            .join(format!("photon-editor-plugin-{}.png", now_ms()));
+                                        if let Err(err) =
+                                            write_bytes_atomically(&png_bytes, &snap_path)
+                                        {
+                                            self.status_is_error = true;
+                                            self.status_notice = Some(err.to_string());
+                                        } else {
+                                            let repaint_ctx = ctx.clone();
+                                            let context = fw_protocol::plugin::PluginActionContext {
+                                                document_meta: Some(
+                                                    fw_protocol::plugin::PluginDocumentMeta {
+                                                        document_id: Some(doc.id.0.to_string()),
+                                                        title: Some(doc.title.clone()),
+                                                        width: Some(doc.width),
+                                                        height: Some(doc.height),
+                                                        active_layer_name: Some(layer_name),
+                                                        layer_count: Some(doc.layers.len()),
+                                                        ..Default::default()
+                                                    },
+                                                ),
+                                                snapshot: Some(
+                                                    fw_protocol::plugin::RegionSnapshotDescriptor {
+                                                        path: snap_path,
+                                                        format: "png".to_owned(),
+                                                        width: payload.width,
+                                                        height: payload.height,
+                                                        checksum: None,
+                                                        source: None,
+                                                    },
+                                                ),
+                                                ..Default::default()
+                                            };
+                                            match self.plugin_bridge.invoke_action_with_params(
+                                                &plugin_id,
+                                                action_id,
+                                                None,
+                                                std::collections::BTreeMap::new(),
+                                                context,
+                                                Arc::new(move || repaint_ctx.request_repaint()),
+                                            ) {
+                                                Ok(_) => {
+                                                    self.status_is_error = false;
+                                                    self.status_notice =
+                                                        Some("Running plugin action…".to_owned());
+                                                }
+                                                Err(err) => {
+                                                    self.status_is_error = true;
+                                                    self.status_notice =
+                                                        Some(format!("Plugin error: {err}"));
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Err(err) => {
+                                        self.status_is_error = true;
+                                        self.status_notice = Some(err.to_string());
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                self.status_is_error = true;
+                                self.status_notice = Some(err);
+                            }
+                        }
+                    }
+                }
                 EditorUiIntent::SelectAllObjects => {
                     if let Some(doc) = state.active_document() {
                         let mut objects: Vec<editor_protocol::EditorObjectRef> = Vec::new();
@@ -1000,6 +1092,40 @@ impl EditorEguiApp {
                 }
                 EditorUiIntent::DeselectPathNodes => {
                     clear_path_node_selection(&mut self.vector_canvas);
+                }
+                EditorUiIntent::PathNodeOpRequested(node_op) => {
+                    let mut by_layer: std::collections::BTreeMap<
+                        editor_protocol::LayerId,
+                        Vec<editor_protocol::VectorPathNodeRef>,
+                    > = std::collections::BTreeMap::new();
+                    for node in &self.vector_canvas.selected_nodes {
+                        if node.slot == 0 {
+                            by_layer.entry(node.layer_id).or_default().push(*node);
+                        }
+                    }
+                    if by_layer.is_empty() {
+                        self.status_is_error = true;
+                        self.status_notice =
+                            Some("Select one or more path nodes with Path Select (P)".to_owned());
+                    } else {
+                        for (layer_id, nodes) in by_layer {
+                            self.dispatch_cmd(EditorCommand::EditVectorPathNodes {
+                                layer_id,
+                                nodes,
+                                node_op,
+                            });
+                        }
+                        if matches!(
+                            node_op,
+                            editor_protocol::PathNodeOp::Delete
+                                | editor_protocol::PathNodeOp::AddMidpoint
+                                | editor_protocol::PathNodeOp::RoundCorner { .. }
+                                | editor_protocol::PathNodeOp::Join
+                                | editor_protocol::PathNodeOp::Break
+                        ) {
+                            clear_path_node_selection(&mut self.vector_canvas);
+                        }
+                    }
                 }
                 EditorUiIntent::ObjectSelectionAfterCommit(kind) => {
                     self.pending_object_selection = Some(kind);
@@ -4430,6 +4556,16 @@ impl eframe::App for EditorEguiApp {
         let mut prefs_changed = false;
 
         let pal = comp_egui_kit::active_palette(&ctx);
+        let plugin_menu_panels: Vec<PluginMenuPanelRef> = self
+            .plugin_bridge
+            .ensure_discovered(false)
+            .panels
+            .iter()
+            .map(|p| PluginMenuPanelRef {
+                unique_id: p.unique_id.clone(),
+                title: p.spec.title.clone(),
+            })
+            .collect();
         egui::Panel::top("editor_top_bar")
             .frame(egui::Frame::NONE.fill(pal.bg_surface))
             .show_separator_line(false)
@@ -4447,6 +4583,7 @@ impl eframe::App for EditorEguiApp {
                     &mut self.overflow_open,
                     &mut self.overflow_anchor,
                     &mut self.appearance_anchor,
+                    &plugin_menu_panels,
                     &mut semantics,
                 );
                 all_intents.extend(intents);
@@ -4530,6 +4667,7 @@ impl eframe::App for EditorEguiApp {
                 &mut self.object_opts,
                 &mut self.transform_session,
                 &mut self.vector_canvas,
+                &mut self.plugin_bridge,
                 &mut self.dock_tab_menu,
                 &mut self.dock_add_menu,
                 f32::from(self.config.workspace.right_sidebar_width),

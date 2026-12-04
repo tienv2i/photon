@@ -8876,3 +8876,379 @@ fn path_boolean_ops_blend_reverse_simplify_and_liquify_undo_cleanly() {
         .ok
     );
 }
+
+#[test]
+fn layer_properties_set_coalesce_undo_redo_and_default_normalization() {
+    let mut core = EditorCore::new(EditorConfig::default());
+    let _ = core.dispatch_inner(env(
+        "1",
+        EditorCommand::NewDocument {
+            title: Some("PropsDoc".into()),
+            width: 64,
+            height: 64,
+        },
+    ));
+    let layer_id = core
+        .state()
+        .active_document()
+        .unwrap()
+        .active_layer_id
+        .unwrap();
+    assert!(
+        core.state()
+            .active_document()
+            .unwrap()
+            .layers
+            .iter()
+            .find(|l| l.id == layer_id)
+            .unwrap()
+            .properties
+            .is_none(),
+        "new layers default to properties: None"
+    );
+
+    // Gesture-coalesced updates merge into 1 history step
+    let p1 = editor_protocol::LayerProperties {
+        fill_opacity: 0.75,
+        color_tag: Some([224, 72, 72]),
+        ..Default::default()
+    };
+    let p2 = editor_protocol::LayerProperties {
+        fill_opacity: 0.5,
+        color_tag: Some([78, 144, 232]),
+        blend_if_enabled: true,
+        blend_if_this_range: [16, 240],
+        ..Default::default()
+    };
+    assert!(
+        core.dispatch_inner(env(
+            "2",
+            EditorCommand::SetLayerProperties {
+                layer_id,
+                properties: Some(p1),
+                gesture_id: Some("g-props".into()),
+            },
+        ))
+        .ok
+    );
+    assert!(
+        core.dispatch_inner(env(
+            "3",
+            EditorCommand::SetLayerProperties {
+                layer_id,
+                properties: Some(p2.clone()),
+                gesture_id: Some("g-props".into()),
+            },
+        ))
+        .ok
+    );
+    let cur = core
+        .state()
+        .active_document()
+        .unwrap()
+        .layers
+        .iter()
+        .find(|l| l.id == layer_id)
+        .unwrap()
+        .properties
+        .clone();
+    assert_eq!(cur, Some(p2.clone()));
+
+    // Single Undo restores None because the two gesture updates coalesced
+    assert!(core.dispatch_inner(env("4", EditorCommand::Undo)).ok);
+    assert!(
+        core.state()
+            .active_document()
+            .unwrap()
+            .layers
+            .iter()
+            .find(|l| l.id == layer_id)
+            .unwrap()
+            .properties
+            .is_none()
+    );
+    // Redo restores p2
+    assert!(core.dispatch_inner(env("5", EditorCommand::Redo)).ok);
+    assert_eq!(
+        core.state()
+            .active_document()
+            .unwrap()
+            .layers
+            .iter()
+            .find(|l| l.id == layer_id)
+            .unwrap()
+            .properties,
+        Some(p2)
+    );
+
+    // Passing default LayerProperties normalizes cleanly to None
+    assert!(
+        core.dispatch_inner(env(
+            "6",
+            EditorCommand::SetLayerProperties {
+                layer_id,
+                properties: Some(editor_protocol::LayerProperties::default()),
+                gesture_id: None,
+            },
+        ))
+        .ok
+    );
+    assert!(
+        core.state()
+            .active_document()
+            .unwrap()
+            .layers
+            .iter()
+            .find(|l| l.id == layer_id)
+            .unwrap()
+            .properties
+            .is_none()
+    );
+}
+
+#[test]
+fn path_node_ops_delete_add_corner_smooth_round_join_break_and_undo() {
+    use editor_protocol::{
+        PathNodeOp, VectorFillRule, VectorGeometry, VectorPathCommand, VectorPathNodeRef,
+    };
+
+    let mut core = EditorCore::new(EditorConfig::default());
+    let _ = core.dispatch_inner(env(
+        "1",
+        EditorCommand::NewDocument {
+            title: Some("NodeOps".into()),
+            width: 256,
+            height: 256,
+        },
+    ));
+    assert!(
+        core.dispatch_inner(env("2", EditorCommand::AddVectorLayer { name: None }))
+            .ok
+    );
+    let layer_id = core
+        .state()
+        .active_document()
+        .unwrap()
+        .active_layer_id
+        .unwrap();
+
+    // Add a 4-vertex closed square path
+    assert!(
+        core.dispatch_inner(env(
+            "3",
+            EditorCommand::AddVectorItem {
+                layer_id: Some(layer_id),
+                item: editor_protocol::VectorItem {
+                    id: editor_protocol::VectorItemId(0),
+                    name: Some("Square".into()),
+                    visible: true,
+                    locked: false,
+                    geometry: VectorGeometry::Path {
+                        commands: vec![
+                            VectorPathCommand::MoveTo { x: 20.0, y: 20.0 },
+                            VectorPathCommand::LineTo { x: 120.0, y: 20.0 },
+                            VectorPathCommand::LineTo { x: 120.0, y: 120.0 },
+                            VectorPathCommand::LineTo { x: 20.0, y: 120.0 },
+                            VectorPathCommand::Close,
+                        ],
+                        closed: true,
+                    },
+                    fill_rgba: Some([80, 140, 220, 255]),
+                    fill_rule: VectorFillRule::NonZero,
+                    stroke: None,
+                    transform: editor_protocol::IDENTITY_AFFINE_2D,
+                },
+                force_new_layer: false,
+            },
+        ))
+        .ok
+    );
+    let item_id = core
+        .state()
+        .active_document()
+        .unwrap()
+        .layers
+        .iter()
+        .find(|l| l.id == layer_id)
+        .unwrap()
+        .vector_items[0]
+        .id;
+
+    let n1 = VectorPathNodeRef {
+        layer_id,
+        item_id,
+        cmd_idx: 1,
+        slot: 0,
+    };
+
+    // 1. AddMidpoint inserts a node after index 1 (4 -> 5 anchors)
+    assert!(
+        core.dispatch_inner(env(
+            "4",
+            EditorCommand::EditVectorPathNodes {
+                layer_id,
+                nodes: vec![n1],
+                node_op: PathNodeOp::AddMidpoint,
+            },
+        ))
+        .ok
+    );
+    let doc_id = core.state().active_document().unwrap().id;
+    let count_anchors = |core: &EditorCore| -> usize {
+        let g = core.doc_store().read().unwrap();
+        let l = g
+            .get(doc_id)
+            .unwrap()
+            .layers
+            .iter()
+            .find(|l| l.meta.id == layer_id)
+            .unwrap();
+        match &l.vector_data().unwrap().items[0].geometry {
+            VectorGeometry::Path { commands, .. } => commands
+                .iter()
+                .filter(|c| !matches!(c, VectorPathCommand::Close))
+                .count(),
+            _ => 0,
+        }
+    };
+    assert_eq!(count_anchors(&core), 5);
+
+    // 2. Delete removes index 1 (5 -> 4 anchors)
+    assert!(
+        core.dispatch_inner(env(
+            "5",
+            EditorCommand::EditVectorPathNodes {
+                layer_id,
+                nodes: vec![n1],
+                node_op: PathNodeOp::Delete,
+            },
+        ))
+        .ok
+    );
+    assert_eq!(count_anchors(&core), 4);
+
+    // 3. ToSmooth converts segments around index 1 to CubicTo, ToCorner restores LineTo
+    assert!(
+        core.dispatch_inner(env(
+            "6",
+            EditorCommand::EditVectorPathNodes {
+                layer_id,
+                nodes: vec![n1],
+                node_op: PathNodeOp::ToSmooth,
+            },
+        ))
+        .ok
+    );
+    {
+        let g = core.doc_store().read().unwrap();
+        let l = g
+            .get(doc_id)
+            .unwrap()
+            .layers
+            .iter()
+            .find(|l| l.meta.id == layer_id)
+            .unwrap();
+        if let VectorGeometry::Path { commands, .. } = &l.vector_data().unwrap().items[0].geometry {
+            assert!(matches!(commands[1], VectorPathCommand::CubicTo { .. }));
+        } else {
+            panic!("expected Path");
+        }
+    }
+    assert!(
+        core.dispatch_inner(env(
+            "7",
+            EditorCommand::EditVectorPathNodes {
+                layer_id,
+                nodes: vec![n1],
+                node_op: PathNodeOp::ToCorner,
+            },
+        ))
+        .ok
+    );
+
+    // 4. RoundCorner replaces 1 corner node with 2 nodes (LineTo + CubicTo fillet)
+    assert!(
+        core.dispatch_inner(env(
+            "8",
+            EditorCommand::EditVectorPathNodes {
+                layer_id,
+                nodes: vec![n1],
+                node_op: PathNodeOp::RoundCorner { radius_px: 15.0 },
+            },
+        ))
+        .ok
+    );
+    assert_eq!(count_anchors(&core), 5);
+
+    // 5. Break opens the closed path; Join closes it back
+    assert!(
+        core.dispatch_inner(env(
+            "9",
+            EditorCommand::EditVectorPathNodes {
+                layer_id,
+                nodes: vec![n1],
+                node_op: PathNodeOp::Break,
+            },
+        ))
+        .ok
+    );
+    {
+        let g = core.doc_store().read().unwrap();
+        let l = g
+            .get(doc_id)
+            .unwrap()
+            .layers
+            .iter()
+            .find(|l| l.meta.id == layer_id)
+            .unwrap();
+        if let VectorGeometry::Path { closed, .. } = &l.vector_data().unwrap().items[0].geometry {
+            assert!(!closed, "Break should open closed path");
+        }
+    }
+    let n0 = VectorPathNodeRef {
+        layer_id,
+        item_id,
+        cmd_idx: 0,
+        slot: 0,
+    };
+    assert!(
+        core.dispatch_inner(env(
+            "10",
+            EditorCommand::EditVectorPathNodes {
+                layer_id,
+                nodes: vec![n0, n1],
+                node_op: PathNodeOp::Join,
+            },
+        ))
+        .ok
+    );
+    {
+        let g = core.doc_store().read().unwrap();
+        let l = g
+            .get(doc_id)
+            .unwrap()
+            .layers
+            .iter()
+            .find(|l| l.meta.id == layer_id)
+            .unwrap();
+        if let VectorGeometry::Path { closed, .. } = &l.vector_data().unwrap().items[0].geometry {
+            assert!(*closed, "Join on same open path should close it");
+        }
+    }
+
+    // Undo restores open path
+    assert!(core.dispatch_inner(env("11", EditorCommand::Undo)).ok);
+    {
+        let g = core.doc_store().read().unwrap();
+        let l = g
+            .get(doc_id)
+            .unwrap()
+            .layers
+            .iter()
+            .find(|l| l.meta.id == layer_id)
+            .unwrap();
+        if let VectorGeometry::Path { closed, .. } = &l.vector_data().unwrap().items[0].geometry {
+            assert!(!closed, "Undo should restore open path");
+        }
+    }
+}

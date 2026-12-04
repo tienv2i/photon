@@ -39,6 +39,7 @@ pub struct LayerMetadata {
     pub mask_linked: bool,
     pub mask_offset_x: i32,
     pub mask_offset_y: i32,
+    pub properties: Option<editor_protocol::LayerProperties>,
 }
 
 #[derive(Debug, Clone)]
@@ -98,6 +99,7 @@ impl Layer {
                 mask_linked: true,
                 mask_offset_x: 0,
                 mask_offset_y: 0,
+                properties: None,
             },
             content: LayerContent::Raster(TiledSurface::new()),
             mask: None,
@@ -251,6 +253,7 @@ impl Layer {
             }),
             adjustment_label: self.adjustment_spec().map(|a| a.label().to_owned()),
             bounds_px: self.canvas_bounds_px(),
+            properties: self.meta.properties.clone(),
             thumb_revision: self.thumb_revision,
         }
     }
@@ -722,6 +725,13 @@ impl EditorDocument {
             HistoryOp::SetOpacity { layer_id, old, new } => {
                 if let Some(pos) = self.layers.iter().position(|l| l.meta.id == *layer_id) {
                     self.layers[pos].meta.opacity = if forward { *new } else { *old };
+                    self.invalidate_layer_region(pos, None);
+                }
+            }
+            HistoryOp::SetProperties { layer_id, old, new } => {
+                if let Some(pos) = self.layers.iter().position(|l| l.meta.id == *layer_id) {
+                    self.layers[pos].meta.properties =
+                        if forward { new.clone() } else { old.clone() };
                     self.invalidate_layer_region(pos, None);
                 }
             }

@@ -388,6 +388,26 @@ pub enum PathBooleanOp {
     Divide,
 }
 
+/// Interactive Bézier / path node editing operation executed via `EditVectorPathNodes`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PathNodeOp {
+    /// Delete selected anchor node(s), reconnecting adjacent segments.
+    Delete,
+    /// Insert a midpoint node on the segment following each selected node (De Casteljau for curves).
+    AddMidpoint,
+    /// Convert selected node(s) to sharp corner nodes (collapse incoming/outgoing Bézier handles).
+    ToCorner,
+    /// Convert selected node(s) to smooth Bézier nodes with symmetric tangents.
+    ToSmooth,
+    /// Fillet/round sharp corner node(s) into smooth circular/cubic arcs of `radius_px`.
+    RoundCorner { radius_px: f32 },
+    /// Join two selected endpoint nodes (closes one open path or merges two open paths).
+    Join,
+    /// Break/split path at selected node (opens closed path or splits open path into two items).
+    Break,
+}
+
 impl PathBooleanOp {
     pub const fn label(self) -> &'static str {
         match self {
@@ -1109,6 +1129,47 @@ impl AdjustmentSpec {
         )
     }
 
+    pub fn default_brightness_contrast() -> Self {
+        Self::BrightnessContrast {
+            brightness: 0.0,
+            contrast: 0.0,
+            use_legacy: false,
+        }
+    }
+
+    pub fn default_exposure() -> Self {
+        Self::Exposure {
+            exposure: 0.0,
+            offset: 0.0,
+            gamma: 1.0,
+        }
+    }
+
+    pub fn default_hue_saturation() -> Self {
+        Self::HueSaturation {
+            hue: 0.0,
+            saturation: 0.0,
+            lightness: 0.0,
+            colorize: false,
+        }
+    }
+
+    pub fn default_color_balance() -> Self {
+        Self::ColorBalance {
+            shadows: [0.0; 3],
+            midtones: [0.0; 3],
+            highlights: [0.0; 3],
+            preserve_luminosity: true,
+        }
+    }
+
+    pub fn default_vibrance() -> Self {
+        Self::Vibrance {
+            vibrance: 0.0,
+            saturation: 0.0,
+        }
+    }
+
     pub fn default_curves() -> Self {
         Self::Curves {
             rgb: default_identity_curve(),
@@ -1336,6 +1397,57 @@ pub struct VectorItemSummary {
     pub locked: bool,
 }
 
+/// Optional per-layer extensible properties (Fill Opacity, Color Tag, Blend-If ranges,
+/// and custom key-value metadata for future Layer Styles / Blending / Plugin extensions).
+/// Layers without custom properties keep `None` for zero overhead.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct LayerProperties {
+    /// Pixel fill opacity (`0.0..=1.0`), distinct from overall layer `opacity` (future Layer Styles).
+    #[serde(default = "default_one_f32")]
+    pub fill_opacity: f32,
+    /// Optional layer color tag `[r, g, b]` shown in Layers / Properties.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_tag: Option<[u8; 3]>,
+    /// Reserved for Blend-If luminance clipping (this layer `[min, max]`, underlying `[min, max]`).
+    #[serde(default)]
+    pub blend_if_enabled: bool,
+    #[serde(default = "default_full_u8_range")]
+    pub blend_if_this_range: [u8; 2],
+    #[serde(default = "default_full_u8_range")]
+    pub blend_if_underlying_range: [u8; 2],
+    /// Extensible key-value bag for future layer effects / plugin metadata.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub custom: std::collections::BTreeMap<String, String>,
+}
+
+fn default_full_u8_range() -> [u8; 2] {
+    [0, 255]
+}
+
+impl Default for LayerProperties {
+    fn default() -> Self {
+        Self {
+            fill_opacity: 1.0,
+            color_tag: None,
+            blend_if_enabled: false,
+            blend_if_this_range: [0, 255],
+            blend_if_underlying_range: [0, 255],
+            custom: std::collections::BTreeMap::new(),
+        }
+    }
+}
+
+impl LayerProperties {
+    pub fn is_default(&self) -> bool {
+        (self.fill_opacity - 1.0).abs() < 1e-4
+            && self.color_tag.is_none()
+            && !self.blend_if_enabled
+            && self.blend_if_this_range == [0, 255]
+            && self.blend_if_underlying_range == [0, 255]
+            && self.custom.is_empty()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct LayerSummary {
     pub id: LayerId,
@@ -1370,6 +1482,8 @@ pub struct LayerSummary {
     pub adjustment_label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bounds_px: Option<[i32; 4]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub properties: Option<LayerProperties>,
     pub thumb_revision: u64,
 }
 
@@ -2164,6 +2278,13 @@ pub enum EditorCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         gesture_id: Option<String>,
     },
+    /// Execute a node-level path editing operation (Delete, AddMidpoint, ToCorner, ToSmooth,
+    /// RoundCorner, Join, Break) on selected Bézier path node(s) as one atomic undoable step.
+    EditVectorPathNodes {
+        layer_id: LayerId,
+        nodes: Vec<VectorPathNodeRef>,
+        node_op: PathNodeOp,
+    },
     /// Applies a Boolean path operation (`Union`, `Subtract`, `Intersect`, `Exclude`, `Divide`)
     /// across `>= 2` selected vector items on `layer_id`.
     BooleanVectorPaths {
@@ -2236,6 +2357,14 @@ pub enum EditorCommand {
     UpdateAdjustmentLayer {
         layer_id: LayerId,
         spec: AdjustmentSpec,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gesture_id: Option<String>,
+    },
+    /// Updates optional per-layer [`LayerProperties`] (coalesced via `gesture_id`).
+    SetLayerProperties {
+        layer_id: LayerId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        properties: Option<LayerProperties>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         gesture_id: Option<String>,
     },
@@ -2415,6 +2544,7 @@ impl ProtocolCommand for EditorCommand {
             Self::FloodFill { .. } => "flood_fill",
             Self::DrawGradient { .. } => "draw_gradient",
             Self::LiquifyStroke { .. } => "liquify_stroke",
+            Self::EditVectorPathNodes { .. } => "edit_vector_path_nodes",
             Self::BooleanVectorPaths { .. } => "boolean_vector_paths",
             Self::StrokeVectorItemToPath { .. } => "stroke_vector_item_to_path",
             Self::ReverseVectorPath { .. } => "reverse_vector_path",
@@ -2427,6 +2557,7 @@ impl ProtocolCommand for EditorCommand {
             Self::UpdateTextLayer { .. } => "update_text_layer",
             Self::AddAdjustmentLayer { .. } => "add_adjustment_layer",
             Self::UpdateAdjustmentLayer { .. } => "update_adjustment_layer",
+            Self::SetLayerProperties { .. } => "set_layer_properties",
             Self::ApplyAutoAdjustment { .. } => "apply_auto_adjustment",
             Self::ApplyColorAdjustment { .. } => "apply_color_adjustment",
             Self::ApplyFilter { .. } => "apply_filter",

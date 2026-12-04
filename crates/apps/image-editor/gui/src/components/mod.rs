@@ -45,6 +45,7 @@ pub enum EditorMenuKind {
     Path,
     Select,
     Filter,
+    Tools,
     View,
     Window,
     Help,
@@ -806,6 +807,8 @@ pub struct TransformSession {
     pub translate: [f64; 2],
     pub scale: [f64; 2],
     pub lock_aspect: bool,
+    /// Unified L2 Width / Height / Ratio 2-of-3 binder (shared with Crop panel).
+    pub size_binding: comp_egui_kit::size_binding::SizeBinding,
     pub angle_deg: f64,
     pub skew_deg: [f64; 2],
     /// Destination quad `[TL, TR, BR, BL]` used when `use_homography == true` (Distort/Perspective).
@@ -840,6 +843,8 @@ impl TransformSession {
         ];
         let pivot = [(r[0] + r[2]) * 0.5, (r[1] + r[3]) * 0.5];
         let quad = [[r[0], r[1]], [r[2], r[1]], [r[2], r[3]], [r[0], r[3]]];
+        let src_w = (r[2] - r[0]).abs().round().max(1.0) as u32;
+        let src_h = (r[3] - r[1]).abs().round().max(1.0) as u32;
         Self {
             doc_id,
             target,
@@ -849,6 +854,7 @@ impl TransformSession {
             translate: [0.0, 0.0],
             scale: [1.0, 1.0],
             lock_aspect: false,
+            size_binding: comp_egui_kit::size_binding::SizeBinding::new(src_w, src_h),
             angle_deg: 0.0,
             skew_deg: [0.0, 0.0],
             dst_quad: quad,
@@ -884,6 +890,9 @@ impl TransformSession {
         self.pivot = [(r[0] + r[2]) * 0.5, (r[1] + r[3]) * 0.5];
         self.translate = [0.0, 0.0];
         self.scale = [1.0, 1.0];
+        let src_w = (r[2] - r[0]).abs().round().max(1.0) as u32;
+        let src_h = (r[3] - r[1]).abs().round().max(1.0) as u32;
+        self.size_binding.reset(src_w, src_h);
         self.angle_deg = 0.0;
         self.skew_deg = [0.0, 0.0];
         self.dst_quad = [[r[0], r[1]], [r[2], r[1]], [r[2], r[3]], [r[0], r[3]]];
@@ -965,6 +974,13 @@ impl TransformSession {
             editor_core::apply_affine_point(m, corners[2]),
             editor_core::apply_affine_point(m, corners[3]),
         ];
+        if self.active_handle.is_some() {
+            let src_w = (x1 - x0).abs().max(1.0);
+            let src_h = (y1 - y0).abs().max(1.0);
+            let cur_w = (src_w * self.scale[0].abs()).round().max(1.0) as u32;
+            let cur_h = (src_h * self.scale[1].abs()).round().max(1.0) as u32;
+            self.size_binding.set_pixels(cur_w, cur_h);
+        }
     }
 
     pub fn to_transform_spec(&self) -> TransformSpec {
@@ -1526,6 +1542,8 @@ pub enum EditorUiIntent {
     DeselectObjects,
     SelectAllPathNodes,
     DeselectPathNodes,
+    /// Execute a node-level editing operation on the currently selected PathSelect nodes.
+    PathNodeOpRequested(editor_protocol::PathNodeOp),
     ObjectSelectionAfterCommit(ObjectCommitSelection),
     ToggleFullscreen,
     ZoomIn,
@@ -1584,6 +1602,12 @@ pub enum EditorUiIntent {
     PathBlendRequested(u32),
     PathToSelectionRequested,
     PathStrokeWithBrushRequested,
+    TogglePluginPanel(String),
+    RunPluginPanelAction {
+        plugin_id: String,
+        action_id: String,
+    },
+    OpenPluginSettings,
     PenCommitRequested,
     PenMakeSelectionRequested,
     PenStrokePathRequested,

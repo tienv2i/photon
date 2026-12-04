@@ -1088,6 +1088,7 @@ pub fn read_ora_document_full(
                 mask_linked: spec.mask_linked,
                 mask_offset_x: spec.mask_x,
                 mask_offset_y: spec.mask_y,
+                properties: None,
             },
             content,
             mask,

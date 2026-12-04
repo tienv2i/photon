@@ -125,6 +125,10 @@ pub struct VectorCanvasState {
     pub marquee_rect: Option<Rect>,
     /// Tool Options selection mode; pointer modifiers can override it.
     pub object_mode: super::ObjectSelectMode,
+    /// Live Smart Guides emitted while dragging Transform, ObjectSelect, or PathSelect.
+    pub active_snaps: Vec<super::canvas_stage::ActiveSnapLine>,
+    /// Default fillet radius (px) for `PathNodeOp::RoundCorner`.
+    pub node_round_radius_px: f32,
 }
 
 pub fn set_selected_objects(
@@ -869,6 +873,8 @@ pub fn handle_vector_and_transform_input(
     let primary_down = ui.input(|i| i.pointer.primary_down());
     let primary_released = ui.input(|i| i.pointer.primary_released());
 
+    vector_canvas.active_snaps.clear();
+
     // 1. Active Free Transform Session (`Ctrl+T`) takes top priority
     if let Some(sess) = transform_session.as_mut() {
         if sess.doc_id != doc.id {
@@ -935,26 +941,83 @@ pub fn handle_vector_and_transform_input(
 
             match handle {
                 TransformHandle::Pivot => {
-                    let world_pivot = [
-                        sess.drag_start_pivot[0] + sess.drag_start_translate[0] + dx,
-                        sess.drag_start_pivot[1] + sess.drag_start_translate[1] + dy,
+                    let raw_pivot = [
+                        (sess.drag_start_pivot[0] + sess.drag_start_translate[0] + dx) as f32,
+                        (sess.drag_start_pivot[1] + sess.drag_start_translate[1] + dy) as f32,
                     ];
+                    let q = sess.drag_start_quad;
+                    let qcx = ((q[0][0] + q[1][0] + q[2][0] + q[3][0]) * 0.25) as f32;
+                    let qcy = ((q[0][1] + q[1][1] + q[2][1] + q[3][1]) * 0.25) as f32;
+                    let extra_x = [
+                        q[0][0] as f32,
+                        q[1][0] as f32,
+                        q[2][0] as f32,
+                        q[3][0] as f32,
+                        qcx,
+                    ];
+                    let extra_y = [
+                        q[0][1] as f32,
+                        q[1][1] as f32,
+                        q[2][1] as f32,
+                        q[3][1] as f32,
+                        qcy,
+                    ];
+                    let (sdx, sdy, lines) = super::canvas_stage::compute_point_snap_f32(
+                        state,
+                        doc,
+                        doc_store,
+                        raw_pivot,
+                        doc.active_layer_id,
+                        &[],
+                        &extra_x,
+                        &extra_y,
+                        tf.effective_scale,
+                        alt_down,
+                    );
+                    vector_canvas.active_snaps = lines;
+                    let world_pivot =
+                        [f64::from(raw_pivot[0] + sdx), f64::from(raw_pivot[1] + sdy)];
                     sess.pivot = sess.drag_start_pivot;
                     sess.translate = sess.drag_start_translate;
                     sess.set_world_pivot_preserving_quad(world_pivot);
                 }
                 TransformHandle::Move => {
+                    let mut min_x = f32::INFINITY;
+                    let mut min_y = f32::INFINITY;
+                    let mut max_x = f32::NEG_INFINITY;
+                    let mut max_y = f32::NEG_INFINITY;
+                    for p in sess.drag_start_quad {
+                        let px = (p[0] + dx) as f32;
+                        let py = (p[1] + dy) as f32;
+                        min_x = min_x.min(px);
+                        min_y = min_y.min(py);
+                        max_x = max_x.max(px);
+                        max_y = max_y.max(py);
+                    }
+                    let (sdx, sdy, lines) = super::canvas_stage::compute_rect_snap_f32(
+                        state,
+                        doc,
+                        doc_store,
+                        [min_x, min_y, max_x, max_y],
+                        doc.active_layer_id,
+                        &[],
+                        tf.effective_scale,
+                        alt_down,
+                    );
+                    vector_canvas.active_snaps = lines;
+                    let snap_dx = dx + f64::from(sdx);
+                    let snap_dy = dy + f64::from(sdy);
                     if sess.use_homography {
                         for i in 0..4 {
                             sess.dst_quad[i] = [
-                                sess.drag_start_quad[i][0] + dx,
-                                sess.drag_start_quad[i][1] + dy,
+                                sess.drag_start_quad[i][0] + snap_dx,
+                                sess.drag_start_quad[i][1] + snap_dy,
                             ];
                         }
                     } else {
                         sess.translate = [
-                            sess.drag_start_translate[0] + dx,
-                            sess.drag_start_translate[1] + dy,
+                            sess.drag_start_translate[0] + snap_dx,
+                            sess.drag_start_translate[1] + snap_dy,
                         ];
                         sess.sync_quad_from_affine();
                     }
@@ -1303,6 +1366,7 @@ pub fn handle_vector_and_transform_input(
             ui,
             resp,
             canvas_area,
+            state,
             doc,
             doc_store,
             tf,
@@ -1828,6 +1892,7 @@ fn handle_vector_item_edit(
     ui: &Ui,
     resp: &egui::Response,
     canvas_area: Rect,
+    state: &EditorState,
     doc: &DocumentSummary,
     doc_store: &SharedDocumentStore,
     tf: &ViewportTransform,
@@ -1921,6 +1986,16 @@ fn handle_vector_item_edit(
                     return true;
                 }
             }
+        }
+        // Delete / Backspace deletes selected Bézier path nodes cleanly.
+        if mode == VectorEditMode::Node
+            && !vector_canvas.selected_nodes.is_empty()
+            && ui.input(|i| i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace))
+        {
+            intents.push(EditorUiIntent::PathNodeOpRequested(
+                editor_protocol::PathNodeOp::Delete,
+            ));
+            return true;
         }
         // Arrow-key nudge of Bézier nodes (1 px / Shift = 10 px), one Undo step for all nodes.
         if mode == VectorEditMode::Node && !vector_canvas.selected_nodes.is_empty() {
@@ -2081,7 +2156,47 @@ fn handle_vector_item_edit(
             }
 
             if let Some(drag) = vector_canvas.object_drag.as_ref() {
-                let delta = [doc_p[0] - drag.start_px[0], doc_p[1] - drag.start_px[1]];
+                let mut delta = [doc_p[0] - drag.start_px[0], doc_p[1] - drag.start_px[1]];
+                let mut snap_lines = Vec::new();
+                if matches!(drag.kind, VectorDragKind::Move) {
+                    let exclude_layer = if drag.bases.len() == 1
+                        && let ObjectDragBase::Layer { layer_id, .. } = drag.bases[0]
+                    {
+                        Some(layer_id)
+                    } else {
+                        None
+                    };
+                    let exclude_items: Vec<(LayerId, VectorItemId)> = drag
+                        .bases
+                        .iter()
+                        .filter_map(|b| match b {
+                            ObjectDragBase::VectorItem {
+                                layer_id, item_id, ..
+                            } => Some((*layer_id, *item_id)),
+                            _ => None,
+                        })
+                        .collect();
+                    let moved_rect = [
+                        drag.base_bounds[0] + delta[0],
+                        drag.base_bounds[1] + delta[1],
+                        drag.base_bounds[2] + delta[0],
+                        drag.base_bounds[3] + delta[1],
+                    ];
+                    let (sdx, sdy, lines) = super::canvas_stage::compute_rect_snap_f32(
+                        state,
+                        doc,
+                        doc_store,
+                        moved_rect,
+                        exclude_layer,
+                        &exclude_items,
+                        tf.effective_scale,
+                        alt_down,
+                    );
+                    delta[0] += sdx;
+                    delta[1] += sdy;
+                    snap_lines = lines;
+                }
+                vector_canvas.active_snaps = snap_lines;
                 let targets: Vec<ObjectTransformTarget> = match drag.kind {
                     VectorDragKind::Move => drag
                         .bases
@@ -2319,7 +2434,47 @@ fn handle_vector_item_edit(
         && let Some(drag) = vector_canvas.node_drag.as_ref()
         && let Some(pos) = hover_pos
     {
-        let doc_p = screen_to_doc(tf, pos);
+        let mut doc_p = screen_to_doc(tf, pos);
+        if let Some(primary) = drag.bases.first() {
+            let exclude_items: Vec<(LayerId, VectorItemId)> = drag
+                .bases
+                .iter()
+                .map(|b| (b.node.layer_id, b.node.item_id))
+                .collect();
+            let mut extra_x = Vec::new();
+            let mut extra_y = Vec::new();
+            let layers = visible_vector_layer_items(doc, doc_store);
+            for visual in collect_path_node_visuals(&layers, tf) {
+                if visual.node.slot == 0 && !drag.bases.iter().any(|b| b.node == visual.node) {
+                    let vp = screen_to_doc(tf, visual.screen);
+                    extra_x.push(vp[0]);
+                    extra_y.push(vp[1]);
+                }
+            }
+            let base_doc = editor_core::apply_affine_point(
+                primary.transform,
+                [f64::from(primary.local[0]), f64::from(primary.local[1])],
+            );
+            let tentative_pt = [
+                base_doc[0] as f32 + (doc_p[0] - drag.start_px[0]),
+                base_doc[1] as f32 + (doc_p[1] - drag.start_px[1]),
+            ];
+            let (sdx, sdy, lines) = super::canvas_stage::compute_point_snap_f32(
+                state,
+                doc,
+                doc_store,
+                tentative_pt,
+                None,
+                &exclude_items,
+                &extra_x,
+                &extra_y,
+                tf.effective_scale,
+                alt_down,
+            );
+            doc_p[0] += sdx;
+            doc_p[1] += sdy;
+            vector_canvas.active_snaps = lines;
+        }
         let nodes = node_targets_from_drag(drag, doc_p);
         if !nodes.is_empty() {
             intents.push(EditorUiIntent::Command(
@@ -2335,8 +2490,25 @@ fn handle_vector_item_edit(
         && let Some(drag) = vector_canvas.path_drag.as_ref()
         && let Some(pos) = hover_pos
     {
-        let doc_p = screen_to_doc(tf, pos);
+        let mut doc_p = screen_to_doc(tf, pos);
         let [off_x, off_y] = drag.layer_offset;
+        if matches!(drag.kind, PathDragKind::LineEndpoint { .. }) {
+            let (sdx, sdy, lines) = super::canvas_stage::compute_point_snap_f32(
+                state,
+                doc,
+                doc_store,
+                doc_p,
+                None,
+                &[(drag.layer_id, drag.base_item.id)],
+                &[],
+                &[],
+                tf.effective_scale,
+                alt_down,
+            );
+            doc_p[0] += sdx;
+            doc_p[1] += sdy;
+            vector_canvas.active_snaps = lines;
+        }
         let updated = apply_path_select_drag(drag, doc_p, off_x, off_y, shift_down, alt_down);
         intents.push(EditorUiIntent::Command(EditorCommand::UpdateVectorItem {
             layer_id: drag.layer_id,

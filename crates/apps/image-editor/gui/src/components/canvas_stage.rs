@@ -1096,10 +1096,13 @@ pub fn render_canvas_stage(
     }
 
     // Phase 3: Crisp Overlays via egui::Painter (never passed through image AA/filters)
-    let active_snaps: &[ActiveSnapLine] = move_drag
-        .as_ref()
-        .map(|d| d.active_snaps.as_slice())
-        .unwrap_or(&[]);
+    let active_snaps: &[ActiveSnapLine] = if let Some(d) = move_drag.as_ref()
+        && !d.active_snaps.is_empty()
+    {
+        d.active_snaps.as_slice()
+    } else {
+        vector_canvas.active_snaps.as_slice()
+    };
     paint_canvas_overlays(
         ui.ctx(),
         &painter,
@@ -1472,6 +1475,224 @@ fn compute_layer_snap(
         raw_oy.saturating_add(snap_dy.round() as i32),
         lines,
     )
+}
+
+fn collect_object_axis_targets(
+    state: &EditorState,
+    doc: &DocumentSummary,
+    doc_store: &SharedDocumentStore,
+    orientation: GuideOrientation,
+    exclude_layer_id: Option<LayerId>,
+    exclude_items: &[(LayerId, editor_protocol::VectorItemId)],
+) -> Vec<(f32, SnapKind)> {
+    let mut targets = Vec::new();
+    if !state.snap_to_layers {
+        return targets;
+    }
+    let Ok(guard) = doc_store.read() else {
+        return targets;
+    };
+    let Some(real_doc) = guard.get(doc.id) else {
+        return targets;
+    };
+    for layer in &real_doc.layers {
+        if !layer.meta.visible || Some(layer.meta.id) == exclude_layer_id {
+            continue;
+        }
+        let Some(vdata) = layer.vector_data() else {
+            continue;
+        };
+        let ox = layer.meta.offset_x as f32;
+        let oy = layer.meta.offset_y as f32;
+        for item in &vdata.items {
+            if !item.visible || exclude_items.contains(&(layer.meta.id, item.id)) {
+                continue;
+            }
+            if let Some([ix0, iy0, ix1, iy1]) = editor_core::vector::vector_item_bounds(item) {
+                let (a, b) = match orientation {
+                    GuideOrientation::Vertical => (ix0 + ox, ix1 + ox),
+                    GuideOrientation::Horizontal => (iy0 + oy, iy1 + oy),
+                };
+                targets.push((a, SnapKind::LayerEdge));
+                targets.push(((a + b) * 0.5, SnapKind::LayerCenter));
+                targets.push((b, SnapKind::LayerEdge));
+            }
+        }
+    }
+    targets
+}
+
+/// Computes floating-point snap `(dx, dy)` and active Smart Guides for a moving bounding box
+/// `[x0, y0, x1, y1]` (snapping left/center/right and top/center/bottom against canvas edges/center,
+/// guides, visible layer edges/centers, individual vector object edges/centers, and pixel grid).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_rect_snap_f32(
+    state: &EditorState,
+    doc: &DocumentSummary,
+    doc_store: &SharedDocumentStore,
+    rect: [f32; 4],
+    exclude_layer_id: Option<LayerId>,
+    exclude_items: &[(LayerId, editor_protocol::VectorItemId)],
+    pt_per_px: f32,
+    alt_down: bool,
+) -> (f32, f32, Vec<ActiveSnapLine>) {
+    if !state.snap_enabled || alt_down {
+        return (0.0, 0.0, Vec::new());
+    }
+    let tol_px = (f32::from(state.snap_tolerance_pt.max(2)) / pt_per_px.max(1e-4)).max(1.0);
+    let grid_step = if state.snap_to_grid && state.show_grid {
+        Some(effective_grid_snap_step(state, pt_per_px))
+    } else {
+        None
+    };
+
+    let [x0, y0, x1, y1] = rect;
+    let x_anchors = [x0, (x0 + x1) * 0.5, x1];
+    let y_anchors = [y0, (y0 + y1) * 0.5, y1];
+
+    let mut x_targets = collect_axis_targets(
+        state,
+        doc,
+        GuideOrientation::Vertical,
+        exclude_layer_id,
+        None,
+    );
+    x_targets.extend(collect_object_axis_targets(
+        state,
+        doc,
+        doc_store,
+        GuideOrientation::Vertical,
+        exclude_layer_id,
+        exclude_items,
+    ));
+    let mut y_targets = collect_axis_targets(
+        state,
+        doc,
+        GuideOrientation::Horizontal,
+        exclude_layer_id,
+        None,
+    );
+    y_targets.extend(collect_object_axis_targets(
+        state,
+        doc,
+        doc_store,
+        GuideOrientation::Horizontal,
+        exclude_layer_id,
+        exclude_items,
+    ));
+
+    let (snap_dx, snap_line_x) = snap_axis_anchors(
+        &x_anchors,
+        &x_targets,
+        grid_step,
+        tol_px,
+        GuideOrientation::Vertical,
+    );
+    let (snap_dy, snap_line_y) = snap_axis_anchors(
+        &y_anchors,
+        &y_targets,
+        grid_step,
+        tol_px,
+        GuideOrientation::Horizontal,
+    );
+
+    let mut lines = Vec::new();
+    if let Some(l) = snap_line_x {
+        lines.push(l);
+    }
+    if let Some(l) = snap_line_y {
+        lines.push(l);
+    }
+    (snap_dx, snap_dy, lines)
+}
+
+/// Computes floating-point snap `(dx, dy)` and active Smart Guides for a single dragged point
+/// (e.g., Transform Pivot/Corner/Edge or a PathSelect Node), snapping to canvas edges/center,
+/// guides, layer & vector object edges/centers, optional peer coordinates, and pixel grid.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_point_snap_f32(
+    state: &EditorState,
+    doc: &DocumentSummary,
+    doc_store: &SharedDocumentStore,
+    pt: [f32; 2],
+    exclude_layer_id: Option<LayerId>,
+    exclude_items: &[(LayerId, editor_protocol::VectorItemId)],
+    extra_x: &[f32],
+    extra_y: &[f32],
+    pt_per_px: f32,
+    alt_down: bool,
+) -> (f32, f32, Vec<ActiveSnapLine>) {
+    if !state.snap_enabled || alt_down {
+        return (0.0, 0.0, Vec::new());
+    }
+    let tol_px = (f32::from(state.snap_tolerance_pt.max(2)) / pt_per_px.max(1e-4)).max(1.0);
+    let grid_step = if state.snap_to_grid && state.show_grid {
+        Some(effective_grid_snap_step(state, pt_per_px))
+    } else {
+        None
+    };
+
+    let mut x_targets = collect_axis_targets(
+        state,
+        doc,
+        GuideOrientation::Vertical,
+        exclude_layer_id,
+        None,
+    );
+    x_targets.extend(collect_object_axis_targets(
+        state,
+        doc,
+        doc_store,
+        GuideOrientation::Vertical,
+        exclude_layer_id,
+        exclude_items,
+    ));
+    for &ex in extra_x {
+        x_targets.push((ex, SnapKind::LayerEdge));
+    }
+
+    let mut y_targets = collect_axis_targets(
+        state,
+        doc,
+        GuideOrientation::Horizontal,
+        exclude_layer_id,
+        None,
+    );
+    y_targets.extend(collect_object_axis_targets(
+        state,
+        doc,
+        doc_store,
+        GuideOrientation::Horizontal,
+        exclude_layer_id,
+        exclude_items,
+    ));
+    for &ey in extra_y {
+        y_targets.push((ey, SnapKind::LayerEdge));
+    }
+
+    let (snap_dx, snap_line_x) = snap_axis_anchors(
+        &[pt[0]],
+        &x_targets,
+        grid_step,
+        tol_px,
+        GuideOrientation::Vertical,
+    );
+    let (snap_dy, snap_line_y) = snap_axis_anchors(
+        &[pt[1]],
+        &y_targets,
+        grid_step,
+        tol_px,
+        GuideOrientation::Horizontal,
+    );
+
+    let mut lines = Vec::new();
+    if let Some(l) = snap_line_x {
+        lines.push(l);
+    }
+    if let Some(l) = snap_line_y {
+        lines.push(l);
+    }
+    (snap_dx, snap_dy, lines)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5937,6 +6158,7 @@ mod tests {
             text_preview: None,
             adjustment_label: None,
             bounds_px: Some(bounds),
+            properties: None,
             thumb_revision: 1,
         };
 

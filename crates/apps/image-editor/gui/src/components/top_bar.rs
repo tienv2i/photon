@@ -24,7 +24,14 @@ use super::{
 };
 use crate::ui_prefs::EditorUiPrefs;
 
-const MENU_SPECS: [(EditorMenuKind, &str, &str); 10] = [
+/// Metadata for a plugin-contributed dock panel surfaced in `Tools` and `Window` menus.
+#[derive(Debug, Clone)]
+pub struct PluginMenuPanelRef {
+    pub unique_id: String,
+    pub title: String,
+}
+
+const MENU_SPECS: [(EditorMenuKind, &str, &str); 11] = [
     (EditorMenuKind::File, "menu-file", "File"),
     (EditorMenuKind::Edit, "menu-edit", "Edit"),
     (EditorMenuKind::Image, "menu-image", "Image"),
@@ -32,6 +39,7 @@ const MENU_SPECS: [(EditorMenuKind, &str, &str); 10] = [
     (EditorMenuKind::Path, "menu-path", "Path"),
     (EditorMenuKind::Select, "menu-select", "Select"),
     (EditorMenuKind::Filter, "menu-filter", "Filter"),
+    (EditorMenuKind::Tools, "menu-tools", "Tools"),
     (EditorMenuKind::View, "menu-view", "View"),
     (EditorMenuKind::Window, "menu-window", "Window"),
     (EditorMenuKind::Help, "menu-help", "Help"),
@@ -47,6 +55,7 @@ pub fn quick_action_icon(id: EditorQuickActionId) -> Icon {
         EditorQuickActionId::Export => Icon::Export,
         EditorQuickActionId::Undo => Icon::Undo,
         EditorQuickActionId::Redo => Icon::Redo,
+        EditorQuickActionId::ResetDocument => Icon::Refresh,
         EditorQuickActionId::AddLayer => Icon::Plus,
         EditorQuickActionId::ZoomOut => Icon::ZoomOut,
         EditorQuickActionId::ZoomIn => Icon::ZoomIn,
@@ -69,6 +78,7 @@ fn quick_action_state(id: EditorQuickActionId, state: &EditorState) -> (bool, bo
         EditorQuickActionId::Save | EditorQuickActionId::Export => (false, has_doc),
         EditorQuickActionId::Undo => (false, doc.map(|d| d.can_undo).unwrap_or(false)),
         EditorQuickActionId::Redo => (false, doc.map(|d| d.can_redo).unwrap_or(false)),
+        EditorQuickActionId::ResetDocument => (false, doc.map(|d| d.can_undo).unwrap_or(false)),
         EditorQuickActionId::AddLayer
         | EditorQuickActionId::ZoomOut
         | EditorQuickActionId::ZoomIn
@@ -91,6 +101,11 @@ fn trigger_quick_action(id: EditorQuickActionId, intents: &mut Vec<EditorUiInten
         EditorQuickActionId::Export => intents.push(EditorUiIntent::ExportDialog),
         EditorQuickActionId::Undo => intents.push(EditorUiIntent::Command(EditorCommand::Undo)),
         EditorQuickActionId::Redo => intents.push(EditorUiIntent::Command(EditorCommand::Redo)),
+        EditorQuickActionId::ResetDocument => {
+            intents.push(EditorUiIntent::Command(EditorCommand::JumpHistory {
+                index: 0,
+            }))
+        }
         EditorQuickActionId::AddLayer => {
             intents.push(EditorUiIntent::Command(EditorCommand::AddEmptyLayer {
                 name: None,
@@ -134,6 +149,7 @@ pub fn render_top_bar(
     overflow_open: &mut bool,
     overflow_anchor: &mut Option<(Pos2, Rect)>,
     appearance_anchor: &mut Option<(Pos2, Rect)>,
+    plugin_panels: &[PluginMenuPanelRef],
     semantics: &mut SemanticCollector,
 ) -> (Vec<EditorUiIntent>, bool) {
     let mut intents = Vec::new();
@@ -412,6 +428,7 @@ pub fn render_top_bar(
                 trig,
                 state,
                 prefs,
+                plugin_panels,
                 active_menu,
                 &mut intents,
             );
@@ -675,7 +692,11 @@ fn render_appearance_popover(
             "more-reveal-manager" => intents.push(EditorUiIntent::RevealInManagerRequested),
             "more-fullscreen" => intents.push(EditorUiIntent::ToggleFullscreen),
             "open-settings" => intents.push(EditorUiIntent::OpenSettingsDialog),
-            _ => {}
+            other => {
+                if let Some(uid) = other.strip_prefix("plugin-panel:") {
+                    intents.push(EditorUiIntent::TogglePluginPanel(uid.to_owned()));
+                }
+            }
         }
     }
 
@@ -693,6 +714,7 @@ fn render_desktop_menu(
     trigger_rect: Rect,
     state: &EditorState,
     prefs: &mut EditorUiPrefs,
+    plugin_panels: &[PluginMenuPanelRef],
     active_menu: &mut Option<EditorMenuKind>,
     intents: &mut Vec<EditorUiIntent>,
 ) {
@@ -717,6 +739,16 @@ fn render_desktop_menu(
     let has_selection = doc.is_some_and(|d| d.selection.is_some());
     let can_reselect = doc.is_some_and(|d| d.can_reselect);
     let can_write_layer = active_layer.is_some_and(|l| !l.locked);
+    let plugin_panel_entries: Vec<(String, &str, bool)> = plugin_panels
+        .iter()
+        .map(|p| {
+            (
+                format!("plugin-panel:{}", p.unique_id),
+                p.title.as_str(),
+                prefs.is_panel_open(&p.unique_id),
+            )
+        })
+        .collect();
 
     let layer_pos =
         doc.and_then(|d| active_layer.and_then(|al| d.layers.iter().position(|l| l.id == al.id)));
@@ -907,6 +939,16 @@ fn render_desktop_menu(
     ];
     let layer_new_adj_sub = [
         PopupMenuEntry::Item(PopupMenuItem {
+            id: "new-adj-all",
+            label: "All Adjustments…",
+            shortcut: "",
+            icon: Some(Icon::Sliders),
+            enabled: has_doc,
+            active: false,
+            danger: false,
+        }),
+        PopupMenuEntry::Separator,
+        PopupMenuEntry::Item(PopupMenuItem {
             id: "new-adj-bc",
             label: "Brightness / Contrast…",
             shortcut: "",
@@ -916,10 +958,10 @@ fn render_desktop_menu(
             danger: false,
         }),
         PopupMenuEntry::Item(PopupMenuItem {
-            id: "new-adj-curves",
-            label: "Curves…",
+            id: "new-adj-exposure",
+            label: "Exposure…",
             shortcut: "",
-            icon: Some(Icon::Curves),
+            icon: Some(Icon::Exposure),
             enabled: has_doc,
             active: false,
             danger: false,
@@ -933,6 +975,16 @@ fn render_desktop_menu(
             active: false,
             danger: false,
         }),
+        PopupMenuEntry::Item(PopupMenuItem {
+            id: "new-adj-curves",
+            label: "Curves…",
+            shortcut: "",
+            icon: Some(Icon::Curves),
+            enabled: has_doc,
+            active: false,
+            danger: false,
+        }),
+        PopupMenuEntry::Separator,
         PopupMenuEntry::Item(PopupMenuItem {
             id: "new-adj-hsl",
             label: "Hue / Saturation…",
@@ -952,6 +1004,15 @@ fn render_desktop_menu(
             danger: false,
         }),
         PopupMenuEntry::Item(PopupMenuItem {
+            id: "new-adj-vibrance",
+            label: "Vibrance…",
+            shortcut: "",
+            icon: Some(Icon::ColorTune),
+            enabled: has_doc,
+            active: false,
+            danger: false,
+        }),
+        PopupMenuEntry::Item(PopupMenuItem {
             id: "new-adj-bw",
             label: "Black & White…",
             shortcut: "",
@@ -960,11 +1021,39 @@ fn render_desktop_menu(
             active: false,
             danger: false,
         }),
+        PopupMenuEntry::Separator,
         PopupMenuEntry::Item(PopupMenuItem {
             id: "new-adj-invert",
             label: "Invert",
             shortcut: "",
             icon: Some(Icon::SunContrast),
+            enabled: has_doc,
+            active: false,
+            danger: false,
+        }),
+        PopupMenuEntry::Item(PopupMenuItem {
+            id: "new-adj-desaturate",
+            label: "Desaturate",
+            shortcut: "",
+            icon: Some(Icon::SunContrast),
+            enabled: has_doc,
+            active: false,
+            danger: false,
+        }),
+        PopupMenuEntry::Item(PopupMenuItem {
+            id: "new-adj-threshold",
+            label: "Threshold…",
+            shortcut: "",
+            icon: Some(Icon::Histogram),
+            enabled: has_doc,
+            active: false,
+            danger: false,
+        }),
+        PopupMenuEntry::Item(PopupMenuItem {
+            id: "new-adj-posterize",
+            label: "Posterize…",
+            shortcut: "",
+            icon: Some(Icon::Mosaic),
             enabled: has_doc,
             active: false,
             danger: false,
@@ -1936,6 +2025,15 @@ fn render_desktop_menu(
         ],
         EditorMenuKind::Filter => vec![
             PopupMenuEntry::Item(PopupMenuItem {
+                id: "flt-all-filters",
+                label: "All Filters…",
+                shortcut: "",
+                icon: Some(Icon::Sliders),
+                enabled: can_adjust_pixels,
+                active: false,
+                danger: false,
+            }),
+            PopupMenuEntry::Item(PopupMenuItem {
                 id: "flt-last",
                 label: "Last Filter",
                 shortcut: "Ctrl+F",
@@ -2134,6 +2232,70 @@ fn render_desktop_menu(
                     shortcut: "",
                     icon: Some(Icon::Brush),
                     enabled: has_item,
+                    active: false,
+                    danger: false,
+                }),
+                PopupMenuEntry::Separator,
+                PopupMenuEntry::Item(PopupMenuItem {
+                    id: "node-delete",
+                    label: "Delete Selected Node(s)",
+                    shortcut: "Del",
+                    icon: Some(Icon::Trash),
+                    enabled: is_vector_editable,
+                    active: false,
+                    danger: false,
+                }),
+                PopupMenuEntry::Item(PopupMenuItem {
+                    id: "node-add",
+                    label: "Add Midpoint Node",
+                    shortcut: "",
+                    icon: Some(Icon::Plus),
+                    enabled: is_vector_editable,
+                    active: false,
+                    danger: false,
+                }),
+                PopupMenuEntry::Item(PopupMenuItem {
+                    id: "node-corner",
+                    label: "Convert Node to Corner",
+                    shortcut: "",
+                    icon: Some(Icon::DirectSelect),
+                    enabled: is_vector_editable,
+                    active: false,
+                    danger: false,
+                }),
+                PopupMenuEntry::Item(PopupMenuItem {
+                    id: "node-smooth",
+                    label: "Convert Node to Smooth",
+                    shortcut: "",
+                    icon: Some(Icon::Curves),
+                    enabled: is_vector_editable,
+                    active: false,
+                    danger: false,
+                }),
+                PopupMenuEntry::Item(PopupMenuItem {
+                    id: "node-round",
+                    label: "Round Corner Node(s)",
+                    shortcut: "",
+                    icon: Some(Icon::Shape),
+                    enabled: is_vector_editable,
+                    active: false,
+                    danger: false,
+                }),
+                PopupMenuEntry::Item(PopupMenuItem {
+                    id: "node-join",
+                    label: "Join Selected Nodes",
+                    shortcut: "",
+                    icon: Some(Icon::PenTool),
+                    enabled: is_vector_editable,
+                    active: false,
+                    danger: false,
+                }),
+                PopupMenuEntry::Item(PopupMenuItem {
+                    id: "node-break",
+                    label: "Break Path at Node",
+                    shortcut: "",
+                    icon: Some(Icon::Crop),
+                    enabled: is_vector_editable,
                     active: false,
                     danger: false,
                 }),
@@ -2476,53 +2638,135 @@ fn render_desktop_menu(
                 danger: false,
             }),
         ],
-        EditorMenuKind::Window => vec![
-            PopupMenuEntry::Item(PopupMenuItem {
-                id: "panel-tool-options",
-                label: "Tool Options",
+        EditorMenuKind::Tools => {
+            let mut items = vec![
+                PopupMenuEntry::Item(PopupMenuItem {
+                    id: "flt-all-filters",
+                    label: "All Filters & Adjustments…",
+                    shortcut: "",
+                    icon: Some(Icon::Sliders),
+                    enabled: can_adjust_pixels,
+                    active: false,
+                    danger: false,
+                }),
+                PopupMenuEntry::Item(PopupMenuItem {
+                    id: "tool-liquify",
+                    label: "Liquify…",
+                    shortcut: "Shift+X",
+                    icon: Some(Icon::Liquify),
+                    enabled: has_doc,
+                    active: state.active_tool == EditorTool::Liquify,
+                    danger: false,
+                }),
+            ];
+            if !plugin_panel_entries.is_empty() {
+                items.push(PopupMenuEntry::Separator);
+                for (pid, title, is_panel_open) in &plugin_panel_entries {
+                    items.push(PopupMenuEntry::Item(PopupMenuItem {
+                        id: pid.as_str(),
+                        label: title,
+                        shortcut: "",
+                        icon: Some(Icon::Sparkles),
+                        enabled: true,
+                        active: *is_panel_open,
+                        danger: false,
+                    }));
+                }
+            }
+            items.push(PopupMenuEntry::Separator);
+            items.push(PopupMenuEntry::Item(PopupMenuItem {
+                id: "open-plugin-settings",
+                label: "Manage Plugins…",
                 shortcut: "",
-                icon: Some(Icon::Sliders),
+                icon: Some(Icon::Settings),
                 enabled: true,
-                active: prefs.is_panel_open("tool_options"),
+                active: false,
                 danger: false,
-            }),
-            PopupMenuEntry::Item(PopupMenuItem {
-                id: "panel-properties",
-                label: "Properties",
-                shortcut: "",
-                icon: Some(Icon::Info),
-                enabled: true,
-                active: prefs.is_panel_open("properties"),
-                danger: false,
-            }),
-            PopupMenuEntry::Item(PopupMenuItem {
-                id: "panel-align",
-                label: "Align",
-                shortcut: "",
-                icon: Some(Icon::AlignLeft),
-                enabled: true,
-                active: prefs.is_panel_open("align"),
-                danger: false,
-            }),
-            PopupMenuEntry::Item(PopupMenuItem {
-                id: "panel-layers",
-                label: "Layers",
-                shortcut: "F7",
-                icon: Some(Icon::Layers),
-                enabled: true,
-                active: prefs.is_panel_open("layers"),
-                danger: false,
-            }),
-            PopupMenuEntry::Item(PopupMenuItem {
-                id: "panel-history",
-                label: "History",
-                shortcut: "",
-                icon: Some(Icon::History),
-                enabled: true,
-                active: prefs.is_panel_open("history"),
-                danger: false,
-            }),
-            PopupMenuEntry::Item(PopupMenuItem {
+            }));
+            items
+        }
+        EditorMenuKind::Window => {
+            let mut items = vec![
+                PopupMenuEntry::Item(PopupMenuItem {
+                    id: "panel-tool-options",
+                    label: "Tool Options",
+                    shortcut: "",
+                    icon: Some(Icon::Sliders),
+                    enabled: true,
+                    active: prefs.is_panel_open("tool_options"),
+                    danger: false,
+                }),
+                PopupMenuEntry::Item(PopupMenuItem {
+                    id: "panel-properties",
+                    label: "Properties",
+                    shortcut: "",
+                    icon: Some(Icon::Info),
+                    enabled: true,
+                    active: prefs.is_panel_open("properties"),
+                    danger: false,
+                }),
+                PopupMenuEntry::Item(PopupMenuItem {
+                    id: "panel-align",
+                    label: "Align",
+                    shortcut: "",
+                    icon: Some(Icon::AlignLeft),
+                    enabled: true,
+                    active: prefs.is_panel_open("align"),
+                    danger: false,
+                }),
+                PopupMenuEntry::Item(PopupMenuItem {
+                    id: "panel-color",
+                    label: "Color",
+                    shortcut: "",
+                    icon: Some(Icon::ColorTune),
+                    enabled: true,
+                    active: prefs.is_panel_open("color"),
+                    danger: false,
+                }),
+                PopupMenuEntry::Item(PopupMenuItem {
+                    id: "panel-adjustments",
+                    label: "Adjustments",
+                    shortcut: "",
+                    icon: Some(Icon::SunContrast),
+                    enabled: true,
+                    active: prefs.is_panel_open("adjustments"),
+                    danger: false,
+                }),
+                PopupMenuEntry::Item(PopupMenuItem {
+                    id: "panel-layers",
+                    label: "Layers",
+                    shortcut: "F7",
+                    icon: Some(Icon::Layers),
+                    enabled: true,
+                    active: prefs.is_panel_open("layers"),
+                    danger: false,
+                }),
+                PopupMenuEntry::Item(PopupMenuItem {
+                    id: "panel-history",
+                    label: "History",
+                    shortcut: "",
+                    icon: Some(Icon::History),
+                    enabled: true,
+                    active: prefs.is_panel_open("history"),
+                    danger: false,
+                }),
+            ];
+            if !plugin_panel_entries.is_empty() {
+                items.push(PopupMenuEntry::Separator);
+                for (pid, title, is_panel_open) in &plugin_panel_entries {
+                    items.push(PopupMenuEntry::Item(PopupMenuItem {
+                        id: pid.as_str(),
+                        label: title,
+                        shortcut: "",
+                        icon: Some(Icon::Sparkles),
+                        enabled: true,
+                        active: *is_panel_open,
+                        danger: false,
+                    }));
+                }
+            }
+            items.push(PopupMenuEntry::Separator);
+            items.push(PopupMenuEntry::Item(PopupMenuItem {
                 id: "tool-rail-columns",
                 label: "Tools: 2 Columns",
                 shortcut: "",
@@ -2530,8 +2774,8 @@ fn render_desktop_menu(
                 enabled: true,
                 active: prefs.tool_rail_two_columns,
                 danger: false,
-            }),
-            PopupMenuEntry::Item(PopupMenuItem {
+            }));
+            items.push(PopupMenuEntry::Item(PopupMenuItem {
                 id: "toggle-fullscreen",
                 label: "Fullscreen",
                 shortcut: "F11",
@@ -2539,9 +2783,9 @@ fn render_desktop_menu(
                 enabled: true,
                 active: false,
                 danger: false,
-            }),
-            PopupMenuEntry::Separator,
-            PopupMenuEntry::Item(PopupMenuItem {
+            }));
+            items.push(PopupMenuEntry::Separator);
+            items.push(PopupMenuEntry::Item(PopupMenuItem {
                 id: "reset-layout",
                 label: "Reset Workspace",
                 shortcut: "",
@@ -2549,8 +2793,9 @@ fn render_desktop_menu(
                 enabled: true,
                 active: false,
                 danger: false,
-            }),
-        ],
+            }));
+            items
+        }
         EditorMenuKind::Help => vec![PopupMenuEntry::Item(PopupMenuItem {
             id: "about",
             label: "Photon Editor (Phase 9 Foundation)",
@@ -2577,6 +2822,7 @@ fn render_desktop_menu(
                     | EditorMenuKind::Layer
                     | EditorMenuKind::Path
                     | EditorMenuKind::Select
+                    | EditorMenuKind::Tools
                     | EditorMenuKind::View
                     | EditorMenuKind::Window
             ),
@@ -3067,8 +3313,13 @@ fn render_desktop_menu(
                 prefs.set_panel_open("properties", !prefs.is_panel_open("properties"))
             }
             "panel-align" => prefs.set_panel_open("align", !prefs.is_panel_open("align")),
+            "panel-color" => prefs.set_panel_open("color", !prefs.is_panel_open("color")),
+            "panel-adjustments" => {
+                prefs.set_panel_open("adjustments", !prefs.is_panel_open("adjustments"))
+            }
             "panel-layers" => prefs.set_panel_open("layers", !prefs.is_panel_open("layers")),
             "panel-history" => prefs.set_panel_open("history", !prefs.is_panel_open("history")),
+            "open-plugin-settings" => intents.push(EditorUiIntent::OpenPluginSettings),
             "tool-object-select" => {
                 intents.push(EditorUiIntent::Command(EditorCommand::SetActiveTool {
                     tool: EditorTool::ObjectSelect,
@@ -3108,6 +3359,27 @@ fn render_desktop_menu(
             "obj-deselect" => intents.push(EditorUiIntent::DeselectObjects),
             "node-select-all" => intents.push(EditorUiIntent::SelectAllPathNodes),
             "node-deselect" => intents.push(EditorUiIntent::DeselectPathNodes),
+            "node-delete" => intents.push(EditorUiIntent::PathNodeOpRequested(
+                editor_protocol::PathNodeOp::Delete,
+            )),
+            "node-add" => intents.push(EditorUiIntent::PathNodeOpRequested(
+                editor_protocol::PathNodeOp::AddMidpoint,
+            )),
+            "node-corner" => intents.push(EditorUiIntent::PathNodeOpRequested(
+                editor_protocol::PathNodeOp::ToCorner,
+            )),
+            "node-smooth" => intents.push(EditorUiIntent::PathNodeOpRequested(
+                editor_protocol::PathNodeOp::ToSmooth,
+            )),
+            "node-round" => intents.push(EditorUiIntent::PathNodeOpRequested(
+                editor_protocol::PathNodeOp::RoundCorner { radius_px: 12.0 },
+            )),
+            "node-join" => intents.push(EditorUiIntent::PathNodeOpRequested(
+                editor_protocol::PathNodeOp::Join,
+            )),
+            "node-break" => intents.push(EditorUiIntent::PathNodeOpRequested(
+                editor_protocol::PathNodeOp::Break,
+            )),
             "tool-rail-columns" => prefs.tool_rail_two_columns = !prefs.tool_rail_two_columns,
             "reset-layout" => intents.push(EditorUiIntent::ResetPanelLayout),
             "about" => intents.push(EditorUiIntent::Notice(format!(
@@ -3195,11 +3467,18 @@ fn render_desktop_menu(
             "adj-posterize" => intents.push(EditorUiIntent::OpenAdjustmentDialog(
                 AdjustmentSpec::Posterize { levels: 4 },
             )),
-            "new-adj-bc" => intents.push(EditorUiIntent::OpenNewAdjustmentLayerDialog(
-                AdjustmentSpec::BrightnessContrast {
+            "new-adj-all" | "new-adj-bc" => intents.push(
+                EditorUiIntent::OpenNewAdjustmentLayerDialog(AdjustmentSpec::BrightnessContrast {
                     brightness: 0.0,
                     contrast: 0.0,
                     use_legacy: false,
+                }),
+            ),
+            "new-adj-exposure" => intents.push(EditorUiIntent::OpenNewAdjustmentLayerDialog(
+                AdjustmentSpec::Exposure {
+                    exposure: 0.0,
+                    offset: 0.0,
+                    gamma: 1.0,
                 },
             )),
             "new-adj-curves" => intents.push(EditorUiIntent::OpenNewAdjustmentLayerDialog(
@@ -3224,6 +3503,12 @@ fn render_desktop_menu(
                     preserve_luminosity: true,
                 },
             )),
+            "new-adj-vibrance" => intents.push(EditorUiIntent::OpenNewAdjustmentLayerDialog(
+                AdjustmentSpec::Vibrance {
+                    vibrance: 0.0,
+                    saturation: 0.0,
+                },
+            )),
             "new-adj-bw" => intents.push(EditorUiIntent::OpenNewAdjustmentLayerDialog(
                 AdjustmentSpec::default_black_and_white(),
             )),
@@ -3231,6 +3516,16 @@ fn render_desktop_menu(
                 name: None,
                 spec: AdjustmentSpec::Invert,
             }),
+            "new-adj-desaturate" => intents.push(EditorUiIntent::AddAdjustmentLayer {
+                name: None,
+                spec: AdjustmentSpec::Desaturate,
+            }),
+            "new-adj-threshold" => intents.push(EditorUiIntent::OpenNewAdjustmentLayerDialog(
+                AdjustmentSpec::Threshold { level: 128 },
+            )),
+            "new-adj-posterize" => intents.push(EditorUiIntent::OpenNewAdjustmentLayerDialog(
+                AdjustmentSpec::Posterize { levels: 4 },
+            )),
             "align-left" => intents.push(EditorUiIntent::AlignLayers {
                 kind: AlignKind::Left,
                 reference: AlignReference::Auto,
@@ -3271,6 +3566,13 @@ fn render_desktop_menu(
                 kind: DistributeKind::CenterY,
                 reference: AlignReference::Auto,
             }),
+            "flt-all-filters" => intents.push(EditorUiIntent::OpenAdjustmentDialog(
+                AdjustmentSpec::BrightnessContrast {
+                    brightness: 0.0,
+                    contrast: 0.0,
+                    use_legacy: false,
+                },
+            )),
             "flt-last" => intents.push(EditorUiIntent::RepeatLastFilter),
             "flt-gaussian-blur" => {
                 intents.push(EditorUiIntent::OpenFilterDialog(FilterSpec::GaussianBlur {
@@ -3322,7 +3624,11 @@ fn render_desktop_menu(
                     feather: 50.0,
                 }))
             }
-            _ => {}
+            other => {
+                if let Some(uid) = other.strip_prefix("plugin-panel:") {
+                    intents.push(EditorUiIntent::TogglePluginPanel(uid.to_owned()));
+                }
+            }
         }
     }
 

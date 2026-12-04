@@ -28,6 +28,210 @@ use egui::{Color32, ColorImage, Pos2, Rect, Sense, Stroke, TextureHandle, Textur
 
 use super::EditorUiIntent;
 
+/// Single source of truth for EVERY Adjustment and Spatial Filter in Photon Editor.
+/// Permanent rule (`crates/apps/image-editor/AGENTS.md`): every item in the `Filter` menu
+/// MUST be registered here so `All Filters…`, the `Filter` menu, and `Adjustment Layer`
+/// dialogs stay 100% synchronized.
+#[derive(Debug, Clone)]
+pub enum CatalogFilterKind {
+    Adjustment(AdjustmentSpec),
+    Filter(FilterSpec),
+}
+
+pub struct FilterCatalogEntry {
+    #[allow(dead_code)]
+    pub id: &'static str,
+    pub label: &'static str,
+    pub group: &'static str,
+    pub is_adjustment: bool,
+    pub default_kind: fn() -> CatalogFilterKind,
+}
+
+pub const ALL_FILTER_CATALOG: &[FilterCatalogEntry] = &[
+    // ── 12 Adjustments (available in Filter > Adjustments, All Filters…, and Adjustment Layers) ──
+    FilterCatalogEntry {
+        id: "adj-brightness",
+        label: "Brightness / Contrast",
+        group: "Adjustments",
+        is_adjustment: true,
+        default_kind: || {
+            CatalogFilterKind::Adjustment(AdjustmentSpec::default_brightness_contrast())
+        },
+    },
+    FilterCatalogEntry {
+        id: "adj-levels",
+        label: "Levels",
+        group: "Adjustments",
+        is_adjustment: true,
+        default_kind: || CatalogFilterKind::Adjustment(AdjustmentSpec::default_levels()),
+    },
+    FilterCatalogEntry {
+        id: "adj-curves",
+        label: "Curves",
+        group: "Adjustments",
+        is_adjustment: true,
+        default_kind: || CatalogFilterKind::Adjustment(AdjustmentSpec::default_curves()),
+    },
+    FilterCatalogEntry {
+        id: "adj-exposure",
+        label: "Exposure",
+        group: "Adjustments",
+        is_adjustment: true,
+        default_kind: || CatalogFilterKind::Adjustment(AdjustmentSpec::default_exposure()),
+    },
+    FilterCatalogEntry {
+        id: "adj-hue-sat",
+        label: "Hue / Saturation",
+        group: "Adjustments",
+        is_adjustment: true,
+        default_kind: || CatalogFilterKind::Adjustment(AdjustmentSpec::default_hue_saturation()),
+    },
+    FilterCatalogEntry {
+        id: "adj-color-balance",
+        label: "Color Balance",
+        group: "Adjustments",
+        is_adjustment: true,
+        default_kind: || CatalogFilterKind::Adjustment(AdjustmentSpec::default_color_balance()),
+    },
+    FilterCatalogEntry {
+        id: "adj-vibrance",
+        label: "Vibrance",
+        group: "Adjustments",
+        is_adjustment: true,
+        default_kind: || CatalogFilterKind::Adjustment(AdjustmentSpec::default_vibrance()),
+    },
+    FilterCatalogEntry {
+        id: "adj-bw",
+        label: "Black & White",
+        group: "Adjustments",
+        is_adjustment: true,
+        default_kind: || CatalogFilterKind::Adjustment(AdjustmentSpec::default_black_and_white()),
+    },
+    FilterCatalogEntry {
+        id: "adj-invert",
+        label: "Invert",
+        group: "Adjustments",
+        is_adjustment: true,
+        default_kind: || CatalogFilterKind::Adjustment(AdjustmentSpec::Invert),
+    },
+    FilterCatalogEntry {
+        id: "adj-desaturate",
+        label: "Desaturate",
+        group: "Adjustments",
+        is_adjustment: true,
+        default_kind: || CatalogFilterKind::Adjustment(AdjustmentSpec::Desaturate),
+    },
+    FilterCatalogEntry {
+        id: "adj-posterize",
+        label: "Posterize",
+        group: "Adjustments",
+        is_adjustment: true,
+        default_kind: || CatalogFilterKind::Adjustment(AdjustmentSpec::Posterize { levels: 4 }),
+    },
+    FilterCatalogEntry {
+        id: "adj-threshold",
+        label: "Threshold",
+        group: "Adjustments",
+        is_adjustment: true,
+        default_kind: || CatalogFilterKind::Adjustment(AdjustmentSpec::Threshold { level: 128 }),
+    },
+    // ── 10 Spatial Filters (available in Filter > Blur/Sharpen/Noise/Stylize and All Filters…) ──
+    FilterCatalogEntry {
+        id: "flt-gaussian",
+        label: "Gaussian Blur",
+        group: "Blur",
+        is_adjustment: false,
+        default_kind: || CatalogFilterKind::Filter(FilterSpec::GaussianBlur { radius: 4.0 }),
+    },
+    FilterCatalogEntry {
+        id: "flt-box-blur",
+        label: "Box Blur",
+        group: "Blur",
+        is_adjustment: false,
+        default_kind: || CatalogFilterKind::Filter(FilterSpec::BoxBlur { radius: 4 }),
+    },
+    FilterCatalogEntry {
+        id: "flt-motion-blur",
+        label: "Motion Blur",
+        group: "Blur",
+        is_adjustment: false,
+        default_kind: || {
+            CatalogFilterKind::Filter(FilterSpec::MotionBlur {
+                angle_deg: 0.0,
+                distance: 16.0,
+            })
+        },
+    },
+    FilterCatalogEntry {
+        id: "flt-unsharp",
+        label: "Unsharp Mask",
+        group: "Sharpen",
+        is_adjustment: false,
+        default_kind: || {
+            CatalogFilterKind::Filter(FilterSpec::UnsharpMask {
+                amount: 100.0,
+                radius: 2.0,
+                threshold: 0,
+            })
+        },
+    },
+    FilterCatalogEntry {
+        id: "flt-sharpen",
+        label: "Sharpen",
+        group: "Sharpen",
+        is_adjustment: false,
+        default_kind: || CatalogFilterKind::Filter(FilterSpec::Sharpen { strength: 1.0 }),
+    },
+    FilterCatalogEntry {
+        id: "flt-high-pass",
+        label: "High Pass",
+        group: "Sharpen",
+        is_adjustment: false,
+        default_kind: || CatalogFilterKind::Filter(FilterSpec::HighPass { radius: 3.0 }),
+    },
+    FilterCatalogEntry {
+        id: "flt-noise",
+        label: "Add Noise",
+        group: "Noise",
+        is_adjustment: false,
+        default_kind: || {
+            CatalogFilterKind::Filter(FilterSpec::AddNoise {
+                amount: 15.0,
+                gaussian: true,
+                monochromatic: false,
+                seed: 42,
+            })
+        },
+    },
+    FilterCatalogEntry {
+        id: "flt-median",
+        label: "Median",
+        group: "Noise",
+        is_adjustment: false,
+        default_kind: || CatalogFilterKind::Filter(FilterSpec::Median { radius: 2 }),
+    },
+    FilterCatalogEntry {
+        id: "flt-mosaic",
+        label: "Mosaic",
+        group: "Stylize",
+        is_adjustment: false,
+        default_kind: || CatalogFilterKind::Filter(FilterSpec::Mosaic { cell_size: 8 }),
+    },
+    FilterCatalogEntry {
+        id: "flt-vignette",
+        label: "Vignette",
+        group: "Stylize",
+        is_adjustment: false,
+        default_kind: || {
+            CatalogFilterKind::Filter(FilterSpec::Vignette {
+                amount: -35.0,
+                midpoint: 50.0,
+                feather: 50.0,
+            })
+        },
+    },
+];
+
 #[derive(Debug, Clone)]
 pub struct AdjustmentModalState {
     pub spec: AdjustmentSpec,
@@ -386,7 +590,42 @@ pub fn render_adjustment_modal(
             transparent_backdrop: true,
         },
         |ui| {
+            let cur_label = modal.spec.label();
+            let mut switched_to_filter: Option<FilterSpec> = None;
+            setting_row(ui, "Filter", |ui, w| {
+                egui::ComboBox::from_id_salt("all_filters_adj_selector")
+                    .width(w)
+                    .selected_text(cur_label)
+                    .show_ui(ui, |ui| {
+                        for entry in ALL_FILTER_CATALOG {
+                            if modal.as_adjustment_layer && !entry.is_adjustment {
+                                continue;
+                            }
+                            let selected = entry.label == cur_label;
+                            let display = if modal.as_adjustment_layer {
+                                entry.label.to_owned()
+                            } else {
+                                format!("{} — {}", entry.group, entry.label)
+                            };
+                            if ui.selectable_label(selected, display).clicked() && !selected {
+                                match (entry.default_kind)() {
+                                    CatalogFilterKind::Adjustment(next_adj) => {
+                                        modal.spec = next_adj;
+                                        modal.channel_idx = 0;
+                                    }
+                                    CatalogFilterKind::Filter(next_flt) => {
+                                        switched_to_filter = Some(next_flt);
+                                    }
+                                }
+                            }
+                        }
+                    });
+            });
+            ui.separator();
             render_adjustment_body(ui, modal);
+            if let Some(next_flt) = switched_to_filter {
+                intents.push(EditorUiIntent::OpenFilterDialog(next_flt));
+            }
         },
     );
 
@@ -1049,7 +1288,34 @@ pub fn render_filter_modal(
             transparent_backdrop: true,
         },
         |ui| {
+            let cur_label = modal.spec.label();
+            let mut switched_to_adj: Option<AdjustmentSpec> = None;
+            setting_row(ui, "Filter", |ui, w| {
+                egui::ComboBox::from_id_salt("all_filters_flt_selector")
+                    .width(w)
+                    .selected_text(cur_label)
+                    .show_ui(ui, |ui| {
+                        for entry in ALL_FILTER_CATALOG {
+                            let selected = entry.label == cur_label;
+                            let display = format!("{} — {}", entry.group, entry.label);
+                            if ui.selectable_label(selected, display).clicked() && !selected {
+                                match (entry.default_kind)() {
+                                    CatalogFilterKind::Filter(next_flt) => {
+                                        modal.spec = next_flt;
+                                    }
+                                    CatalogFilterKind::Adjustment(next_adj) => {
+                                        switched_to_adj = Some(next_adj);
+                                    }
+                                }
+                            }
+                        }
+                    });
+            });
+            ui.separator();
             render_filter_body(ui, &mut modal.spec);
+            if let Some(next_adj) = switched_to_adj {
+                intents.push(EditorUiIntent::OpenAdjustmentDialog(next_adj));
+            }
         },
     );
 
@@ -1630,4 +1896,41 @@ fn draw_interactive_curve_graph(
         Stroke::new(1.0, pal.border_strong),
         egui::StrokeKind::Inside,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn all_filter_catalog_covers_every_adjustment_and_spatial_filter_uniquely() {
+        let mut ids = HashSet::new();
+        let mut adj_count = 0usize;
+        let mut flt_count = 0usize;
+        for entry in ALL_FILTER_CATALOG {
+            assert!(!entry.label.is_empty());
+            assert!(ids.insert(entry.id), "duplicate catalog id: {}", entry.id);
+            match (entry.default_kind)() {
+                CatalogFilterKind::Adjustment(spec) => {
+                    assert!(entry.is_adjustment);
+                    assert_eq!(spec.label(), entry.label);
+                    adj_count += 1;
+                }
+                CatalogFilterKind::Filter(spec) => {
+                    assert!(!entry.is_adjustment);
+                    assert_eq!(spec.label(), entry.label);
+                    flt_count += 1;
+                }
+            }
+        }
+        assert_eq!(
+            adj_count, 12,
+            "all 12 adjustments must be in ALL_FILTER_CATALOG"
+        );
+        assert_eq!(
+            flt_count, 10,
+            "all 10 spatial filters must be in ALL_FILTER_CATALOG"
+        );
+    }
 }

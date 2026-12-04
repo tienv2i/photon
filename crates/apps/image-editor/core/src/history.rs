@@ -63,6 +63,11 @@ pub enum HistoryOp {
         old: f32,
         new: f32,
     },
+    SetProperties {
+        layer_id: LayerId,
+        old: Option<editor_protocol::LayerProperties>,
+        new: Option<editor_protocol::LayerProperties>,
+    },
     SetBlendMode {
         layer_id: LayerId,
         old: BlendMode,
@@ -611,6 +616,21 @@ impl DocumentHistory {
                     },
                 ) if lid_a == lid_b => {
                     *new_a = *new_b;
+                    true
+                }
+                (
+                    HistoryOp::SetProperties {
+                        layer_id: lid_a,
+                        new: new_a,
+                        ..
+                    },
+                    HistoryOp::SetProperties {
+                        layer_id: lid_b,
+                        new: new_b,
+                        ..
+                    },
+                ) if lid_a == lid_b => {
+                    *new_a = new_b.clone();
                     true
                 }
                 (HistoryOp::Batch(previous), HistoryOp::Batch(next))

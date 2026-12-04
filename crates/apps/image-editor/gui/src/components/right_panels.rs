@@ -6,23 +6,26 @@ use std::collections::HashMap;
 use comp_egui_kit::sidebar::MIN_SIDEBAR_PANEL_HEIGHT;
 use comp_egui_kit::size_binding::{SizeBindingNode, width_height_ratio};
 use comp_egui_kit::{
-    ButtonVariant, DesignTokens, FloatingPanelPlacement, Icon, PanelChrome, PopupMenuEntry,
-    PopupMenuItem, PopupMenuOptions, RATIO_PRESETS, ScrubberSpec, SegmentOption, SidebarDockStyle,
+    ButtonVariant, DesignTokens, FloatingPanelPlacement, Icon, PanelChrome, PluginJobProgress,
+    PluginPanelActionView, PluginPanelOutcome, PluginPanelSemanticItem, PluginPanelViewModel,
+    PluginParamField, PluginParamKind, PluginParamRule, PopupMenuEntry, PopupMenuItem,
+    PopupMenuOptions, RATIO_PRESETS, ScrubberSpec, SegmentOption, SidebarDockStyle,
     SidebarPanelOutcome, SidebarPanelSpec, SidebarPanelTab, SidebarSide, SidebarTabDrop,
     TabbedSidebarDockState, active_palette, button, fit_ratio_to_grid, floating_panel_tabbed,
     format_ratio, labeled_scrubber, lora_presets_for, paint_alpha_checkerboard, paint_icon,
-    popup_menu_with_options, segmented_control_sized, setting_row, setting_toggle_row,
-    sidebar_container_side_styled, sidebar_panel_tabbed, sidebar_seamless_splitter, sidebar_spring,
-    sidebar_spring_reserving, toggle_switch, toolbar_icon_button, truncated_label,
+    popup_menu_with_options, render_plugin_panel_body, segmented_control_sized, setting_row,
+    setting_toggle_row, sidebar_container_side_styled, sidebar_panel_tabbed,
+    sidebar_seamless_splitter, sidebar_spring, sidebar_spring_reserving, toggle_switch,
+    toolbar_icon_button, truncated_label,
 };
-use comp_egui_viewport::SemanticCollector;
+use comp_egui_viewport::{SemanticCollector, ViewportSemanticNode};
 use editor_core::{SharedDocumentStore, fetch_layer_mask_thumbnail, fetch_layer_thumbnail};
 use editor_protocol::{
     AdjustmentSpec, AlignAxis, AlignKind, AlignReference, BlendMode, DocumentId, DocumentSummary,
     EditorCommand, EditorObjectRef, EditorResample, EditorState, EditorTool, GradientKind,
-    GradientRepeat, LayerEditTarget, LayerId, LayerKind, LayerMaskMode, LayerSummary, LiquifyMode,
-    SelectionMode, TextAlign, TextLayerSpec, VectorGeometry, VectorItem, VectorItemId,
-    VectorStrokeAlign, VectorStrokeStyle,
+    GradientRepeat, LayerEditTarget, LayerId, LayerKind, LayerMaskMode, LayerProperties,
+    LayerSummary, LiquifyMode, SelectionMode, TextAlign, TextLayerSpec, VectorGeometry, VectorItem,
+    VectorItemId, VectorStrokeAlign, VectorStrokeStyle,
 };
 use egui::{
     Color32, ColorImage, ComboBox, CornerRadius, Frame, Margin, Pos2, Rect, Sense, Stroke,
@@ -132,6 +135,7 @@ pub fn render_right_panels(
     object_opts: &mut ObjectSelectOptions,
     transform_session: &mut Option<TransformSession>,
     vector_canvas: &mut VectorCanvasState,
+    plugin_bridge: &mut fw_shell::plugin::AppPluginBridge,
     dock_tab_menu: &mut Option<DockTabMenuState>,
     dock_add_menu: &mut Option<(String, egui::Pos2)>,
     default_width: f32,
@@ -141,6 +145,17 @@ pub fn render_right_panels(
     semantics: &mut SemanticCollector,
 ) -> (Option<f32>, Vec<EditorUiIntent>) {
     let mut intents = Vec::new();
+    let plugin_panel_meta: Vec<(String, String)> = plugin_bridge
+        .ensure_discovered(false)
+        .panels
+        .iter()
+        .map(|p| (p.unique_id.clone(), p.spec.title.clone()))
+        .collect();
+    let all_panel_ids: Vec<&str> = RIGHT_DOCK_PANEL_IDS
+        .iter()
+        .copied()
+        .chain(plugin_panel_meta.iter().map(|(id, _)| id.as_str()))
+        .collect();
     let tool_tab_label = if let Some(sess) = transform_session.as_ref() {
         if sess.target == editor_protocol::TransformTargetKind::SelectionOnly {
             format!("{} (Selection)", sess.mode.label())
@@ -159,9 +174,15 @@ pub fn render_right_panels(
             "tool_options" => tool_tab_label.clone(),
             "properties" => "Properties".to_owned(),
             "align" => "Align".to_owned(),
+            "color" => "Color".to_owned(),
+            "adjustments" => "Adjustments".to_owned(),
             "history" => "History".to_owned(),
             "layers" => "Layers".to_owned(),
-            other => other.to_owned(),
+            other => plugin_panel_meta
+                .iter()
+                .find(|(uid, _)| uid == other)
+                .map(|(_, title)| title.clone())
+                .unwrap_or_else(|| other.to_owned()),
         }
     };
 
@@ -175,7 +196,7 @@ pub fn render_right_panels(
         ]);
     }
 
-    let has_closed_tabs = !dock.closed_tabs(&RIGHT_DOCK_PANEL_IDS).is_empty();
+    let has_closed_tabs = !dock.closed_tabs(&all_panel_ids).is_empty();
 
     let docked_indices: Vec<usize> = dock
         .groups
@@ -310,6 +331,7 @@ pub fn render_right_panels(
                                 object_opts,
                                 transform_session,
                                 vector_canvas,
+                                plugin_bridge,
                                 &mut intents,
                                 semantics,
                             );
@@ -483,6 +505,7 @@ pub fn render_right_panels(
                         object_opts,
                         transform_session,
                         vector_canvas,
+                        plugin_bridge,
                         &mut intents,
                         semantics,
                     );
@@ -523,7 +546,7 @@ pub fn render_right_panels(
 
     // Add-tab popover (`+` in a group header).
     if let Some((group_id, anchor)) = dock_add_menu.take() {
-        let closed = dock.closed_tabs(&RIGHT_DOCK_PANEL_IDS);
+        let closed = dock.closed_tabs(&all_panel_ids);
         if !closed.is_empty() {
             let labelled: Vec<(String, String)> = closed
                 .iter()
@@ -739,6 +762,7 @@ fn render_dock_tab_body(
     object_opts: &mut ObjectSelectOptions,
     transform_session: &mut Option<TransformSession>,
     vector_canvas: &mut VectorCanvasState,
+    plugin_bridge: &mut fw_shell::plugin::AppPluginBridge,
     intents: &mut Vec<EditorUiIntent>,
     semantics: &mut SemanticCollector,
 ) {
@@ -783,12 +807,18 @@ fn render_dock_tab_body(
             );
             sidebar_spring(ui);
         }
+        "color" => {
+            render_color_panel(ui, state, intents);
+            sidebar_spring(ui);
+        }
+        "adjustments" => {
+            render_adjustments_panel(ui, state, intents);
+            sidebar_spring(ui);
+        }
         "history" => render_history_body(ui, state, intents, semantics),
         "layers" => render_layers_body(ui, state, layers_ui, vector_canvas, intents, semantics),
-        _ => {
-            ui.label(
-                egui::RichText::new("Unknown panel").color(active_palette(ui.ctx()).text_muted),
-            );
+        other => {
+            render_plugin_dock_panel(ui, other, state, plugin_bridge, intents, semantics);
         }
     }
 }
@@ -1821,101 +1851,171 @@ fn render_crop_options(
     });
 }
 
-fn render_transform_move_rows(ui: &mut Ui, sess: &mut TransformSession) {
-    let mut dx = sess.translate[0] as f32;
-    if labeled_scrubber(
-        ui,
-        &mut dx,
-        &ScrubberSpec {
-            id_salt: "xform_dx",
-            label: "Move X",
-            min: -4096.0,
-            max: 4096.0,
-            default_value: 0.0,
-            step: 1.0,
-            decimals: 1,
-            suffix: " px",
-        },
-    )
-    .changed()
-    {
-        sess.translate[0] = f64::from(dx);
-        sess.sync_quad_from_affine();
-    }
-    let mut dy = sess.translate[1] as f32;
-    if labeled_scrubber(
-        ui,
-        &mut dy,
-        &ScrubberSpec {
-            id_salt: "xform_dy",
-            label: "Move Y",
-            min: -4096.0,
-            max: 4096.0,
-            default_value: 0.0,
-            step: 1.0,
-            decimals: 1,
-            suffix: " px",
-        },
-    )
-    .changed()
-    {
-        sess.translate[1] = f64::from(dy);
-        sess.sync_quad_from_affine();
-    }
+fn render_transform_move_rows(ui: &mut Ui, sess: &mut TransformSession, row_w: f32, gap: f32) {
+    let pal = active_palette(ui.ctx());
+    let label_w = 52.0_f32;
+    let ctrl_w = (row_w - label_w - gap).max(110.0);
+    let q = sess.current_quad();
+    let mut cur_x = q.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min).round() as i32;
+    let mut cur_y = q.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min).round() as i32;
+    let prev_x = cur_x;
+    let prev_y = cur_y;
+
+    ui.horizontal(|ui| {
+        ui.set_min_width(row_w);
+        ui.set_max_width(row_w);
+        ui.spacing_mut().item_spacing.x = gap;
+        ui.add_sized(
+            Vec2::new(label_w, DesignTokens::CONTROL_HEIGHT),
+            egui::Label::new(
+                egui::RichText::new("X / Y")
+                    .small()
+                    .color(pal.text_secondary),
+            ),
+        );
+        ui.allocate_ui_with_layout(
+            Vec2::new(ctrl_w, DesignTokens::CONTROL_HEIGHT),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.set_min_size(Vec2::new(ctrl_w, DesignTokens::CONTROL_HEIGHT));
+                ui.set_max_size(Vec2::new(ctrl_w, DesignTokens::CONTROL_HEIGHT));
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let field_w = ((ctrl_w - 36.0) * 0.5).clamp(40.0, 74.0);
+
+                let rx = ui.add_sized(
+                    Vec2::new(field_w, DesignTokens::CONTROL_HEIGHT),
+                    egui::DragValue::new(&mut cur_x)
+                        .range(-16384..=16384)
+                        .speed(1.0)
+                        .max_decimals(0),
+                );
+                ui.label(egui::RichText::new("/").small().color(pal.text_muted));
+                let ry = ui.add_sized(
+                    Vec2::new(field_w, DesignTokens::CONTROL_HEIGHT),
+                    egui::DragValue::new(&mut cur_y)
+                        .range(-16384..=16384)
+                        .speed(1.0)
+                        .max_decimals(0),
+                );
+                ui.label(egui::RichText::new("px").small().color(pal.text_muted));
+
+                if rx.changed() || ry.changed() {
+                    let dx = f64::from(cur_x - prev_x);
+                    let dy = f64::from(cur_y - prev_y);
+                    sess.translate[0] += dx;
+                    sess.translate[1] += dy;
+                    sess.sync_quad_from_affine();
+                }
+            },
+        );
+    });
 }
 
-fn render_transform_scale_rows(ui: &mut Ui, sess: &mut TransformSession) {
-    let mut sx_pct = (sess.scale[0] * 100.0) as f32;
-    if labeled_scrubber(
-        ui,
-        &mut sx_pct,
-        &ScrubberSpec {
-            id_salt: "xform_sx",
-            label: "Scale W",
-            min: 1.0,
-            max: 1000.0,
-            default_value: 100.0,
-            step: 0.5,
-            decimals: 1,
-            suffix: "%",
-        },
-    )
-    .changed()
-    {
-        let next_sx = f64::from(sx_pct.max(1.0)) / 100.0;
-        if sess.lock_aspect && sess.scale[0].abs() > 1e-4 {
-            let ratio = next_sx / sess.scale[0];
-            sess.scale[1] = (sess.scale[1] * ratio).clamp(0.01, 10.0);
-        }
-        sess.scale[0] = next_sx;
+fn render_transform_scale_rows(
+    ui: &mut Ui,
+    sess: &mut TransformSession,
+    row_w: f32,
+    gap: f32,
+    semantics: &mut SemanticCollector,
+) {
+    let pal = active_palette(ui.ctx());
+    let src_w = (sess.src_rect[2] - sess.src_rect[0]).abs().max(1.0);
+    let src_h = (sess.src_rect[3] - sess.src_rect[1]).abs().max(1.0);
+
+    let mut size_nodes: Vec<SizeBindingNode> = Vec::new();
+    let size_changed = ui
+        .push_id("editor_xform_size", |ui| {
+            width_height_ratio(ui, &mut sess.size_binding, &mut size_nodes)
+        })
+        .inner;
+    for node in size_nodes {
+        semantics.push_node(
+            format!("editor-xform-{}", node.id),
+            node.role,
+            node.label,
+            Some(node.rect),
+            node.enabled,
+            node.selected,
+            Some(node.value),
+        );
+    }
+    sess.lock_aspect = sess
+        .size_binding
+        .locks
+        .is_locked(comp_egui_kit::size_binding::SizeField::Ratio);
+    if size_changed && !sess.size_binding.blank {
+        let [w, h] = sess.size_binding.pixel_size();
+        sess.scale[0] = (f64::from(w.max(1)) / src_w).clamp(0.01, 20.0);
+        sess.scale[1] = (f64::from(h.max(1)) / src_h).clamp(0.01, 20.0);
         sess.sync_quad_from_affine();
     }
-    let mut sy_pct = (sess.scale[1] * 100.0) as f32;
-    if labeled_scrubber(
-        ui,
-        &mut sy_pct,
-        &ScrubberSpec {
-            id_salt: "xform_sy",
-            label: "Scale H",
-            min: 1.0,
-            max: 1000.0,
-            default_value: 100.0,
-            step: 0.5,
-            decimals: 1,
-            suffix: "%",
-        },
-    )
-    .changed()
-    {
-        let next_sy = f64::from(sy_pct.max(1.0)) / 100.0;
-        if sess.lock_aspect && sess.scale[1].abs() > 1e-4 {
-            let ratio = next_sy / sess.scale[1];
-            sess.scale[0] = (sess.scale[0] * ratio).clamp(0.01, 10.0);
-        }
-        sess.scale[1] = next_sy;
-        sess.sync_quad_from_affine();
-    }
-    setting_toggle_row(ui, "Lock Ratio", &mut sess.lock_aspect, "Keep aspect ratio");
+
+    // Ratio Preset dropdown (matching Crop panel)
+    let label_w = 52.0_f32;
+    let ctrl_w = (row_w - label_w - gap).max(110.0);
+    let [w_val, h_val] = sess.size_binding.pixel_size();
+    let active_ratio = sess.lock_aspect.then_some(sess.size_binding.ratio);
+    let preset_label = if let Some(r) = active_ratio {
+        RATIO_PRESETS
+            .iter()
+            .find(|(_, pr)| (*pr - r).abs() < 1e-3)
+            .map(|(lbl, _)| format!("{lbl} · {w_val}×{h_val}"))
+            .unwrap_or_else(|| format!("{} · {w_val}×{h_val}", format_ratio(r)))
+    } else {
+        format!("Free · {w_val}×{h_val}")
+    };
+    ui.horizontal(|ui| {
+        ui.set_min_width(row_w);
+        ui.set_max_width(row_w);
+        ui.spacing_mut().item_spacing.x = gap;
+        ui.add_sized(
+            Vec2::new(label_w, DesignTokens::CONTROL_HEIGHT),
+            egui::Label::new(
+                egui::RichText::new("Preset")
+                    .small()
+                    .color(pal.text_secondary),
+            ),
+        );
+        ComboBox::from_id_salt("editor_xform_ratio_preset")
+            .width(ctrl_w)
+            .truncate()
+            .selected_text(&preset_label)
+            .show_ui(ui, |ui| {
+                if ui
+                    .selectable_label(active_ratio.is_none(), "Free")
+                    .clicked()
+                {
+                    if sess
+                        .size_binding
+                        .locks
+                        .is_locked(comp_egui_kit::size_binding::SizeField::Ratio)
+                    {
+                        sess.size_binding
+                            .toggle_lock(comp_egui_kit::size_binding::SizeField::Ratio);
+                    }
+                    sess.lock_aspect = false;
+                }
+                for (lbl, r) in RATIO_PRESETS {
+                    let selected = active_ratio.is_some_and(|cur| (cur - r).abs() < 1e-3);
+                    if ui.selectable_label(selected, lbl).clicked() {
+                        sess.size_binding.set_ratio_value(r);
+                        if !sess
+                            .size_binding
+                            .locks
+                            .is_locked(comp_egui_kit::size_binding::SizeField::Ratio)
+                        {
+                            sess.size_binding
+                                .toggle_lock(comp_egui_kit::size_binding::SizeField::Ratio);
+                        }
+                        sess.lock_aspect = true;
+                        let [nw, nh] = sess.size_binding.pixel_size();
+                        sess.scale[0] = (f64::from(nw.max(1)) / src_w).clamp(0.01, 20.0);
+                        sess.scale[1] = (f64::from(nh.max(1)) / src_h).clamp(0.01, 20.0);
+                        sess.sync_quad_from_affine();
+                    }
+                }
+            });
+    });
 }
 
 fn render_transform_rotate_rows(ui: &mut Ui, sess: &mut TransformSession, row_w: f32, gap: f32) {
@@ -2065,16 +2165,16 @@ fn render_transform_options(
     // Dedicated per-mode controls (each transform type has its own focused panel)
     match sess.mode {
         TransformMode::Scale => {
-            render_transform_scale_rows(ui, sess);
-            render_transform_move_rows(ui, sess);
+            render_transform_move_rows(ui, sess, row_w, gap);
+            render_transform_scale_rows(ui, sess, row_w, gap, semantics);
         }
         TransformMode::Rotate => {
             render_transform_rotate_rows(ui, sess, row_w, gap);
-            render_transform_move_rows(ui, sess);
+            render_transform_move_rows(ui, sess, row_w, gap);
         }
         TransformMode::Skew => {
             render_transform_skew_rows(ui, sess);
-            render_transform_move_rows(ui, sess);
+            render_transform_move_rows(ui, sess, row_w, gap);
         }
         TransformMode::Distort | TransformMode::Perspective => {
             render_transform_quad_rows(ui, sess, row_w, gap);
@@ -2083,8 +2183,8 @@ fn render_transform_options(
             if sess.use_homography {
                 render_transform_quad_rows(ui, sess, row_w, gap);
             } else {
-                render_transform_move_rows(ui, sess);
-                render_transform_scale_rows(ui, sess);
+                render_transform_move_rows(ui, sess, row_w, gap);
+                render_transform_scale_rows(ui, sess, row_w, gap, semantics);
                 render_transform_rotate_rows(ui, sess, row_w, gap);
                 render_transform_skew_rows(ui, sess);
             }
@@ -2657,6 +2757,148 @@ fn render_path_select_options(
     if resp.clicked() && can_clear {
         clear_path_node_selection(vector_canvas);
     }
+
+    ui.add_space(DesignTokens::SPACE_SM);
+    ui.separator();
+    ui.add_space(4.0);
+    ui.label(
+        egui::RichText::new("Node Operations")
+            .size(DesignTokens::TEXT_CAPTION)
+            .strong()
+            .color(pal.text_primary),
+    );
+    ui.add_space(4.0);
+
+    if vector_canvas.node_round_radius_px <= 0.0 {
+        vector_canvas.node_round_radius_px = 12.0;
+    }
+    let has_node = selected >= 1;
+    let has_two_nodes = selected >= 2;
+    let half_w = ((ui.available_width() - 6.0) * 0.5).max(76.0);
+
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        if ui
+            .add_enabled(
+                has_node,
+                egui::Button::new("Delete")
+                    .min_size(Vec2::new(half_w, DesignTokens::CONTROL_HEIGHT)),
+            )
+            .on_hover_text("Delete selected node(s) (Del)")
+            .clicked()
+        {
+            intents.push(EditorUiIntent::PathNodeOpRequested(
+                editor_protocol::PathNodeOp::Delete,
+            ));
+        }
+        if ui
+            .add_enabled(
+                has_node,
+                egui::Button::new("Add Node")
+                    .min_size(Vec2::new(half_w, DesignTokens::CONTROL_HEIGHT)),
+            )
+            .on_hover_text("Insert midpoint node after selected node(s)")
+            .clicked()
+        {
+            intents.push(EditorUiIntent::PathNodeOpRequested(
+                editor_protocol::PathNodeOp::AddMidpoint,
+            ));
+        }
+    });
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        if ui
+            .add_enabled(
+                has_node,
+                egui::Button::new("Corner")
+                    .min_size(Vec2::new(half_w, DesignTokens::CONTROL_HEIGHT)),
+            )
+            .on_hover_text("Convert selected node(s) to sharp corner")
+            .clicked()
+        {
+            intents.push(EditorUiIntent::PathNodeOpRequested(
+                editor_protocol::PathNodeOp::ToCorner,
+            ));
+        }
+        if ui
+            .add_enabled(
+                has_node,
+                egui::Button::new("Smooth")
+                    .min_size(Vec2::new(half_w, DesignTokens::CONTROL_HEIGHT)),
+            )
+            .on_hover_text("Convert selected node(s) to smooth Bézier curve")
+            .clicked()
+        {
+            intents.push(EditorUiIntent::PathNodeOpRequested(
+                editor_protocol::PathNodeOp::ToSmooth,
+            ));
+        }
+    });
+    ui.add_space(4.0);
+    labeled_scrubber(
+        ui,
+        &mut vector_canvas.node_round_radius_px,
+        &ScrubberSpec {
+            id_salt: "path_node_round_radius",
+            label: "Round R",
+            min: 1.0,
+            max: 120.0,
+            default_value: 12.0,
+            suffix: " px",
+            decimals: 0,
+            step: 1.0,
+        },
+    );
+    ui.add_space(4.0);
+    if ui
+        .add_enabled(
+            has_node,
+            egui::Button::new("Round Corner").min_size(Vec2::new(
+                ui.available_width(),
+                DesignTokens::CONTROL_HEIGHT,
+            )),
+        )
+        .on_hover_text("Round/fillet selected corner node(s)")
+        .clicked()
+    {
+        intents.push(EditorUiIntent::PathNodeOpRequested(
+            editor_protocol::PathNodeOp::RoundCorner {
+                radius_px: vector_canvas.node_round_radius_px,
+            },
+        ));
+    }
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        if ui
+            .add_enabled(
+                has_two_nodes,
+                egui::Button::new("Join Nodes")
+                    .min_size(Vec2::new(half_w, DesignTokens::CONTROL_HEIGHT)),
+            )
+            .on_hover_text("Join two selected endpoint nodes")
+            .clicked()
+        {
+            intents.push(EditorUiIntent::PathNodeOpRequested(
+                editor_protocol::PathNodeOp::Join,
+            ));
+        }
+        if ui
+            .add_enabled(
+                has_node,
+                egui::Button::new("Break Path")
+                    .min_size(Vec2::new(half_w, DesignTokens::CONTROL_HEIGHT)),
+            )
+            .on_hover_text("Open closed path or split open path at selected node")
+            .clicked()
+        {
+            intents.push(EditorUiIntent::PathNodeOpRequested(
+                editor_protocol::PathNodeOp::Break,
+            ));
+        }
+    });
+
     ui.add_space(DesignTokens::SPACE_SM);
     let active_layer = doc
         .active_layer_id
@@ -3993,6 +4235,16 @@ fn render_layers_body(
     if new_layer_menu_open {
         let adj_sub = [
             PopupMenuEntry::Item(PopupMenuItem {
+                id: "nl-adj-all",
+                label: "All Adjustments…",
+                shortcut: "",
+                icon: Some(Icon::Sliders),
+                enabled: true,
+                active: false,
+                danger: false,
+            }),
+            PopupMenuEntry::Separator,
+            PopupMenuEntry::Item(PopupMenuItem {
                 id: "nl-adj-bc",
                 label: "Brightness / Contrast…",
                 shortcut: "",
@@ -4002,10 +4254,10 @@ fn render_layers_body(
                 danger: false,
             }),
             PopupMenuEntry::Item(PopupMenuItem {
-                id: "nl-adj-curves",
-                label: "Curves…",
+                id: "nl-adj-exposure",
+                label: "Exposure…",
                 shortcut: "",
-                icon: Some(Icon::Curves),
+                icon: Some(Icon::Exposure),
                 enabled: true,
                 active: false,
                 danger: false,
@@ -4019,6 +4271,16 @@ fn render_layers_body(
                 active: false,
                 danger: false,
             }),
+            PopupMenuEntry::Item(PopupMenuItem {
+                id: "nl-adj-curves",
+                label: "Curves…",
+                shortcut: "",
+                icon: Some(Icon::Curves),
+                enabled: true,
+                active: false,
+                danger: false,
+            }),
+            PopupMenuEntry::Separator,
             PopupMenuEntry::Item(PopupMenuItem {
                 id: "nl-adj-hsl",
                 label: "Hue / Saturation…",
@@ -4038,6 +4300,15 @@ fn render_layers_body(
                 danger: false,
             }),
             PopupMenuEntry::Item(PopupMenuItem {
+                id: "nl-adj-vibrance",
+                label: "Vibrance…",
+                shortcut: "",
+                icon: Some(Icon::ColorTune),
+                enabled: true,
+                active: false,
+                danger: false,
+            }),
+            PopupMenuEntry::Item(PopupMenuItem {
                 id: "nl-adj-bw",
                 label: "Black & White…",
                 shortcut: "",
@@ -4046,11 +4317,39 @@ fn render_layers_body(
                 active: false,
                 danger: false,
             }),
+            PopupMenuEntry::Separator,
             PopupMenuEntry::Item(PopupMenuItem {
                 id: "nl-adj-invert",
                 label: "Invert",
                 shortcut: "",
                 icon: Some(Icon::SunContrast),
+                enabled: true,
+                active: false,
+                danger: false,
+            }),
+            PopupMenuEntry::Item(PopupMenuItem {
+                id: "nl-adj-desaturate",
+                label: "Desaturate",
+                shortcut: "",
+                icon: Some(Icon::SunContrast),
+                enabled: true,
+                active: false,
+                danger: false,
+            }),
+            PopupMenuEntry::Item(PopupMenuItem {
+                id: "nl-adj-threshold",
+                label: "Threshold…",
+                shortcut: "",
+                icon: Some(Icon::Histogram),
+                enabled: true,
+                active: false,
+                danger: false,
+            }),
+            PopupMenuEntry::Item(PopupMenuItem {
+                id: "nl-adj-posterize",
+                label: "Posterize…",
+                shortcut: "",
+                icon: Some(Icon::Mosaic),
                 enabled: true,
                 active: false,
                 danger: false,
@@ -4135,11 +4434,20 @@ fn render_layers_body(
                     };
                     intents.push(EditorUiIntent::AddTextLayer { name: None, spec });
                 }
-                "nl-adj-bc" => intents.push(EditorUiIntent::OpenNewAdjustmentLayerDialog(
-                    AdjustmentSpec::BrightnessContrast {
-                        brightness: 0.0,
-                        contrast: 0.0,
-                        use_legacy: false,
+                "nl-adj-all" | "nl-adj-bc" => {
+                    intents.push(EditorUiIntent::OpenNewAdjustmentLayerDialog(
+                        AdjustmentSpec::BrightnessContrast {
+                            brightness: 0.0,
+                            contrast: 0.0,
+                            use_legacy: false,
+                        },
+                    ))
+                }
+                "nl-adj-exposure" => intents.push(EditorUiIntent::OpenNewAdjustmentLayerDialog(
+                    AdjustmentSpec::Exposure {
+                        exposure: 0.0,
+                        offset: 0.0,
+                        gamma: 1.0,
                     },
                 )),
                 "nl-adj-curves" => intents.push(EditorUiIntent::OpenNewAdjustmentLayerDialog(
@@ -4147,6 +4455,22 @@ fn render_layers_body(
                 )),
                 "nl-adj-levels" => intents.push(EditorUiIntent::OpenNewAdjustmentLayerDialog(
                     AdjustmentSpec::default_levels(),
+                )),
+                "nl-adj-vibrance" => intents.push(EditorUiIntent::OpenNewAdjustmentLayerDialog(
+                    AdjustmentSpec::Vibrance {
+                        vibrance: 0.0,
+                        saturation: 0.0,
+                    },
+                )),
+                "nl-adj-desaturate" => intents.push(EditorUiIntent::AddAdjustmentLayer {
+                    name: None,
+                    spec: AdjustmentSpec::Desaturate,
+                }),
+                "nl-adj-threshold" => intents.push(EditorUiIntent::OpenNewAdjustmentLayerDialog(
+                    AdjustmentSpec::Threshold { level: 128 },
+                )),
+                "nl-adj-posterize" => intents.push(EditorUiIntent::OpenNewAdjustmentLayerDialog(
+                    AdjustmentSpec::Posterize { levels: 4 },
                 )),
                 "nl-adj-hsl" => intents.push(EditorUiIntent::OpenNewAdjustmentLayerDialog(
                     AdjustmentSpec::HueSaturation {
@@ -4355,11 +4679,29 @@ fn render_history_body(
         {
             intents.push(EditorUiIntent::Command(EditorCommand::Redo));
         }
+        if toolbar_icon_button(
+            ui,
+            Icon::Refresh,
+            false,
+            doc.can_undo,
+            "Reset to Original",
+            TOOLBAR_BTN_SIZE,
+        )
+        .clicked()
+        {
+            intents.push(EditorUiIntent::Command(EditorCommand::JumpHistory {
+                index: 0,
+            }));
+        }
         ui.label(
             egui::RichText::new(format!(
                 "{} step{}",
-                doc.history.len(),
-                if doc.history.len() == 1 { "" } else { "s" }
+                doc.history.len().saturating_sub(1),
+                if doc.history.len().saturating_sub(1) == 1 {
+                    ""
+                } else {
+                    "s"
+                }
             ))
             .size(DesignTokens::TEXT_CAPTION)
             .color(pal.text_muted),
@@ -4374,6 +4716,15 @@ fn render_history_body(
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
             for entry in &doc.history {
+                let display_label = if entry.index == 0 {
+                    if entry.label.eq_ignore_ascii_case("Original") {
+                        "Original".to_owned()
+                    } else {
+                        format!("Original · {}", entry.label)
+                    }
+                } else {
+                    entry.label.clone()
+                };
                 let bg = if entry.is_current {
                     pal.bg_selected
                 } else {
@@ -4387,26 +4738,30 @@ fn render_history_body(
                         ui.set_min_width(ui.available_width());
                         let lbl_w = ui.available_width().max(40.0);
                         ui.horizontal(|ui| {
-                            truncated_label(
-                                ui,
-                                egui::RichText::new(&entry.label)
-                                    .size(DesignTokens::TEXT_CAPTION)
-                                    .color(if entry.is_current {
-                                        pal.text_primary
-                                    } else {
-                                        pal.text_secondary
-                                    }),
-                                lbl_w,
-                            );
+                            let mut rt = egui::RichText::new(&display_label)
+                                .size(DesignTokens::TEXT_CAPTION)
+                                .color(if entry.is_current {
+                                    pal.text_primary
+                                } else {
+                                    pal.text_secondary
+                                });
+                            if entry.index == 0 {
+                                rt = rt.strong();
+                            }
+                            truncated_label(ui, rt, lbl_w);
                         });
                     })
                     .response
                     .interact(Sense::click());
                 push_semantic(
                     semantics,
-                    format!("history-step-{}", entry.index),
+                    if entry.index == 0 {
+                        "history-step-original".to_owned()
+                    } else {
+                        format!("history-step-{}", entry.index)
+                    },
                     "listitem",
-                    &entry.label,
+                    &display_label,
                     resp.rect,
                     entry.is_current,
                 );
@@ -4414,6 +4769,9 @@ fn render_history_body(
                     intents.push(EditorUiIntent::Command(EditorCommand::JumpHistory {
                         index: entry.index,
                     }));
+                }
+                if entry.index == 0 && doc.history.len() > 1 {
+                    ui.separator();
                 }
             }
         });
@@ -6045,6 +6403,577 @@ fn render_properties_inspector(
         LayerKind::Adjustment => render_adjustment_properties_inspector(ui, layer, intents),
         _ => render_layer_properties_info(ui, layer),
     }
+    ui.add_space(6.0);
+    ui.separator();
+    ui.add_space(4.0);
+    render_layer_custom_properties_section(ui, layer, intents);
+}
+
+/// Optional per-layer properties (`LayerProperties`: Fill Opacity, Color Tag, Blend-If).
+/// Persisted as `None` when equal to defaults so layers without overrides stay lightweight.
+fn render_layer_custom_properties_section(
+    ui: &mut Ui,
+    layer: &LayerSummary,
+    intents: &mut Vec<EditorUiIntent>,
+) {
+    let pal = active_palette(ui.ctx());
+    let has_props = layer.properties.is_some();
+    let mut props = layer.properties.clone().unwrap_or_default();
+    let mut changed = false;
+
+    ui.horizontal(|ui| {
+        ui.label(
+            egui::RichText::new("Layer Properties")
+                .size(DesignTokens::TEXT_CAPTION)
+                .strong()
+                .color(pal.text_primary),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if has_props
+                && ui
+                    .add_enabled(
+                        !layer.locked,
+                        egui::Button::new(
+                            egui::RichText::new("Reset").size(DesignTokens::TEXT_CAPTION),
+                        )
+                        .frame(false),
+                    )
+                    .clicked()
+            {
+                intents.push(EditorUiIntent::Command(EditorCommand::SetLayerProperties {
+                    layer_id: layer.id,
+                    properties: None,
+                    gesture_id: None,
+                }));
+            }
+        });
+    });
+
+    ui.add_enabled_ui(!layer.locked, |ui| {
+        let mut fill_pct = props.fill_opacity * 100.0;
+        let out = labeled_scrubber(
+            ui,
+            &mut fill_pct,
+            &ScrubberSpec {
+                id_salt: "layer_props_fill_opacity",
+                label: "Fill Opacity",
+                min: 0.0,
+                max: 100.0,
+                default_value: 100.0,
+                suffix: "%",
+                decimals: 0,
+                step: 1.0,
+            },
+        );
+        if out.changed() {
+            props.fill_opacity = (fill_pct / 100.0).clamp(0.0, 1.0);
+            changed = true;
+        }
+
+        const COLOR_TAGS: [(&str, Option<[u8; 3]>); 8] = [
+            ("None", None),
+            ("Red", Some([224, 72, 72])),
+            ("Orange", Some([234, 146, 56])),
+            ("Yellow", Some([228, 198, 64])),
+            ("Green", Some([74, 184, 108])),
+            ("Blue", Some([78, 144, 232])),
+            ("Purple", Some([162, 108, 228])),
+            ("Gray", Some([140, 146, 156])),
+        ];
+        setting_row(ui, "Color Tag", |ui, _ctrl_w| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                for (name, rgb) in COLOR_TAGS {
+                    let selected = props.color_tag == rgb;
+                    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::click());
+                    let fill = match rgb {
+                        Some([r, g, b]) => Color32::from_rgb(r, g, b),
+                        None => pal.bg_canvas,
+                    };
+                    ui.painter().rect_filled(rect, CornerRadius::same(4), fill);
+                    if rgb.is_none() {
+                        ui.painter().line_segment(
+                            [rect.left_bottom(), rect.right_top()],
+                            Stroke::new(1.2, pal.text_muted),
+                        );
+                    }
+                    let stroke = if selected {
+                        Stroke::new(1.5, pal.accent)
+                    } else {
+                        Stroke::new(1.0, pal.border_strong)
+                    };
+                    ui.painter().rect_stroke(
+                        rect,
+                        CornerRadius::same(4),
+                        stroke,
+                        egui::StrokeKind::Inside,
+                    );
+                    if resp.on_hover_text(name).clicked() {
+                        props.color_tag = rgb;
+                        changed = true;
+                    }
+                }
+            });
+        });
+
+        let mut blend_if = props.blend_if_enabled;
+        if setting_toggle_row(ui, "Blend-If", &mut blend_if, "layer_props_blend_if").changed() {
+            props.blend_if_enabled = blend_if;
+            changed = true;
+        }
+        if props.blend_if_enabled {
+            let mut this_lo = props.blend_if_this_range[0] as f32;
+            let mut this_hi = props.blend_if_this_range[1] as f32;
+            if labeled_scrubber(
+                ui,
+                &mut this_lo,
+                &ScrubberSpec {
+                    id_salt: "layer_props_this_min",
+                    label: "This Min",
+                    min: 0.0,
+                    max: 255.0,
+                    default_value: 0.0,
+                    suffix: "",
+                    decimals: 0,
+                    step: 1.0,
+                },
+            )
+            .changed()
+            {
+                props.blend_if_this_range[0] =
+                    (this_lo.round() as u8).min(props.blend_if_this_range[1]);
+                changed = true;
+            }
+            if labeled_scrubber(
+                ui,
+                &mut this_hi,
+                &ScrubberSpec {
+                    id_salt: "layer_props_this_max",
+                    label: "This Max",
+                    min: 0.0,
+                    max: 255.0,
+                    default_value: 255.0,
+                    suffix: "",
+                    decimals: 0,
+                    step: 1.0,
+                },
+            )
+            .changed()
+            {
+                props.blend_if_this_range[1] =
+                    (this_hi.round() as u8).max(props.blend_if_this_range[0]);
+                changed = true;
+            }
+            let mut under_lo = props.blend_if_underlying_range[0] as f32;
+            let mut under_hi = props.blend_if_underlying_range[1] as f32;
+            if labeled_scrubber(
+                ui,
+                &mut under_lo,
+                &ScrubberSpec {
+                    id_salt: "layer_props_under_min",
+                    label: "Under Min",
+                    min: 0.0,
+                    max: 255.0,
+                    default_value: 0.0,
+                    suffix: "",
+                    decimals: 0,
+                    step: 1.0,
+                },
+            )
+            .changed()
+            {
+                props.blend_if_underlying_range[0] =
+                    (under_lo.round() as u8).min(props.blend_if_underlying_range[1]);
+                changed = true;
+            }
+            if labeled_scrubber(
+                ui,
+                &mut under_hi,
+                &ScrubberSpec {
+                    id_salt: "layer_props_under_max",
+                    label: "Under Max",
+                    min: 0.0,
+                    max: 255.0,
+                    default_value: 255.0,
+                    suffix: "",
+                    decimals: 0,
+                    step: 1.0,
+                },
+            )
+            .changed()
+            {
+                props.blend_if_underlying_range[1] =
+                    (under_hi.round() as u8).max(props.blend_if_underlying_range[0]);
+                changed = true;
+            }
+        }
+    });
+
+    if changed && !layer.locked {
+        let next: Option<LayerProperties> = if props.is_default() {
+            None
+        } else {
+            Some(props)
+        };
+        intents.push(EditorUiIntent::Command(EditorCommand::SetLayerProperties {
+            layer_id: layer.id,
+            properties: next,
+            gesture_id: Some(format!("layer-props-{}", layer.id.0)),
+        }));
+    }
+}
+
+/// Dockable Color panel: FG/BG swatches, Swap/Reset, RGB scrubbers, and quick palette.
+fn render_color_panel(ui: &mut Ui, state: &EditorState, intents: &mut Vec<EditorUiIntent>) {
+    let pal = active_palette(ui.ctx());
+    let mut fg = state.fg_color;
+    let bg = state.bg_color;
+
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let (fg_rect, fg_resp) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
+        ui.painter().rect_filled(
+            fg_rect,
+            CornerRadius::same(4),
+            Color32::from_rgba_unmultiplied(fg[0], fg[1], fg[2], fg[3]),
+        );
+        ui.painter().rect_stroke(
+            fg_rect,
+            CornerRadius::same(4),
+            Stroke::new(1.5, pal.accent),
+            egui::StrokeKind::Inside,
+        );
+        if fg_resp.on_hover_text("Foreground Color").clicked() {
+            intents.push(EditorUiIntent::OpenColorPicker(
+                ColorPickerTarget::Foreground,
+            ));
+        }
+
+        let (bg_rect, bg_resp) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
+        ui.painter().rect_filled(
+            bg_rect,
+            CornerRadius::same(4),
+            Color32::from_rgba_unmultiplied(bg[0], bg[1], bg[2], bg[3]),
+        );
+        ui.painter().rect_stroke(
+            bg_rect,
+            CornerRadius::same(4),
+            Stroke::new(1.0, pal.border_strong),
+            egui::StrokeKind::Inside,
+        );
+        if bg_resp.on_hover_text("Background Color").clicked() {
+            intents.push(EditorUiIntent::OpenColorPicker(
+                ColorPickerTarget::Background,
+            ));
+        }
+
+        if toolbar_icon_button(ui, Icon::SwapColors, false, true, "Swap FG / BG (X)", 26.0)
+            .clicked()
+        {
+            intents.push(EditorUiIntent::Command(EditorCommand::SwapColors));
+        }
+        if toolbar_icon_button(ui, Icon::Refresh, false, true, "Reset Colors (D)", 26.0).clicked() {
+            intents.push(EditorUiIntent::Command(EditorCommand::ResetColors));
+        }
+    });
+
+    ui.add_space(6.0);
+    let mut r = fg[0] as f32;
+    let mut g = fg[1] as f32;
+    let mut b = fg[2] as f32;
+    let mut rgb_changed = false;
+    rgb_changed |= labeled_scrubber(
+        ui,
+        &mut r,
+        &ScrubberSpec {
+            id_salt: "color_panel_r",
+            label: "R",
+            min: 0.0,
+            max: 255.0,
+            default_value: 0.0,
+            suffix: "",
+            decimals: 0,
+            step: 1.0,
+        },
+    )
+    .changed();
+    rgb_changed |= labeled_scrubber(
+        ui,
+        &mut g,
+        &ScrubberSpec {
+            id_salt: "color_panel_g",
+            label: "G",
+            min: 0.0,
+            max: 255.0,
+            default_value: 0.0,
+            suffix: "",
+            decimals: 0,
+            step: 1.0,
+        },
+    )
+    .changed();
+    rgb_changed |= labeled_scrubber(
+        ui,
+        &mut b,
+        &ScrubberSpec {
+            id_salt: "color_panel_b",
+            label: "B",
+            min: 0.0,
+            max: 255.0,
+            default_value: 0.0,
+            suffix: "",
+            decimals: 0,
+            step: 1.0,
+        },
+    )
+    .changed();
+    if rgb_changed {
+        fg = [r.round() as u8, g.round() as u8, b.round() as u8, 255];
+        intents.push(EditorUiIntent::Command(EditorCommand::SetForegroundColor {
+            rgba: fg,
+        }));
+    }
+
+    ui.add_space(6.0);
+    ui.separator();
+    ui.add_space(4.0);
+    ui.label(
+        egui::RichText::new("Swatches")
+            .size(DesignTokens::TEXT_CAPTION)
+            .strong()
+            .color(pal.text_secondary),
+    );
+    ui.add_space(4.0);
+    const SWATCHES: [[u8; 3]; 16] = [
+        [0, 0, 0],
+        [64, 64, 64],
+        [148, 148, 148],
+        [255, 255, 255],
+        [224, 60, 60],
+        [238, 134, 48],
+        [242, 206, 58],
+        [72, 184, 96],
+        [46, 178, 194],
+        [64, 128, 236],
+        [146, 92, 224],
+        [226, 86, 168],
+        [136, 84, 52],
+        [242, 198, 168],
+        [36, 78, 136],
+        [36, 112, 72],
+    ];
+    for row in SWATCHES.chunks(8) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            for &[sr, sg, sb] in row {
+                let (rect, resp) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
+                ui.painter().rect_filled(
+                    rect,
+                    CornerRadius::same(3),
+                    Color32::from_rgb(sr, sg, sb),
+                );
+                ui.painter().rect_stroke(
+                    rect,
+                    CornerRadius::same(3),
+                    Stroke::new(1.0, pal.border_strong),
+                    egui::StrokeKind::Inside,
+                );
+                if resp.clicked() {
+                    intents.push(EditorUiIntent::Command(EditorCommand::SetForegroundColor {
+                        rgba: [sr, sg, sb, 255],
+                    }));
+                }
+            }
+        });
+        ui.add_space(3.0);
+    }
+}
+
+/// Dockable Adjustments panel: 1-click creation of any of the 12 non-destructive Adjustment Layers
+/// directly sourced from `filter_dialogs::ALL_FILTER_CATALOG` + quick `All Filters…` launcher.
+fn render_adjustments_panel(ui: &mut Ui, state: &EditorState, intents: &mut Vec<EditorUiIntent>) {
+    use super::filter_dialogs::{ALL_FILTER_CATALOG, CatalogFilterKind};
+
+    let pal = active_palette(ui.ctx());
+    let has_doc = state.active_document().is_some();
+
+    ui.horizontal(|ui| {
+        ui.label(
+            egui::RichText::new("New Adjustment Layer")
+                .size(DesignTokens::TEXT_CAPTION)
+                .strong()
+                .color(pal.text_primary),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if button(
+                ui,
+                "All Filters…",
+                Some(Icon::Sliders),
+                ButtonVariant::Secondary,
+                has_doc,
+            )
+            .clicked()
+            {
+                intents.push(EditorUiIntent::OpenAdjustmentDialog(
+                    AdjustmentSpec::default_brightness_contrast(),
+                ));
+            }
+        });
+    });
+    ui.add_space(6.0);
+
+    let entries: Vec<_> = ALL_FILTER_CATALOG
+        .iter()
+        .filter(|e| e.is_adjustment)
+        .collect();
+    let btn_w = ((ui.available_width() - 6.0) * 0.5).max(80.0);
+    for pair in entries.chunks(2) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            for entry in pair {
+                if ui
+                    .add_enabled(
+                        has_doc,
+                        egui::Button::new(
+                            egui::RichText::new(entry.label).size(DesignTokens::TEXT_CAPTION),
+                        )
+                        .min_size(Vec2::new(btn_w, DesignTokens::CONTROL_HEIGHT)),
+                    )
+                    .clicked()
+                    && let CatalogFilterKind::Adjustment(spec) = (entry.default_kind)()
+                {
+                    intents.push(EditorUiIntent::OpenNewAdjustmentLayerDialog(spec));
+                }
+            }
+        });
+        ui.add_space(4.0);
+    }
+}
+
+/// Render any dynamically registered plugin dock panel (e.g., `dewatermark_editor_panel`,
+/// `rembg_editor_panel`, or third-party `"editor"` plugins) using L2 `render_plugin_panel_body`.
+fn render_plugin_dock_panel(
+    ui: &mut Ui,
+    unique_id: &str,
+    state: &EditorState,
+    plugin_bridge: &mut fw_shell::plugin::AppPluginBridge,
+    intents: &mut Vec<EditorUiIntent>,
+    semantics: &mut SemanticCollector,
+) {
+    let has_doc = state.active_document().is_some();
+    let busy = plugin_bridge.is_busy();
+    let panel = plugin_bridge
+        .ensure_discovered(false)
+        .find_panel(unique_id)
+        .cloned();
+    let Some(panel) = panel else {
+        ui.label(
+            egui::RichText::new("Plugin panel unavailable")
+                .color(active_palette(ui.ctx()).text_muted),
+        );
+        sidebar_spring(ui);
+        return;
+    };
+
+    let param_rows = plugin_bridge.plugin_param_rows(&panel.plugin_id, &panel.spec.param_keys);
+    let mut fields: Vec<PluginParamField> = param_rows
+        .into_iter()
+        .map(|p| {
+            let kind = match p.kind {
+                "bool" => PluginParamKind::Bool,
+                "int" => PluginParamKind::Int,
+                "float" => PluginParamKind::Float,
+                "enum" => PluginParamKind::Enum,
+                "color" => PluginParamKind::Color,
+                "path" => PluginParamKind::Path,
+                "language" => PluginParamKind::Language,
+                _ => PluginParamKind::Text,
+            };
+            PluginParamField::new(p.key, p.label, kind, p.value)
+                .with_options(p.options)
+                .with_option_labels(p.option_labels)
+                .with_default(p.default_value)
+                .with_enabled_rule(p.enabled_when.map(|c| PluginParamRule {
+                    key: c.key,
+                    equals: c.equals,
+                    not_equals: c.not_equals,
+                    one_of: c.one_of,
+                }))
+                .with_visible_rule(p.visible_when.map(|c| PluginParamRule {
+                    key: c.key,
+                    equals: c.equals,
+                    not_equals: c.not_equals,
+                    one_of: c.one_of,
+                }))
+                .with_show_in_settings(p.show_in_settings)
+        })
+        .collect();
+
+    let actions: Vec<PluginPanelActionView> = panel
+        .spec
+        .actions
+        .iter()
+        .map(|a| PluginPanelActionView {
+            id: a.id.clone(),
+            label: a.label.clone(),
+            icon: Some(Icon::Sparkles),
+            primary: a.primary,
+            enabled: has_doc && !busy,
+        })
+        .collect();
+
+    let active_job = busy.then(|| PluginJobProgress {
+        stage: "Running plugin…".to_owned(),
+        percent: None,
+        message: String::new(),
+    });
+
+    let vm = PluginPanelViewModel {
+        plugin_id: panel.plugin_id.clone(),
+        panel_id: panel.spec.id.clone(),
+        description: String::new(),
+        has_options: false,
+        options_open: false,
+        actions,
+        active_job,
+        notice: None,
+        kv_sections: Vec::new(),
+        text_blocks: Vec::new(),
+        open_paths: Vec::new(),
+        region_tool: None,
+    };
+
+    let mut sem_items: Vec<PluginPanelSemanticItem> = Vec::new();
+    let outcome: PluginPanelOutcome =
+        render_plugin_panel_body(ui, &vm, &mut fields, &mut sem_items);
+    for item in sem_items {
+        semantics.push(ViewportSemanticNode {
+            id: item.id,
+            role: item.role.to_owned(),
+            label: item.label,
+            rect: Some(item.rect),
+            enabled: item.enabled,
+            selected: item.selected,
+            visible: true,
+            value: item.value,
+        });
+    }
+
+    if outcome.open_settings_clicked {
+        intents.push(EditorUiIntent::OpenPluginSettings);
+    }
+    if outcome.cancel_job_clicked {
+        plugin_bridge.cancel_all();
+    }
+    if let Some((key, value)) = outcome.changed_param {
+        plugin_bridge.save_param_value(&panel.plugin_id, key, value);
+    }
+    if let Some(action_id) = outcome.clicked_action_id {
+        intents.push(EditorUiIntent::RunPluginPanelAction {
+            plugin_id: panel.plugin_id,
+            action_id,
+        });
+    }
 }
 
 /// Read-only geometry metadata for Raster/Group layers (and a footer on Text/Adjustment).
@@ -6212,34 +7141,58 @@ fn render_text_properties_inspector(
     }
 }
 
-/// Non-destructive Adjustment layer properties: effect label + full editor + geometry.
+/// Non-destructive Adjustment layer properties: live effect switcher (from `ALL_FILTER_CATALOG`)
+/// + full modal editor (with All Filters dropdown) + geometry.
 fn render_adjustment_properties_inspector(
     ui: &mut Ui,
     layer: &LayerSummary,
     intents: &mut Vec<EditorUiIntent>,
 ) {
+    use super::filter_dialogs::{ALL_FILTER_CATALOG, CatalogFilterKind};
+
     ui.label(
         egui::RichText::new("Adjustment Properties")
             .size(DesignTokens::TEXT_CAPTION)
             .strong()
             .color(active_palette(ui.ctx()).text_primary),
     );
+    let current_label = layer.adjustment_label.as_deref().unwrap_or("Adjustment");
     setting_row(ui, "Effect", |ui, ctrl_w| {
-        ui.add_sized(
-            [ctrl_w, DesignTokens::CONTROL_HEIGHT],
-            egui::Label::new(
-                egui::RichText::new(layer.adjustment_label.as_deref().unwrap_or("Adjustment"))
-                    .monospace(),
-            )
-            .truncate(),
-        );
+        ui.add_enabled_ui(!layer.locked, |ui| {
+            ComboBox::from_id_salt(("adj_prop_effect", layer.id.0))
+                .width(ctrl_w)
+                .selected_text(current_label)
+                .show_ui(ui, |ui| {
+                    for entry in ALL_FILTER_CATALOG.iter().filter(|e| e.is_adjustment) {
+                        let is_selected = entry.label.eq_ignore_ascii_case(current_label);
+                        if ui.selectable_label(is_selected, entry.label).clicked()
+                            && !is_selected
+                            && let CatalogFilterKind::Adjustment(spec) = (entry.default_kind)()
+                        {
+                            intents.push(EditorUiIntent::Command(
+                                EditorCommand::UpdateAdjustmentLayer {
+                                    layer_id: layer.id,
+                                    spec,
+                                    gesture_id: None,
+                                },
+                            ));
+                        }
+                    }
+                });
+        });
     });
-    if ui
-        .add_enabled(!layer.locked, egui::Button::new("Edit…"))
-        .clicked()
+    if button(
+        ui,
+        "Edit in Dialog…",
+        Some(Icon::Sliders),
+        ButtonVariant::Secondary,
+        !layer.locked,
+    )
+    .clicked()
     {
         intents.push(EditorUiIntent::OpenEditAdjustmentLayerDialog(layer.id));
     }
+    ui.add_space(4.0);
     render_layer_properties_info(ui, layer);
 }
 

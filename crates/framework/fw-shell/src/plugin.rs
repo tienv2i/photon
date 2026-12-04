@@ -3118,6 +3118,25 @@ impl AppPluginBridge {
             .collect()
     }
 
+    /// Persist a single updated plugin parameter value to the shared plugins user config
+    /// and refresh the projected catalog so sidebar panels reflect the new value immediately.
+    pub fn save_param_value(&mut self, plugin_id: &str, key: String, value: serde_json::Value) {
+        let state_path = resolve_plugins_state_path(self.profile.as_deref());
+        let mut user_cfg = load_plugins_user_config(Some(&state_path));
+        user_cfg
+            .plugins
+            .entry(plugin_id.to_owned())
+            .or_default()
+            .params
+            .insert(key, value);
+        let _ = save_plugins_user_config(&user_cfg, Some(&state_path));
+        if let Some(registry) = self.registry.as_ref() {
+            self.catalog = Some(PluginExtensionCatalog::project(
+                registry, &user_cfg, self.app,
+            ));
+        }
+    }
+
     /// Invoke a plugin action directly with explicit dialog/override parameters.
     pub fn invoke_action_with_params(
         &mut self,
